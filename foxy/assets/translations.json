@@ -2176,8 +2176,8 @@
     "en": "FIT export requires exactly one selected track"
   },
   "msg_0629": {
-      "ru": "Окружность: 2 клика, изменение радиуса перетаскиванием, Enter/Esc",
-      "en": "Circle: 2 clicks, drag edge to resize, Enter/Esc"
+      "ru": "Окружность: 2 клика, изменение радиуса перетаскиванием, Enter/Esc (С)",
+      "en": "Circle: 2 clicks, drag edge to resize, Enter/Esc (C)"
     },
     "msg_0630": {
       "ru": "Радиус: {value}",
@@ -2198,5 +2198,9 @@
     "msg_0634": {
       "ru": "можно перетаскивать",
       "en": "drag to resize"
+    },
+    "msg_0635": {
+      "ru": "с",
+      "en": "с"
     }
 }

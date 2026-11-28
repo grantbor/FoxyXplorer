@@ -1800,6 +1800,7 @@ impl App {
                             iced::keyboard::Key::Character(c) if c == "d" || c == t!("msg_0024") => Some(crate::Tool::SelectPoints),
                             iced::keyboard::Key::Character(c) if c == "t" || c == t!("msg_0025") => Some(crate::Tool::DrawTrack),
                             iced::keyboard::Key::Character(c) if c == "f" || c == t!("msg_0026") => Some(crate::Tool::Freehand),
+                            iced::keyboard::Key::Character(c) if c == "c" || c == t!("msg_0635") => Some(crate::Tool::Circle),
                             iced::keyboard::Key::Character(c) if c == "w" || c == t!("msg_0027") => Some(crate::Tool::AddWaypoint),
                             iced::keyboard::Key::Character(c) if c == "r" || c == t!("msg_0028") => Some(crate::Tool::Ruler),
                             _ => None,
@@ -1807,7 +1808,10 @@ impl App {
                         if let Some(t) = tool {
                             self.track_inspection = None;
                             self.active_tool = t;
-                            self.circle_draft = None;
+                            // Re-selecting Circle must not discard an unfinished circle.
+                            if t != crate::Tool::Circle {
+                                self.circle_draft = None;
+                            }
                             self.dragging = false;
                             self.canvas_cache.clear();
                             self.grid_cache.clear(); self.wiki_cache.clear();
