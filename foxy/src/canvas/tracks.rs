@@ -94,6 +94,68 @@ mod selected_point_measurement_tests {
     }
 }
 
+// Cursor coordinates are measured in the same Web Mercator projection as the map.
+// Preview values never enter a track or the ruler's fixed-point list.
+fn pending_segment_measurement(
+    last: (f64, f64), // lon, lat
+    cursor: Point,
+    viewport: iced::Size,
+    center: (f64, f64), // Mercator x, y
+    scale: f64,
+    declination: f64,
+) -> Option<(f64, f64)> {
+    if ![cursor.x as f64, cursor.y as f64, viewport.width as f64,
+        viewport.height as f64, center.0, center.1, scale]
+        .iter().all(|v| v.is_finite())
+        || scale <= 0.0 || viewport.width <= 0.0 || viewport.height <= 0.0
+    {
+        return None;
+    }
+    let mx = center.0 + (cursor.x as f64 - viewport.width as f64 / 2.0) * scale;
+    let my = center.1 - (cursor.y as f64 - viewport.height as f64 / 2.0) * scale;
+    let (lon, lat) = crate::util::geo::lonlat_of(mx, my);
+    magnetic_segment_measurement(last, (lon, lat), declination)
+}
+
+#[cfg(test)]
+mod pending_segment_tests {
+    use super::pending_segment_measurement;
+    use iced::{Point, Size};
+
+    #[test]
+    fn cursor_position_controls_distance_and_magnetic_direction() {
+        let size = Size::new(800.0, 600.0);
+        let (cx, cy) = crate::util::geo::merc_of(0.0, 0.0);
+        let (_, east_az) = pending_segment_measurement(
+            (0.0, 0.0), Point::new(500.0, 300.0), size,
+            (cx, cy), 10.0, 10.0,
+        ).unwrap();
+        assert!((east_az - 80.0).abs() < 1e-5);
+
+        let (distance, north_az) = pending_segment_measurement(
+            (0.0, 0.0), Point::new(400.0, 200.0), size,
+            (cx, cy), 10.0, 10.0,
+        ).unwrap();
+        assert!((distance - 1000.0).abs() < 3.0);
+        assert!((north_az - 350.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn coincident_and_invalid_cursor_positions_are_ignored() {
+        let size = Size::new(800.0, 600.0);
+        let center = crate::util::geo::merc_of(0.0, 0.0);
+        assert!(pending_segment_measurement(
+            (0.0, 0.0), Point::new(400.0, 300.0), size, center, 10.0, 0.0,
+        ).is_none());
+        assert!(pending_segment_measurement(
+            (0.0, 0.0), Point::new(500.0, 300.0), size, center, 0.0, 0.0,
+        ).is_none());
+        assert!(pending_segment_measurement(
+            (0.0, 0.0), Point::new(f32::NAN, 300.0), size, center, 10.0, 0.0,
+        ).is_none());
+    }
+}
+
 // Вспомогательная функция для создания пунктирной линии
 /// Паттерн (dash/gap/dash/gap/...) для каждого стиля линии.
 /// Пустой слайс = сплошная линия.
@@ -169,6 +231,66 @@ fn draw_crosshair(frame: &mut canvas::Frame, pt: Point) {
     let red_cross = canvas::Stroke::default().with_color(Color::from_rgb(1.0, 0.2, 0.2)).with_width(1.5);
     frame.stroke(&c1, red_cross);
     frame.stroke(&c2, red_cross);
+}
+
+// Common live preview for Draw Track and Ruler. The pending edge is dashed;
+// its distance and magnetic azimuth are recomputed from the mouse position.
+fn draw_pending_segment(
+    frame: &mut canvas::Frame,
+    last_geo: (f64, f64),
+    last_screen: Point,
+    cursor: Point,
+    bounds: Rectangle,
+    app: &App,
+    color: Color,
+) {
+    let length_px = (cursor.x - last_screen.x).hypot(cursor.y - last_screen.y);
+    if !length_px.is_finite() || length_px < 1.0 { return; }
+
+    let dash = create_patterned_path(&[last_screen, cursor], &[9.0, 6.0]);
+    frame.stroke(&dash, canvas::Stroke::default().with_color(color).with_width(2.0));
+
+    // A very short preview has no room for a readable measurement label.
+    if length_px < 12.0 { return; }
+    let Some((distance, azimuth)) = pending_segment_measurement(
+        last_geo, cursor, bounds.size(), (app.cx, app.cy), app.scale, app.declination,
+    ) else { return };
+
+    let text = if distance >= 1000.0 {
+        format!("{:.2} {}, {:.0}°", distance / 1000.0, crate::t!("msg_0259"), azimuth)
+    } else {
+        format!("{:.0} {}, {:.0}°", distance, crate::t!("msg_0258"), azimuth)
+    };
+    let box_h = 21.0;
+    let box_w = text.chars().count() as f32 * 7.5 + 12.0;
+    let mid_x = (last_screen.x + cursor.x) / 2.0;
+    let mid_y = (last_screen.y + cursor.y) / 2.0;
+    let label_x = if bounds.width >= box_w + 8.0 {
+        mid_x.clamp(box_w / 2.0 + 4.0, bounds.width - box_w / 2.0 - 4.0)
+    } else { bounds.width / 2.0 };
+    let label_y = if bounds.height >= box_h + 8.0 {
+        mid_y.clamp(box_h / 2.0 + 4.0, bounds.height - box_h / 2.0 - 4.0)
+    } else { bounds.height / 2.0 };
+    let bg = Rectangle {
+        x: label_x - box_w / 2.0,
+        y: label_y - box_h / 2.0,
+        width: box_w,
+        height: box_h,
+    };
+    frame.fill_rectangle(bg.position(), bg.size(), Color::from_rgba8(0, 0, 0, 0.85));
+    frame.stroke(
+        &CanvasPath::rectangle(bg.position(), bg.size()),
+        canvas::Stroke::default().with_color(color).with_width(1.5),
+    );
+    frame.fill_text(canvas::Text {
+        content: text,
+        position: Point::new(label_x, label_y),
+        color: Color::WHITE,
+        size: iced::Pixels(14.0),
+        align_x: iced::widget::text::Alignment::Center,
+        align_y: iced::alignment::Vertical::Center,
+        ..Default::default()
+    });
 }
 
 impl<'a> canvas::Program<Message> for TrackProgram<'a> {
@@ -664,10 +786,13 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                     }
                     
                     if !is_freehand {
-                        if let Some(cursor) = app.cursor {
-                            let last = *screen_pts.last().unwrap();
-                            let line = CanvasPath::line(last, cursor);
-                            frame.stroke(&line, canvas::Stroke::default().with_color(color).with_width(1.5));
+                        if app.active_tool == crate::Tool::DrawTrack && app.map_cursor_inside {
+                            if let (Some(cursor), Some(&last_geo)) = (app.cursor, dt.points.last()) {
+                                draw_pending_segment(
+                                    frame, last_geo, *screen_pts.last().unwrap(), cursor,
+                                    bounds, app, color,
+                                );
+                            }
                         }
                         for pt in &screen_pts {
                             let circle = CanvasPath::circle(*pt, 5.0);
@@ -858,6 +983,17 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                             align_y: iced::alignment::Vertical::Center,
                             ..Default::default()
                         });
+                    }
+                }
+
+                // Live dashed edge to the cursor; the last ruler point is not changed.
+                if app.map_cursor_inside {
+                    if let (Some(cursor), Some(&last_geo)) = (app.cursor, pts.last()) {
+                        let (mx, my) = merc_of(last_geo.0, last_geo.1);
+                        draw_pending_segment(
+                            frame, last_geo, to_screen(mx, my), cursor,
+                            bounds, app, color,
+                        );
                     }
                 }
 

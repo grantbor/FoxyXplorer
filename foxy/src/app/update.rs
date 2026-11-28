@@ -1483,12 +1483,22 @@ impl App {
                     self.refresh_status();
                 } else {
                     self.cursor = Some(p);
+                    if (self.active_tool == crate::Tool::DrawTrack
+                        && self.drawing_track.as_ref().is_some_and(|dt| !dt.points.is_empty()))
+                        || (self.active_tool == crate::Tool::Ruler && !self.ruler_points.is_empty())
+                    {
+                        self.tracks_cache.clear();
+                    }
                     self.refresh_status();
                 }
             }
             Message::MapCursorExited => {
                 self.map_cursor_inside = false;
-                if self.active_tool == crate::Tool::Circle && self.circle_draft.is_some() {
+                if (self.active_tool == crate::Tool::Circle && self.circle_draft.is_some())
+                    || (self.active_tool == crate::Tool::DrawTrack
+                        && self.drawing_track.as_ref().is_some_and(|dt| !dt.points.is_empty()))
+                    || (self.active_tool == crate::Tool::Ruler && !self.ruler_points.is_empty())
+                {
                     self.tracks_cache.clear();
                 }
             }
