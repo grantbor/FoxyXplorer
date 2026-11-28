@@ -11,6 +11,21 @@ pub struct LoadedContent {
     pub tracks: Vec<Track>,
     pub waypoints: Vec<Waypoint>,
     pub notes: Vec<String>,
+    /// Only Locations FIT points may be filtered against the loaded kit grid.
+    pub is_fit_locations: bool,
+}
+
+impl LoadedContent {
+    /// FIT Locations: remove the same grid-node names as Wiki-WPT import.
+    /// With no kit grid (or for any other file type), keep all waypoints.
+    pub(crate) fn strip_locations_grid_nodes(&mut self, grid: Option<&grid::Grid>) -> usize {
+        match (self.is_fit_locations, grid) {
+            (true, Some(grid)) => crate::wiki::strip_grid_nodes(
+                &mut self.waypoints, grid, |waypoint| &waypoint.name,
+            ),
+            _ => 0,
+        }
+    }
 }
 
 
@@ -95,13 +110,17 @@ pub fn load_user_file(path: &Path, next_id: &mut u64) -> Result<LoadedContent, S
     let ext = path.extension().and_then(|s| s.to_str()).map(|s| s.to_lowercase()).unwrap_or_default();
 
     
-    let (is_read_only, data) = match ext.as_str() {
-        "gpx" => (true, geoio::gpx::read(&bytes)),
-        "plt" => (false, geoio::plt::read(&bytes)),
-        "ms" => (false, geoio::ms::read(&bytes)),
-        "wpt" => (false, geoio::wpt::read(&bytes)),
-        "kml" | "klm" => (false, geoio::kml::read(&bytes)),
-        "fit" => (true, geoio::fit::read(&bytes)),
+    let (is_read_only, data, is_fit_locations) = match ext.as_str() {
+        "gpx" => (true, geoio::gpx::read(&bytes), false),
+        "plt" => (false, geoio::plt::read(&bytes), false),
+        "ms" => (false, geoio::ms::read(&bytes), false),
+        "wpt" => (false, geoio::wpt::read(&bytes), false),
+        "kml" | "klm" => (false, geoio::kml::read(&bytes), false),
+        "fit" => {
+            let (data, kind) = geoio::fit::read_with_kind(&bytes)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            (true, Ok(data), kind == geoio::fit::FileKind::Locations)
+        }
         _ => return Err(crate::tf!("msg_0402", path = path.display())),
     };
     
@@ -251,6 +270,7 @@ pub fn load_user_file(path: &Path, next_id: &mut u64) -> Result<LoadedContent, S
         tracks,
         waypoints,
         notes: gd.warnings,
+        is_fit_locations,
     })
 }
 
@@ -497,6 +517,46 @@ fn add_wpt_extras(bytes: Vec<u8>, waypoints: &[&Waypoint]) -> Result<Vec<u8>, St
 }
 
 #[cfg(test)]
+mod fit_locations_grid_tests {
+    use super::*;
+
+    fn waypoint(name: &str, id: u64) -> Waypoint {
+        Waypoint {
+            id, name: name.into(), lon: 83.0, lat: 55.0, ele: None,
+            time: None, symbol: None, description: None, visible: true,
+            source: FileSource::New, text_color: [0, 0, 0], bg_color: [0, 255, 255],
+            category_code: None, azimuth: None, timezone_id: None, utc_offset_minutes: None,
+        }
+    }
+
+    fn content(is_fit_locations: bool) -> LoadedContent {
+        LoadedContent {
+            tracks: Vec::new(), notes: Vec::new(), is_fit_locations,
+            waypoints: vec![waypoint("A10", 1), waypoint("0001", 2),
+                waypoint("h12", 3), waypoint("Лагерь", 4), waypoint("A99", 5)],
+        }
+    }
+
+    #[test]
+    fn filters_locations_only_with_loaded_grid() {
+        let grid = grid::Grid { nodes: vec![
+            grid::Node { name: "A10".into(), lat: 55.0, lon: 83.0 },
+            grid::Node { name: "H12".into(), lat: 55.1, lon: 83.1 },
+        ] };
+        let mut locations = content(true);
+        assert_eq!(locations.strip_locations_grid_nodes(None), 0);
+        assert_eq!(locations.waypoints.len(), 5);
+        assert_eq!(locations.strip_locations_grid_nodes(Some(&grid)), 2);
+        assert_eq!(locations.waypoints.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(),
+            ["0001", "Лагерь", "A99"]);
+
+        let mut course = content(false);
+        assert_eq!(course.strip_locations_grid_nodes(Some(&grid)), 0);
+        assert_eq!(course.waypoints.len(), 5);
+    }
+}
+
+#[cfg(test)]
 mod wpt_timezone_tests {
     use super::*;
 
@@ -703,24 +763,25 @@ pub fn save_ms(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Resul
     std::fs::write(path, xml).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Garmin Course FIT: one track and optional selected waypoints as Course Points.
-/// The binary format is handled by the independent geoio::fit module.
+/// FIT export: one selected track (Course) or standalone waypoints (Locations).
+/// The binary encoding and automatic type choice live in geoio::fit.
 pub fn save_fit(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Result<(), String> {
-    if tracks.len() != 1 { return Err(crate::t!("msg_0628").to_owned()); }
+    if tracks.len() > 1 { return Err(crate::t!("msg_0628").to_owned()); }
     let mut data = geoio::GeoData::default();
-    let t = tracks[0];
-    data.tracks.push(geoio::Track {
-        name: t.name.clone(),
-        segments: t.segments.iter().map(|seg| seg.points.iter().map(|p| geoio::TrackPoint {
-            lat: p.lat,
-            lon: p.lon,
-            ele_m: p.ele,
-            time: p.time,
-            hdop: p.hdop,
-            speed_m_s: p.speed_m_s,
-        }).collect()).collect(),
-        ..Default::default()
-    });
+    for t in tracks {
+        data.tracks.push(geoio::Track {
+            name: t.name.clone(),
+            segments: t.segments.iter().map(|seg| seg.points.iter().map(|p| geoio::TrackPoint {
+                lat: p.lat,
+                lon: p.lon,
+                ele_m: p.ele,
+                time: p.time,
+                hdop: p.hdop,
+                speed_m_s: p.speed_m_s,
+            }).collect()).collect(),
+            ..Default::default()
+        });
+    }
     data.waypoints = waypoints.iter().map(|w| geoio::Waypoint {
         name: w.name.clone(),
         lon: w.lon,
@@ -731,7 +792,7 @@ pub fn save_fit(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Resu
         text_color: w.text_color,
         bg_color: w.bg_color,
     }).collect();
-    let bytes = geoio::fit::write(&data).map_err(|e| e.to_string())?;
+    let bytes = geoio::fit::write_auto(&data).map_err(|e| e.to_string())?;
     std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 

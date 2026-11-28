@@ -567,6 +567,20 @@ impl App {
         ))
     }
 
+    /// Undo may remove imported objects. Keep selections only for objects and
+    /// track vertices that still exist, avoiding stale IDs on a later import.
+    fn prune_selection_after_history_restore(&mut self) {
+        let track_ids: HashSet<u64> = self.tracks.iter().map(|track| track.id).collect();
+        let waypoint_ids: HashSet<u64> = self.waypoints.iter().map(|waypoint| waypoint.id).collect();
+        self.selection.tracks.retain(|id| track_ids.contains(id));
+        self.selection.waypoints.retain(|id| waypoint_ids.contains(id));
+        self.selection.points.retain(|(id, segment, point)| {
+            self.tracks.iter().find(|track| track.id == *id)
+                .and_then(|track| track.segments.get(*segment))
+                .is_some_and(|seg| *point < seg.points.len())
+        });
+    }
+
     fn perform_undo(&mut self) {
         self.track_inspection = None;
         if let Some(prev) = self.undo_stack.pop() {
@@ -579,6 +593,7 @@ impl App {
             self.tracks = prev.tracks;
             self.waypoints = prev.waypoints;
             self.next_id = prev.next_id;
+            self.prune_selection_after_history_restore();
             self.tracks_cache.clear();
             self.status = format!("{}: {}", t!("msg_0249"), prev.label);
         }
@@ -596,6 +611,7 @@ impl App {
             self.tracks = next.tracks;
             self.waypoints = next.waypoints;
             self.next_id = next.next_id;
+            self.prune_selection_after_history_restore();
             self.tracks_cache.clear();
             self.status = format!("{}: {}", t!("msg_0250"), next.label);
         }
@@ -3795,7 +3811,7 @@ impl App {
                 let name = self.tracks.iter()
                     .find(|t| self.selection.tracks.contains(&t.id))
                     .map(|t| if t.props.description.is_empty() { t.name.clone() } else { t.props.description.clone() })
-                    .unwrap_or_else(|| "course".to_owned());
+                    .unwrap_or_else(|| "Locations".to_owned());
                 let dialog = self.save_dialog_with_dir(
                     &format!("{}.fit", name), "Garmin FIT", &["fit"]);
                 return Task::perform(
@@ -4037,11 +4053,26 @@ impl App {
                         self.last_open_dir = Some(parent.to_path_buf());
                     }
                 }
+                // A multi-file selection is a single import/Undo operation.
+                // Do not record empty imports, rejected files or Locations files
+                // whose waypoints were all filtered out as kit grid nodes.
+                let mut undo_recorded = false;
                 for path in paths {
-                    match io::load_user_file(&path, &mut self.next_id) {
-                        Ok(content) => {
-                            self.tracks.extend(content.tracks.into_iter().map(Arc::new));
-                            self.waypoints.extend(content.waypoints.into_iter().map(Arc::new));
+                    // Parsing must not change session IDs if this file fails or
+                    // turns out to have no importable objects after filtering.
+                    let mut imported_next_id = self.next_id;
+                    match io::load_user_file(&path, &mut imported_next_id) {
+                        Ok(mut content) => {
+                            content.strip_locations_grid_nodes(self.grid.as_ref());
+                            if !content.tracks.is_empty() || !content.waypoints.is_empty() {
+                                if !undo_recorded {
+                                    self.push_undo(t!("msg_0637"));
+                                    undo_recorded = true;
+                                }
+                                self.tracks.extend(content.tracks.into_iter().map(Arc::new));
+                                self.waypoints.extend(content.waypoints.into_iter().map(Arc::new));
+                                self.next_id = imported_next_id;
+                            }
                             let mut s = crate::tf!("msg_0393", file = path.file_name().unwrap_or_default().to_string_lossy());
                             if !content.notes.is_empty() {
                                 s += &crate::tf!("msg_0394", notes = content.notes.join("; "));
@@ -4053,7 +4084,9 @@ impl App {
                         }
                     }
                 }
-                self.tracks_cache.clear();
+                if undo_recorded {
+                    self.tracks_cache.clear();
+                }
             }
             Message::TracksPicked(None) => {}
 

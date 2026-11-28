@@ -81,6 +81,19 @@ fn grid_node_names(grid: &grid::Grid) -> HashSet<String> {
         .collect()
 }
 
+/// Share the exact Wiki grid-node name rule with FIT Locations imports.
+/// Only names found in the loaded grid are removed; non-node lookalikes stay.
+pub(crate) fn strip_grid_nodes<T>(
+    points: &mut Vec<T>,
+    grid: &grid::Grid,
+    name: impl Fn(&T) -> &str,
+) -> usize {
+    let node_names = grid_node_names(grid);
+    let before = points.len();
+    points.retain(|p| !node_names.contains(&name(p).trim().to_ascii_uppercase()));
+    before - points.len()
+}
+
 /// Не смешиваем Wiki с обычными пользовательскими Waypoint: только имя и геопозиция.
 /// При отсутствии подходящего WPT (или при наличии одних узлов сетки) получаем
 /// пустой список, а не ошибку. Повреждённый файл не мешает загрузить запасной.
@@ -245,6 +258,32 @@ mod tests {
         std::fs::write(dir.path().join("2026-07-27_Petropavlovka_500m_Wiki_Satell_4ozi.WPT"),
             wpt(&["Правильный"])).unwrap();
         assert_eq!(load_for_grid(&gpx).unwrap()[0].name, "Правильный");
+    }
+
+    #[test]
+    fn locations_strip_only_names_in_the_loaded_grid() {
+        let grid = grid::Grid {
+            nodes: vec![
+                grid::Node { name: "A10".into(), lat: 55.0, lon: 83.0 },
+                grid::Node { name: "AB12".into(), lat: 55.0, lon: 83.1 },
+                grid::Node { name: "C3".into(), lat: 55.1, lon: 83.0 },
+            ],
+        };
+        let mut names = vec!["a10".to_string(), " AB12 ".into(), "C3".into(),
+            "A11".into(), "0001".into(), "Лагерь".into()];
+        let removed = strip_grid_nodes(&mut names, &grid, |name| name.as_str());
+        assert_eq!(removed, 3);
+        assert_eq!(names, ["A11", "0001", "Лагерь"]);
+    }
+
+    #[test]
+    fn non_grid_shaped_names_are_not_removed_even_if_in_grid() {
+        let grid = grid::Grid { nodes: vec![
+            grid::Node { name: "0001".into(), lat: 55.0, lon: 83.0 },
+        ] };
+        let mut names = vec!["0001".to_string(), "A2".into()];
+        assert_eq!(strip_grid_nodes(&mut names, &grid, |n| n.as_str()), 0);
+        assert_eq!(names.len(), 2);
     }
 
     #[test]

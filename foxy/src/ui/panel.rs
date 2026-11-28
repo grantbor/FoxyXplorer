@@ -460,12 +460,12 @@ impl App {
                  t!("msg_0097")
              ),
             with_tooltip(
-                if has_tracks && self.selection.tracks.len() == 1 {
+                if self.selection.tracks.len() == 1 || (!has_tracks && has_wps) {
                     self.btn_secondary("FIT").on_press(Message::SaveTracksFit)
                 } else {
                     self.btn_secondary("FIT")
                 },
-                t!("msg_0627")
+                t!("msg_0636")
             ),
             Space::new().width(Length::Fill),
             with_tooltip(
@@ -732,12 +732,12 @@ impl App {
                  t!("msg_0097")
              ),
             with_tooltip(
-                if has_tracks && self.selection.tracks.len() == 1 {
+                if self.selection.tracks.len() == 1 || (!has_tracks && has_wps) {
                     self.btn_secondary("FIT").on_press(Message::SaveTracksFit)
                 } else {
                     self.btn_secondary("FIT")
                 },
-                t!("msg_0627")
+                t!("msg_0636")
             ),
             Space::new().width(Length::Fill),
             with_tooltip(

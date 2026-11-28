@@ -4,8 +4,8 @@
 //! https://developer.garmin.com/fit/protocol/
 //! https://developer.garmin.com/fit/file-types/course/
 //!
-//! Import Activity and Course GPS records and Course Point POIs. Export one
-//! navigable Course containing one track and optional Course Point POIs.
+//! Import Activity and Course GPS records, Course Point POIs, and Locations
+//! waypoints. Export a navigable Course or independent Locations waypoints.
 //! FIT exercise sensor measurements and unknown vendor/developer fields are
 //! intentionally not represented in GeoData. No Garmin SDK code is copied.
 
@@ -140,10 +140,49 @@ fn waypoint(name: String, lat: f64, lon: f64, time: Option<f64>) -> Waypoint {
     }
 }
 
-/// Read a FIT Activity or Course file, including compressed timestamps and
-/// developer-field payloads (which are skipped, not interpreted).
+// Garmin Locations files (file_id.type = 8) use the waypoint message (29).
+// This message is not described by the public FIT Course/Activity profiles.
+// The source file defines field 4 as uint16 altitude (scale 5, offset 500),
+// while other Garmin devices may encode the same field as a float in metres.
+fn locations_waypoint(fields: &[(u8, Value<'_>)]) -> Option<Waypoint> {
+    let lat = position(int(fields, 1)?, true)?;
+    let lon = position(int(fields, 2)?, false)?;
+    let name = field(fields, 0).and_then(Value::text).unwrap_or_default();
+    let time = int(fields, 253).and_then(time_from_fit);
+    let mut wp = waypoint(name, lat, lon, time);
+    wp.description = field(fields, 6).and_then(Value::text).unwrap_or_default();
+    wp.ele_m = field(fields, 4).and_then(|v| match (v.base & 0x1f, v.data.len()) {
+        (8, 4) => { // float32, metres
+            let bits = num(v.data, v.little) as u32;
+            let height = f32::from_bits(bits) as f64;
+            height.is_finite().then_some(height)
+        }
+        (9, 8) => { // float64, metres
+            let height = f64::from_bits(num(v.data, v.little));
+            height.is_finite().then_some(height)
+        }
+        _ => v.integer().map(|raw| raw as f64 / 5.0 - 500.0),
+    });
+    Some(wp)
+}
+
+/// File type recorded in the FIT file_id message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Activity,
+    Course,
+    Locations,
+}
+
+/// Read a FIT Activity, Course or Locations file, including compressed timestamps
+/// and developer-field payloads (which are skipped, not interpreted).
 /// Corrupted CRC, truncated messages or unsupported layouts return an error.
 pub fn read(bytes: &[u8]) -> Result<GeoData, GeoError> {
+    read_with_kind(bytes).map(|(data, _)| data)
+}
+
+/// As `read`, also returning the type from file_id (for import-specific handling).
+pub fn read_with_kind(bytes: &[u8]) -> Result<(GeoData, FileKind), GeoError> {
     if bytes.len() < 14 || bytes.len() > MAX_FILE_BYTES { return Err(invalid("invalid file length")); }
     let header = bytes[0] as usize;
     if header != 12 && header != 14 { return Err(invalid("unsupported header length")); }
@@ -165,6 +204,8 @@ pub fn read(bytes: &[u8]) -> Result<GeoData, GeoError> {
     let mut saw_file_id = false;
     let mut fit_type = None;
     let mut pending_pois: Vec<(String, Option<f64>)> = Vec::new();
+    let mut locations = Vec::new();
+    let mut invalid_locations = 0usize;
     let mut lap_ranges: Vec<(f64, f64)> = Vec::new();
     while index < end {
         let rec = bytes[index]; index += 1;
@@ -249,6 +290,13 @@ pub fn read(bytes: &[u8]) -> Result<GeoData, GeoError> {
             31 => {
                 if let Some(n) = field(&values, 5).and_then(Value::text) { track.name = n; }
             }
+            29 => {
+                if let Some(wp) = locations_waypoint(&values) {
+                    locations.push(wp);
+                } else {
+                    invalid_locations += 1;
+                }
+            }
             32 => {
                 let name = field(&values, 6).and_then(Value::text).unwrap_or_default();
                 let stamp = int(&values, 1).and_then(time_from_fit);
@@ -264,9 +312,20 @@ pub fn read(bytes: &[u8]) -> Result<GeoData, GeoError> {
         }
     }
     if !saw_file_id { return Err(invalid("missing file_id message")); }
-    if !matches!(fit_type, Some(4 | 6)) {
-        return Err(invalid("only Activity and Course files are supported"));
+    if fit_type == Some(8) { // Locations: standalone waypoints, never a track
+        result.waypoints = locations;
+        if result.waypoints.is_empty() { return Err(invalid("no geographic records")); }
+        if invalid_locations != 0 {
+            result.warnings.push(format!("FIT Locations: {invalid_locations} invalid waypoints skipped"));
+        }
+        result.warnings.push("FIT Locations: waypoint symbols and vendor-specific fields are not imported".to_owned());
+        return Ok((result, FileKind::Locations));
     }
+    let kind = match fit_type {
+        Some(4) => FileKind::Activity,
+        Some(6) => FileKind::Course,
+        _ => return Err(invalid("only Activity, Course and Locations files are supported")),
+    };
     let samples = track.segments.first().map(Vec::as_slice).unwrap_or_default();
     for (name, time) in pending_pois {
         if let Some(t) = time {
@@ -301,7 +360,7 @@ pub fn read(bytes: &[u8]) -> Result<GeoData, GeoError> {
         return Err(invalid("no geographic records"));
     }
     result.warnings.push("FIT: sensor data and vendor-specific fields are not imported".to_owned());
-    Ok(result)
+    Ok((result, kind))
 }
 
 fn semicircles(degrees: f64, lat: bool) -> Result<i32, GeoError> {
@@ -352,7 +411,7 @@ impl Writer {
         self.body.extend_from_slice(bytes);
     }
     fn finish(self) -> Result<Vec<u8>, GeoError> {
-        let data_size = u32::try_from(self.body.len()).map_err(|_| invalid("course too large"))?;
+        let data_size = u32::try_from(self.body.len()).map_err(|_| invalid("FIT data too large"))?;
         let mut out = vec![14, 0x20, 0x43, 0x08]; // protocol 2.0, FIT profile 21.15
         out.extend_from_slice(&data_size.to_le_bytes());
         out.extend_from_slice(b".FIT");
@@ -362,6 +421,75 @@ impl Writer {
         let file_crc = crc16(&out);
         out.extend_from_slice(&file_crc.to_le_bytes());
         Ok(out)
+    }
+}
+
+/// Write independent waypoints as Garmin Locations FIT (file_id.type = 8).
+/// The Garmin-specific waypoint message (29) is based on observed device files.
+/// A waypoint-settings message (189, value 0) requests *addition*, not deletion
+/// or replacement, of existing locations on devices which recognize it.
+/// Exact device compatibility requires testing on the target Garmin model.
+pub fn write_locations(data: &GeoData) -> Result<Vec<u8>, GeoError> {
+    if !data.tracks.is_empty() {
+        return Err(invalid("Locations export cannot contain tracks"));
+    }
+    if data.waypoints.is_empty() {
+        return Err(invalid("Locations export requires at least one waypoint"));
+    }
+    if data.waypoints.len() > u16::MAX as usize {
+        return Err(invalid("too many waypoints for Locations message indices"));
+    }
+    for wp in &data.waypoints {
+        semicircles(wp.lat, true)?;
+        semicircles(wp.lon, false)?;
+    }
+
+    let mut w = Writer { body: Vec::new() };
+    // File ID: Locations=8, manufacturer=255 (development), product=1.
+    // An unknown creation time is preferable to inventing a recording date.
+    w.definition(0, 0, &[(0, 1, 0x00), (1, 2, 0x84), (2, 2, 0x84), (4, 4, 0x86)]);
+    let mut file_id = vec![8];
+    file_id.extend_from_slice(&255u16.to_le_bytes());
+    file_id.extend_from_slice(&1u16.to_le_bytes());
+    let created = data.waypoints.iter().filter_map(|wp| wp.time.and_then(fit_time)).next()
+        .unwrap_or(u32::MAX);
+    file_id.extend_from_slice(&created.to_le_bytes());
+    w.data(0, &file_id);
+
+    // Non-public Garmin waypoint-setting message: 0=append; 1=replace; 2=delete.
+    // Never emit replacement/deletion directives for a user-selected export.
+    w.definition(1, 189, &[(0, 1, 0x02)]);
+    w.data(1, &[0]);
+
+    // Waypoint fields observed in Locations.fit: timestamp, name, coordinates,
+    // symbol (optional, omitted), altitude, description, and sequence index.
+    w.definition(2, 29, &[(253, 4, 0x86), (0, 32, 0x07), (1, 4, 0x85),
+        (2, 4, 0x85), (4, 2, 0x84), (6, 48, 0x07), (254, 2, 0x84)]);
+    for (index, wp) in data.waypoints.iter().enumerate() {
+        let mut raw = Vec::with_capacity(96);
+        raw.extend_from_slice(&wp.time.and_then(fit_time).unwrap_or(u32::MAX).to_le_bytes());
+        raw.extend_from_slice(&name_bytes(&wp.name, 32));
+        raw.extend_from_slice(&semicircles(wp.lat, true)?.to_le_bytes());
+        raw.extend_from_slice(&semicircles(wp.lon, false)?.to_le_bytes());
+        let altitude = wp.ele_m.filter(|v| v.is_finite())
+            .map(|v| ((v + 500.0) * 5.0).round())
+            .filter(|v| (0.0..65535.0).contains(v))
+            .map(|v| v as u16).unwrap_or(u16::MAX);
+        raw.extend_from_slice(&altitude.to_le_bytes());
+        raw.extend_from_slice(&name_bytes(&wp.description, 48));
+        raw.extend_from_slice(&(index as u16).to_le_bytes());
+        w.data(2, &raw);
+    }
+    w.finish()
+}
+
+/// Export selected objects as Course (one track) or Locations (waypoints only).
+/// Activity is intentionally an import-only FIT type.
+pub fn write_auto(data: &GeoData) -> Result<Vec<u8>, GeoError> {
+    match data.tracks.len() {
+        0 => write_locations(data),
+        1 => write(data),
+        _ => Err(invalid("FIT export cannot contain multiple tracks")),
     }
 }
 
@@ -377,7 +505,8 @@ fn distance_m(a: &TrackPoint, b: &TrackPoint) -> f64 {
 /// Export a single selected track as Garmin Course FIT, optionally with POIs.
 /// Course FIT requires timestamps: when absent, a synthetic relative timeline
 /// beginning at 2020-01-01 UTC is used. There is no fake heart-rate or sensor data.
-/// FIT cannot hold an arbitrary collection of independent tracks/waypoints.
+/// This Course writer is for one track; independent waypoints are handled
+/// by `write_locations` and automatic routing by `write_auto`.
 pub fn write(data: &GeoData) -> Result<Vec<u8>, GeoError> {
     if data.tracks.len() != 1 { return Err(invalid("Course export requires exactly one track")); }
     let track = &data.tracks[0];
@@ -518,6 +647,129 @@ mod tests {
         }
     }
 
+    fn locations_message(name: &str, lat: f64, lon: f64, altitude_raw: u16) -> Vec<u8> {
+        let mut msg = name_bytes(name, 32);
+        msg.extend_from_slice(&semicircles(lat, true).unwrap().to_le_bytes());
+        msg.extend_from_slice(&semicircles(lon, false).unwrap().to_le_bytes());
+        msg.extend_from_slice(&altitude_raw.to_le_bytes());
+        msg.extend_from_slice(&u32::MAX.to_le_bytes()); // timestamp unavailable
+        msg
+    }
+
+    #[test]
+    fn locations_imports_independent_waypoints_with_optional_altitude() {
+        let mut w = Writer { body: Vec::new() };
+        w.definition(0, 0, &[(0, 1, 0)]);
+        w.data(0, &[8]); // Locations
+        w.definition(1, 29, &[(0, 32, 7), (1, 4, 0x85), (2, 4, 0x85),
+            (4, 2, 0x84), (253, 4, 0x86)]);
+        w.data(1, &locations_message("0001", 55.71, 39.78, 3161));
+        w.data(1, &locations_message("0002", 55.71, 39.78, 0xffff));
+        let (result, kind) = read_with_kind(&w.finish().unwrap()).unwrap();
+        assert_eq!(kind, FileKind::Locations);
+        assert!(result.tracks.is_empty());
+        assert_eq!(result.waypoints.len(), 2); // same coordinates are not merged
+        assert_eq!(result.waypoints[0].name, "0001");
+        assert!((result.waypoints[0].lat - 55.71).abs() < 1e-6);
+        assert!((result.waypoints[0].lon - 39.78).abs() < 1e-6);
+        assert!((result.waypoints[0].ele_m.unwrap() - 132.2).abs() < 0.001);
+        assert_eq!(result.waypoints[0].time, None);
+        assert_eq!(result.waypoints[1].ele_m, None);
+    }
+
+    #[test]
+    fn locations_accepts_float_altitudes_and_rejects_missing_coordinates() {
+        let mut w = Writer { body: Vec::new() };
+        w.definition(0, 0, &[(0, 1, 0)]);
+        w.data(0, &[8]);
+        w.definition(1, 29, &[(0, 32, 7), (1, 4, 0x85), (2, 4, 0x85),
+            (4, 4, 0x88), (6, 20, 7)]);
+        let mut valid = name_bytes("Summit", 32);
+        valid.extend_from_slice(&semicircles(47.2, true).unwrap().to_le_bytes());
+        valid.extend_from_slice(&semicircles(11.4, false).unwrap().to_le_bytes());
+        valid.extend_from_slice(&150.75f32.to_bits().to_le_bytes());
+        valid.extend_from_slice(&name_bytes("Description", 20));
+        w.data(1, &valid);
+        let mut invalid = valid;
+        invalid[32..36].copy_from_slice(&i32::MAX.to_le_bytes()); // invalid latitude
+        w.data(1, &invalid);
+        let result = read(&w.finish().unwrap()).unwrap();
+        assert_eq!(result.waypoints.len(), 1);
+        assert_eq!(result.waypoints[0].name, "Summit");
+        assert_eq!(result.waypoints[0].ele_m, Some(150.75));
+        assert_eq!(result.waypoints[0].description, "Description");
+        assert!(result.warnings.iter().any(|w| w.contains("1 invalid waypoints")));
+    }
+
+    #[test]
+    fn non_locations_file_does_not_import_waypoint_message_29() {
+        let mut w = Writer { body: Vec::new() };
+        w.definition(0, 0, &[(0, 1, 0)]);
+        w.data(0, &[6]); // Course
+        w.definition(1, 29, &[(0, 32, 7), (1, 4, 0x85), (2, 4, 0x85),
+            (4, 2, 0x84), (253, 4, 0x86)]);
+        w.data(1, &locations_message("Not a Course Point", 55.71, 39.78, 3161));
+        assert!(read(&w.finish().unwrap()).is_err()); // no records or course points
+    }
+
+    #[test]
+    fn locations_export_roundtrip_preserves_independent_waypoints() {
+        let mut a = waypoint("Родник 001".into(), 47.268, 11.397, Some(1_782_400_015.0));
+        a.ele_m = Some(132.2);
+        a.description = "Drinking water".into();
+        let mut b = waypoint("0002".into(), 47.268, 11.397, None);
+        b.ele_m = None;
+        let input = GeoData { waypoints: vec![a, b], ..Default::default() };
+        let bytes = write_locations(&input).unwrap();
+        let (output, kind) = read_with_kind(&bytes).unwrap();
+        assert_eq!(kind, FileKind::Locations);
+        assert!(output.tracks.is_empty());
+        assert_eq!(output.waypoints.len(), 2); // duplicate coordinates stay distinct
+        assert_eq!(output.waypoints[0].name, "Родник 001");
+        assert_eq!(output.waypoints[0].description, "Drinking water");
+        assert!((output.waypoints[0].lat - 47.268).abs() < 1e-6);
+        assert!((output.waypoints[0].lon - 11.397).abs() < 1e-6);
+        assert!((output.waypoints[0].ele_m.unwrap() - 132.2).abs() < 0.001);
+        assert_eq!(output.waypoints[0].time, Some(1_782_400_015.0));
+        assert_eq!(output.waypoints[1].name, "0002");
+        assert_eq!(output.waypoints[1].ele_m, None);
+        assert_eq!(output.waypoints[1].time, None);
+    }
+
+    #[test]
+    fn fit_export_auto_dispatches_course_and_locations() {
+        let course = sample();
+        let (_, kind) = read_with_kind(&write_auto(&course).unwrap()).unwrap();
+        assert_eq!(kind, FileKind::Course); // one track + optional waypoints
+        let only_waypoints = GeoData { waypoints: course.waypoints.clone(), ..Default::default() };
+        let (_, kind) = read_with_kind(&write_auto(&only_waypoints).unwrap()).unwrap();
+        assert_eq!(kind, FileKind::Locations);
+        assert!(write_auto(&GeoData::default()).is_err());
+        let two_tracks = GeoData { tracks: vec![course.tracks[0].clone(); 2], ..Default::default() };
+        assert!(write_auto(&two_tracks).is_err());
+        assert!(write_locations(&course).is_err());
+    }
+
+    #[test]
+    fn locations_export_validates_coordinates_and_checksum() {
+        let mut data = GeoData { waypoints: vec![waypoint("Bad".into(), 91.0, 0.0, None)],
+            ..Default::default() };
+        assert!(write_locations(&data).is_err());
+        data.waypoints[0].lat = 47.0;
+        let mut bytes = write_locations(&data).unwrap();
+        assert_eq!(bytes[0], 14); // CRC-bearing header
+        let position = bytes.len() - 3;
+        bytes[position] ^= 1;
+        assert!(read(&bytes).is_err());
+    }
+
+    #[test]
+    fn locations_export_rejects_oversized_waypoint_count() {
+        let wp = waypoint("A".into(), 47.0, 11.0, None);
+        let data = GeoData { waypoints: vec![wp; u16::MAX as usize + 1], ..Default::default() };
+        assert!(write_locations(&data).is_err());
+    }
+
     #[test]
     fn crc_matches_garmin_documented_header() {
         // Header example from Garmin's FIT integrity documentation.
@@ -552,7 +804,8 @@ mod tests {
         next.extend_from_slice(&semicircles(11.2, false).unwrap().to_le_bytes());
         next.extend_from_slice(&[11, 12, 13]);
         w.data(2, &next);
-        let back = read(&w.finish().unwrap()).unwrap();
+        let (back, kind) = read_with_kind(&w.finish().unwrap()).unwrap();
+        assert_eq!(kind, FileKind::Activity);
         let points = &back.tracks[0].segments[0];
         assert_eq!(points.len(), 3);
         assert_eq!(points[1].time.unwrap() - points[0].time.unwrap(), 1.0);
@@ -580,7 +833,8 @@ mod tests {
         let original = sample();
         let bytes = write(&original).unwrap();
         assert_eq!(&bytes[8..12], b".FIT");
-        let read_back = read(&bytes).unwrap();
+        let (read_back, kind) = read_with_kind(&bytes).unwrap();
+        assert_eq!(kind, FileKind::Course);
         assert_eq!(read_back.tracks[0].name, "Nordkette");
         let points = &read_back.tracks[0].segments[0];
         assert_eq!(points.len(), 2);
