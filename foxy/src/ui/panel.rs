@@ -160,7 +160,10 @@ impl App {
     }
 
     pub(crate) fn view_maps_section(&self) -> Element<'_, Message> {
-        let kit_name = self.layers.first().map(|l| l.kit_name.as_str()).unwrap_or("");
+        let kit_name = self.last_kit.as_ref()
+            .and_then(|p| p.file_name()).and_then(|n| n.to_str())
+            .or_else(|| self.layers.first().map(|l| l.kit_name.as_str()))
+            .unwrap_or("");
         
         let header = row![
             text(format!("{} ({})", t!("msg_0180"), self.layers.len() + 3)).size(14),
@@ -409,7 +412,7 @@ impl App {
             ),
             if self.ftp_enabled {
                 with_tooltip(
-                    if has_tracks && self.last_kit.is_some() {
+                    if has_tracks {
                         self.icon_button(lucide_iced::bytes::CLOUD_UPLOAD, Message::FtpTracks)
                     } else { self.icon_button_disabled(lucide_iced::bytes::CLOUD_UPLOAD) },
                     crate::t!("msg_0367")
@@ -673,7 +676,7 @@ impl App {
             ),
             if self.ftp_enabled {
                 with_tooltip(
-                    if has_wps && self.last_kit.is_some() {
+                    if has_wps {
                         self.icon_button(lucide_iced::bytes::CLOUD_UPLOAD, Message::FtpWaypointNew)
                     } else { self.icon_button_disabled(lucide_iced::bytes::CLOUD_UPLOAD) },
                     crate::t!("msg_0368")

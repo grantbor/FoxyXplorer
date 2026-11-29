@@ -256,6 +256,10 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
                                 Message::CopyCoordinates(lat, lon),
                             ),
                             crate::ContextMenuItem::Action(
+                                t!("msg_0079").to_string(),
+                                Message::AddWaypointAt(lon, lat),
+                            ),
+                            crate::ContextMenuItem::Action(
                                 t!("msg_0074").to_string(),
                                 Message::OpenTrackProps(id),
                             ),

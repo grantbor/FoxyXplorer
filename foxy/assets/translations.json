@@ -1288,8 +1288,8 @@
     "en": "No WPT folder selected"
   },
   "msg_0323": {
-    "ru": "Для отправки по FTP выберите WPT из папки комплекта 10-Tracks",
-    "en": "Select a WPT file from the kit's 10-Tracks folder for FTP upload"
+    "ru": "Для отправки по FTP выберите WPT из рабочей папки 10-Tracks комплекта или FoxyUpload",
+    "en": "For FTP upload, choose a WPT file from the kit's 10-Tracks or the FoxyUpload folder"
   },
   "msg_0324": {
     "ru": "Для FTP нужен файл .wpt",
@@ -2142,6 +2142,10 @@
   "msg_0636": {
     "ru": "Garmin FIT: один трек — Course, только точки — Locations",
     "en": "Garmin FIT: one track — Course, waypoints only — Locations"
+  },
+  "msg_0638": {
+    "ru": "Сетка GPX не найдена в рабочей папке. Будут отправлены только выбранные PLT/WPT.",
+    "en": "No GPX grid found in the working folder. Only the selected PLT/WPT files will be uploaded."
   },
   "msg_0620": {
     "ru": "Copernicus DEM: загрузка высот…",

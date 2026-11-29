@@ -7,14 +7,14 @@ impl App {
         let header = text("FoxyUpload · FTP").size(20);
         let mut body = column![header].spacing(12);
         match self.modal.as_ref() {
-            Some(Modal::FtpConfirm { kind, folder }) => {
+            Some(Modal::FtpConfirm { kind, folder, has_grid }) => {
                 let operation = match kind {
                     FtpKind::Tracks => format!("{}: {} PLT", crate::t!("msg_0204"), self.selection.tracks.len()),
                     FtpKind::WaypointsNew(path) => format!("{}: {}", crate::t!("msg_0297"), path.file_name().unwrap_or_default().to_string_lossy()),
                     FtpKind::WaypointsAppend(path) => format!("WPT+: {}", path.file_name().unwrap_or_default().to_string_lossy()),
                 };
                 body = body.push(text(operation));
-                body = body.push(text(crate::t!("msg_0298")));
+                body = body.push(text(format!("{}: {}", crate::t!("msg_0318"), self.ftp_local_dir().display())));
                 body = body.push(row![
                     text(crate::t!("msg_0299")).width(105),
                     text_input(crate::t!("msg_0300"), folder)
@@ -23,7 +23,11 @@ impl App {
                         .style(crate::ui::styles::text_input)
                         .width(Length::Fill),
                 ].align_y(Alignment::Center).spacing(8));
-                body = body.push(text(crate::t!("msg_0301")).size(12));
+                if *has_grid {
+                    body = body.push(text(crate::t!("msg_0301")).size(12));
+                } else {
+                    body = body.push(text(crate::t!("msg_0638")).size(12));
+                }
                 body = body.push(text(crate::t!("msg_0302")).size(12));
                 body = body.push(row![
                     Space::new().width(Length::Fill),
@@ -51,7 +55,11 @@ impl App {
                         errors = errors.push(text(format!("{}: {}", f.file.display(), f.error)).size(12));
                     }
                     body = body.push(scrollable(errors).height(Length::Fixed(180.0)));
-                    body = body.push(text(crate::t!("msg_0311")).size(12));
+                    if self.last_kit.as_ref().is_some_and(|kit| kit.is_dir()) {
+                        body = body.push(text(crate::t!("msg_0311")).size(12));
+                    } else {
+                        body = body.push(text(format!("{}: {}", crate::t!("msg_0318"), self.ftp_local_dir().display())).size(12));
+                    }
                 }
                 body = body.push(row![
                     Space::new().width(Length::Fill),

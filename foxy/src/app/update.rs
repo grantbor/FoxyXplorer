@@ -186,6 +186,25 @@ fn line_intersects_marquee(
     true
 }
 
+/// A selected kit (mapped or mapless) stages uploads in its 10-Tracks folder.
+fn ftp_kit_tracks_dir(kit: Option<&std::path::Path>) -> Option<PathBuf> {
+    kit.filter(|p| p.is_dir()).map(|p| p.join("10-Tracks"))
+}
+
+/// Without a kit, stage uploads in a persistent user-data folder instead.
+fn ftp_work_dir_for(kit: Option<&std::path::Path>, standalone: &std::path::Path) -> PathBuf {
+    ftp_kit_tracks_dir(kit).unwrap_or_else(|| standalone.to_path_buf())
+}
+
+/// A saved user choice takes precedence over the name of the current kit.
+/// No kit: keep the field empty until the operator supplies a name.
+fn ftp_folder_name(kit: Option<&std::path::Path>, saved: &str) -> String {
+    if !saved.trim().is_empty() { return saved.to_owned(); }
+    kit.and_then(|p| p.file_name()).and_then(|s| s.to_str())
+        .filter(|s| crate::foxyupload::validate_folder(s).is_ok())
+        .unwrap_or("").to_owned()
+}
+
 impl App {
     /// Latched for the current gesture. If modifier notifications arrive after
     /// the mouse-down event, the gesture must not become a replacing selection.
@@ -196,15 +215,30 @@ impl App {
         }
     }
 
+    /// Path only; safe to use from UI rendering without filesystem side effects.
+    pub(crate) fn ftp_local_dir(&self) -> PathBuf {
+        let standalone = dirs::data_local_dir()
+            .or_else(dirs::data_dir)
+            .map(|base| base.join("foxy").join("FoxyUpload"))
+            .unwrap_or_else(|| session::foxy_config_dir().join("FoxyUpload"));
+        ftp_work_dir_for(self.last_kit.as_deref(), &standalone)
+    }
+
+    fn ftp_confirm(&self, kind: crate::FtpKind) -> Modal {
+        Modal::FtpConfirm {
+            kind,
+            folder: ftp_folder_name(self.last_kit.as_deref(), &self.ftp_remote_folder),
+            has_grid: self.ftp_grid_file().is_some(),
+        }
+    }
+
     fn ftp_tracks_dir(&self) -> Result<PathBuf, String> {
-        let kit = self.last_kit.as_ref().filter(|p| p.is_dir())
-            .ok_or_else(|| crate::t!("msg_0321").to_string())?;
-        let directory = kit.join("10-Tracks");
+        let directory = self.ftp_local_dir();
         std::fs::create_dir_all(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
         Ok(directory)
     }
 
-    fn ftp_path_within_kit(&self, path: &std::path::Path) -> Result<PathBuf, String> {
+    fn ftp_path_in_upload_dir(&self, path: &std::path::Path) -> Result<PathBuf, String> {
         let directory = self.ftp_tracks_dir()?;
         let target = path.parent().ok_or(crate::t!("msg_0322"))?;
         if target.canonicalize().map_err(|e| e.to_string())? != directory.canonicalize().map_err(|e| e.to_string())? {
@@ -236,7 +270,7 @@ impl App {
                 Ok(paths)
             }
             crate::FtpKind::WaypointsNew(path) | crate::FtpKind::WaypointsAppend(path) => {
-                let path = self.ftp_path_within_kit(path)?;
+                let path = self.ftp_path_in_upload_dir(path)?;
                 let selected: Vec<_> = self.waypoints.iter()
                     .filter(|w| self.selection.waypoints.contains(&w.id))
                     .map(|w| w.as_ref()).collect();
@@ -258,7 +292,9 @@ impl App {
     }
 
     fn ftp_grid_file(&self) -> Option<PathBuf> {
-        let directory = self.ftp_tracks_dir().ok()?;
+        // No kit means no grid upload, even if a GPX happens to be present
+        // in the standalone staging directory.
+        let directory = ftp_kit_tracks_dir(self.last_kit.as_deref())?;
         let mut files: Vec<_> = std::fs::read_dir(directory).ok()?.flatten()
             .map(|e| e.path())
             .filter(|p| p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gpx")))
@@ -281,7 +317,7 @@ impl App {
             Message::FtpTracks => {
                 if self.selection.tracks.is_empty() { self.status = crate::t!("msg_0330").into(); return Task::none(); }
                 if let Err(err) = self.ftp_tracks_dir() { self.status = err; return Task::none(); }
-                self.modal = Some(Modal::FtpConfirm { kind: crate::FtpKind::Tracks, folder: self.ftp_remote_folder.clone() });
+                self.modal = Some(self.ftp_confirm(crate::FtpKind::Tracks));
             }
             Message::FtpWaypointNew => {
                 self.show_wp_ftp_menu = !self.show_wp_ftp_menu;
@@ -307,13 +343,13 @@ impl App {
                 return Task::perform(async move { dialog.pick_file().await.map(|h| h.path().to_path_buf()) }, Message::FtpAppendPicked);
             }
             Message::FtpNewPicked(Some(path)) => {
-                let path = match self.ftp_path_within_kit(&path) { Ok(p) => p, Err(e) => { self.status = e; return Task::none(); } };
-                self.modal = Some(Modal::FtpConfirm { kind: crate::FtpKind::WaypointsNew(path), folder: self.ftp_remote_folder.clone() });
+                let path = match self.ftp_path_in_upload_dir(&path) { Ok(p) => p, Err(e) => { self.status = e; return Task::none(); } };
+                self.modal = Some(self.ftp_confirm(crate::FtpKind::WaypointsNew(path)));
             }
             Message::FtpAppendPicked(Some(path)) => {
-                let path = match self.ftp_path_within_kit(&path) { Ok(p) => p, Err(e) => { self.status = e; return Task::none(); } };
+                let path = match self.ftp_path_in_upload_dir(&path) { Ok(p) => p, Err(e) => { self.status = e; return Task::none(); } };
                 if !path.is_file() { self.status = crate::tf!("msg_0381", path = path.display()); return Task::none(); }
-                self.modal = Some(Modal::FtpConfirm { kind: crate::FtpKind::WaypointsAppend(path), folder: self.ftp_remote_folder.clone() });
+                self.modal = Some(self.ftp_confirm(crate::FtpKind::WaypointsAppend(path)));
             }
             Message::FtpNewPicked(None) | Message::FtpAppendPicked(None) => {}
             Message::FtpFolderChanged(folder) => {
@@ -321,7 +357,7 @@ impl App {
             }
             Message::FtpStart => {
                 let (kind, folder) = match self.modal.as_ref() {
-                    Some(Modal::FtpConfirm { kind, folder }) => (kind.clone(), folder.trim().to_string()),
+                    Some(Modal::FtpConfirm { kind, folder, .. }) => (kind.clone(), folder.trim().to_string()),
                     _ => return Task::none(),
                 };
                 if let Err(e) = crate::foxyupload::validate_folder(&folder) { self.status = e; return Task::none(); }
@@ -2551,10 +2587,17 @@ impl App {
             }
             Message::SettingsChooseDropFolder => {
                 let mut dlg = rfd::AsyncFileDialog::new();
-                if let Some(Modal::Settings { draft }) = &self.modal {
-                    if std::path::Path::new(&draft.drop_folder).is_dir() {
-                        dlg = dlg.set_directory(&draft.drop_folder);
+                // Suggest the kit's 10-Tracks in the picker without writing it
+                // into the settings field or overwriting a manual selection.
+                let current = match &self.modal {
+                    Some(Modal::Settings { draft }) => {
+                        let selected = std::path::PathBuf::from(&draft.drop_folder);
+                        selected.is_dir().then_some(selected)
                     }
+                    _ => None,
+                };
+                if let Some(dir) = current.or_else(|| crate::suggested_foxydrop_dir(self.last_kit.as_deref())) {
+                    dlg = dlg.set_directory(dir);
                 }
                 return Task::perform(
                     async move { dlg.pick_folder().await.map(|h| h.path().to_path_buf()) },
@@ -4059,11 +4102,15 @@ impl App {
             Message::KitPicked(Some(path)) => {
                 if self.apply_kit(load_kit(&path)) {
                     if self.last_kit.as_deref() != Some(path.as_path()) {
+                        // A new kit gets a new default remote folder; the first
+                        // confirmed upload may replace it with the user's choice.
                         self.ftp_remote_folder.clear();
                         self.drop_service.set_directory(PathBuf::new());
                     }
                     self.last_kit = Some(path.clone());
                     session::save_last_kit(&path);
+                    // A mapless kit uses the regular online basemap.
+                    if self.layers.is_empty() { return self.request_osm_tiles(); }
                 }
             }
             Message::KitPicked(None) => {}
@@ -5044,5 +5091,58 @@ mod delete_objects_shortcut_tests {
     #[test]
     fn text_editing_and_dialogs_block_global_delete() {
         assert!(!is_delete_objects_shortcut(&Key::Named(Named::Delete), true, true));
+    }
+}
+
+#[cfg(test)]
+mod ftp_without_kit_tests {
+    use super::{ftp_kit_tracks_dir, ftp_work_dir_for};
+
+    #[test]
+    fn missing_kit_uses_standalone_directory_and_has_no_grid() {
+        let standalone = std::env::temp_dir().join("foxy-ftp-standalone-test");
+        assert_eq!(ftp_work_dir_for(None, &standalone), standalone);
+        assert!(ftp_kit_tracks_dir(None).is_none());
+
+        let missing = standalone.join("nonexistent-kit");
+        assert_eq!(ftp_work_dir_for(Some(&missing), &standalone), standalone);
+        assert!(ftp_kit_tracks_dir(Some(&missing)).is_none());
+    }
+
+    #[test]
+    fn existing_kit_retains_ten_tracks_as_its_upload_directory() {
+        let kit = std::env::temp_dir().join(format!(
+            "foxy-ftp-kit-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&kit).unwrap();
+        let standalone = std::env::temp_dir().join("foxy-ftp-standalone-test");
+        let expected = kit.join("10-Tracks");
+        assert_eq!(ftp_kit_tracks_dir(Some(&kit)), Some(expected.clone()));
+        assert_eq!(ftp_work_dir_for(Some(&kit), &standalone), expected);
+        std::fs::remove_dir(&kit).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod ftp_kit_folder_tests {
+    use super::ftp_folder_name;
+    use std::path::Path;
+
+    #[test]
+    fn kit_basename_is_default_but_user_choice_wins() {
+        let kit = Path::new("/somewhere/2026-11-29_Location");
+        assert_eq!(ftp_folder_name(Some(kit), ""), "2026-11-29_Location");
+        assert_eq!(ftp_folder_name(Some(kit), "Team-Route"), "Team-Route");
+        assert_eq!(ftp_folder_name(None, ""), "");
+        assert_eq!(ftp_folder_name(None, "Manual"), "Manual");
+    }
+
+    #[test]
+    fn unusable_kit_name_does_not_generate_an_invalid_ftp_folder() {
+        let kit = Path::new("/");
+        assert_eq!(ftp_folder_name(Some(kit), ""), "");
     }
 }

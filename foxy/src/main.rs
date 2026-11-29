@@ -158,8 +158,8 @@ pub(crate) struct SettingsDraft {
     pub ftp_password: String,
 }
 
-/// Recognize only directories containing a map definition in a location
-/// supported by load_kit. Do not mistake an arbitrary geodata folder for a kit.
+/// Recognize ordinary map kits and mapless work kits with a 10-Tracks folder.
+/// Do not treat an arbitrary geodata directory as a kit.
 pub(crate) fn looks_like_map_kit(root: &Path) -> bool {
     if !root.is_dir() { return false; }
     let has_map = |dir: &Path| -> bool {
@@ -169,11 +169,20 @@ pub(crate) fn looks_like_map_kit(root: &Path) -> bool {
                     .is_some_and(|e| e.eq_ignore_ascii_case("map")))
         })
     };
+    // An empty field kit is a working directory with 10-Tracks but no maps.
+    if root.join("10-Tracks").is_dir() { return true; }
     if has_map(root) || has_map(&root.join("Maps")) { return true; }
     std::fs::read_dir(root).ok().is_some_and(|items| {
         items.flatten().any(|entry| entry.path().is_dir()
             && has_map(&entry.path().join("Maps")))
     })
+}
+
+/// Initial directory for the FoxyDrop folder picker when no folder is set.
+/// Do not write this suggestion into settings until the user picks a folder.
+pub(crate) fn suggested_foxydrop_dir(kit: Option<&Path>) -> Option<PathBuf> {
+    let tracks = kit?.join("10-Tracks");
+    tracks.is_dir().then_some(tracks)
 }
 
 pub(crate) fn load_kit(root: &Path) -> Result<(Vec<Layer>, Option<GridData>, Vec<wiki::WikiPoint>, Vec<String>), String> {
@@ -212,6 +221,11 @@ pub(crate) fn load_kit(root: &Path) -> Result<(Vec<Layer>, Option<GridData>, Vec
         }
     }
     maps.sort();
+
+    // A mapless kit is valid only when its 10-Tracks directory exists.
+    // Do not silently accept a kit whose existing map files failed to load.
+    let empty_kit = maps.is_empty() && root.join("10-Tracks").is_dir();
+    if empty_kit { data_dirs.push(root.join("10-Tracks")); }
 
     let mut layers = Vec::new();
     let kit_name = root.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -268,7 +282,7 @@ pub(crate) fn load_kit(root: &Path) -> Result<(Vec<Layer>, Option<GridData>, Vec
         });
     }
 
-    if layers.is_empty() {
+    if layers.is_empty() && !empty_kit {
         return Err(format!(
             "{} (.map + .ozf2).\n{} {}.\n{}",
             t!("msg_0222"), t!("msg_0223"), map_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "),
@@ -313,7 +327,7 @@ pub(crate) fn load_kit(root: &Path) -> Result<(Vec<Layer>, Option<GridData>, Vec
             best_source = Some(p.clone());
         }
     }
-    if best.is_none() {
+    if best.is_none() && !empty_kit {
         notes.push(crate::tf!("msg_0399", directories = data_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")));
     }
 
@@ -800,7 +814,7 @@ pub(crate) enum Modal {
     //Settings,
     Settings { draft: SettingsDraft },
     FoxyDrop,
-    FtpConfirm { kind: FtpKind, folder: String },
+    FtpConfirm { kind: FtpKind, folder: String, has_grid: bool },
     FtpProgress,
     FtpResult(foxyupload::Report),
 }
@@ -1874,5 +1888,67 @@ mod map_kit_drop_tests {
         std::fs::write(maps.join("test.MAP"), b"map header").unwrap();
         assert!(looks_like_map_kit(&root));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod foxydrop_folder_suggestion_tests {
+    use super::suggested_foxydrop_dir;
+
+    #[test]
+    fn mapless_work_kit_offers_its_ten_tracks() {
+        let root = std::env::temp_dir().join(format!("foxy-drop-suggest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap().as_nanos()));
+        let tracks = root.join("10-Tracks");
+        std::fs::create_dir_all(&tracks).unwrap();
+        assert_eq!(suggested_foxydrop_dir(Some(&root)), Some(tracks));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_work_kit_or_tracks_folder_has_no_suggestion() {
+        assert_eq!(suggested_foxydrop_dir(None), None);
+        let root = std::env::temp_dir().join(format!("foxy-drop-no-tracks-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(suggested_foxydrop_dir(Some(&root)), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod empty_kit_tests {
+    use super::{load_kit, looks_like_map_kit};
+
+    #[test]
+    fn ten_tracks_only_opens_as_empty_kit() {
+        let root = std::env::temp_dir().join(format!("foxy-empty-kit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap().as_nanos()));
+        std::fs::create_dir_all(root.join("10-Tracks")).unwrap();
+        assert!(looks_like_map_kit(&root));
+        let (layers, grid, wiki, notes) = load_kit(&root).unwrap();
+        assert!(layers.is_empty());
+        assert!(grid.is_none());
+        assert!(wiki.is_empty());
+        assert!(notes.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ordinary_empty_folder_is_not_a_kit() {
+        let root = std::env::temp_dir().join(format!("foxy-not-kit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(!looks_like_map_kit(&root));
+        assert!(load_kit(&root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
