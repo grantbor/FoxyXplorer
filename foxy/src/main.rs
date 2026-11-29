@@ -11,6 +11,7 @@ mod osm;
 mod wiki;
 mod update_check;
 mod session;
+mod undo;
 mod ui;
 mod util;
 mod widgets;
@@ -743,8 +744,10 @@ pub(crate) struct App {
     pub(crate) simplify_tolerance: f64,     // Значение по умолчанию 2.0. В будущем будет меняться через настройки.
     pub(crate) tracks: Vec<Arc<domain::Track>>,
     pub(crate) waypoints: Vec<Arc<domain::Waypoint>>,
-    pub(crate) undo_stack: Vec<UndoState>,
-    pub(crate) redo_stack: Vec<UndoState>,
+    pub(crate) undo_stack: Vec<undo::HistoryEntry>,
+    pub(crate) redo_stack: Vec<undo::HistoryEntry>,
+    pub(crate) undo_storage: undo::UndoStorage,
+    pub(crate) undo_dirty: bool,
     pub(crate) modal_drag_offset: Point,
     pub(crate) modal_dragging: bool,
     pub(crate) modal_drag_start_cursor: Option<Point>,
@@ -1015,7 +1018,7 @@ impl App {
                     right_panel_width: 400.0, resizing_panel: false, waypoint_backup: None, last_waypoint_click: None,
                     pending_track_scroll: None, pending_waypoint_scroll: None,
                     show_track_save_menu: false, show_wp_save_menu: false, show_wp_ftp_menu: false,
-                    theme, simplify_tolerance: cfg.simplify_tolerance, undo_stack: Vec::new(), redo_stack: Vec::new(),
+                    theme, simplify_tolerance: cfg.simplify_tolerance, undo_stack: Vec::new(), redo_stack: Vec::new(), undo_storage: undo::UndoStorage::default(), undo_dirty: false,
                     modal_drag_offset: Point::new(0.0, 0.0), modal_dragging: false, modal_drag_start_cursor: None,
                     modal_drag_start_offset: Point::new(0.0, 0.0), waypoint_crosshair: None, active_tool: Tool::Pan, space_pan_active: false, 
                     moving_points: false, move_start_cursor: None,  point_press_start: None, 
@@ -1081,7 +1084,7 @@ impl App {
             right_panel_width: 400.0, resizing_panel: false, waypoint_backup: None, last_waypoint_click: None,
                     pending_track_scroll: None, pending_waypoint_scroll: None,
             show_track_save_menu: false, show_wp_save_menu: false, show_wp_ftp_menu: false,
-            theme, simplify_tolerance: cfg.simplify_tolerance, undo_stack: Vec::new(), redo_stack: Vec::new(),
+            theme, simplify_tolerance: cfg.simplify_tolerance, undo_stack: Vec::new(), redo_stack: Vec::new(), undo_storage: undo::UndoStorage::default(), undo_dirty: false,
             modal_drag_offset: Point::new(0.0, 0.0), modal_dragging: false, modal_drag_start_cursor: None,
             modal_drag_start_offset: Point::new(0.0, 0.0), waypoint_crosshair: None, active_tool: Tool::Pan, space_pan_active: false,
             moving_points: false, move_start_cursor: None,  point_press_start: None, 

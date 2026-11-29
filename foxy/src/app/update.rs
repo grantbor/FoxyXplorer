@@ -16,6 +16,7 @@ use crate::{load_kit, save_session};
 
 use std::sync::Arc;
 use crate::UndoState;
+use crate::undo::{self, HistoryEntry};
 use crate::{AppTheme, theme_for};
 
 use std::collections::HashSet; 
@@ -371,6 +372,12 @@ impl App {
     pub(crate) fn update(&mut self, m: Message) -> Task<Message> {
         let before = self.status.clone();
         let task = self.dispatch_message(m);
+        // push_undo runs before an edit; only rebalance after dispatch, when
+        // the old Arc version has actually become historical data.
+        if self.undo_dirty {
+            self.undo_dirty = false;
+            self.rebalance_undo_memory();
+        }
         // Viewport-derived state: all navigation paths (mouse pan, wheel, Fit,
         // session load, window resize and map source changes) pass through here.
         // This immediately invalidates the old DEM even while its task runs.
@@ -592,53 +599,75 @@ impl App {
         });
     }
 
+    fn rebalance_undo_memory(&mut self) {
+        undo::rebalance(
+            &mut self.undo_stack, &mut self.redo_stack,
+            &mut self.undo_storage, &self.tracks, &self.waypoints,
+        );
+    }
+
     fn perform_undo(&mut self) {
+        let prev = match undo::pop(&mut self.undo_stack) {
+            Ok(Some(prev)) => prev,
+            Ok(None) => return,
+            Err(error) => {
+                self.status = crate::tf!("msg_0389", error = error);
+                return;
+            }
+        };
         self.track_inspection = None;
-        if let Some(prev) = self.undo_stack.pop() {
-            self.redo_stack.push(UndoState {
-                tracks: self.tracks.clone(),
-                waypoints: self.waypoints.clone(),
-                next_id: self.next_id,
-                label: prev.label.clone(),
-            });
-            self.tracks = prev.tracks;
-            self.waypoints = prev.waypoints;
-            self.next_id = prev.next_id;
-            self.prune_selection_after_history_restore();
-            self.tracks_cache.clear();
-            self.status = format!("{}: {}", t!("msg_0249"), prev.label);
-        }
+        self.redo_stack.push(HistoryEntry::Memory(UndoState {
+            tracks: self.tracks.clone(),
+            waypoints: self.waypoints.clone(),
+            next_id: self.next_id,
+            label: prev.label.clone(),
+        }));
+        self.tracks = prev.tracks;
+        self.waypoints = prev.waypoints;
+        self.next_id = prev.next_id;
+        self.prune_selection_after_history_restore();
+        self.tracks_cache.clear();
+        self.status = format!("{}: {}", t!("msg_0249"), prev.label);
+        self.undo_dirty = true;
     }
 
     fn perform_redo(&mut self) {
+        let next = match undo::pop(&mut self.redo_stack) {
+            Ok(Some(next)) => next,
+            Ok(None) => return,
+            Err(error) => {
+                self.status = crate::tf!("msg_0389", error = error);
+                return;
+            }
+        };
         self.track_inspection = None;
-        if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(UndoState {
-                tracks: self.tracks.clone(),
-                waypoints: self.waypoints.clone(),
-                next_id: self.next_id,
-                label: next.label.clone(),
-            });
-            self.tracks = next.tracks;
-            self.waypoints = next.waypoints;
-            self.next_id = next.next_id;
-            self.prune_selection_after_history_restore();
-            self.tracks_cache.clear();
-            self.status = format!("{}: {}", t!("msg_0250"), next.label);
-        }
+        self.undo_stack.push(HistoryEntry::Memory(UndoState {
+            tracks: self.tracks.clone(),
+            waypoints: self.waypoints.clone(),
+            next_id: self.next_id,
+            label: next.label.clone(),
+        }));
+        self.tracks = next.tracks;
+        self.waypoints = next.waypoints;
+        self.next_id = next.next_id;
+        self.prune_selection_after_history_restore();
+        self.tracks_cache.clear();
+        self.status = format!("{}: {}", t!("msg_0250"), next.label);
+        self.undo_dirty = true;
     }
-    
+
     pub(crate) fn push_undo(&mut self, label: &str) {
         if self.undo_stack.len() >= 50 {
             self.undo_stack.remove(0);
         }
-        self.undo_stack.push(UndoState {
+        self.undo_stack.push(HistoryEntry::Memory(UndoState {
             tracks: self.tracks.clone(),
             waypoints: self.waypoints.clone(),
             next_id: self.next_id,
             label: label.to_string(),
-        });
+        }));
         self.redo_stack.clear();
+        self.undo_dirty = true;
     }
     fn apply_session(&mut self, sess: session::Session) {
         self.track_inspection = None;
