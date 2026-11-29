@@ -83,6 +83,17 @@ fn is_space(key: &iced::keyboard::Key) -> bool {
         || matches!(key, iced::keyboard::Key::Character(c) if c == " ")
 }
 
+/// Deleting selected tracks and waypoints requires an explicit modifier.
+/// Do not consume Delete from a modal, a search field or a context menu.
+fn is_delete_objects_shortcut(
+    key: &iced::keyboard::Key,
+    ctrl_or_command: bool,
+    ui_blocked: bool,
+) -> bool {
+    !ui_blocked && ctrl_or_command
+        && matches!(key, iced::keyboard::Key::Named(iced::keyboard::key::Named::Delete))
+}
+
 /// Split one segment, preserving the chosen recorded fix as the common
 /// endpoint of both resulting segments. The neighbouring segments are untouched.
 /// Like the previous Tracklist command, this only accepts interior points.
@@ -1749,6 +1760,17 @@ impl App {
                 }
                 // Если открыто модальное окно — игнорируем всё, кроме Ctrl+Z/Ctrl+Y/Ctrl+A и стрелок
                 let is_modal_open = self.modal.is_some();
+                // Ctrl+Delete (Cmd+Delete on macOS) removes selected tracks and
+                // waypoints together with one Undo entry, regardless of tool.
+                // Search fields, dialogs and context menus must keep their keys.
+                if is_delete_objects_shortcut(
+                    &key,
+                    modifiers.control() || modifiers.command(),
+                    is_modal_open || self.search_focused || self.context_menu.is_some(),
+                ) {
+                    self.delete_selected_map_objects();
+                    return Task::none();
+                }
                 
 
                 // Circle: Enter commits a locked contour; Escape discards it.
@@ -1843,20 +1865,18 @@ impl App {
                         return Task::none();
                     }
 
-                    // 3. Delete/Backspace. Track-point editing keeps priority;
-                    // otherwise delete selected map objects (even when selected
-                    // from the sidebar while the Pan tool is active).
+                    // 3. Preserve the existing Delete/Shift+Delete behavior for
+                    // track vertices in Select track points. Whole tracks and
+                    // independent waypoints require Ctrl+Delete instead.
                     if matches!(
                         &key,
                         iced::keyboard::Key::Named(iced::keyboard::key::Named::Delete)
                             | iced::keyboard::Key::Named(iced::keyboard::key::Named::Backspace)
                     ) && self.context_menu.is_none() {
-                        if self.active_tool == crate::Tool::SelectPoints {
-                            if !self.selection.points.is_empty() {
-                                self.update_tracks(Message::DeleteSelectedPoints { leave_gap: modifiers.shift() });
-                            }
-                        } else if self.drawing_track.is_none() {
-                            self.delete_selected_map_objects();
+                        if self.active_tool == crate::Tool::SelectPoints
+                            && !self.selection.points.is_empty()
+                        {
+                            self.update_tracks(Message::DeleteSelectedPoints { leave_gap: modifiers.shift() });
                         }
                         return Task::none();
                     }
@@ -4976,5 +4996,24 @@ mod tracklist_center_tests {
         assert!(viewport_for_selected_track_points(&rows, &selected, iced::Size::new(0.0, 600.0)).is_none());
         let invalid = [row(1, 0, f64::NAN, 11.4)];
         assert!(viewport_for_selected_track_points(&invalid, &selected, viewport).is_none());
+    }
+}
+
+#[cfg(test)]
+mod delete_objects_shortcut_tests {
+    use super::is_delete_objects_shortcut;
+    use iced::keyboard::{key::Named, Key};
+
+    #[test]
+    fn only_modified_delete_removes_map_objects() {
+        let delete = Key::Named(Named::Delete);
+        assert!(is_delete_objects_shortcut(&delete, true, false));
+        assert!(!is_delete_objects_shortcut(&delete, false, false));
+        assert!(!is_delete_objects_shortcut(&Key::Named(Named::Backspace), true, false));
+    }
+
+    #[test]
+    fn text_editing_and_dialogs_block_global_delete() {
+        assert!(!is_delete_objects_shortcut(&Key::Named(Named::Delete), true, true));
     }
 }
