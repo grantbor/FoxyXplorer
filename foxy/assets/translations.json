@@ -2147,6 +2147,38 @@
     "ru": "Сетка GPX не найдена в рабочей папке. Будут отправлены только выбранные PLT/WPT.",
     "en": "No GPX grid found in the working folder. Only the selected PLT/WPT files will be uploaded."
   },
+  "msg_0640": {
+    "ru": "Повторяющиеся точки при загрузке WPT",
+    "en": "Duplicate waypoints in WPT import"
+  },
+  "msg_0641": {
+    "ru": "Совпадений: {count}. Файлы:",
+    "en": "Matches: {count}. Files:"
+  },
+  "msg_0642": {
+    "ru": "Заменить",
+    "en": "Replace"
+  },
+  "msg_0643": {
+    "ru": "Пропустить",
+    "en": "Skip"
+  },
+  "msg_0644": {
+    "ru": "Загрузить все",
+    "en": "Load all"
+  },
+  "msg_0645": {
+    "ru": "Заменить — обновить существующие точки; Пропустить — оставить их без изменений; Загрузить все — разрешить дубликаты. Esc — отмена всего импорта.",
+    "en": "Replace updates existing points; Skip keeps them unchanged; Load all allows duplicates. Esc cancels the entire import."
+  },
+  "msg_0646": {
+    "ru": "Импорт: добавлено {added}, заменено {replaced}, пропущено {skipped}",
+    "en": "Import: added {added}, replaced {replaced}, skipped {skipped}"
+  },
+  "msg_0647": {
+    "ru": "WPT+: добавлено {added}, заменено {replaced}, пропущено {skipped} — {path}",
+    "en": "WPT+: added {added}, replaced {replaced}, skipped {skipped} — {path}"
+  },
   "msg_0620": {
     "ru": "Copernicus DEM: загрузка высот…",
     "en": "Copernicus DEM: loading elevations…"

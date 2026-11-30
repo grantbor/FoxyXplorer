@@ -7,6 +7,7 @@ use crate::widgets::palette::get_extended_palette;
 use crate::{App, Message, ContextMenuState, ContextMenuItem, ColorPickerKind};
 use crate::t;
 use crate::SettingsDraft;
+use crate::wpt_import::{Conflicts, Resolution};
 
 // Include the repository README at compile time: the Windows EXE and other
 // standalone builds do not need a separate README file at runtime.
@@ -945,6 +946,56 @@ impl App {
     // =========================================================
     // Подтверждение загрузки сессии
     // =========================================================
+    /// One decision for all WPT coordinate collisions in a multi-file import.
+    pub(crate) fn view_wpt_import_conflicts_modal<'a>(&'a self, conflicts: &Conflicts) -> Element<'a, Message> {
+        let mut names = column![].spacing(3).width(Length::Fill);
+        for (filename, count) in &conflicts.files {
+            names = names.push(text(format!("{filename}: {count}")).size(13));
+        }
+        // Keep one-file imports compact; scroll if the batch contains many files.
+        let names_height = conflicts.files.len().clamp(1, 4) as f32 * 21.0;
+        let heading = column![
+            text(t!("msg_0640")).size(20),
+            text(crate::tf!("msg_0641", count = conflicts.total)).size(14),
+        ].spacing(3);
+        let actions = row![
+            self.btn_secondary(t!("msg_0642"))
+                .on_press(Message::ResolveWptImport(Resolution::Replace))
+                .width(Length::FillPortion(1)),
+            self.btn_secondary(t!("msg_0643"))
+                .on_press(Message::ResolveWptImport(Resolution::Skip))
+                .width(Length::FillPortion(1)),
+            self.btn_secondary(t!("msg_0644"))
+                .on_press(Message::ResolveWptImport(Resolution::LoadAll))
+                .width(Length::FillPortion(1)),
+            self.btn_secondary(t!("msg_0152"))
+                .on_press(Message::CancelWptImport)
+                .width(Length::FillPortion(1)),
+        ].spacing(8).width(Length::Fill);
+        let content = column![
+            heading,
+            scrollable(names)
+                .width(Length::Fill)
+                .height(Length::Fixed(names_height)),
+            text(t!("msg_0645")).size(12),
+            actions,
+        ].spacing(8).padding([14, 20]);
+        container(content)
+            .width(Length::Fixed((self.window_size.width - 32.0).min(680.0).max(1.0)))
+            .style(|theme: &Theme| {
+                let palette = theme.extended_palette();
+                container::Style {
+                    background: Some(palette.background.base.color.into()),
+                    border: iced::Border {
+                        color: palette.background.strong.color,
+                        width: 1.0,
+                        radius: crate::ui::styles::border_radius().into(),
+                    },
+                    ..Default::default()
+                }
+            }).into()
+    }
+
     pub(crate) fn view_confirm_load_session_modal<'a>(&'a self) -> Element<'a, Message> {
         let content = column![
             text(t!("msg_0169")).size(20),

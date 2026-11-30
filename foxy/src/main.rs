@@ -7,6 +7,7 @@ mod dem;
 mod circle;
 mod domain;
 mod io;
+mod wpt_import;
 mod osm;
 mod wiki;
 mod update_check;
@@ -410,6 +411,7 @@ pub(crate) enum Message {
     OsmTileLoaded(BasemapSource, osm::TileId, u64, Result<Vec<u8>, String>),
     OsmRetryTick,
     PickTrack, TracksPicked(Option<Vec<PathBuf>>),
+    ResolveWptImport(wpt_import::Resolution), CancelWptImport,
     ToggleTrackVisible(u64, bool), SelectTrack(u64), ToggleAllTracksVisible, DeleteSelectedTracks,
     SaveTracksPlt, SaveTracksPltPicked(Option<PathBuf>),
     SaveTracksGpx, SaveTracksGpxPicked(Option<PathBuf>),
@@ -804,6 +806,7 @@ pub(crate) enum Modal {
     TrackList(TrackListState),
     ConfirmClearAll,
     ConfirmLoadSession,
+    WptImportConflicts { batch: wpt_import::Batch, conflicts: wpt_import::Conflicts },
     WaypointProjection {
         from_id: u64,
         azimuth_input: String,
@@ -1617,6 +1620,13 @@ impl App {
                 modal_backdrop(),
                 container(modal_ui).center_x(Length::Fill).center_y(Length::Fill)
                     .padding(modal_drag_padding(self.modal_drag_offset))
+            ].into()
+        } else if let Some(Modal::WptImportConflicts { conflicts, .. }) = &self.modal {
+            let modal_ui = self.view_wpt_import_conflicts_modal(conflicts);
+            stack![
+                base_ui,
+                modal_backdrop(),
+                container(modal_ui).center_x(Length::Fill).center_y(Length::Fill)
             ].into()
         } else if let Some(Modal::WaypointProjection { from_id, azimuth_input, distance_input }) = &self.modal {
             let modal_ui = self.view_waypoint_projection_modal(*from_id, azimuth_input, distance_input);

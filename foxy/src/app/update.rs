@@ -9,6 +9,7 @@ use crate::{App, Message, Modal, DrawingTrack, Selection, ContextMenuState, Cont
 };
 use crate::domain;
 use crate::io;
+use crate::wpt_import::{Batch, ImportedFile, Resolution};
 use crate::session;
 use crate::util::coords::{build_template, date_offset, parse_coords};
 use crate::util::geo::lonlat_of;
@@ -277,12 +278,7 @@ impl App {
                 if selected.is_empty() { return Err(crate::t!("msg_0327").into()); }
                 if matches!(kind, crate::FtpKind::WaypointsAppend(_)) {
                     if !path.is_file() { return Err(crate::t!("msg_0328").into()); }
-                    let mut next_id = self.next_id;
-                    let old = crate::io::load_user_file(&path, &mut next_id)?;
-                    let mut all = old.waypoints;
-                    all.extend(selected.into_iter().cloned());
-                    let refs: Vec<_> = all.iter().collect();
-                    crate::io::save_any(&[], &refs, &path)?;
+                    crate::wpt_import::append_to_wpt_file(&path, &selected, self.next_id)?;
                 } else {
                     crate::io::save_any(&[], &selected, &path)?;
                 }
@@ -547,6 +543,7 @@ impl App {
 
             // --- Система и прочее ---
             Message::ExternalPathDropped(_) | Message::PickKit | Message::KitPicked(_) | Message::PickTrack | Message::TracksPicked(_)
+            | Message::ResolveWptImport(_) | Message::CancelWptImport
             | Message::WindowCloseRequested | Message::ModifiersChanged(_) | Message::OsmTileLoaded(..)
             | Message::OsmRetryTick
             | Message::AutoSaveTick | Message::StatusNoticeTick
@@ -1810,6 +1807,7 @@ impl App {
                             Some(Modal::TrackList(_))                 => Message::CloseTrackList,
                             Some(Modal::ConfirmClearAll)              => Message::CancelClearAll,
                             Some(Modal::ConfirmLoadSession)           => Message::CancelClearAll,
+                            Some(Modal::WptImportConflicts { .. })    => Message::CancelWptImport,
                             Some(Modal::WaypointMeasure { .. })       => Message::CloseWaypointMeasure,
                             Some(Modal::WaypointProjection { .. })    => Message::CloseWaypointProjection,
                             Some(Modal::About)                        => Message::CloseAbout,
@@ -3969,20 +3967,19 @@ impl App {
 
 
             Message::SaveWaypointsWptAppendPicked(Some(path)) => {
-                let mut all_wps = Vec::new();
-                if let Ok(content) = io::load_user_file(&path, &mut self.next_id) {
-                    all_wps.extend(content.waypoints);
-                }
-                for w in &self.waypoints {
-                    if self.selection.waypoints.contains(&w.id) {
-                        all_wps.push(w.as_ref().clone());
+                let selected: Vec<_> = self.waypoints.iter()
+                    .filter(|w| self.selection.waypoints.contains(&w.id))
+                    .map(|w| w.as_ref())
+                    .collect();
+                match crate::wpt_import::append_to_wpt_file(&path, &selected, self.next_id) {
+                    Ok(stats) => {
+                        self.status = crate::tf!("msg_0647",
+                            added = stats.added,
+                            replaced = stats.replaced,
+                            skipped = stats.skipped,
+                            path = path.display());
                     }
-                }
-                let refs: Vec<_> = all_wps.iter().collect();
-                if let Err(e) = io::save_any(&[], &refs, &path) {
-                    self.status = crate::tf!("msg_0389", error = e);
-                } else {
-                    self.status = crate::tf!("msg_0391", path = path.display());
+                    Err(e) => self.status = crate::tf!("msg_0389", error = e),
                 }
             }
             Message::SaveWaypointsWptAppendPicked(None) => {}
@@ -4055,6 +4052,19 @@ impl App {
     // =========================================================================
     // 8. Системные операции
     // =========================================================================
+    /// Record only a real change; an all-duplicate WPT import with Skip has no Undo step.
+    fn apply_wpt_import_batch(&mut self, batch: Batch, resolution: Resolution) {
+        if !batch.would_change(&self.waypoints, resolution) {
+            self.status = crate::tf!("msg_0646", added = 0, replaced = 0, skipped = batch.wpt_point_count());
+            return;
+        }
+        self.push_undo(t!("msg_0637"));
+        let stats = batch.apply(&mut self.tracks, &mut self.waypoints, &mut self.next_id, resolution);
+        self.prune_selection_after_history_restore();
+        self.tracks_cache.clear();
+        self.status = crate::tf!("msg_0646", added = stats.added, replaced = stats.replaced, skipped = stats.skipped);
+    }
+
     fn update_system(&mut self, m: Message) -> Task<Message> {
         match m {
             Message::StatusNoticeTick => {
@@ -4144,47 +4154,55 @@ impl App {
                 );
             }
             Message::TracksPicked(Some(paths)) => {
-                if let Some(first) = paths.first() {
-                    if let Some(parent) = first.parent() {
-                        self.last_open_dir = Some(parent.to_path_buf());
-                    }
+                if let Some(parent) = paths.first().and_then(|p| p.parent()) {
+                    self.last_open_dir = Some(parent.to_path_buf());
                 }
-                // A multi-file selection is a single import/Undo operation.
-                // Do not record empty imports, rejected files or Locations files
-                // whose waypoints were all filtered out as kit grid nodes.
-                let mut undo_recorded = false;
+                // Parse the complete file selection before touching the session.
+                // Both duplicate detection and Undo operate on the entire batch.
+                let mut parsed_next_id = self.next_id;
+                let mut files = Vec::new();
                 for path in paths {
-                    // Parsing must not change session IDs if this file fails or
-                    // turns out to have no importable objects after filtering.
-                    let mut imported_next_id = self.next_id;
-                    match io::load_user_file(&path, &mut imported_next_id) {
+                    let mut file_next_id = parsed_next_id;
+                    match io::load_user_file(&path, &mut file_next_id) {
                         Ok(mut content) => {
                             content.strip_locations_grid_nodes(self.grid.as_ref());
-                            if !content.tracks.is_empty() || !content.waypoints.is_empty() {
-                                if !undo_recorded {
-                                    self.push_undo(t!("msg_0637"));
-                                    undo_recorded = true;
-                                }
-                                self.tracks.extend(content.tracks.into_iter().map(Arc::new));
-                                self.waypoints.extend(content.waypoints.into_iter().map(Arc::new));
-                                self.next_id = imported_next_id;
-                            }
-                            let mut s = crate::tf!("msg_0393", file = path.file_name().unwrap_or_default().to_string_lossy());
+                            let mut notice = crate::tf!("msg_0393", file = path.file_name().unwrap_or_default().to_string_lossy());
                             if !content.notes.is_empty() {
-                                s += &crate::tf!("msg_0394", notes = content.notes.join("; "));
+                                notice += &crate::tf!("msg_0394", notes = content.notes.join("; "));
                             }
-                            self.status = s;
+                            self.status = notice;
+                            if !content.tracks.is_empty() || !content.waypoints.is_empty() {
+                                parsed_next_id = file_next_id;
+                                files.push(ImportedFile { path, content });
+                            }
                         }
-                        Err(e) => {
-                            self.status = crate::tf!("msg_0392", error = e);
-                        }
+                        Err(e) => self.status = crate::tf!("msg_0392", error = e),
                     }
                 }
-                if undo_recorded {
-                    self.tracks_cache.clear();
+                if files.is_empty() { return Task::none(); }
+                let batch = Batch { files, next_id: parsed_next_id };
+                let conflicts = batch.find_conflicts(&self.waypoints);
+                if conflicts.total > 0 {
+                    self.modal = Some(Modal::WptImportConflicts { batch, conflicts });
+                } else {
+                    self.apply_wpt_import_batch(batch, Resolution::LoadAll);
                 }
             }
             Message::TracksPicked(None) => {}
+            Message::ResolveWptImport(resolution) => {
+                if !matches!(self.modal.as_ref(), Some(Modal::WptImportConflicts { .. })) {
+                    return Task::none();
+                }
+                if let Some(Modal::WptImportConflicts { batch, .. }) = self.modal.take() {
+                    self.apply_wpt_import_batch(batch, resolution);
+                }
+            }
+            Message::CancelWptImport => {
+                if matches!(self.modal.as_ref(), Some(Modal::WptImportConflicts { .. })) {
+                    self.modal = None;
+                    self.status = t!("msg_0249").to_owned();
+                }
+            }
 
             Message::WindowCloseRequested => {
                 save_session(self);

@@ -322,6 +322,15 @@ fn ozi_hack(s: &str) -> String {
     s.replace('С', "C").replace('с', "c")
 }
 
+/// Canonical spelling of a WPT name on disk after Ozi translation,
+/// CSV field escaping, and the parser's whitespace trimming.
+/// Used only when comparing names for Append; Save WPT remains unchanged.
+pub(crate) fn wpt_stored_name(name: &str) -> String {
+    ozi_hack(name).chars()
+        .map(|c| if c == ',' { ';' } else if c.is_control() { ' ' } else { c })
+        .collect::<String>().trim().to_owned()
+}
+
 pub fn save_plt(track: &Track, path: &Path) -> Result<(), String> {
     let segments = track.segments.iter().map(|seg| {
         seg.points.iter().map(|p| geoio::TrackPoint {
