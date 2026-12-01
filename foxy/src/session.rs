@@ -31,6 +31,14 @@ pub struct Session {
     pub tracks: Vec<Track>,
     pub waypoints: Vec<Waypoint>,
     pub next_id: u64,
+    /// User-dismissed FoxySync map objects persist between connection and app restarts.
+    #[serde(default)]
+    pub sync_dismissed: crate::foxysync::dismissed::Dismissed,
+    /// Original zero-based slot in the source file, indexed by runtime object ID.
+    #[serde(default)]
+    pub sync_track_slots: std::collections::HashMap<u64, usize>,
+    #[serde(default)]
+    pub sync_waypoint_slots: std::collections::HashMap<u64, usize>,
     #[serde(default)]
     pub last_open_dir: Option<PathBuf>,
 

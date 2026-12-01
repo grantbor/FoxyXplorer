@@ -5,3 +5,4 @@ pub mod panel;
 pub mod toolbar;
 pub mod styles;
 pub mod recovery;
+pub mod foxysync;

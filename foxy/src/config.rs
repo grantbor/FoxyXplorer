@@ -19,8 +19,14 @@ pub struct Config {
     /// False for existing installations: FoxyUpload is opt-in.
     #[serde(default)]
     pub ftp_enabled: bool,
+    /// Last FoxySync role; the service is always off on application startup.
+    #[serde(default = "default_sync_role")]
+    pub foxysync_role: String,
+    #[serde(default)]
+    pub foxysync_peer_ip: String,
 }
 
+fn default_sync_role() -> String { "coordinator".into() }
 fn default_drop_port() -> u16 { 8070 }
 fn default_ui_theme() -> String { "Default".to_string() }
 
@@ -40,6 +46,8 @@ impl Default for Config {
             drop_port: default_drop_port(),
             ui_theme: default_ui_theme(),
             ftp_enabled: false,
+            foxysync_role: default_sync_role(),
+            foxysync_peer_ip: String::new(),
         }
     }
 }

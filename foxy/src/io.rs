@@ -7,6 +7,7 @@ use crate::domain::{
 use crate::t;
 
 
+#[derive(Debug, Clone)]
 pub struct LoadedContent {
     pub tracks: Vec<Track>,
     pub waypoints: Vec<Waypoint>,

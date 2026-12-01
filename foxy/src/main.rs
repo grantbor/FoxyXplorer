@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod app; 
 mod foxydrop;
+mod foxysync;
 mod foxyupload;
 mod canvas;
 mod dem;
@@ -495,6 +496,7 @@ pub(crate) enum Message {
     // Действия из контекстного меню
     DeleteWaypointById(u64),
     DeleteTrackById(u64),
+    CopyTrackById(u64),
     FitTrackById(u64),
     AddWaypointAt(f64, f64),  // lon, lat
     AddNamedWaypoint(String, f64, f64), // name, lon, lat: copy of grid/Wiki point
@@ -533,6 +535,19 @@ pub(crate) enum Message {
     FoxyDropStopped,
     FoxyDropHeartbeat,
     FoxyDropCopyUrl,
+    OpenFoxySync,
+    CloseFoxySync,
+    FoxySyncRoleSelected(foxysync::Role),
+    FoxySyncPeerIpChanged(String),
+    FoxySyncStart,
+    FoxySyncStop,
+    FoxySyncConfirmPair,
+    FoxySyncResetArm,
+    FoxySyncResetConfirm,
+    FoxySyncWorkerEnded(u64),
+    FoxySyncScanTick,
+    FoxySyncScanned(u64, Result<foxysync::auto_import::Inventory, String>),
+    FoxySyncFileParsed(u64, foxysync::FileStamp, Option<PathBuf>, Result<Option<io::LoadedContent>, String>),
     FtpTracks, FtpWaypointNew, FtpNewDialog, FtpAppendDialog,
     FtpNewPicked(Option<PathBuf>), FtpAppendPicked(Option<PathBuf>),
     FtpFolderChanged(String), FtpStart, FtpFinished(foxyupload::Report), FtpClose,
@@ -633,6 +648,9 @@ pub(crate) fn build_session(app: &App) -> session::Session {
         tracks: app.tracks.iter().map(|t| t.as_ref().clone()).collect(),
         waypoints: app.waypoints.iter().map(|w| w.as_ref().clone()).collect(),
         next_id: app.next_id,
+        sync_dismissed: app.sync_dismissed.clone(),
+        sync_track_slots: app.sync_track_slots.clone(),
+        sync_waypoint_slots: app.sync_waypoint_slots.clone(),
     }
 }
 
@@ -693,6 +711,26 @@ pub(crate) struct App {
     pub(crate) drop_selected_ip: Option<std::net::Ipv4Addr>,
     pub(crate) drop_error: Option<String>,
     pub(crate) drop_restart_after_stop: bool,
+    pub(crate) sync_role: foxysync::Role,
+    pub(crate) sync_phase: foxysync::Phase,
+    pub(crate) sync_service: Option<Arc<foxysync::network::Service>>,
+    pub(crate) sync_reset_armed: bool,
+    pub(crate) sync_peer_ip: String,
+    pub(crate) sync_kit: Option<PathBuf>,
+    pub(crate) sync_error: Option<String>,
+    pub(crate) sync_generation: u64,
+    pub(crate) sync_scanning: bool,
+    pub(crate) sync_track_count: usize,
+    pub(crate) sync_exchange_count: usize,
+    pub(crate) sync_received_seq: u64,
+    /// Metadata revisions already imported into the live map.
+    pub(crate) sync_imported: HashMap<PathBuf, foxysync::FileStamp>,
+    pub(crate) sync_importing: std::collections::HashSet<PathBuf>,
+    /// A receipt may become visible after the file's metadata was scanned.
+    pub(crate) sync_owners: HashMap<PathBuf, Option<PathBuf>>,
+    pub(crate) sync_dismissed: foxysync::dismissed::Dismissed,
+    pub(crate) sync_track_slots: HashMap<u64, usize>,
+    pub(crate) sync_waypoint_slots: HashMap<u64, usize>,
     pub(crate) show_labels: bool,
     pub(crate) compact_view: bool,
     pub(crate) declination: f64,
@@ -817,6 +855,7 @@ pub(crate) enum Modal {
     //Settings,
     Settings { draft: SettingsDraft },
     FoxyDrop,
+    FoxySync,
     FtpConfirm { kind: FtpKind, folder: String, has_grid: bool },
     FtpProgress,
     FtpResult(foxyupload::Report),
@@ -1016,6 +1055,23 @@ impl App {
                     drop_selected_ip: None,
                     drop_error: None,
                     drop_restart_after_stop: false,
+                    sync_role: foxysync::Role::from_config(&cfg.foxysync_role),
+                    sync_phase: foxysync::Phase::Off,
+                    sync_service: None,
+                    sync_reset_armed: false,
+                    sync_peer_ip: cfg.foxysync_peer_ip.clone(),
+                    sync_kit: None,
+                    sync_error: None,
+                    sync_generation: 0,
+                    sync_scanning: false,
+                    sync_track_count: 0,
+                    sync_exchange_count: 0,
+                    sync_received_seq: 0,
+                    sync_imported: HashMap::new(), sync_importing: std::collections::HashSet::new(),
+                    sync_owners: HashMap::new(),
+                    sync_dismissed: session.sync_dismissed.clone(),
+                    sync_track_slots: session.sync_track_slots.clone(),
+                    sync_waypoint_slots: session.sync_waypoint_slots.clone(),
                     cx: 0.0, cy: 0.0, scale: 1.0,
                     canvas_cache: Cache::default(), grid_cache: Cache::default(), wiki_cache: Cache::default(), osm_canvas_cache: Cache::default(),
                     tracks_cache: Cache::default(),
@@ -1086,6 +1142,23 @@ impl App {
             drop_selected_ip: None,
             drop_error: None,
             drop_restart_after_stop: false,
+            sync_role: foxysync::Role::from_config(&cfg.foxysync_role),
+            sync_phase: foxysync::Phase::Off,
+            sync_service: None,
+            sync_reset_armed: false,
+            sync_peer_ip: cfg.foxysync_peer_ip.clone(),
+            sync_kit: None,
+            sync_error: None,
+            sync_generation: 0,
+            sync_scanning: false,
+            sync_track_count: 0,
+            sync_exchange_count: 0,
+                    sync_received_seq: 0,
+                    sync_imported: HashMap::new(), sync_importing: std::collections::HashSet::new(),
+                    sync_owners: HashMap::new(),
+                    sync_dismissed: foxysync::dismissed::Dismissed::default(),
+                    sync_track_slots: HashMap::new(),
+                    sync_waypoint_slots: HashMap::new(),
             cx: 0.0, cy: 0.0, scale: 1.0,
             canvas_cache: Cache::default(), grid_cache: Cache::default(), wiki_cache: Cache::default(), osm_canvas_cache: Cache::default(), tracks_cache: Cache::default(),
             tile_handles: RefCell::new(HashMap::new()), dragging: false, middle_panning: false, cursor: None, map_cursor_inside: false,
@@ -1305,6 +1378,11 @@ impl App {
         if self.has_visible_osm_retries() {
             subs.push(iced::time::every(std::time::Duration::from_secs(1))
                 .map(|_| Message::OsmRetryTick));
+        }
+
+        if self.sync_phase != foxysync::Phase::Off {
+            subs.push(iced::time::every(std::time::Duration::from_secs(1))
+                .map(|_| Message::FoxySyncScanTick));
         }
 
         if self.drop_phase == foxydrop::Phase::Running {
@@ -1649,6 +1727,14 @@ impl App {
                 base_ui,
                 modal_backdrop(),
                 container(modal_ui).center_x(Length::Fill).center_y(Length::Fill)
+            ].into()
+        } else if let Some(Modal::FoxySync) = &self.modal {
+            let modal_ui = self.view_foxysync_modal();
+            stack![
+                base_ui,
+                modal_backdrop(),
+                container(modal_ui).center_x(Length::Fill).center_y(Length::Fill)
+                    .padding(modal_drag_padding(self.modal_drag_offset))
             ].into()
         } else if let Some(Modal::FoxyDrop) = &self.modal {
             let modal_ui = self.view_foxydrop_modal();

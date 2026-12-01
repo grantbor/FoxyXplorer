@@ -88,6 +88,11 @@ impl App {
                 ),
                 t!("msg_0189"),
             ),
+            // FoxySync: theme colour when off, blue when locally prepared.
+            with_tooltip(
+                self.foxysync_toolbar_button(),
+                "FoxySync · связь Координатора и ОК"
+            ),
             // FoxyDrop
             with_tooltip(
                 self.icon_toggle_button(

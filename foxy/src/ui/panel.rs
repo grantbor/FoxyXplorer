@@ -293,6 +293,7 @@ impl App {
                         ContextMenuItem::Action(t!("msg_0076").to_string(), Message::OpenTrackList(track_id)),
                         ContextMenuItem::Action(t!("msg_0431").to_string(), Message::InspectTrack(track_id)),
                         ContextMenuItem::Action(t!("msg_0086").to_string(), Message::FitTrackById(track_id)),
+                        ContextMenuItem::Action(t!("msg_0648").to_string(), Message::CopyTrackById(track_id)),
                         ContextMenuItem::Separator,
                         ContextMenuItem::Action(t!("msg_0075").to_string(), Message::DeleteTrackById(track_id)),
                     ],

@@ -1536,6 +1536,7 @@ dependencies = [
  "reqwest",
  "resvg 0.48.1",
  "rfd",
+ "ring",
  "rusty_tiff",
  "serde",
  "serde_json",

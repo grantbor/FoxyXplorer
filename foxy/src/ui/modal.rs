@@ -339,7 +339,7 @@ impl App {
         let file_source: Option<&'a std::path::Path> = self.tracks.iter()
             .find(|t| t.id == id)
             .and_then(|t| match &t.source {
-                domain::FileSource::File { path, .. } => Some(path.as_path()),
+                domain::FileSource::File { path, .. } | domain::FileSource::Synced { path } => Some(path.as_path()),
                 _ => None,
             });
 
@@ -632,7 +632,7 @@ impl App {
 
         // The waypoint's original file (same read-only field as Track Properties).
         let file_path: Option<&'a std::path::Path> = match &draft.source {
-            domain::FileSource::File { path, .. } => Some(path.as_path()),
+            domain::FileSource::File { path, .. } | domain::FileSource::Synced { path } => Some(path.as_path()),
             domain::FileSource::New => None,
         };
         let file_name: &'a str = file_path

@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum FileSource {
     File { path: std::path::PathBuf, read_only: bool },
+    /// A file managed by FoxySync on the Coordinator. Never edit in place.
+    Synced { path: std::path::PathBuf },
     New,
 }
 
