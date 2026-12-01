@@ -20,19 +20,22 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
-use super::{Channel, FileStamp, Phase, Role, scan, transfer, exchange};
+use super::{Channel, FileStamp, Phase, Role, scan_geodata, scan_exchange, transfer, exchange};
 
 pub const TCP_PORT: u16 = 40721;
 pub const DISCOVERY_PORT: u16 = 40722;
 const DISCOVER: &[u8] = b"FOXY_SYNC_V4_DISCOVER";
 const OFFER: &[u8] = b"FOXY_SYNC_V4_COORDINATOR";
-const HELLO_CONTEXT: &[u8] = b"FoxySync-v4-signed-hello";
+const HELLO_PROTOCOL: &str = "FoxySync-v4";
+const HELLO_CONTEXT: &[u8] = b"FoxySync-v4-signed-hello-pairing";
 const MAX_FRAME: usize = 96 * 1024;
 const CHUNK_SIZE: usize = 8192;
+const EXCHANGE_RETRY: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub phase: Phase,
+    pub coordinator_started: bool,
     pub message: Option<String>,
     pub code: Option<String>,
     pub peer_left: bool,
@@ -43,7 +46,7 @@ pub struct Snapshot {
 
 impl Default for Snapshot {
     fn default() -> Self {
-        Self { phase: Phase::Waiting, message: None, code: None,
+        Self { phase: Phase::Waiting, coordinator_started: false, message: None, code: None,
             peer_left: false, received_seq: 0, last_event: None, recent_events: Vec::new() }
     }
 }
@@ -116,6 +119,7 @@ impl Service {
 
     pub fn stop(&self) {
         trace("local Stop requested");
+        let _state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.shutdown.send_replace(true);
     }
 
@@ -251,15 +255,18 @@ struct Hello {
     identity: Vec<u8>,
     ephemeral: Vec<u8>,
     nonce: Vec<u8>,
+    needs_confirmation: bool,
     signature: Vec<u8>,
 }
 
-fn hello_signed_bytes(role: Role, identity: &[u8], eph: &[u8], nonce: &[u8]) -> Vec<u8> {
+fn hello_signed_bytes(role: Role, identity: &[u8], eph: &[u8], nonce: &[u8],
+    needs_confirmation: bool) -> Vec<u8> {
     let mut out = HELLO_CONTEXT.to_vec();
     out.extend_from_slice(role.as_config().as_bytes());
     out.extend_from_slice(identity);
     out.extend_from_slice(eph);
     out.extend_from_slice(nonce);
+    out.push(u8::from(needs_confirmation));
     out
 }
 
@@ -442,7 +449,7 @@ fn start_reader(mut read: SecureReceiver) -> (ReaderGuard, mpsc::Receiver<Result
 /// The two parties derive the same displayed code from both signed hellos
 /// and the ephemeral DH secret. It must be verbally compared by the humans.
 async fn handshake(mut stream: TcpStream, role: Role, identity: &Identity)
-    -> Result<(SecureChannel, Vec<u8>, String), String> {
+    -> Result<(SecureChannel, Vec<u8>, String, bool), String> {
     let rng = rand::SystemRandom::new();
     let secret = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng)
         .map_err(|_| "Не удалось создать одноразовый ключ".to_owned())?;
@@ -450,10 +457,11 @@ async fn handshake(mut stream: TcpStream, role: Role, identity: &Identity)
     let mut rnd = [0u8; 32];
     rng.fill(&mut rnd).map_err(|_| "Не удалось получить случайные данные".to_owned())?;
     let identity_public = identity.key.public_key().as_ref().to_vec();
-    let signed = hello_signed_bytes(role, &identity_public, eph.as_ref(), &rnd);
+    let needs_confirmation = identity.pinned_peer.is_none();
+    let signed = hello_signed_bytes(role, &identity_public, eph.as_ref(), &rnd, needs_confirmation);
     let my_hello = Hello {
-        protocol: "FoxySync-v3".into(), role, identity: identity_public,
-        ephemeral: eph.as_ref().to_vec(), nonce: rnd.to_vec(),
+        protocol: HELLO_PROTOCOL.into(), role, identity: identity_public,
+        ephemeral: eph.as_ref().to_vec(), nonce: rnd.to_vec(), needs_confirmation,
         signature: identity.key.sign(&signed).as_ref().to_vec(),
     };
     let local_json = serde_json::to_vec(&my_hello).map_err(|e| e.to_string())?;
@@ -465,8 +473,12 @@ async fn handshake(mut stream: TcpStream, role: Role, identity: &Identity)
         write_packet(&mut stream, &local_json).await?;
         received
     };
-    let peer: Hello = serde_json::from_slice(&peer_json).map_err(|_| "Неверный ответ партнёра".to_owned())?;
-    if peer.protocol != "FoxySync-v3" || peer.role == role
+    let peer: Hello = serde_json::from_slice(&peer_json)
+        .map_err(|_| "Неверный или несовместимый ответ партнёра FoxySync; проверьте версии на обоих компьютерах".to_owned())?;
+    if peer.protocol != HELLO_PROTOCOL {
+        return Err("Несовместимая версия FoxySync; обновите программу на обоих компьютерах".into());
+    }
+    if peer.role == role
         || peer.identity == my_hello.identity
         || peer.identity.len() != 32 || peer.ephemeral.len() != 32
         || peer.nonce.len() != 32 || peer.signature.len() != 64 {
@@ -475,7 +487,7 @@ async fn handshake(mut stream: TcpStream, role: Role, identity: &Identity)
     if identity.pinned_peer.as_ref().is_some_and(|p| p != &peer.identity) {
         return Err("Отклонён компьютер с чужим ключом: привязка FoxySync не совпадает".into());
     }
-    let signed = hello_signed_bytes(peer.role, &peer.identity, &peer.ephemeral, &peer.nonce);
+    let signed = hello_signed_bytes(peer.role, &peer.identity, &peer.ephemeral, &peer.nonce, peer.needs_confirmation);
     signature::UnparsedPublicKey::new(&signature::ED25519, &peer.identity)
         .verify(&signed, &peer.signature)
         .map_err(|_| "Не удалось проверить подпись партнёра".to_owned())?;
@@ -503,7 +515,11 @@ async fn handshake(mut stream: TcpStream, role: Role, identity: &Identity)
         .map_err(|_| "Не удалось создать ключ передачи".to_owned())?);
     let rx = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &rx_bytes)
         .map_err(|_| "Не удалось создать ключ приёма".to_owned())?);
-    Ok((SecureChannel { stream, tx, rx, sent: 0, received: 0 }, peer.identity, sas))
+    // A reset on either computer requires fresh, explicit approval on both.
+    // The flag is signed and bound into the key transcript; a remote reset
+    // never overrides the pinned-peer check above.
+    let confirm_both = needs_confirmation || peer.needs_confirmation;
+    Ok((SecureChannel { stream, tx, rx, sent: 0, received: 0 }, peer.identity, sas, confirm_both))
 }
 
 #[derive(Debug)]
@@ -537,10 +553,56 @@ fn file_stamp_unchanged(tracks: &Path, stamp: &FileStamp) -> bool {
         .is_some_and(|v| v.as_nanos() == stamp.modified_ns)
 }
 
+fn remember_exchange_rejection(svc: &Service,
+    rejected: &mut BTreeMap<PathBuf, (FileStamp, Instant)>, stamp: FileStamp) {
+    if !rejected.get(&stamp.path).is_some_and(|(previous, _)| previous == &stamp) {
+        svc.rejected_file(&stamp.path);
+    }
+    rejected.insert(stamp.path.clone(), (stamp, Instant::now()));
+}
+
+// Keep the approval barrier separate from pin persistence and file transfer.
+// This also permits loopback tests without touching the user's real pins.
+async fn await_pair_confirmation(svc: &Service, send: &mut SecureSender,
+    wire_rx: &mut mpsc::Receiver<Result<Wire, String>>, stop: &mut watch::Receiver<bool>,
+    code: String, confirm_both: bool) -> Result<(), Outcome> {
+    svc.approve.send_replace(!confirm_both);
+    svc.status(if confirm_both { Phase::Pairing } else { Phase::Waiting },
+        if confirm_both { Some("Сверьте код на обеих машинах и подтвердите совпадение".into()) }
+        else { Some("Проверка партнёра…".into()) },
+        confirm_both.then_some(code));
+    let mut local_ok_sent = false;
+    let mut remote_ok = false;
+    let mut approve = svc.approve.subscribe();
+    let expires = tokio::time::sleep(Duration::from_secs(180));
+    tokio::pin!(expires);
+    loop {
+        if *stop.borrow() { return Err(send_local_goodbye(send, wire_rx).await); }
+        if *approve.borrow() && !local_ok_sent {
+            if let Err(e) = send.send(Wire::PairReady).await { return Err(Outcome::Lost(e)); }
+            local_ok_sent = true;
+        }
+        if local_ok_sent && remote_ok { break; }
+        tokio::select! {
+            _ = &mut expires => return Err(Outcome::Lost("Время подтверждения пары истекло".into())),
+            _ = stop.changed() => {},
+            _ = approve.changed() => {},
+            message = wire_rx.recv() => match message {
+                Some(Ok(Wire::PairReady)) => remote_ok = true,
+                Some(Ok(Wire::Goodbye)) => return Err(receive_remote_goodbye(send, wire_rx).await),
+                Some(Ok(_)) => return Err(Outcome::Lost("Неверный порядок сообщений FoxySync".into())),
+                Some(Err(e)) => return Err(Outcome::Lost(e)),
+                None => return Err(Outcome::Lost("Разрыв канала чтения FoxySync".into())),
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
     identity: &Identity, tracks: &Path) -> Outcome {
     let mut stop = svc.shutdown.subscribe();
-    let (link, peer_key, code) = match tokio::select! {
+    let (link, peer_key, code, confirm_both) = match tokio::select! {
         _ = stop.changed() => return Outcome::Stopped,
         result = timeout(Duration::from_secs(8), handshake(tcp, role, identity)) => result,
     } {
@@ -550,38 +612,10 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
     };
     let (mut send, read) = link.split();
     let (_reader_guard, mut wire_rx) = start_reader(read);
-    let first_pairing = identity.pinned_peer.is_none();
-    svc.approve.send_replace(!first_pairing);
-    svc.status(if first_pairing { Phase::Pairing } else { Phase::Waiting },
-        if first_pairing { Some("Сверьте код на обеих машинах и подтвердите совпадение".into()) }
-        else { Some("Проверка партнёра…".into()) },
-        first_pairing.then_some(code));
-    let mut local_ok_sent = false;
-    let mut remote_ok = false;
-    let mut approve = svc.approve.subscribe();
-    let expires = tokio::time::sleep(Duration::from_secs(180));
-    tokio::pin!(expires);
-    loop {
-        if *stop.borrow() { return send_local_goodbye(&mut send, &mut wire_rx).await; }
-        if *approve.borrow() && !local_ok_sent {
-            if let Err(e) = send.send(Wire::PairReady).await { return Outcome::Lost(e); }
-            local_ok_sent = true;
-        }
-        if local_ok_sent && remote_ok { break; }
-        tokio::select! {
-            _ = &mut expires => return Outcome::Lost("Время подтверждения пары истекло".into()),
-            _ = stop.changed() => {},
-            _ = approve.changed() => {},
-            message = wire_rx.recv() => match message {
-                Some(Ok(Wire::PairReady)) => remote_ok = true,
-                Some(Ok(Wire::Goodbye)) => return receive_remote_goodbye(&mut send, &mut wire_rx).await,
-                Some(Ok(_)) => return Outcome::Lost("Неверный порядок сообщений FoxySync".into()),
-                Some(Err(e)) => return Outcome::Lost(e),
-                None => return Outcome::Lost("Разрыв канала чтения FoxySync".into()),
-            }
-        }
+    if let Err(outcome) = await_pair_confirmation(svc, &mut send, &mut wire_rx, &mut stop, code, confirm_both).await {
+        return outcome;
     }
-    if first_pairing {
+    if identity.pinned_peer.is_none() {
         if let Err(e) = save_pin(&peer_key) { return Outcome::Lost(e); }
     }
     svc.status(Phase::Connected, Some("Есть контакт".into()), None);
@@ -592,9 +626,11 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
         }
     } else { None };
     // Tracks are received only by Coordinator. 2OK is received on both sides.
-    let mut exchange_store = match exchange::Store::load(tracks.to_path_buf(), role) {
-        Ok(value) => value, Err(e) => return Outcome::Lost(e),
-    };
+    let mut exchange_store: Option<exchange::Store> = None;
+    let mut exchange_error: Option<String> = None;
+    // Rejected exchange files are retried, rather than marked as sent for
+    // the whole connection. Keep notices once per unchanged file.
+    let mut exchange_rejected = BTreeMap::<PathBuf, (FileStamp, Instant)>::new();
     let mut incoming: Option<Receiving> = None;
     let mut outgoing: Option<Outgoing> = None;
     let mut stable = BTreeMap::<PathBuf, FileStamp>::new();
@@ -610,9 +646,15 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
     loop {
         if *stop.borrow() { return send_local_goodbye(&mut send, &mut wire_rx).await; }
         if outgoing.is_none() {
-            while let Some(next) = queue.pop_front() {
+            // Operational geodata has priority over queued attachments.
+            while !queue.is_empty() {
+                let index = queue.iter().position(|s| s.channel == Channel::Tracks).unwrap_or(0);
+                let next = queue.remove(index).unwrap();
                 if observed.get(&next.path) != Some(&next) || sent.get(&next.path) == Some(&next) { continue; }
-                if next.channel == Channel::Exchange && exchange_store.is_received_owned(&next) { continue; }
+                if next.channel == Channel::Exchange {
+                    if exchange_error.is_some() || exchange_store.as_ref()
+                        .is_none_or(|store| store.is_received_owned(&next)) { continue; }
+                }
                 let Some(path) = next.path.to_str() else { continue; };
                 if let Err(e) = send.send(Wire::Offer {
                     channel: next.channel, path: path.to_owned(),
@@ -657,12 +699,13 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
                                 !store.already_current(&offer)
                             }
                             Channel::Exchange => {
-                                if !exchange_store.may_offer(&offer).unwrap_or(false) {
+                                if exchange_error.is_some() || exchange_store.as_ref()
+                                    .is_none_or(|store| !store.may_offer(&offer).unwrap_or(false)) {
                                     // A large or unsafe attachment is rejected without disconnecting.
                                     if let Err(e) = send.send(Wire::Decision { send: false, rejected: true }).await { return Outcome::Lost(e); }
                                     continue;
                                 }
-                                !exchange_store.already_current(&offer)
+                                !exchange_store.as_ref().unwrap().already_current(&offer)
                             }
                         };
                         if needed {
@@ -671,10 +714,18 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
                                     let Some(store) = store.as_ref() else { return Outcome::Lost("Нет хранилища".into()); };
                                     store.start(&offer).await.map(Receiving::Tracks)
                                 }
-                                Channel::Exchange => exchange_store.start(&offer).await.map(Receiving::Exchange),
+                                Channel::Exchange => match exchange_store.as_ref() {
+                                    Some(store) => store.start(&offer).await.map(Receiving::Exchange),
+                                    None => Err("Хранилище 2OK недоступно".into()),
+                                },
                             };
                             match started {
                                 Ok(value) => incoming = Some(value),
+                                Err(e) if channel == Channel::Exchange => {
+                                    trace(&format!("2OK offer rejected: {e}"));
+                                    if let Err(e) = send.send(Wire::Decision { send: false, rejected: true }).await { return Outcome::Lost(e); }
+                                    continue;
+                                }
                                 Err(e) => return Outcome::Lost(e),
                             }
                         }
@@ -685,8 +736,13 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
                             return Outcome::Lost("Ответ на непредложенный файл".into());
                         };
                         if !need {
-                            if rejected { svc.rejected_file(&stamp.path); }
-                            sent.insert(stamp.path.clone(), stamp);
+                            if rejected && stamp.channel == Channel::Exchange {
+                                remember_exchange_rejection(svc, &mut exchange_rejected, stamp);
+                            } else {
+                                if rejected { svc.rejected_file(&stamp.path); }
+                                exchange_rejected.remove(&stamp.path);
+                                sent.insert(stamp.path.clone(), stamp);
+                            }
                         } else {
                             if !file_stamp_unchanged(tracks, &stamp) {
                                 return Outcome::Lost("Исходный файл изменился во время подготовки передачи".into());
@@ -715,6 +771,7 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
                     }
                     Wire::End { sha256 } => {
                         let Some(file) = incoming.take() else { return Outcome::Lost("Неожиданный конец файла".into()); };
+                        let is_exchange = matches!(&file, Receiving::Exchange(_));
                         let result = match file {
                             Receiving::Tracks(file) => {
                                 let Some(store) = store.as_mut() else { return Outcome::Lost("Нет хранилища треков".into()); };
@@ -728,7 +785,9 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
                                 }
                             }
                             Receiving::Exchange(file) => {
-                                match file.finish(&mut exchange_store, &sha256).await {
+                                // The store stays loaded throughout an accepted transfer.
+                                let Some(store) = exchange_store.as_mut() else { return Outcome::Lost("Нет хранилища 2OK".into()); };
+                                match file.finish(store, &sha256).await {
                                     Ok(exchange::FinishResult::Installed { path, conflict }) => {
                                         let from = if role == Role::Coordinator { Role::Cartographer } else { Role::Coordinator };
                                         svc.received_file(&path, from, conflict);
@@ -740,7 +799,11 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
                             }
                         };
                         if let Err(e) = result {
-                            let _ = send.send(Wire::Ack { success: false }).await;
+                            if let Err(wire_error) = send.send(Wire::Ack { success: false }).await { return Outcome::Lost(wire_error); }
+                            if is_exchange {
+                                svc.notice(format!("FoxySync: файл 2OK не принят: {e}"));
+                                continue;
+                            }
                             return Outcome::Lost(e);
                         }
                         if let Err(e) = send.send(Wire::Ack { success: true }).await { return Outcome::Lost(e); }
@@ -749,7 +812,14 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
                         let Some(Outgoing::AwaitAck(stamp)) = outgoing.take() else {
                             return Outcome::Lost("Подтверждение без передачи".into());
                         };
-                        if !success { return Outcome::Lost("Получатель не смог сохранить файл FoxySync".into()); }
+                        if !success {
+                            if stamp.channel == Channel::Exchange {
+                                remember_exchange_rejection(svc, &mut exchange_rejected, stamp);
+                                continue;
+                            }
+                            return Outcome::Lost("Получатель не смог сохранить файл FoxySync".into());
+                        }
+                        exchange_rejected.remove(&stamp.path);
                         sent.insert(stamp.path.clone(), stamp);
                     }
                     _ => return Outcome::Lost("Сообщение FoxySync недопустимо в текущем состоянии".into()),
@@ -763,22 +833,57 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
             }
             _ = file_scans.tick() => {
                 let root = tracks.to_path_buf();
-                let result = tokio::task::spawn_blocking(move || scan(&root)).await;
-                let files = match result {
+                let result = tokio::task::spawn_blocking(move || scan_geodata(&root)).await;
+                let mut files = match result {
                     Ok(Ok(files)) => files,
                     Ok(Err(e)) => return Outcome::Lost(e),
-                    Err(e) => return Outcome::Lost(format!("Ошибка проверки файлов: {e}")),
+                    Err(e) => return Outcome::Lost(format!("Ошибка проверки геоданных: {e}")),
                 };
+                let root = tracks.to_path_buf();
+                let exchange_result = tokio::task::spawn_blocking(move || scan_exchange(&root)).await;
+                let exchange_result = match exchange_result {
+                    Ok(result) => result,
+                    Err(e) => Err(format!("Ошибка проверки 2OK: {e}")),
+                };
+                // A failed 2OK scan must not invalidate the geodata manifest,
+                // the authenticated connection or the already loaded ledger.
+                let exchange_result = exchange_result.and_then(|entries| {
+                    if exchange_store.is_none() {
+                        exchange_store = Some(exchange::Store::load(tracks.to_path_buf(), role)?);
+                    }
+                    Ok(entries)
+                });
+                match exchange_result {
+                    Ok(entries) => {
+                        if exchange_error.take().is_some() {
+                            svc.notice("FoxySync: обмен 2OK возобновлён".into());
+                        }
+                        files.extend(entries);
+                    }
+                    Err(e) => {
+                        if exchange_error.is_none() {
+                            svc.notice(format!("FoxySync: обмен 2OK приостановлен: {e}"));
+                        }
+                        exchange_error = Some(e);
+                        queue.retain(|entry| entry.channel != Channel::Exchange);
+                    }
+                }
+                exchange_rejected.retain(|path, (stamp, _)| {
+                    exchange_error.is_some() || files.get(path) == Some(stamp)
+                });
                 // Retain a path only after two consecutive identical 1 Hz scans.
                 stable.retain(|p, _| files.contains_key(p));
                 observed = files;
                 for (path, stamp) in observed.iter() {
                     if stamp.channel == Channel::Tracks && (role != Role::Cartographer || stamp.size > transfer::MAX_GEO_FILE) { continue; }
                     if stamp.channel == Channel::Exchange
-                        && (stamp.size > super::MAX_EXCHANGE_FILE || exchange_store.is_received_owned(stamp)) { continue; }
+                        && (stamp.size > super::MAX_EXCHANGE_FILE || exchange_store.as_ref()
+                            .is_none_or(|store| store.is_received_owned(stamp))) { continue; }
                     let was_stable = stable.get(path) == Some(stamp);
                     stable.insert(path.clone(), stamp.clone());
                     if was_stable && sent.get(path) != Some(stamp)
+                        && !exchange_rejected.get(path).is_some_and(|(previous, when)|
+                            previous == stamp && when.elapsed() < EXCHANGE_RETRY)
                         && !queue.iter().any(|entry| entry.path == *path)
                         && !matches!(&outgoing, Some(Outgoing::Offered(s)) | Some(Outgoing::Sending{stamp:s,..}) | Some(Outgoing::AwaitAck(s)) if s.path == *path) {
                         queue.push_back(stamp.clone());
@@ -822,6 +927,12 @@ async fn run_coordinator(svc: &Arc<Service>, tracks: PathBuf) -> Result<(), Stri
         .map_err(|e| format!("Не удалось открыть TCP-порт {TCP_PORT}: {e}"))?;
     let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT)).await
         .map_err(|e| format!("Не удалось открыть UDP-порт {DISCOVERY_PORT}: {e}"))?;
+    trace(&format!("coordinator: UDP listening on 0.0.0.0:{DISCOVERY_PORT}"));
+    {
+        let mut state = svc.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *svc.shutdown.borrow() { return Ok(()); }
+        state.coordinator_started = true;
+    }
     let mut stop = svc.shutdown.subscribe();
     let mut had_contact = false;
     let mut buf = [0u8; 256];
@@ -830,8 +941,16 @@ async fn run_coordinator(svc: &Arc<Service>, tracks: PathBuf) -> Result<(), Stri
         let accepted = tokio::select! {
             _ = stop.changed() => break,
             ping = udp.recv_from(&mut buf) => {
-                if let Ok((len, peer)) = ping {
-                    if &buf[..len] == DISCOVER { let _ = udp.send_to(OFFER, peer).await; }
+                match ping {
+                    Ok((len, peer)) if &buf[..len] == DISCOVER => {
+                        trace(&format!("coordinator: UDP discovery from {peer}"));
+                        match udp.send_to(OFFER, peer).await {
+                            Ok(_) => trace(&format!("coordinator: UDP offer sent to {peer}")),
+                            Err(e) => trace(&format!("coordinator: UDP offer to {peer} failed: {e}")),
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => return Err(format!("Ошибка приёма UDP FoxySync: {e}")),
                 }
                 continue;
             }
@@ -864,13 +983,65 @@ async fn run_coordinator(svc: &Arc<Service>, tracks: PathBuf) -> Result<(), Stri
     Ok(())
 }
 
-async fn discover_peer() -> Option<IpAddr> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
-    socket.set_broadcast(true).ok()?;
-    socket.send_to(DISCOVER, (Ipv4Addr::BROADCAST, DISCOVERY_PORT)).await.ok()?;
+// A limited broadcast alone may follow the wrong route on a multi-homed host.
+// Also probe each IPv4 subnet's directed broadcast address.
+fn discovery_targets() -> Vec<Ipv4Addr> {
+    let mut targets = vec![Ipv4Addr::BROADCAST];
+    match if_addrs::get_if_addrs() {
+        Ok(interfaces) => {
+            for iface in interfaces {
+                if let if_addrs::IfAddr::V4(addr) = iface.addr {
+                    if addr.ip.is_loopback() || addr.ip.is_unspecified() { continue; }
+                    if let Some(broadcast) = addr.broadcast {
+                        if !targets.contains(&broadcast) {
+                            targets.push(broadcast);
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => trace(&format!("cartographer: cannot list UDP interfaces: {e}")),
+    }
+    targets
+}
+
+async fn receive_discovery_offer(socket: &UdpSocket) -> std::io::Result<IpAddr> {
     let mut buf = [0u8; 256];
-    let (size, peer) = timeout(Duration::from_millis(800), socket.recv_from(&mut buf)).await.ok()?.ok()?;
-    (&buf[..size] == OFFER).then_some(peer.ip())
+    loop {
+        let (size, peer) = socket.recv_from(&mut buf).await?;
+        if &buf[..size] == OFFER && peer.port() == DISCOVERY_PORT {
+            trace(&format!("cartographer: UDP offer received from {peer}"));
+            return Ok(peer.ip());
+        }
+        trace(&format!("cartographer: ignored unrelated UDP packet from {peer}"));
+    }
+}
+
+async fn discover_peer() -> Option<IpAddr> {
+    let socket = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
+        Ok(socket) => socket,
+        Err(e) => { trace(&format!("cartographer: UDP bind failed: {e}")); return None; }
+    };
+    if let Err(e) = socket.set_broadcast(true) {
+        trace(&format!("cartographer: cannot enable UDP broadcast: {e}"));
+        return None;
+    }
+    let mut sent = false;
+    for target in discovery_targets() {
+        match socket.send_to(DISCOVER, (target, DISCOVERY_PORT)).await {
+            Ok(_) => {
+                sent = true;
+                trace(&format!("cartographer: UDP discovery sent to {target}:{DISCOVERY_PORT}"));
+            }
+            Err(e) => trace(&format!("cartographer: UDP discovery to {target} failed: {e}")),
+        }
+    }
+    if !sent { return None; }
+    match timeout(Duration::from_secs(2), receive_discovery_offer(&socket)).await {
+        Ok(Ok(ip)) => Some(ip),
+        Ok(Err(e)) => { trace(&format!("cartographer: UDP receive failed: {e}")); None }
+        Err(_) => { trace("cartographer: UDP discovery timed out (no valid offer)"); None }
+    }
 }
 
 async fn run_cartographer(svc: &Arc<Service>, manual_ip: String, tracks: PathBuf) -> Result<(), String> {
@@ -941,10 +1112,12 @@ mod tests {
     #[test]
     fn distinct_signed_hello_payloads() {
         let role = Role::Coordinator;
-        assert_ne!(hello_signed_bytes(role, &[1;32], &[2;32], &[3;32]),
-                   hello_signed_bytes(Role::Cartographer, &[1;32], &[2;32], &[3;32]));
-        assert_ne!(hello_signed_bytes(role, &[1;32], &[2;32], &[3;32]),
-                   hello_signed_bytes(role, &[1;32], &[3;32], &[3;32]));
+        assert_ne!(hello_signed_bytes(role, &[1;32], &[2;32], &[3;32], false),
+                   hello_signed_bytes(Role::Cartographer, &[1;32], &[2;32], &[3;32], false));
+        assert_ne!(hello_signed_bytes(role, &[1;32], &[2;32], &[3;32], false),
+                   hello_signed_bytes(role, &[1;32], &[3;32], &[3;32], false));
+        assert_ne!(hello_signed_bytes(role, &[1;32], &[2;32], &[3;32], false),
+                   hello_signed_bytes(role, &[1;32], &[2;32], &[3;32], true));
     }
 
     #[test]
@@ -966,18 +1139,123 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            let (link, _, code) = handshake(socket, Role::Coordinator, &server_identity).await.unwrap();
+            let (link, _, code, confirm_both) = handshake(socket, Role::Coordinator, &server_identity).await.unwrap();
+            assert!(confirm_both);
             let (mut sender, mut receiver) = link.split();
             assert_eq!(receiver.recv().await.unwrap(), Wire::Ping);
             sender.send(Wire::Pong).await.unwrap();
             code
         });
         let socket = TcpStream::connect(addr).await.unwrap();
-        let (link, _, code) = handshake(socket, Role::Cartographer, &client_identity).await.unwrap();
+        let (link, _, code, confirm_both) = handshake(socket, Role::Cartographer, &client_identity).await.unwrap();
+        assert!(confirm_both);
         let (mut sender, mut receiver) = link.split();
         sender.send(Wire::Ping).await.unwrap();
         assert_eq!(receiver.recv().await.unwrap(), Wire::Pong);
         assert_eq!(server.await.unwrap(), code);
+    }
+
+    fn pairing_test_identity() -> Identity {
+        let rng = rand::SystemRandom::new();
+        let data = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        Identity { key: signature::Ed25519KeyPair::from_pkcs8(data.as_ref()).unwrap(), pinned_peer: None }
+    }
+
+    async fn pairing_test_side(svc: Arc<Service>, socket: TcpStream, role: Role, identity: Identity) {
+        let (link, _, code, confirm_both) = handshake(socket, role, &identity).await.unwrap();
+        let (mut send, read) = link.split();
+        let (_guard, mut receiver) = start_reader(read);
+        let mut stop = svc.shutdown.subscribe();
+        await_pair_confirmation(&svc, &mut send, &mut receiver, &mut stop, code, confirm_both)
+            .await.unwrap();
+    }
+
+    async fn check_pairing_after_reset(coord_reset: bool, ok_reset: bool) {
+        let mut coord = pairing_test_identity();
+        let mut ok = pairing_test_identity();
+        if !coord_reset { coord.pinned_peer = Some(ok.key.public_key().as_ref().to_vec()); }
+        if !ok_reset { ok.pinned_peer = Some(coord.key.public_key().as_ref().to_vec()); }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cs = Service::new();
+        let os = Service::new();
+        // Previous session approval must not carry over to a fresh pairing.
+        cs.approve.send_replace(true);
+        os.approve.send_replace(true);
+        let server_svc = cs.clone();
+        let mut server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            pairing_test_side(server_svc, socket, Role::Coordinator, coord).await;
+        });
+        let socket = TcpStream::connect(addr).await.unwrap();
+        let client_svc = os.clone();
+        let mut client = tokio::spawn(async move {
+            pairing_test_side(client_svc, socket, Role::Cartographer, ok).await;
+        });
+        if coord_reset || ok_reset {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if cs.snapshot().phase == Phase::Pairing && os.snapshot().phase == Phase::Pairing { break; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            let code = cs.snapshot().code.expect("Coordinator must show a code");
+            assert_eq!(code.len(), 6);
+            assert_eq!(os.snapshot().code.as_deref(), Some(code.as_str()));
+            assert!(!*cs.approve.borrow());
+            assert!(!*os.approve.borrow());
+            // Confirm first on the side that still has its saved pin, if any.
+            if coord_reset { os.confirm_pairing(); } else { cs.confirm_pairing(); }
+            assert!(timeout(Duration::from_millis(150), &mut server).await.is_err());
+            assert!(timeout(Duration::from_millis(150), &mut client).await.is_err());
+            if coord_reset { cs.confirm_pairing(); } else { os.confirm_pairing(); }
+        }
+        timeout(Duration::from_secs(5), &mut server).await.unwrap().unwrap();
+        timeout(Duration::from_secs(5), &mut client).await.unwrap().unwrap();
+        if !coord_reset && !ok_reset {
+            assert!(cs.snapshot().code.is_none());
+            assert!(os.snapshot().code.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn coordinator_only_reset_requires_both_manual_confirmations() {
+        check_pairing_after_reset(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn cartographer_only_reset_requires_both_manual_confirmations() {
+        check_pairing_after_reset(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn both_reset_requires_both_manual_confirmations() {
+        check_pairing_after_reset(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn mutual_pins_allow_reconnect_without_manual_confirmation() {
+        check_pairing_after_reset(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn remote_reset_does_not_override_a_different_pinned_key() {
+        let mut coord = pairing_test_identity();
+        let ok = pairing_test_identity();
+        let other = pairing_test_identity();
+        coord.pinned_peer = Some(other.key.public_key().as_ref().to_vec());
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            match handshake(socket, Role::Coordinator, &coord).await {
+                Err(e) => assert!(e.contains("чужим ключом")),
+                Ok(_) => panic!("a reset must not bypass the saved peer key"),
+            }
+        });
+        let socket = TcpStream::connect(addr).await.unwrap();
+        let _ = timeout(Duration::from_secs(5), handshake(socket, Role::Cartographer, &ok)).await;
+        timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -1036,6 +1314,86 @@ mod tests {
         assert!(matches!(timeout(Duration::from_secs(8), server).await.unwrap().unwrap(), Outcome::RemoteGoodbye));
         std::fs::remove_dir_all(coord_root).unwrap();
         std::fs::remove_dir_all(ok_root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn overflowing_exchange_preserves_tcp_geodata_and_resumes_after_cleanup() {
+        // Real sessions (no reconnect loop): an unintended disconnect fails
+        // the test even if a production service would reconnect automatically.
+        let rng = rand::SystemRandom::new();
+        let a = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let b = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let a = signature::Ed25519KeyPair::from_pkcs8(a.as_ref()).unwrap();
+        let b = signature::Ed25519KeyPair::from_pkcs8(b.as_ref()).unwrap();
+        let a_public = a.public_key().as_ref().to_vec();
+        let b_public = b.public_key().as_ref().to_vec();
+        let coord_key = Identity { key: a, pinned_peer: Some(b_public) };
+        let ok_key = Identity { key: b, pinned_peer: Some(a_public) };
+        let coord_root = std::env::temp_dir().join(format!("foxysync-quota-c-{}", exchange_test_nonce()));
+        let ok_root = std::env::temp_dir().join(format!("foxysync-quota-o-{}", exchange_test_nonce()));
+        for root in [&coord_root, &ok_root] {
+            fs::create_dir_all(root.join("2OK")).unwrap();
+            // Unsupported files also occupy the receiver's quota.
+            fs::File::create(root.join("2OK/.filler.bin")).unwrap()
+                .set_len(super::super::MAX_EXCHANGE_TOTAL + 1).unwrap();
+        }
+        fs::write(coord_root.join("2OK/order.txt"), b"order").unwrap();
+        fs::write(ok_root.join("2OK/report.txt"), b"report").unwrap();
+        // Valid GPX, so the real geodata receiver can install it.
+        let gpx = br#"<?xml version="1.0"?><gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1"><wpt lat="55.0" lon="83.0"><name>Task</name></wpt></gpx>"#;
+        fs::write(ok_root.join("route.gpx"), gpx).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let coord_service = Service::new();
+        let ok_service = Service::new();
+        let cs = coord_service.clone();
+        let croot = coord_root.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            session(&cs, socket, Role::Coordinator, &coord_key, &croot).await
+        });
+        let socket = TcpStream::connect(addr).await.unwrap();
+        let os = ok_service.clone();
+        let oroot = ok_root.clone();
+        let client = tokio::spawn(async move {
+            session(&os, socket, Role::Cartographer, &ok_key, &oroot).await
+        });
+        timeout(Duration::from_secs(12), async {
+            while fs::read(coord_root.join("route.gpx")).ok().as_deref() != Some(gpx.as_slice()) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(coord_service.snapshot().phase, Phase::Connected);
+        assert_eq!(ok_service.snapshot().phase, Phase::Connected);
+        assert!(!coord_root.join("2OK/report.txt").exists());
+        assert!(!ok_root.join("2OK/order.txt").exists());
+        assert!(coord_service.snapshot().recent_events.iter().any(|(_, m)| m.contains("2OK приостановлен")));
+        assert!(ok_service.snapshot().recent_events.iter().any(|(_, m)| m.contains("2OK приостановлен")));
+        // Free only OK first. The peer must reject the attachment without
+        // dropping TCP; after freeing Coordinator it must retry unchanged.
+        fs::remove_file(ok_root.join("2OK/.filler.bin")).unwrap();
+        timeout(Duration::from_secs(12), async {
+            while !ok_service.snapshot().recent_events.iter().any(|(_, m)| m.contains("report.txt") && m.contains("не передан")) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(coord_service.snapshot().phase, Phase::Connected);
+        assert_eq!(ok_service.snapshot().phase, Phase::Connected);
+        fs::remove_file(coord_root.join("2OK/.filler.bin")).unwrap();
+        timeout(Duration::from_secs(25), async {
+            loop {
+                if fs::read(coord_root.join("2OK/report.txt")).ok().as_deref() == Some(b"report".as_slice())
+                    && fs::read(ok_root.join("2OK/order.txt")).ok().as_deref() == Some(b"order".as_slice()) { break; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(coord_service.snapshot().phase, Phase::Connected);
+        assert_eq!(ok_service.snapshot().phase, Phase::Connected);
+        ok_service.stop();
+        assert!(matches!(timeout(Duration::from_secs(8), client).await.unwrap().unwrap(), Outcome::Stopped));
+        assert!(matches!(timeout(Duration::from_secs(8), server).await.unwrap().unwrap(), Outcome::RemoteGoodbye));
+        fs::remove_dir_all(coord_root).unwrap();
+        fs::remove_dir_all(ok_root).unwrap();
     }
 
     fn exchange_test_nonce() -> String {

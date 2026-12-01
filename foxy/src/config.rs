@@ -26,7 +26,7 @@ pub struct Config {
     pub foxysync_peer_ip: String,
 }
 
-fn default_sync_role() -> String { "coordinator".into() }
+fn default_sync_role() -> String { "cartographer".into() }
 fn default_drop_port() -> u16 { 8070 }
 fn default_ui_theme() -> String { "Default".to_string() }
 

@@ -8,7 +8,7 @@ use crate::foxysync::{Phase, Role};
 impl App {
     pub(crate) fn foxysync_toolbar_button(&self) -> Element<'_, Message> {
         let phase = self.sync_phase;
-        let icon = lucide_iced::themed_icon(lucide_iced::bytes::NETWORK, 20.0);
+        let icon = lucide_iced::themed_icon(lucide_iced::bytes::FOLDER_SYNC, 20.0);
         button(
             container(icon)
                 .width(Length::Fill)
@@ -33,7 +33,7 @@ impl App {
         let active = self.sync_phase != Phase::Off;
         let kit = self.last_kit.as_ref()
             .map_or_else(|| "Комплект не открыт".to_owned(),
-                |p| p.join("10-Tracks").display().to_string());
+                |p| p.display().to_string());
         let heading = row![
             text("FoxySync").size(21),
             Space::new().width(Length::Fill),
@@ -57,28 +57,55 @@ impl App {
             }),
             text(format!("Комплект: {kit}")).size(12),
             row![
-                text("Роль:").width(Length::Fixed(125.0)),
+                text("Роль:").width(Length::Fixed(145.0)),
                 pick_list(
-                    [Role::Coordinator, Role::Cartographer],
+                    [Role::Cartographer, Role::Coordinator],
                     Some(self.sync_role),
                     Message::FoxySyncRoleSelected,
                 )
                 .padding(crate::ui::styles::button_padding())
                 .style(crate::ui::styles::pick_list),
             ].spacing(8).align_y(Alignment::Center),
-            row![
-                text("IP Координатора:").width(Length::Fixed(125.0)),
+        ].spacing(14);
+
+        if self.sync_role == Role::Cartographer {
+            content = content.push(row![
+                text("IP координатора:").width(Length::Fixed(145.0)),
                 text_input("Автопоиск; при необходимости IP", &self.sync_peer_ip)
                     .on_input(Message::FoxySyncPeerIpChanged)
                     .padding(crate::ui::styles::input_padding())
                     .style(crate::ui::styles::text_input),
-            ].spacing(8).align_y(Alignment::Center),
-        ].spacing(14);
+            ].spacing(8).align_y(Alignment::Center));
+        } else {
+            let address: Element<'_, Message> = if active {
+                if let Some(ip) = self.sync_selected_ip {
+                    row![text(ip.to_string()).size(15),
+                        self.btn_secondary(crate::t!("msg_0316"))
+                            .on_press(Message::FoxySyncCopyIp(ip)),
+                    ].spacing(12).align_y(Alignment::Center).into()
+                } else {
+                    text("IPv4-адрес не найден").size(15).into()
+                }
+            } else {
+                pick_list(self.sync_local_ips.clone(), self.sync_selected_ip,
+                    Message::FoxySyncLocalIpSelected)
+                    .placeholder("IPv4-адрес не найден")
+                    .padding(crate::ui::styles::button_padding())
+                    .style(crate::ui::styles::pick_list).into()
+            };
+            content = content.push(row![
+                text("Мой IP-адрес:").width(Length::Fixed(145.0)),
+                address,
+            ].spacing(8).align_y(Alignment::Center));
+        }
 
         if active {
+            let exchange = match self.sync_exchange_count {
+                Some(count) => format!("{count} файлов в 2OK"),
+                None => "2OK: обмен приостановлен".to_owned(),
+            };
             content = content.push(text(format!(
-                "Локально: {} геофайлов, {} файлов в 2OK",
-                self.sync_track_count, self.sync_exchange_count,
+                "Локально: {} геофайлов, {exchange}", self.sync_track_count,
             )).size(12));
         }
         if let Some(service) = &self.sync_service {
@@ -104,12 +131,6 @@ impl App {
                 content = content.push(text(error).color(Color::from_rgb8(200, 70, 60)));
             }
         }
-        content = content.push(text("Сетевой модуль: v4 / reconnect v2").size(11));
-        content = content.push(
-            text("Этап 5: геоданные ОК → Координатор; файлы 2OK — в обе стороны. "
-                 .to_owned() + "2OK не открывается на карте. Удаления файлов пока не передаются.")
-                .size(12)
-        );
         if !active && crate::foxysync::network::has_peer() {
             if self.sync_reset_armed {
                 content = content.push(text("Внимание: потребуется повторно сверить код на обеих машинах.").size(12));

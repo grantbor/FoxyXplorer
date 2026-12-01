@@ -5,12 +5,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use super::{Channel, FileStamp, scan, transfer};
+use super::{Channel, FileStamp, scan_geodata, scan_exchange, transfer};
 
 #[derive(Debug, Clone)]
 pub struct Inventory {
     pub tracks: usize,
-    pub exchange: usize,
+    pub exchange: Option<usize>,
     pub files: Vec<FileStamp>,
     /// local relative file path => sender's original relative path
     pub owned: HashMap<PathBuf, PathBuf>,
@@ -19,13 +19,13 @@ pub struct Inventory {
 /// The ordinary scan runs in an asynchronous blocking worker; no full
 /// geodata file is parsed until its stamp changes.
 pub fn inventory(tracks: &Path, coordinator: bool) -> Result<Inventory, String> {
-    let files = scan(tracks)?;
-    let geo: Vec<FileStamp> = files.values().filter(|f| f.channel == Channel::Tracks).cloned().collect();
+    let geo: Vec<FileStamp> = scan_geodata(tracks)?.into_values().collect();
+    let exchange = scan_exchange(tracks).ok().map(|files| files.len());
     let owned = if coordinator {
         transfer::Store::load(tracks.to_path_buf())?.owned_local_sources()
     } else { HashMap::new() };
     Ok(Inventory {
-        tracks: geo.len(), exchange: files.len() - geo.len(),
+        tracks: geo.len(), exchange,
         files: if coordinator { geo } else { Vec::new() }, owned,
     })
 }
@@ -74,7 +74,7 @@ mod tests {
         fs::write(root.join("photo.jpg"), b"png").unwrap();
         let report = inventory(&root, false).unwrap();
         assert_eq!(report.tracks, 1);
-        assert_eq!(report.exchange, 0);
+        assert_eq!(report.exchange, Some(0));
         assert!(report.files.is_empty());
         let report = inventory(&root, true).unwrap();
         assert_eq!(report.files.len(), 1);

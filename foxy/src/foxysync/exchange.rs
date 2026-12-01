@@ -347,7 +347,7 @@ mod tests {
         let stamp = offer("2OK/photo.jpg", b"file", 12);
         assert!(matches!(receive(&mut store, stamp.clone(), b"file").await,
             FinishResult::Installed { conflict: false, .. }));
-        let local = super::super::scan(&root).unwrap().get(&stamp.path).unwrap().clone();
+        let local = super::super::scan_exchange(&root).unwrap().get(&stamp.path).unwrap().clone();
         assert!(store.is_received_owned(&local));
         assert!(store.already_current(&stamp));
         let store = Store::load(root.clone(), Role::Coordinator).unwrap();
@@ -370,7 +370,7 @@ mod tests {
         }
         assert_eq!(fs::read(root.join("2OK/task.txt")).unwrap().as_slice(), b"local");
         assert_eq!(fs::read(root.join("2OK/task_fromCoord.txt")).unwrap().as_slice(), b"remote");
-        let copy = super::super::scan(&root).unwrap()
+        let copy = super::super::scan_exchange(&root).unwrap()
             .get(&PathBuf::from("2OK/task_fromCoord.txt")).unwrap().clone();
         assert!(store.is_received_owned(&copy));
         // Later remote update goes to the same managed alias.
@@ -390,6 +390,26 @@ mod tests {
         let stamp = offer("2OK/same.pdf", b"equal", 21);
         assert!(matches!(receive(&mut store, stamp, b"equal").await, FinishResult::Identical));
         assert!(!root.join("2OK/same_fromOK.pdf").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn quota_is_rechecked_after_accepting_a_file() {
+        let root = temp_root();
+        let mut store = Store::load(root.clone(), Role::Coordinator).unwrap();
+        let stamp = offer("2OK/task.txt", b"task", 42);
+        let mut input = store.start(&stamp).await.unwrap();
+        input.chunk(b"task").await.unwrap();
+        let filler = root.join("2OK/filler.bin");
+        fs::File::create(&filler).unwrap().set_len(MAX_EXCHANGE_TOTAL).unwrap();
+        let hash = digest::digest(&digest::SHA256, b"task");
+        assert!(input.finish(&mut store, hash.as_ref()).await.is_err());
+        assert!(!root.join("2OK/task.txt").exists());
+        assert!(!store.already_current(&stamp));
+        assert_eq!(fs::read_dir(root.join(INCOMING)).unwrap().count(), 0);
+        fs::remove_file(filler).unwrap();
+        assert!(matches!(receive(&mut store, stamp, b"task").await,
+            FinishResult::Installed { .. }));
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -35,7 +35,7 @@ impl std::fmt::Display for Role {
 
 impl Role {
     pub fn from_config(value: &str) -> Self {
-        if value == "cartographer" { Self::Cartographer } else { Self::Coordinator }
+        if value == "coordinator" { Self::Coordinator } else { Self::Cartographer }
     }
 
     pub fn as_config(self) -> &'static str {
@@ -91,7 +91,7 @@ pub fn is_exchange_extension(path: &Path) -> bool {
 
 /// Returns the channel of an eligible RELATIVE path, or None if it must never
 /// cross the wire. Internally generated files, hidden folders and symlinks are
-/// also excluded by scan() below.
+/// also excluded by the scanners below.
 pub fn classify(relative: &Path) -> Option<Channel> {
     if !safe_relative(relative) { return None; }
     let mut components = relative.components();
@@ -123,71 +123,78 @@ pub fn prepare_kit(kit: &Path) -> Result<PathBuf, String> {
         return Err(format!("В комплекте нет папки {}: {}", FOLDER, kit.display()));
     }
     let exchange = tracks.join(EXCHANGE);
-    fs::create_dir_all(&exchange)
-        .map_err(|e| format!("Не удалось создать {}: {e}", exchange.display()))?;
-    if exchange.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
-        return Err("Папка 2OK не может быть символической ссылкой".into());
+    // 2OK is optional for operational geodata. Try to create it as before,
+    // but report any failure through the independent exchange scanner.
+    if matches!(fs::symlink_metadata(&exchange), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        let _ = fs::create_dir(&exchange);
     }
     Ok(tracks)
 }
 
-/// Metadata-only scan; no SHA-256/BLAKE3 work in the 1 Hz polling path.
-/// If size or mtime changes, the transport phase will hash the changed file.
-pub fn scan(tracks: &Path) -> Result<BTreeMap<PathBuf, FileStamp>, String> {
-    scan_impl(tracks, true)
-}
-
-/// The transfer stage must not be blocked by the size of the unrelated 2OK
-/// exchange folder, which is not yet synchronised in stage 3.
+/// Metadata-only scan of the flat geodata directory. Never inspect 2OK,
+/// even if its contents or permissions change during synchronization.
 pub fn scan_geodata(tracks: &Path) -> Result<BTreeMap<PathBuf, FileStamp>, String> {
-    scan_impl(tracks, false)
-}
-
-fn scan_impl(tracks: &Path, include_exchange: bool) -> Result<BTreeMap<PathBuf, FileStamp>, String> {
-    if !tracks.is_dir() { return Err("Нет каталога 10-Tracks".into()); }
-    let mut entries = BTreeMap::new();
-    let mut dirs = vec![tracks.to_path_buf()];
-    let mut total_exchange = 0u64;
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-            // Never descend into symlinks: directory traversal must remain in kit.
-            if metadata.file_type().is_symlink() { continue; }
-            let rel = path.strip_prefix(tracks).map_err(|e| e.to_string())?;
-            if metadata.is_dir() {
-                // Do not even scan ordinary subfolders of 10-Tracks. Only
-                // 2OK can be traversed when its separate exchange channel is
-                // enabled. This avoids walking large YYYYMMDD archives.
-                let in_exchange = rel.components().next().is_some_and(|c|
-                    c.as_os_str().to_string_lossy().eq_ignore_ascii_case(EXCHANGE));
-                if include_exchange && in_exchange && safe_relative(rel)
-                    && !rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
-                    dirs.push(path);
-                }
-                continue;
-            }
-            if !metadata.is_file() { continue; }
-            let Some(channel) = classify(rel) else { continue };
-            if !include_exchange && channel == Channel::Exchange { continue; }
-            let size = metadata.len();
-            if channel == Channel::Exchange {
-                if size > MAX_EXCHANGE_FILE { continue; }
-                total_exchange = total_exchange.saturating_add(size);
-            }
-            let modified_ns = metadata.modified().ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
-            entries.insert(rel.to_path_buf(), FileStamp {
-                channel, path: rel.to_path_buf(), size, modified_ns,
-            });
+    let mut files = BTreeMap::new();
+    for entry in fs::read_dir(tracks).map_err(|e| format!("{}: {e}", tracks.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let rel = PathBuf::from(entry.file_name());
+        if classify(&rel) != Some(Channel::Tracks) { continue; }
+        let metadata = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+        if metadata.is_file() && !metadata.file_type().is_symlink() {
+            insert_stamp(&mut files, &rel, Channel::Tracks, &metadata);
         }
     }
-    if total_exchange > MAX_EXCHANGE_TOTAL {
-        return Err(format!("Папка 2OK больше лимита {} МиБ", MAX_EXCHANGE_TOTAL / (1024*1024)));
+    Ok(files)
+}
+
+/// Separate 2OK scan. Count all regular files for the quota, just as the
+/// receiving side does; only eligible files are included in the manifest.
+/// No partially scanned manifest is returned on an error or overflow.
+pub fn scan_exchange(tracks: &Path) -> Result<BTreeMap<PathBuf, FileStamp>, String> {
+    let mut files = BTreeMap::new();
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(tracks).map_err(|e| format!("{}: {e}", tracks.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_name().to_string_lossy().eq_ignore_ascii_case(EXCHANGE) { continue; }
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err("Папка 2OK недоступна или является символической ссылкой".into());
+        }
+        dirs.push(path);
     }
-    Ok(entries)
+    if dirs.is_empty() { return Err("Нет каталога 2OK".into()); }
+    let mut total = 0u64;
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if metadata.file_type().is_symlink() { continue; }
+            if metadata.is_dir() {
+                dirs.push(path);
+            } else if metadata.is_file() {
+                total = total.saturating_add(metadata.len());
+                if total > MAX_EXCHANGE_TOTAL {
+                    return Err(format!("Папка 2OK больше лимита {} МиБ", MAX_EXCHANGE_TOTAL / (1024*1024)));
+                }
+                let rel = path.strip_prefix(tracks).map_err(|e| e.to_string())?;
+                if metadata.len() <= MAX_EXCHANGE_FILE && classify(rel) == Some(Channel::Exchange) {
+                    insert_stamp(&mut files, rel, Channel::Exchange, &metadata);
+                }
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn insert_stamp(entries: &mut BTreeMap<PathBuf, FileStamp>, rel: &Path,
+    channel: Channel, metadata: &fs::Metadata) {
+    let modified_ns = metadata.modified().ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    entries.insert(rel.to_path_buf(), FileStamp {
+        channel, path: rel.to_path_buf(), size: metadata.len(), modified_ns,
+    });
 }
 
 /// A coordinator's local file is never overwritten by the first incoming
@@ -316,9 +323,9 @@ mod tests {
         fs::write(tracks.join("20261123/raw/Track.plt"), b"raw plt").unwrap();
         fs::create_dir_all(tracks.join("2OK/notes")).unwrap();
         fs::write(tracks.join("2OK/notes/photo.jpg"), b"photo").unwrap();
-        let files = scan(&tracks).unwrap();
-        assert_eq!(files.len(), 3);
-        assert_eq!(files.get(Path::new("Route.GPX")).unwrap().channel, Channel::Tracks);
+        let files = scan_exchange(&tracks).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(!files.contains_key(Path::new("Route.GPX")));
         assert_eq!(files.get(Path::new("2OK/Photo.jpg")).unwrap().channel, Channel::Exchange);
         assert_eq!(files.get(Path::new("2OK/notes/photo.jpg")).unwrap().channel, Channel::Exchange);
         assert!(!files.contains_key(Path::new("20261123/Track.gpx")));
@@ -327,6 +334,43 @@ mod tests {
         assert_eq!(only_geodata.len(), 1);
         assert!(only_geodata.contains_key(Path::new("Route.GPX")));
         fs::remove_dir_all(unique).unwrap();
+    }
+
+    #[test]
+    fn over_quota_exchange_does_not_hide_geodata_or_break_inventory() {
+        let root = std::env::temp_dir().join(format!("foxysync-quota-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let tracks = root.join(FOLDER);
+        fs::create_dir_all(tracks.join(EXCHANGE)).unwrap();
+        fs::write(tracks.join("Route.gpx"), b"gpx").unwrap();
+        fs::write(tracks.join("2OK/task.txt"), b"task").unwrap();
+        // Metadata only: no 2 GiB allocation or actual network transfer.
+        let filler = tracks.join("2OK/.filler.bin");
+        fs::File::create(&filler).unwrap().set_len(MAX_EXCHANGE_TOTAL).unwrap();
+        assert!(scan_exchange(&tracks).is_err());
+        assert_eq!(scan_geodata(&tracks).unwrap().len(), 1);
+        let inventory = auto_import::inventory(&tracks, true).unwrap();
+        assert_eq!(inventory.tracks, 1);
+        assert_eq!(inventory.exchange, None);
+        assert_eq!(inventory.files[0].path, PathBuf::from("Route.gpx"));
+        fs::remove_file(filler).unwrap();
+        assert_eq!(auto_import::inventory(&tracks, true).unwrap().exchange, Some(1));
+        assert_eq!(scan_exchange(&tracks).unwrap().len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unavailable_exchange_does_not_prevent_geodata_start() {
+        let root = std::env::temp_dir().join(format!("foxysync-unavailable-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let tracks = root.join(FOLDER);
+        fs::create_dir_all(&tracks).unwrap();
+        fs::write(tracks.join(EXCHANGE), b"not a directory").unwrap();
+        fs::write(tracks.join("Route.gpx"), b"gpx").unwrap();
+        assert_eq!(prepare_kit(&root).unwrap(), tracks);
+        assert!(scan_exchange(&tracks).is_err());
+        assert_eq!(auto_import::inventory(&tracks, true).unwrap().tracks, 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -1416,25 +1416,28 @@ impl App {
             }
         }
 
-        // Выбор IP-адреса
-        body = body.push(
-            row![
-                text("IP:").width(40),
-                pick_list(
-                    self.drop_ips.clone(),
-                    self.drop_selected_ip,
-                    Message::FoxyDropIpSelected
-                )
-                .padding(
-                    crate::ui::styles::button_padding()
-                )
-                .style(
-                    crate::ui::styles::pick_list
-                ),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-        );
+        if self.drop_phase == Phase::Stopped {
+            // Выбор IP-адреса
+            body = body.push(
+                row![
+                    text("IP:").width(40),
+                    pick_list(
+                        self.drop_ips.clone(),
+                        self.drop_selected_ip,
+                        Message::FoxyDropIpSelected
+                    )
+                    .padding(
+                        crate::ui::styles::button_padding()
+                    )
+                    .style(
+                        crate::ui::styles::pick_list
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+            );
+
+        }
 
         // Папка загрузки
         let current_dir = self.drop_service
@@ -1455,7 +1458,10 @@ impl App {
         body = body.push(text(folder_text).size(12));
 
         // Запуск и остановка
-        if self.drop_phase == Phase::Stopped {
+        if self.sync_coordinator_lock {
+            body = body.push(text("FoxyDrop заблокирован до перезапуска приложения (роль Координатора)").size(12));
+            body = body.push(self.btn(crate::t!("msg_0319")));
+        } else if self.drop_phase == Phase::Stopped {
             body = body.push(
                 self.btn(crate::t!("msg_0319"))
                     .on_press(Message::FoxyDropStart)
@@ -1579,7 +1585,9 @@ impl App {
 
         // A single checkbox when disabled; the full settings block when enabled.
         // Fields survive toggling and the OS credential store is never cleared here.
-        let ftp_settings: Element<'a, Message> = if draft.ftp_enabled {
+        let ftp_settings: Element<'a, Message> = if self.sync_coordinator_lock {
+            checkbox(false).label("FoxyUpload заблокирован (роль Координатор)").into()
+        } else if draft.ftp_enabled {
             column![
                 checkbox(true)
                     .label(crate::t!("msg_0354"))

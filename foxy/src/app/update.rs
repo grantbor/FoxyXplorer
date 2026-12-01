@@ -468,10 +468,6 @@ impl App {
             || self.selection.points.iter().any(|(id, _, _)| self.readonly_track(*id))
     }
 
-    fn has_readonly_waypoint_selection(&self) -> bool {
-        self.selection.waypoints.iter().any(|id| self.readonly_waypoint(*id))
-    }
-
     /// Check at the message dispatcher, including keyboard shortcuts and
     /// context-menu actions (not merely disabled toolbar buttons).
     fn sync_edit_is_blocked(&self, message: &Message) -> bool {
@@ -624,6 +620,7 @@ impl App {
             self.status = "FoxySync: полученные от ОК объекты защищены. Для изменений создайте копию".into();
             return Task::none();
         }
+        let mut lock_task = self.lock_if_coordinator_started();
         let task = self.dispatch_message(m);
         // A running sync may never silently switch to another map kit.
         if self.sync_phase != crate::foxysync::Phase::Off
@@ -633,7 +630,12 @@ impl App {
                 eprintln!("[FoxySync] UI local Stop because kit changed: {:?} -> {:?}",
                     self.sync_kit, self.last_kit);
             }
-            if let Some(service) = self.sync_service.take() { service.stop(); }
+            if let Some(service) = self.sync_service.take() {
+                service.stop();
+                if service.snapshot().coordinator_started {
+                    lock_task = Task::batch([lock_task, self.lock_coordinator_modules()]);
+                }
+            }
             self.sync_phase = crate::foxysync::Phase::Off;
             self.sync_generation = self.sync_generation.wrapping_add(1);
             self.sync_scanning = false;
@@ -657,7 +659,7 @@ impl App {
             self.status_notice = Some((self.status.clone(),
                 Instant::now() + Duration::from_secs(5)));
         }
-        task
+        Task::batch([lock_task, task])
     }
 
     fn dispatch_message(&mut self, m: Message) -> Task<Message> {
@@ -697,6 +699,7 @@ impl App {
             | Message::SettingsChooseDropFolder | Message::SettingsDropFolderPicked(_)
             | Message::OpenFoxySync | Message::CloseFoxySync
             | Message::FoxySyncRoleSelected(_) | Message::FoxySyncPeerIpChanged(_)
+            | Message::FoxySyncCopyIp(_) | Message::FoxySyncLocalIpSelected(_)
             | Message::FoxySyncStart | Message::FoxySyncStop | Message::FoxySyncConfirmPair
             | Message::FoxySyncResetArm | Message::FoxySyncResetConfirm
             | Message::FoxySyncWorkerEnded(_) | Message::FoxySyncScanTick | Message::FoxySyncScanned(_, _)
@@ -2005,8 +2008,38 @@ impl App {
     // =========================================================================
     // 2. UI (Сетка, формат)
     // =========================================================================
-    /// Кнопка на верхней панели запускает сервер и открывает окно статуса.
+    fn refresh_sync_local_ips(&mut self) {
+        if self.sync_phase == crate::foxysync::Phase::Off {
+            self.sync_local_ips = crate::foxydrop::local_ipv4_addresses();
+            if self.sync_selected_ip.map_or(true, |ip| !self.sync_local_ips.contains(&ip)) {
+                self.sync_selected_ip = self.sync_local_ips.first().copied();
+            }
+        }
+    }
+
+    fn lock_if_coordinator_started(&mut self) -> Task<Message> {
+        if !self.sync_coordinator_lock && self.sync_service.as_ref()
+            .map_or(false, |service| service.snapshot().coordinator_started)
+        {
+            return self.lock_coordinator_modules();
+        }
+        Task::none()
+    }
+
+    /// Lock conflicting modules for the rest of this application session.
+    fn lock_coordinator_modules(&mut self) -> Task<Message> {
+        if self.sync_coordinator_lock { return Task::none(); }
+        self.sync_coordinator_lock = true;
+        self.ftp_enabled = false;
+        self.show_wp_ftp_menu = false;
+        self.drop_restart_after_stop = false;
+        // A pending start is stopped in FoxyDropStarted as soon as it completes.
+        self.stop_foxydrop(false)
+    }
+
+    /// Start the FoxyDrop server.
     fn start_foxydrop(&mut self) -> Task<Message> {
+        if self.sync_coordinator_lock { return Task::none(); }
         if self.drop_phase != crate::foxydrop::Phase::Stopped { return Task::none(); }
         self.drop_error = None;
         self.drop_ips = crate::foxydrop::local_ipv4_addresses();
@@ -2761,7 +2794,7 @@ impl App {
                 self.show_color_picker = None;
                 let cfg = crate::config::load();
                 let coord_input = format!("{:.6} {:.6}", cfg.default_lat, cfg.default_lon);
-                let ftp_profile = if cfg.ftp_enabled {
+                let ftp_profile = if cfg.ftp_enabled && !self.sync_coordinator_lock {
                     match crate::foxyupload::load_profile() {
                         Ok(profile) => profile,
                         Err(err) => { self.status = err; None }
@@ -2778,7 +2811,7 @@ impl App {
                         simplify_tolerance: cfg.simplify_tolerance,
                         grid_color: self.grid_color,
                         drop_folder: self.drop_service.directory().to_string_lossy().into_owned(),
-                        ftp_enabled: cfg.ftp_enabled,
+                        ftp_enabled: cfg.ftp_enabled && !self.sync_coordinator_lock,
                         ftp_host: ftp_profile.as_ref().map(|p| p.host.clone()).unwrap_or_default(),
                         ftp_port: ftp_profile.as_ref().map(|p| p.port.to_string()).unwrap_or_else(|| "21".into()),
                         ftp_username: ftp_profile.as_ref().map(|p| p.username.clone()).unwrap_or_default(),
@@ -2840,7 +2873,10 @@ impl App {
                                 drop_folder: String::new(), // moved to session (legacy config reader remains)
                                 drop_port: crate::config::load().drop_port,
                                 ui_theme: draft.ui_theme.to_string(),
-                                ftp_enabled: draft.ftp_enabled,
+                                // The coordinator lock is session-only; preserve the saved preference.
+                                ftp_enabled: if self.sync_coordinator_lock {
+                                    crate::config::load().ftp_enabled
+                                } else { draft.ftp_enabled },
                                 foxysync_role: self.sync_role.as_config().into(),
                                 foxysync_peer_ip: self.sync_peer_ip.clone(),
                             };
@@ -2855,7 +2891,7 @@ impl App {
                                     self.osm_canvas_cache.clear();
                                     self.tracks_cache.clear();
                                     self.grid_color = new_cfg.grid_color;
-                                    self.ftp_enabled = new_cfg.ftp_enabled;
+                                    self.ftp_enabled = new_cfg.ftp_enabled && !self.sync_coordinator_lock;
                                     if !self.ftp_enabled { self.show_wp_ftp_menu = false; }
                                     self.drop_service.set_directory(PathBuf::from(&draft.drop_folder));
                                     self.grid_cache.clear();
@@ -2933,6 +2969,7 @@ impl App {
             }
             Message::SettingsDropFolderPicked(None) => {}
             Message::SettingsFtpEnabledChanged(enabled) => {
+                if self.sync_coordinator_lock { return Task::none(); }
                 // Restore the stored profile when the user expands an initially
                 // disabled FoxyUpload block. Do not overwrite in-progress edits.
                 let should_restore = enabled && matches!(
@@ -2994,17 +3031,31 @@ impl App {
                 self.sync_reset_armed = false;
                 self.modal_drag_offset = Point::ORIGIN;
                 self.modal = Some(Modal::FoxySync);
+                if self.sync_role == crate::foxysync::Role::Coordinator {
+                    self.refresh_sync_local_ips();
+                }
             }
             Message::CloseFoxySync => { self.modal = None; }
             Message::FoxySyncRoleSelected(role) => {
                 if self.sync_phase == crate::foxysync::Phase::Off {
                     self.sync_role = role;
+                    if role == crate::foxysync::Role::Coordinator {
+                        self.refresh_sync_local_ips();
+                    }
                 }
             }
             Message::FoxySyncPeerIpChanged(ip) => {
                 if self.sync_phase == crate::foxysync::Phase::Off {
                     self.sync_peer_ip = ip;
                 }
+            }
+            Message::FoxySyncLocalIpSelected(ip) => {
+                if self.sync_phase == crate::foxysync::Phase::Off && self.sync_local_ips.contains(&ip) {
+                    self.sync_selected_ip = Some(ip);
+                }
+            }
+            Message::FoxySyncCopyIp(ip) => {
+                return iced::clipboard::write(ip.to_string());
             }
             Message::FoxySyncStart => {
                 self.sync_reset_armed = false;
@@ -3020,7 +3071,7 @@ impl App {
                         self.sync_generation = self.sync_generation.wrapping_add(1);
                         self.sync_scanning = false;
                         self.sync_track_count = 0;
-                        self.sync_exchange_count = 0;
+                        self.sync_exchange_count = Some(0);
                         self.sync_received_seq = 0;
                         self.sync_imported.clear();
                         self.sync_importing.clear();
@@ -3048,7 +3099,13 @@ impl App {
                 if std::env::var_os("FOXY_SYNC_DEBUG").is_some() {
                     eprintln!("[FoxySync] UI explicit local Stop button");
                 }
-                if let Some(service) = self.sync_service.take() { service.stop(); }
+                let mut lock_task = Task::none();
+                if let Some(service) = self.sync_service.take() {
+                    service.stop();
+                    if service.snapshot().coordinator_started {
+                        lock_task = self.lock_coordinator_modules();
+                    }
+                }
                 self.sync_phase = crate::foxysync::Phase::Off;
                 self.sync_generation = self.sync_generation.wrapping_add(1);
                 self.sync_scanning = false;
@@ -3057,6 +3114,7 @@ impl App {
                 self.sync_importing.clear();
                 self.sync_owners.clear();
                 self.sync_error = None;
+                return lock_task;
             }
             Message::FoxySyncConfirmPair => {
                 if let Some(service) = &self.sync_service { service.confirm_pairing(); }
@@ -3176,17 +3234,22 @@ impl App {
                 // Кнопка панели только показывает состояние; запуск — исключительно Start.
                 self.modal_drag_offset = Point::ORIGIN;
                 self.modal = Some(Modal::FoxyDrop);
+                if self.drop_phase == crate::foxydrop::Phase::Stopped {
+                    self.drop_ips = crate::foxydrop::local_ipv4_addresses();
+                    if self.drop_selected_ip.map_or(true, |ip| !self.drop_ips.contains(&ip)) {
+                        self.drop_selected_ip = self.drop_ips.first().copied();
+                    }
+                }
             }
             Message::CloseFoxyDrop => { self.modal = None; }
             Message::FoxyDropStart => { return self.start_foxydrop(); }
             Message::FoxyDropStop => { return self.stop_foxydrop(false); }
             Message::FoxyDropIpSelected(ip) => {
-                if !self.drop_ips.contains(&ip) { return Task::none(); }
+                if self.sync_coordinator_lock { return Task::none(); }
+                if self.drop_phase != crate::foxydrop::Phase::Stopped || !self.drop_ips.contains(&ip) { return Task::none(); }
                 if self.drop_selected_ip == Some(ip) { return Task::none(); }
                 self.drop_selected_ip = Some(ip);
-                if self.drop_phase == crate::foxydrop::Phase::Running {
-                    return self.stop_foxydrop(true);
-                }
+
             }
             Message::FoxyDropStarted(result) => {
                 match result {
@@ -3195,6 +3258,9 @@ impl App {
                         self.drop_phase = crate::foxydrop::Phase::Running;
                         self.drop_error = None;
                         self.status = format!("FoxyDrop: {}", crate::foxydrop::url(addr));
+                        if self.sync_coordinator_lock {
+                            return self.stop_foxydrop(false);
+                        }
                     }
                     Err(e) => {
                         self.drop_phase = crate::foxydrop::Phase::Stopped;
