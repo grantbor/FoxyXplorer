@@ -776,8 +776,8 @@
     "en": "Select tracks and waypoints (S)"
   },
   "msg_0195": {
-    "ru": "Выбор точек трека(D)",
-    "en": "Select track points (D)"
+    "ru": "Редактирование треков и областей (D)",
+    "en": "Edit tracks and areas (D)"
   },
   "msg_0196": {
     "ru": "Рисование трек поточечно (T)",

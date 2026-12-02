@@ -973,7 +973,8 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                 }
             }
             let draft_polygon_name = crate::tf!("area_polygon_name", id = app.next_id);
-            if app.active_tool == crate::Tool::Polygon && !app.ruler_points.is_empty() {
+            if (app.active_tool == crate::Tool::Polygon || app.area_edit.is_some())
+                && !app.ruler_points.is_empty() {
                 let color = edit_track
                     .map(|t| Color::from_rgb8(t.color[0], t.color[1], t.color[2]))
                     .unwrap_or(Color::from_rgb8(255, 140, 0));
@@ -999,6 +1000,10 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                 }
                 let n = pts.len();
                 let edges = if closed && n >= 3 { n } else { n - 1 };
+                let dragged_vertex = match app.area_edit.as_ref().and_then(|edit| edit.drag) {
+                    Some(crate::area::AreaDrag::Vertex(index)) => Some(index),
+                    _ => None,
+                };
                 let mut total_m = 0.0;
                 for i in 0..edges {
                     let j = (i + 1) % n;
@@ -1011,11 +1016,17 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                     let (lon2, lat2) = pts[j];
                     let dist_m = crate::domain::haversine_m(lat1, lon1, lat2, lon2);
                     total_m += dist_m;
+                    // Show all measurements during creation, but only the two
+                    // incident edges while dragging a vertex of a closed Area.
+                    // Stored Areas and idle editors need only the summary label.
+                    if !preview || (closed && !dragged_vertex.is_some_and(|v| v == i || v == j)) {
+                        continue;
+                    }
                     let screen_dist_px = (sp2.x - sp1.x).hypot(sp2.y - sp1.y);
-                    if screen_dist_px <= 40.0 { continue; }
+                    if !screen_dist_px.is_finite() || screen_dist_px <= (if closed { 1.0 } else { 40.0 }) { continue; }
                     let mid_x = (sp1.x + sp2.x) / 2.0;
                     let mid_y = (sp1.y + sp2.y) / 2.0;
-                    if !preview && (mid_x < 0.0 || mid_x > bounds.width || mid_y < 0.0 || mid_y > bounds.height) { continue; }
+                    if closed && (mid_x < 0.0 || mid_x > bounds.width || mid_y < 0.0 || mid_y > bounds.height) { continue; }
                     let Some((_, mag_az)) = magnetic_segment_measurement(pts[i], pts[j], app.declination) else { continue; };
                     let text = if dist_m >= 1000.0 {
                         format!("{:.2} {}, {:.0}°", dist_m / 1000.0, crate::t!("msg_0259"), mag_az)

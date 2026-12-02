@@ -1693,14 +1693,42 @@ impl App {
     /// Enter closes it; an already existing area may also finish by switching.
     fn leave_area_tool(&mut self, next: crate::Tool) {
         if self.active_tool == next { return; }
-        if self.active_tool == crate::Tool::Circle {
+        if self.area_edit.is_some() {
+            self.release_area_drag();
+            self.finish_area_edit();
+            self.cancel_area_draft();
+        } else if self.active_tool == crate::Tool::Circle {
             self.release_area_drag();
             self.finish_circle();
             self.cancel_area_draft();
         } else if self.active_tool == crate::Tool::Polygon {
-            self.release_area_drag();
-            if self.area_edit.is_some() { self.finish_polygon(); }
             self.cancel_area_draft();
+        }
+    }
+
+    fn finish_area_edit(&mut self) {
+        if self.circle_draft.is_some() {
+            self.finish_circle();
+        } else {
+            self.finish_polygon();
+        }
+    }
+
+    /// SelectPoints keeps its usual behaviour unless exactly one editable
+    /// Area is selected. Never start creation from the editor tool.
+    fn edit_selected_area(&mut self) {
+        let selected = if self.selection.tracks.len() == 1 && self.selection.waypoints.is_empty() {
+            self.selection.tracks.iter().next().copied()
+                .filter(|&id| self.is_area(id) && !self.readonly_track(id))
+        } else {
+            None
+        };
+        if self.area_edit.as_ref().is_some_and(|edit| Some(edit.track_id) != selected) {
+            self.leave_area_tool(crate::Tool::SelectObjects);
+            self.active_tool = crate::Tool::SelectPoints;
+        }
+        if let Some(id) = selected {
+            self.begin_area_edit(id);
         }
     }
 
@@ -1712,14 +1740,11 @@ impl App {
         let Some(track) = self.tracks.iter().find(|t| t.id == id) else { return; };
         let Some(kind) = track.area.clone() else { return; };
         let vertices = crate::area::vertices(track);
-        let tool = match &kind {
-            domain::AreaKind::Circle { .. } => crate::Tool::Circle,
-            domain::AreaKind::Polygon => crate::Tool::Polygon,
-        };
-        // Follow the normal tool switching rules, including ordinary drafts.
-        let _ = self.update_ui(Message::SelectTool(tool));
+        // Follow normal tool switching rules, but do not recursively invoke
+        // SelectPoints (which itself opens the selected Area editor).
+        let _ = self.update_ui(Message::SelectTool(crate::Tool::SelectObjects));
         self.cancel_area_draft();
-        self.active_tool = tool;
+        self.active_tool = crate::Tool::SelectPoints;
         match kind {
             domain::AreaKind::Circle { center_lon, center_lat, radius_m } => {
                 let mut draft = crate::circle::CircleDraft::new(center_lon, center_lat);
@@ -2138,7 +2163,8 @@ impl App {
             }
             Message::MapCursorExited => {
                 self.map_cursor_inside = false;
-                if (self.active_tool == crate::Tool::Circle && self.circle_draft.is_some())
+                if self.area_edit.is_some()
+                    || (self.active_tool == crate::Tool::Circle && self.circle_draft.is_some())
                     || (self.active_tool == crate::Tool::DrawTrack
                         && self.drawing_track.as_ref().is_some_and(|dt| !dt.points.is_empty()))
                     || (self.active_tool == crate::Tool::Polygon && !self.ruler_points.is_empty())
@@ -2434,6 +2460,22 @@ impl App {
                 }
                 
 
+                // Existing Areas are edited with SelectPoints, independently
+                // of the tools that create new circles and polygons.
+                if !is_modal_open && !self.search_focused && self.area_edit.is_some() {
+                    match &key {
+                        iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => {
+                            self.cancel_area_draft();
+                            self.status = t!("area_cancelled").into();
+                            return Task::none();
+                        }
+                        iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter) => {
+                            self.finish_area_edit();
+                            return Task::none();
+                        }
+                        _ => {}
+                    }
+                }
                 // Circle: Enter commits a locked contour; Escape discards it.
                 if !is_modal_open && self.active_tool == crate::Tool::Circle && self.circle_draft.is_some() {
                     match &key {
@@ -2510,6 +2552,9 @@ impl App {
                             _ => None,
                         };
                         if let Some(t) = tool {
+                            if t == crate::Tool::SelectPoints {
+                                return self.update_ui(Message::SelectTool(t));
+                            }
                             self.track_inspection = None;
                             self.leave_area_tool(t);
                             self.active_tool = t;
@@ -2775,6 +2820,9 @@ impl App {
                 self.grid_cache.clear(); self.wiki_cache.clear();
                 self.osm_canvas_cache.clear();
                 self.tracks_cache.clear();
+                if tool == crate::Tool::SelectPoints {
+                    self.edit_selected_area();
+                }
             }
             Message::SaveSessionAs => {
                 let dialog = rfd::AsyncFileDialog::new()
