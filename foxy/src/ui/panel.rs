@@ -269,8 +269,14 @@ impl App {
             } else { gap };
             list = list.push(gap.interaction(drag_cursor));
             let selected = self.selection.tracks.contains(&t.id);
-            let color_box = container(text(""))
-                .width(12).height(12)
+            let marker = container(Space::new().width(4).height(4))
+                .width(4).height(4)
+                .style(move |_| container::Style {
+                    background: t.area.is_some().then_some(iced::Background::Color(Color::WHITE)),
+                    ..Default::default()
+                });
+            let color_box = container(marker)
+                .center_x(Length::Fixed(12.0)).center_y(Length::Fixed(12.0))
                 .style(move |_| container::Style {
                     background: Some(iced::Background::Color(Color::from_rgb8(t.color[0], t.color[1], t.color[2]))),
                     border: iced::Border { color: Color::from_rgb8(60, 60, 60), width: 1.0, radius: 2.0.into() },
@@ -284,10 +290,7 @@ impl App {
             };
 
             let track_id = t.id;
-            let name_area = mouse_area(sidebar_name_label(&t.name, selected))
-                .on_right_press(Message::ShowContextMenu(
-                    self.global_cursor,
-                    vec![
+            let mut context_items = vec![
                         ContextMenuItem::Label(t.name.clone()),
                         ContextMenuItem::Action(t!("msg_0074").to_string(), Message::OpenTrackProps(track_id)),
                         ContextMenuItem::Action(t!("msg_0076").to_string(), Message::OpenTrackList(track_id)),
@@ -296,8 +299,10 @@ impl App {
                         ContextMenuItem::Action(t!("msg_0648").to_string(), Message::CopyTrackById(track_id)),
                         ContextMenuItem::Separator,
                         ContextMenuItem::Action(t!("msg_0075").to_string(), Message::DeleteTrackById(track_id)),
-                    ],
-                ));
+                    ];
+            if t.area.is_some() { crate::area::context_items(&mut context_items, track_id); }
+            let name_area = mouse_area(sidebar_name_label(&t.name, selected))
+                .on_right_press(Message::ShowContextMenu(self.global_cursor, context_items));
             let name_area = if query.is_empty() {
                 name_area
                     .on_press(Message::SidebarDragStart(SidebarKind::Tracks, track_id))
@@ -344,7 +349,8 @@ impl App {
             && self.tracks.iter()
                 .find(|t| self.selection.tracks.contains(&t.id))
                 .map_or(false, |t| t.segments.len() > 1);
-        let mergeable = self.selection.tracks.len() >= 2;
+        let has_areas = self.tracks.iter().any(|t| t.area.is_some() && self.selection.tracks.contains(&t.id));
+        let mergeable = self.selection.tracks.len() >= 2 && !has_areas;
         
         let row_normal = row![
             with_tooltip(
@@ -356,7 +362,7 @@ impl App {
                 t!("msg_0087")
             ),
             with_tooltip(
-                if has_tracks {
+                if has_tracks && !has_areas {
                     self.icon_button(lucide_iced::bytes::FUNNEL, Message::SimplifyTracks)
                 } else {
                     self.icon_button_disabled(lucide_iced::bytes::FUNNEL)
@@ -364,7 +370,7 @@ impl App {
                 t!("msg_0088")
             ),
             with_tooltip(
-                if one_track {
+                if one_track && !has_areas {
                     self.icon_button(lucide_iced::bytes::BROOM_SPARKLES, Message::InspectTrack(selected_id.unwrap()))
                 } else {
                     self.icon_button_disabled(lucide_iced::bytes::BROOM_SPARKLES)
@@ -372,7 +378,7 @@ impl App {
                 t!("msg_0431")
             ),
             with_tooltip(
-                if one_track {
+                if one_track && !has_areas {
                     self.icon_button(lucide_iced::bytes::LIST, Message::OpenTrackList(selected_id.unwrap()))
                 } else {
                     self.icon_button_disabled(lucide_iced::bytes::LIST)
@@ -388,7 +394,7 @@ impl App {
                 t!("msg_0089")
             ),
             with_tooltip(
-                if multi_seg_selected {
+                if multi_seg_selected && !has_areas {
                     self.icon_button(lucide_iced::bytes::GIT_GRAPH, Message::SplitTrackBySegments)
                 } else {
                     self.icon_button_disabled(lucide_iced::bytes::GIT_GRAPH)

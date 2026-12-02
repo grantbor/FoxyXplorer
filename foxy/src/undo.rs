@@ -285,7 +285,7 @@ mod tests {
                 lon: 10.0 + id as f64, lat: 40.0, ele: Some(132.2),
                 time: None, hdop: None, speed_m_s: None,
             }] }], source: FileSource::New, props: TrackProps::default(),
-            cached_points: 1, cached_distance_m: 0.0,
+            area: None, cached_points: 1, cached_distance_m: 0.0,
         };
         domain::recompute_track_stats(&mut track);
         UndoState { tracks: vec![Arc::new(track)], waypoints: Vec::new(),

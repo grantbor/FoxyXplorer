@@ -293,6 +293,67 @@ fn draw_pending_segment(
     });
 }
 
+/// Draw an edited area's contour with the same styling as a saved polygon.
+fn draw_edited_area(frame: &mut canvas::Frame, points: &[Point], props: &crate::domain::TrackProps) {
+    if points.len() < 3 { return; }
+    let mut ring = points.to_vec();
+    if ring.first() != ring.last() { ring.push(ring[0]); }
+    if props.fill_type != crate::domain::FillType::None {
+        let path = CanvasPath::new(|p| {
+            p.move_to(ring[0]);
+            for &pt in ring.iter().skip(1) { p.line_to(pt); }
+            p.close();
+        });
+        let alpha = if props.fill_type == crate::domain::FillType::Solid { 1.0 } else { 0.3 };
+        frame.fill(&path, Color::from_rgba8(props.fill_color[0], props.fill_color[1], props.fill_color[2], alpha));
+    }
+    let path = create_patterned_path(&ring, line_style_pattern(&props.line_style));
+    let color = Color::from_rgb8(props.line_color[0], props.line_color[1], props.line_color[2]);
+    frame.stroke(&path, canvas::Stroke::default().with_color(color).with_width(props.line_width.max(1.0)));
+}
+
+/// Unified label style for draft and stored Areas.
+fn draw_area_info(frame: &mut canvas::Frame, bounds: Rectangle, center: Point,
+    name: &str, line1: &str, line2: &str) {
+    let width = (name.chars().count().max(line1.chars().count()).max(line2.chars().count()) as f32 * 8.0 + 18.0)
+        .min((bounds.width - 10.0).max(0.0));
+    let height = 62.0;
+    let left = (center.x - width / 2.0)
+        .clamp(5.0, (bounds.width - width - 5.0).max(5.0));
+    let top = (center.y - height - 2.0)
+        .clamp(5.0, (bounds.height - height - 5.0).max(5.0));
+    frame.fill_rectangle(Point::new(left, top), iced::Size::new(width, height),
+        Color::from_rgba8(0, 0, 0, 0.82));
+    frame.fill_rectangle(Point::new(left + 8.0, top + 22.0),
+        iced::Size::new((width - 16.0).max(0.0), 1.0),
+        Color::from_rgba8(255, 255, 255, 0.35));
+    for (content, y) in [(name, top + 12.0), (line1, top + 33.0), (line2, top + 51.0)] {
+        frame.fill_text(canvas::Text {
+            content: content.to_string(),
+            position: Point::new(left + width / 2.0, y),
+            color: Color::WHITE,
+            size: iced::Pixels(13.0),
+            align_x: iced::widget::text::Alignment::Center,
+            align_y: iced::alignment::Vertical::Center,
+            ..Default::default()
+        });
+    }
+}
+
+/// The same label is used for draft and stored circles.
+fn draw_circle_info(frame: &mut canvas::Frame, bounds: Rectangle, center: Point,
+    name: &str, draft: &crate::circle::CircleDraft) {
+    let radius_text = if draft.radius_m >= 1000.0 {
+        format!("{:.2} {}", draft.radius_m / 1000.0, crate::t!("msg_0259"))
+    } else {
+        format!("{:.0} {}", draft.radius_m, crate::t!("msg_0258"))
+    };
+    let area_text = format_area(draft.area_m2());
+    let line1 = crate::tf!("msg_0630", value = radius_text);
+    let line2 = crate::tf!("msg_0631", value = area_text);
+    draw_area_info(frame, bounds, center, name, &line1, &line2);
+}
+
 impl<'a> canvas::Program<Message> for TrackProgram<'a> {
     type State = ();
 
@@ -306,6 +367,9 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
     ) -> Vec<Geometry> {
         let app = self.app;
         let geom = app.tracks_cache.draw(renderer, bounds.size(), |frame| {
+            let edit_track = app.area_edit.as_ref().and_then(|edit|
+                app.tracks.iter().find(|t| t.id == edit.track_id));
+            let edit_props = edit_track.map(|t| &t.props);
             let hw_f = bounds.width as f64 / 2.0;
             let hh_f = bounds.height as f64 / 2.0;
             let to_screen = |mx: f64, my: f64| -> Point {
@@ -319,6 +383,7 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
             // ПРОХОД 1: Рисуем линии треков
             // ==========================================
             for t in &app.tracks {
+                if app.area_edit.as_ref().is_some_and(|edit| edit.track_id == t.id) { continue; }
                 let inspected = app.track_inspection.as_ref().is_some_and(|i| i.track_id == t.id);
                 if !t.visible && !inspected { continue; }
                 // During preview the original is NOT drawn: gaps remain gaps.
@@ -501,7 +566,7 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
             // ПРОХОД 2: Рисуем точки треков (ромбы)
             // ==========================================
             for t in &app.tracks {
-                if !t.visible { continue; }
+                if !t.visible || t.area.is_some() { continue; }
                 let color = Color::from_rgb8(t.props.line_color[0], t.props.line_color[1], t.props.line_color[2]);
                 
                 // Проверяем: открыта ли таблица TrackList именно для этого трека
@@ -675,8 +740,21 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
             }
 
             // ==========================================
-            // EDITABLE CIRCLE: only a preview until Enter commits a polygon.
+            // Stored circle measurements and the independent editing preview.
             // ==========================================
+            if app.show_area_labels {
+                for track in &app.tracks {
+                    if !track.visible || app.area_edit.as_ref().is_some_and(|edit| edit.track_id == track.id) { continue; }
+                    if let Some(crate::domain::AreaKind::Circle { center_lon, center_lat, radius_m }) = &track.area {
+                        let (mx, my) = merc_of(*center_lon, *center_lat);
+                        let center = to_screen(mx, my);
+                        if center.x < 0.0 || center.x > bounds.width || center.y < 0.0 || center.y > bounds.height { continue; }
+                        let mut draft = crate::circle::CircleDraft::new(*center_lon, *center_lat);
+                        draft.radius_m = *radius_m;
+                        draw_circle_info(frame, bounds, center, &track.name, &draft);
+                    }
+                }
+            }
             if let Some(draft) = &app.circle_draft {
                 let ring = draft.ring();
                 if ring.len() > 3 {
@@ -689,41 +767,23 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                         for &pt in pts.iter().skip(1) { p.line_to(pt); }
                         p.close();
                     });
-                    let color = Color::from_rgb8(0x2a, 0x7f, 0xff);
-                    frame.fill(&path, Color::from_rgba8(42, 127, 255, 0.12));
-                    frame.stroke(&path, canvas::Stroke::default().with_color(color).with_width(2.2));
+                    let color = edit_props.map(|p| Color::from_rgb8(p.line_color[0], p.line_color[1], p.line_color[2]))
+                        .unwrap_or(Color::from_rgb8(0x2a, 0x7f, 0xff));
+                    if let Some(props) = edit_props {
+                        draw_edited_area(frame, &pts, props);
+                    } else {
+                        frame.fill(&path, Color::from_rgba8(42, 127, 255, 0.12));
+                        frame.stroke(&path, canvas::Stroke::default().with_color(color).with_width(2.2));
+                    }
                     let (mx, my) = merc_of(draft.center_lon, draft.center_lat);
                     let center = to_screen(mx, my);
                     frame.fill(&CanvasPath::circle(center, 4.0), Color::WHITE);
                     frame.stroke(&CanvasPath::circle(center, 4.0),
                         canvas::Stroke::default().with_color(color).with_width(1.5));
 
-                    let radius_text = if draft.radius_m >= 1000.0 {
-                        format!("{:.2} {}", draft.radius_m / 1000.0, crate::t!("msg_0259"))
-                    } else {
-                        format!("{:.0} {}", draft.radius_m, crate::t!("msg_0258"))
-                    };
-                    let area_text = format_area(draft.area_m2());
-                    let label = format!("{}    {}",
-                        crate::tf!("msg_0630", value = radius_text),
-                        crate::tf!("msg_0631", value = area_text));
-                    let width = (label.chars().count() as f32 * 7.3 + 18.0)
-                        .min((bounds.width - 10.0).max(0.0));
-                    let left = (center.x - width / 2.0)
-                        .clamp(5.0, (bounds.width - width - 5.0).max(5.0));
-                    let top = (center.y - 35.0)
-                        .clamp(5.0, (bounds.height - 26.0).max(5.0));
-                    frame.fill_rectangle(Point::new(left, top), iced::Size::new(width, 25.0),
-                        Color::from_rgba8(0, 0, 0, 0.82));
-                    frame.fill_text(canvas::Text {
-                        content: label,
-                        position: Point::new(left + width / 2.0, top + 12.5),
-                        color: Color::WHITE,
-                        size: iced::Pixels(13.0),
-                        align_x: iced::widget::text::Alignment::Center,
-                        align_y: iced::alignment::Vertical::Center,
-                        ..Default::default()
-                    });
+                    let draft_name = crate::tf!("msg_0633", id = app.next_id);
+                    let name = edit_track.map_or(draft_name.as_str(), |t| t.name.as_str());
+                    draw_circle_info(frame, bounds, center, name, draft);
 
                     // Once the radius is locked, show where the edge can be grabbed.
                     // The dot is snapped to the outline, not placed at the raw cursor.
@@ -899,166 +959,106 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
             }
             
             // ==========================================
-            // ЛИНЕЙКА (Ruler)
+            // POLYGON AREAS: stored labels and interactive measurement drafts.
+            // Stored geometry is already painted in the ordinary track pass.
             // ==========================================
-            if app.active_tool == crate::Tool::Ruler && !app.ruler_points.is_empty() {
-                let color = Color::from_rgb8(255, 140, 0);
-
-                // Используем только зафиксированные кликами точки (без курсора)
-                let pts = app.ruler_points.clone();
-
-                let mut sum_sx = 0.0;
-                let mut sum_sy = 0.0;
-                let mut screen_pts = Vec::new();
-
-                // Отрисовка маркеров всех зафиксированных точек
-                for &(lon, lat) in &app.ruler_points {
+            let mut polygons = Vec::new();
+            if app.show_area_labels {
+                for track in &app.tracks {
+                    if !track.visible || !matches!(&track.area, Some(crate::domain::AreaKind::Polygon))
+                        || app.area_edit.as_ref().is_some_and(|edit| edit.track_id == track.id) { continue; }
+                    polygons.push((crate::area::vertices(track),
+                        Color::from_rgb8(track.color[0], track.color[1], track.color[2]), true, false,
+                        track.name.as_str()));
+                }
+            }
+            let draft_polygon_name = crate::tf!("area_polygon_name", id = app.next_id);
+            if app.active_tool == crate::Tool::Polygon && !app.ruler_points.is_empty() {
+                let color = edit_track
+                    .map(|t| Color::from_rgb8(t.color[0], t.color[1], t.color[2]))
+                    .unwrap_or(Color::from_rgb8(255, 140, 0));
+                let name = edit_track.map_or(draft_polygon_name.as_str(), |t| t.name.as_str());
+                polygons.push((app.ruler_points.clone(), color, app.area_edit.is_some(), true, name));
+            }
+            for (pts, color, closed, preview, name) in polygons {
+                if pts.is_empty() { continue; }
+                let screen_pts: Vec<Point> = pts.iter().map(|&(lon, lat)| {
                     let (mx, my) = merc_of(lon, lat);
-                    let sp = to_screen(mx, my);
-                    
-                    let circle = CanvasPath::circle(sp, 4.0);
-                    frame.fill(&circle, color);
-                    frame.stroke(&circle, canvas::Stroke::default().with_color(Color::WHITE).with_width(1.5));
+                    to_screen(mx, my)
+                }).collect();
+                let styled_preview = preview && closed && edit_props.is_some();
+                if styled_preview {
+                    if let Some(props) = edit_props { draw_edited_area(frame, &screen_pts, props); }
                 }
-                
-                for i in 0..pts.len() - 1 {
+                if preview {
+                    for &sp in &screen_pts {
+                        let circle = CanvasPath::circle(sp, 4.0);
+                        frame.fill(&circle, color);
+                        frame.stroke(&circle, canvas::Stroke::default().with_color(Color::WHITE).with_width(1.5));
+                    }
+                }
+                let n = pts.len();
+                let edges = if closed && n >= 3 { n } else { n - 1 };
+                let mut total_m = 0.0;
+                for i in 0..edges {
+                    let j = (i + 1) % n;
+                    let (sp1, sp2) = (screen_pts[i], screen_pts[j]);
+                    if preview && !styled_preview {
+                        frame.stroke(&CanvasPath::line(sp1, sp2),
+                            canvas::Stroke::default().with_color(color).with_width(2.0));
+                    }
                     let (lon1, lat1) = pts[i];
-                    let (lon2, lat2) = pts[i + 1];
-                    let (mx1, my1) = merc_of(lon1, lat1);
-                    let (mx2, my2) = merc_of(lon2, lat2);
-                    let sp1 = to_screen(mx1, my1);
-                    let sp2 = to_screen(mx2, my2);
-                    
-                    sum_sx += sp1.x;
-                    sum_sy += sp1.y;
-                    screen_pts.push(sp1);
-                    if i == pts.len() - 2 {
-                        screen_pts.push(sp2);
-                    }
-
-                    // Линия
-                    let path = CanvasPath::line(sp1, sp2);
-                    frame.stroke(&path, canvas::Stroke::default().with_color(color).with_width(2.0));
-
-                    // Подпись
-                    let dx_px = sp2.x - sp1.x;
-                    let dy_px = sp2.y - sp1.y;
-                    let screen_dist_px = (dx_px * dx_px + dy_px * dy_px).sqrt();
-
-                    if screen_dist_px > 40.0 {
-                        let dist_m = crate::domain::haversine_m(lat1, lon1, lat2, lon2);
-                        let true_az = crate::util::geo::true_bearing(lat1, lon1, lat2, lon2);
-                        let mut mag_az = true_az - app.declination;
-                        if mag_az < 0.0 { mag_az += 360.0; }
-                        if mag_az >= 360.0 { mag_az -= 360.0; }
-
-                        let text = if dist_m >= 1000.0 {
-                            format!("{:.2} {}, {:.0}°", dist_m / 1000.0, crate::t!("msg_0259"), mag_az)
-                        } else {
-                            format!("{:.0} {}, {:.0}°", dist_m, crate::t!("msg_0258"), mag_az)
-                        };
-
-                        let mid_x = (sp1.x + sp2.x) / 2.0;
-                        let mid_y = (sp1.y + sp2.y) / 2.0;
-
-                        let font_size = 14.0;
-                        let box_h = 21.0;
-                        let box_w = text.chars().count() as f32 * 7.5 + 12.0;
-
-                        let bg_rect = Rectangle {
-                            x: mid_x - box_w / 2.0,
-                            y: mid_y - box_h - 4.0,
-                            width: box_w,
-                            height: box_h,
-                        };
-                        frame.fill_rectangle(bg_rect.position(), bg_rect.size(), Color::from_rgba8(0, 0, 0, 0.85));
-                        let border = CanvasPath::rectangle(bg_rect.position(), bg_rect.size());
-                        frame.stroke(&border, canvas::Stroke::default().with_color(color).with_width(1.5));
-                        frame.fill_text(canvas::Text {
-                            content: text,
-                            position: Point::new(mid_x, mid_y - box_h / 2.0 - 4.0),
-                            color: Color::WHITE,
-                            size: iced::Pixels(font_size),
-                            align_x: iced::widget::text::Alignment::Center,
-                            align_y: iced::alignment::Vertical::Center,
-                            ..Default::default()
-                        });
-                    }
-                }
-
-                // Live dashed edge to the cursor; the last ruler point is not changed.
-                if app.map_cursor_inside {
-                    if let (Some(cursor), Some(&last_geo)) = (app.cursor, pts.last()) {
-                        let (mx, my) = merc_of(last_geo.0, last_geo.1);
-                        draw_pending_segment(
-                            frame, last_geo, to_screen(mx, my), cursor,
-                            bounds, app, color,
-                        );
-                    }
-                }
-
-                // The two-line summary appears only after the third click.
-                // Length is the open polyline (no closing segment); area is
-                // calculated from the closed polygon as before.
-                if app.ruler_points.len() >= 3 {
-                    let total_m: f64 = pts.windows(2)
-                        .map(|pair| {
-                            let (lon1, lat1) = pair[0];
-                            let (lon2, lat2) = pair[1];
-                            crate::domain::haversine_m(lat1, lon1, lat2, lon2)
-                        })
-                        .sum();
-                    let length_text = if total_m > 1000.0 {
-                        format!("{} {:.1} {}", crate::t!("msg_0256"), total_m / 1000.0, crate::t!("msg_0259"))
+                    let (lon2, lat2) = pts[j];
+                    let dist_m = crate::domain::haversine_m(lat1, lon1, lat2, lon2);
+                    total_m += dist_m;
+                    let screen_dist_px = (sp2.x - sp1.x).hypot(sp2.y - sp1.y);
+                    if screen_dist_px <= 40.0 { continue; }
+                    let mid_x = (sp1.x + sp2.x) / 2.0;
+                    let mid_y = (sp1.y + sp2.y) / 2.0;
+                    if !preview && (mid_x < 0.0 || mid_x > bounds.width || mid_y < 0.0 || mid_y > bounds.height) { continue; }
+                    let Some((_, mag_az)) = magnetic_segment_measurement(pts[i], pts[j], app.declination) else { continue; };
+                    let text = if dist_m >= 1000.0 {
+                        format!("{:.2} {}, {:.0}°", dist_m / 1000.0, crate::t!("msg_0259"), mag_az)
                     } else {
-                        format!("{} {:.0} {}", crate::t!("msg_0256"), total_m, crate::t!("msg_0258"))
+                        format!("{:.0} {}, {:.0}°", dist_m, crate::t!("msg_0258"), mag_az)
                     };
-
-                    let n = pts.len();
-                    let lat_c = pts.iter().map(|p| p.1).sum::<f64>() / n as f64;
-                    let kx = 111320.0 * lat_c.to_radians().cos();
-                    let ky = 111320.0;
-                    
-                    let mut area_m2 = 0.0;
-                    for i in 0..n {
-                        let j = (i + 1) % n;
-                        let x1 = pts[i].0 * kx; let y1 = pts[i].1 * ky;
-                        let x2 = pts[j].0 * kx; let y2 = pts[j].1 * ky;
-                        area_m2 += x1 * y2 - x2 * y1;
-                    }
-                    area_m2 = (area_m2 / 2.0).abs();
-                    
-                    let area_text = format!("{} {}", crate::t!("msg_0257"), format_area(area_m2));
-
-                    let cx = sum_sx / (screen_pts.len() as f32 - 1.0);
-                    let cy = sum_sy / (screen_pts.len() as f32 - 1.0);
-                    
-                    let font_size = 18.0;
-                    let box_h = 56.0;
-                    let box_w = length_text.chars().count().max(area_text.chars().count()) as f32 * 9.0 + 16.0;
-                    
+                    let box_h = 21.0;
+                    let box_w = text.chars().count() as f32 * 7.5 + 12.0;
                     let bg_rect = Rectangle {
-                        x: cx - box_w / 2.0,
-                        y: cy - box_h / 2.0,
-                        width: box_w,
-                        height: box_h,
+                        x: mid_x - box_w / 2.0, y: mid_y - box_h - 4.0,
+                        width: box_w, height: box_h,
                     };
-                    
-                    frame.fill_rectangle(bg_rect.position(), bg_rect.size(), Color::from_rgba8(255, 140, 0, 0.9));
-                    let border = CanvasPath::rectangle(bg_rect.position(), bg_rect.size());
-                    frame.stroke(&border, canvas::Stroke::default().with_color(Color::WHITE).with_width(2.0));
-
-                    for (content, y) in [(length_text, cy - 13.0), (area_text, cy + 13.0)] {
-                        frame.fill_text(canvas::Text {
-                            content,
-                            position: Point::new(cx, y),
-                            color: Color::WHITE,
-                            size: iced::Pixels(font_size),
-                            align_x: iced::widget::text::Alignment::Center,
-                            align_y: iced::alignment::Vertical::Center,
-                            ..Default::default()
-                        });
+                    frame.fill_rectangle(bg_rect.position(), bg_rect.size(), Color::from_rgba8(0, 0, 0, 0.85));
+                    frame.stroke(&CanvasPath::rectangle(bg_rect.position(), bg_rect.size()),
+                        canvas::Stroke::default().with_color(color).with_width(1.5));
+                    frame.fill_text(canvas::Text {
+                        content: text, position: Point::new(mid_x, mid_y - box_h / 2.0 - 4.0),
+                        color: Color::WHITE, size: iced::Pixels(14.0),
+                        align_x: iced::widget::text::Alignment::Center,
+                        align_y: iced::alignment::Vertical::Center, ..Default::default()
+                    });
+                }
+                // The live dashed edge belongs only to a new open polygon.
+                if preview && !closed && app.map_cursor_inside {
+                    if let (Some(cursor), Some(&last_geo), Some(&last_screen)) = (app.cursor, pts.last(), screen_pts.last()) {
+                        draw_pending_segment(frame, last_geo, last_screen, cursor, bounds, app, color);
                     }
+                }
+                if n >= 3 {
+                    let length_label = if closed { crate::t!("area_perimeter") } else { crate::t!("msg_0256") };
+                    let length_text = if total_m > 1000.0 {
+                        format!("{} {:.1} {}", length_label, total_m / 1000.0, crate::t!("msg_0259"))
+                    } else {
+                        format!("{} {:.0} {}", length_label, total_m, crate::t!("msg_0258"))
+                    };
+                    let area_text = format!("{} {}", crate::t!("msg_0257"), format_area(crate::area::polygon_area_m2(&pts)));
+                    // Preserve the open ruler's original label position. For a
+                    // closed area all actual vertices contribute equally.
+                    let center_count = if closed { n } else { n - 1 };
+                    let cx = screen_pts.iter().take(center_count).map(|p| p.x).sum::<f32>() / center_count as f32;
+                    let cy = screen_pts.iter().take(center_count).map(|p| p.y).sum::<f32>() / center_count as f32;
+                    if !preview && (cx < 0.0 || cx > bounds.width || cy < 0.0 || cy > bounds.height) { continue; }
+                    draw_area_info(frame, bounds, Point::new(cx, cy), name, &length_text, &area_text);
                 }
             }
 

@@ -141,6 +141,11 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
                             }
                         }
                     }
+                    if hit_track.is_none() {
+                        hit_track = self.app.tracks.iter().rev().find(|t|
+                            t.visible && crate::area::hit_interior(t, pos, bounds.size(), self.app.cx, self.app.cy, self.app.scale))
+                            .map(|t| t.id);
+                    }
                 }
 
                 // ============================================================
@@ -249,7 +254,7 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
                             }
                         }
 
-                        let items = vec![
+                        let mut items = vec![
                             crate::ContextMenuItem::Label(t.name.clone()),
                             crate::ContextMenuItem::Action(
                                 t!("msg_0073").to_string(),
@@ -285,6 +290,7 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
                                 Message::DeleteTrackById(id),
                             ),
                         ];
+                        if t.area.is_some() { crate::area::context_items(&mut items, id); }
                         return Some(iced::widget::Action::publish(
                             Message::ShowContextMenu(self.app.global_cursor, items),
                         ));

@@ -48,6 +48,14 @@ impl App {
             ),
             with_tooltip(
                 self.icon_toggle_button(
+                    lucide_iced::bytes::RULER,
+                    self.show_area_labels,
+                    Message::ToggleAreaLabels,
+                ),
+                if self.show_area_labels { t!("area_labels_hide") } else { t!("area_labels_show") }
+            ),
+            with_tooltip(
+                self.icon_toggle_button(
                     lucide_iced::bytes::MOUNTAIN,
                     self.dem.enabled,
                     Message::ToggleDem,
@@ -180,9 +188,9 @@ impl App {
             make_tool_btn(crate::Tool::SelectPoints, lucide_iced::bytes::MOUSE_POINTER_2, t!("msg_0195")),
             make_tool_btn(crate::Tool::DrawTrack, lucide_iced::bytes::PEN_TOOL, t!("msg_0196")),
             make_tool_btn(crate::Tool::Freehand, lucide_iced::bytes::PENCIL, t!("msg_0197")),
-            make_tool_btn(crate::Tool::Circle, lucide_iced::bytes::CIRCLE, t!("msg_0629")),
             make_tool_btn(crate::Tool::AddWaypoint, lucide_iced::bytes::CIRCLE_PLUS, t!("msg_0198")),
-            make_tool_btn(crate::Tool::Ruler, lucide_iced::bytes::RULER, t!("msg_0199")),
+            make_tool_btn(crate::Tool::Circle, lucide_iced::bytes::RADIUS, t!("msg_0629")),
+            make_tool_btn(crate::Tool::Polygon, lucide_iced::bytes::PENTAGON, t!("msg_0199")),
         ]
         .spacing(4)
         .padding([4, 4])

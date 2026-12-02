@@ -204,7 +204,7 @@ pub fn load_user_file(path: &Path, next_id: &mut u64) -> Result<LoadedContent, S
             visible: true,
             segments,
             source: FileSource::File { path: path.to_path_buf(), read_only: is_read_only },
-            cached_points: 0,
+            area: None, cached_points: 0,
             cached_distance_m: 0.0,
             props: TrackProps {
                 description: name,

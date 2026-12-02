@@ -320,7 +320,9 @@ impl App {
             domain::LineStyle::Solid, domain::LineStyle::Dash, domain::LineStyle::Dot, 
             domain::LineStyle::DashDot, domain::LineStyle::DashDotDot
         ];
-        let poly_types = vec![domain::PolyType::Line, domain::PolyType::Polygon];
+        let is_area = self.tracks.iter().any(|t| t.id == id && t.area.is_some());
+        let poly_types = if is_area { vec![domain::PolyType::Polygon] }
+            else { vec![domain::PolyType::Line, domain::PolyType::Polygon] };
         let fill_types = vec![
             domain::FillType::None,
             domain::FillType::Solid,

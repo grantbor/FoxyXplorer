@@ -273,7 +273,7 @@ mod tests {
             ],
             source: FileSource::New,
             props: TrackProps::default(),
-            cached_points: 0,
+            area: None, cached_points: 0,
             cached_distance_m: 0.0,
         };
         let mut expected = track.clone();

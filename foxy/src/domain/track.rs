@@ -88,6 +88,15 @@ impl Default for TrackProps {
     }
 }
 
+/// Interactive map area. The ordinary closed contour remains in `segments`
+/// for existing rendering and geodata exporters. Only Foxy sessions store this
+/// metadata; importing an external polygon never manufactures an Area.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AreaKind {
+    Circle { center_lon: f64, center_lat: f64, radius_m: f64 },
+    Polygon,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
     pub id: u64,
@@ -97,6 +106,8 @@ pub struct Track {
     pub segments: Vec<TrackSegment>,
     pub source: FileSource,
     pub props: TrackProps,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<AreaKind>,
     
     #[serde(skip)]
     pub cached_points: usize,

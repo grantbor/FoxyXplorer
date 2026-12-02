@@ -6,6 +6,7 @@ mod foxyupload;
 mod canvas;
 mod dem;
 mod circle;
+mod area;
 mod domain;
 mod io;
 mod wpt_import;
@@ -405,7 +406,7 @@ pub(crate) enum Message {
     SidebarDragLeave(SidebarKind, u64),
     SidebarDragFinish,
     SidebarDragCancel,
-    Layer(usize), ToggleGrid, ToggleLabels, ToggleWiki, ToggleDem,
+    Layer(usize), ToggleGrid, ToggleLabels, ToggleWiki, ToggleAreaLabels, ToggleDem,
     DemTick, DemRendered(u64, Result<Option<Arc<dem::Rendered>>, String>),
     Moved(Point), MapCursorExited, Scrolled(ScrollDelta), Fit,
     PickKit, KitPicked(Option<PathBuf>),
@@ -438,6 +439,7 @@ pub(crate) enum Message {
     DraftWpTextColorChanged([u8; 3]), DraftWpBgColorChanged([u8; 3]), DraftWpCoordsChanged(String),
     DraftWpCategoryChanged(String), DraftWpAzimuthChanged(String),
     AddNewWaypoint, ToggleTrackSaveMenu, ToggleWpSaveMenu, RefreshSystemTheme, SimplifyTracks, SplitTrackBySegments, MergeTracks,
+    EditArea(u64), ConvertAreaToTrack(u64),
     OpenTrackList(u64),
     CloseTrackList,
     SelectTrackPoint(usize, usize), // (sect, pt_idx)
@@ -580,7 +582,7 @@ pub(crate) enum Tool {
     Circle,
     Freehand,
     AddWaypoint,
-    Ruler,
+    Polygon,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -638,6 +640,7 @@ pub(crate) fn build_session(app: &App) -> session::Session {
             show_grid: app.show_grid,
             show_labels: app.show_labels,
             show_wiki: app.show_wiki,
+            show_area_labels: app.show_area_labels,
             show_dem: app.dem.enabled,
             format_str,
             window_size: Some((app.window_size.width, app.window_size.height)),
@@ -704,6 +707,7 @@ pub(crate) struct App {
     pub(crate) show_grid: bool,
     pub(crate) wiki_points: Vec<wiki::WikiPoint>,
     pub(crate) show_wiki: bool,
+    pub(crate) show_area_labels: bool,
     pub(crate) dem: dem::State,
     pub(crate) grid_color: [u8; 3],
     pub(crate) drop_service: Arc<foxydrop::DropService>,
@@ -826,6 +830,7 @@ pub(crate) struct App {
     pub(crate) last_point_clicked: Option<(u64, usize, usize)>,
     pub(crate) drawing_track: Option<DrawingTrack>,
     pub(crate) circle_draft: Option<circle::CircleDraft>,
+    pub(crate) area_edit: Option<area::AreaEdit>,
     pub(crate) freehand_is_drawing: bool,
     pub(crate) ruler_points: Vec<(f64, f64)>, // (lon, lat)
     pub(crate) context_menu: Option<ContextMenuState>,
@@ -1052,7 +1057,7 @@ impl App {
         if !force_osm {
             if let Some(session) = session::load_session() {
                 let mut app = App {
-                    layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), show_wiki: true, dem: dem::State::default(),
+                    layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), show_wiki: true, show_area_labels: true, dem: dem::State::default(),
                     show_grid: true, grid_color: cfg.grid_color, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
                     drop_service: Arc::new(foxydrop::DropService::new(PathBuf::from(if session.foxydrop_folder.is_empty() { &cfg.drop_folder } else { &session.foxydrop_folder }))),
                     drop_phase: foxydrop::Phase::Stopped,
@@ -1105,7 +1110,7 @@ impl App {
                     modal_drag_start_offset: Point::new(0.0, 0.0), waypoint_crosshair: None, active_tool: Tool::Pan, space_pan_active: false, 
                     moving_points: false, move_start_cursor: None,  point_press_start: None, 
                     point_pressed_key: None, point_is_dragging: false, rubber_band_start: None, 
-                    rubber_band_end: None, rubber_band_subtract: false, last_point_clicked: None, drawing_track: None, circle_draft: None, freehand_is_drawing: false, ruler_points: Vec::new(), context_menu: None, global_cursor: Point::ORIGIN, tile_fail_count: HashMap::new(), last_declination_calc: None,
+                    rubber_band_end: None, rubber_band_subtract: false, last_point_clicked: None, drawing_track: None, circle_draft: None, area_edit: None, freehand_is_drawing: false, ruler_points: Vec::new(), context_menu: None, global_cursor: Point::ORIGIN, tile_fail_count: HashMap::new(), last_declination_calc: None,
                     current_theme: initial_theme_kind, ui_theme: ui_theme.clone(), compact_view: false, last_open_dir: None, last_save_dir: None,
                 
                 };
@@ -1121,7 +1126,7 @@ impl App {
                 // Локальные карты (active < layers.len()) сохраняются как были.
                 app.active = session.view.active.min(app.layers.len());
                 app.osm_cache.set_source(crate::BasemapSource::Osm);
-                app.show_grid = session.view.show_grid; app.show_labels = session.view.show_labels; app.show_wiki = session.view.show_wiki;
+                app.show_grid = session.view.show_grid; app.show_labels = session.view.show_labels; app.show_wiki = session.view.show_wiki; app.show_area_labels = session.view.show_area_labels;
                 app.dem.set_enabled(session.view.show_dem);
                 let initial_dem_view = app.current_dem_view();
                 app.dem.sync(initial_dem_view);
@@ -1142,7 +1147,7 @@ impl App {
         }
 
         let mut app = App {
-            layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), show_wiki: true, dem: dem::State::default(),
+            layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), show_wiki: true, show_area_labels: true, dem: dem::State::default(),
             show_grid: true, grid_color: cfg.grid_color, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
             drop_service: Arc::new(foxydrop::DropService::new(PathBuf::from(&cfg.drop_folder))),
             drop_phase: foxydrop::Phase::Stopped,
@@ -1191,7 +1196,7 @@ impl App {
             modal_drag_start_offset: Point::new(0.0, 0.0), waypoint_crosshair: None, active_tool: Tool::Pan, space_pan_active: false,
             moving_points: false, move_start_cursor: None,  point_press_start: None, 
             point_pressed_key: None, point_is_dragging: false, rubber_band_start: None, 
-            rubber_band_end: None, rubber_band_subtract: false, last_point_clicked: None, drawing_track: None, circle_draft: None, freehand_is_drawing: false, ruler_points: Vec::new(), context_menu: None, global_cursor: Point::ORIGIN, tile_fail_count: HashMap::new(), last_declination_calc: None,
+            rubber_band_end: None, rubber_band_subtract: false, last_point_clicked: None, drawing_track: None, circle_draft: None, area_edit: None, freehand_is_drawing: false, ruler_points: Vec::new(), context_menu: None, global_cursor: Point::ORIGIN, tile_fail_count: HashMap::new(), last_declination_calc: None,
             current_theme: initial_theme_kind, ui_theme: ui_theme.clone(), compact_view: false, last_open_dir: None, last_save_dir: None,
         };
 
@@ -1428,7 +1433,8 @@ impl App {
                 }
             }));
         }
-        if self.circle_draft.as_ref().is_some_and(|draft| draft.dragging_edge) {
+        if self.circle_draft.as_ref().is_some_and(|draft| draft.dragging_edge)
+            || self.area_edit.as_ref().is_some_and(|edit| edit.drag.is_some()) {
             subs.push(iced::event::listen_with(|event, _status, _id| {
                 if let iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) = event {
                     return Some(Message::CircleDragReleased);
@@ -1839,7 +1845,7 @@ impl App {
             outlined_tool_cursor_svg(lucide_iced::bytes::PEN_TOOL),
             outlined_tool_cursor_svg(lucide_iced::bytes::PENCIL),
             outlined_tool_cursor_svg(lucide_iced::bytes::CIRCLE_PLUS),
-            outlined_tool_cursor_svg(lucide_iced::bytes::CIRCLE),
+            outlined_tool_cursor_svg(lucide_iced::bytes::RADIUS),
         ]);
         let cursor_icon: Option<(usize, f32, f32)> = match self.active_tool {
             Tool::SelectObjects => Some((0, 4.0, 3.0)),

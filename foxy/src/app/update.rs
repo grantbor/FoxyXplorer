@@ -438,6 +438,30 @@ impl App {
             && matches!(&t.source, domain::FileSource::Synced { .. }))
     }
 
+    fn is_area(&self, id: u64) -> bool {
+        self.tracks.iter().any(|t| t.id == id && t.area.is_some())
+    }
+
+    fn has_area_selection(&self) -> bool {
+        self.selection.tracks.iter().any(|id| self.is_area(*id))
+            || self.selection.points.iter().any(|(id, _, _)| self.is_area(*id))
+    }
+
+    fn area_edit_is_blocked(&self, message: &Message) -> bool {
+        match message {
+            Message::OpenTrackList(id) | Message::InspectTrack(id)
+            | Message::SplitTrackAt(id, _, _) => self.is_area(*id),
+            Message::SimplifyTracks | Message::MergeTracks | Message::SplitTrackBySegments
+            | Message::DeleteSelectedPoints { .. } => self.has_area_selection(),
+            Message::DeleteSelectedTrackPoints { .. } | Message::SplitTrackAtPoint(_, _)
+            | Message::StitchSegments => matches!(&self.modal,
+                Some(Modal::TrackList(state)) if self.is_area(state.track_id)),
+            Message::DraftTypeChanged(domain::PolyType::Line) => matches!(&self.modal,
+                Some(Modal::TrackProps { track_id, .. }) if self.is_area(*track_id)),
+            _ => false,
+        }
+    }
+
     fn readonly_waypoint(&self, id: u64) -> bool {
         self.waypoints.iter().any(|w| w.id == id
             && matches!(&w.source, domain::FileSource::Synced { .. }))
@@ -616,12 +640,22 @@ impl App {
 
     pub(crate) fn update(&mut self, m: Message) -> Task<Message> {
         let before = self.status.clone();
+        if self.area_edit_is_blocked(&m) {
+            self.status = t!("area_blocked").into();
+            return Task::none();
+        }
         if self.sync_edit_is_blocked(&m) {
             self.status = "FoxySync: полученные от ОК объекты защищены. Для изменений создайте копию".into();
             return Task::none();
         }
         let mut lock_task = self.lock_if_coordinator_started();
         let task = self.dispatch_message(m);
+        // A deletion, conversion, or session replacement cannot leave a draft
+        // that might later overwrite an unrelated track with a reused ID.
+        if self.area_edit.as_ref().is_some_and(|edit| !self.tracks.iter().any(|t|
+            t.id == edit.track_id && t.area.is_some() && t.visible)) {
+            self.cancel_area_draft();
+        }
         // A running sync may never silently switch to another map kit.
         if self.sync_phase != crate::foxysync::Phase::Off
             && self.last_kit != self.sync_kit
@@ -678,7 +712,7 @@ impl App {
             | Message::SidebarDragCancel => {
                 return self.update_ui(m);
             }
-            Message::ToggleGrid | Message::ToggleLabels | Message::ToggleWiki | Message::ToggleDem
+            Message::ToggleGrid | Message::ToggleLabels | Message::ToggleWiki | Message::ToggleAreaLabels | Message::ToggleDem
             | Message::SearchTracksChanged(_) | Message::SearchWaypointsChanged(_) 
             | Message::ModalDragStart | Message::SelectTool(_) 
             | Message::KeyPressed(_, _) | Message::KeyReleased(_) 
@@ -740,7 +774,8 @@ impl App {
             | Message::OpenTrackProps(_) | Message::ApplyTrackProps | Message::CloseTrackProps
             | Message::ToggleTrackSaveMenu | Message::SimplifyTracks |  Message::FitTrackToScreen | Message::MergeTracks
             | Message::DeleteSelectedPoints { .. } | Message::FreehandReleased
-            | Message::DeleteTrackById(_) | Message::CopyTrackById(_) | Message::FitTrackById(_) | Message::SplitTrackBySegments |  Message::SplitTrackAt(_, _, _)  => {
+            | Message::DeleteTrackById(_) | Message::CopyTrackById(_) | Message::FitTrackById(_)
+            | Message::EditArea(_) | Message::ConvertAreaToTrack(_) | Message::SplitTrackBySegments |  Message::SplitTrackAt(_, _, _)  => {
                 self.update_tracks(m);
             }
 
@@ -871,7 +906,7 @@ impl App {
         self.selection.tracks.retain(|id| track_ids.contains(id));
         self.selection.waypoints.retain(|id| waypoint_ids.contains(id));
         self.selection.points.retain(|(id, segment, point)| {
-            self.tracks.iter().find(|track| track.id == *id)
+            self.tracks.iter().find(|track| track.id == *id && track.area.is_none())
                 .and_then(|track| track.segments.get(*segment))
                 .is_some_and(|seg| *point < seg.points.len())
         });
@@ -907,6 +942,10 @@ impl App {
     }
 
     fn perform_undo(&mut self) {
+        if self.area_edit.is_some() {
+            self.cancel_area_draft();
+            return;
+        }
         let prev = match undo::pop(&mut self.undo_stack) {
             Ok(Some(prev)) => prev,
             Ok(None) => return,
@@ -937,6 +976,7 @@ impl App {
     }
 
     fn perform_redo(&mut self) {
+        if self.area_edit.is_some() { self.cancel_area_draft(); }
         let next = match undo::pop(&mut self.redo_stack) {
             Ok(Some(next)) => next,
             Ok(None) => return,
@@ -980,6 +1020,7 @@ impl App {
         self.undo_dirty = true;
     }
     fn apply_session(&mut self, sess: session::Session) {
+        self.cancel_area_draft();
         self.track_inspection = None;
         self.sidebar_drag = None;
         // A session replaces the entire map kit, including the case where
@@ -1024,6 +1065,7 @@ impl App {
         self.show_grid = sess.view.show_grid;
         self.show_labels = sess.view.show_labels;
         self.show_wiki = sess.view.show_wiki;
+        self.show_area_labels = sess.view.show_area_labels;
         self.dem.set_enabled(sess.view.show_dem);
         // Legacy sessions may contain DegMin/DegMinSec: always display Decimal.
         self.format = CoordFormat::Decimal;
@@ -1052,7 +1094,7 @@ impl App {
         // Идём по всем выделенным трекам в порядке и находим индексы from и to в плоском списке
         let mut flat: Vec<(u64, usize, usize)> = Vec::new();
         for track_id in &self.selection.tracks {
-            if let Some(t) = self.tracks.iter().find(|t| t.id == *track_id) {
+            if let Some(t) = self.tracks.iter().find(|t| t.id == *track_id && t.area.is_none()) {
                 for (seg_idx, seg) in t.segments.iter().enumerate() {
                     for pt_idx in 0..seg.points.len() {
                         flat.push((*track_id, seg_idx, pt_idx));
@@ -1082,7 +1124,7 @@ impl App {
         };
 
         for track_id in track_ids {
-            if let Some(t) = self.tracks.iter().find(|t| t.id == track_id) {
+            if let Some(t) = self.tracks.iter().find(|t| t.id == track_id && t.area.is_none()) {
                 for (seg_idx, seg) in t.segments.iter().enumerate() {
                     for (pt_idx, pt) in seg.points.iter().enumerate() {
                         let (mx, my) = merc_of(pt.lon, pt.lat);
@@ -1168,7 +1210,7 @@ impl App {
         let mut min_dist = 15.0;
 
         for track_id in &self.selection.tracks {
-            if let Some(t) = self.tracks.iter().find(|t| t.id == *track_id) {
+            if let Some(t) = self.tracks.iter().find(|t| t.id == *track_id && t.area.is_none()) {
                 for (seg_idx, seg) in t.segments.iter().enumerate() {
                     for (pt_idx, pt) in seg.points.iter().enumerate() {
                         let (pt_mx, pt_my) = merc_of(pt.lon, pt.lat);
@@ -1275,8 +1317,8 @@ impl App {
                 self.move_start_cursor = Some(start);
 
                 if let Some(pt_key) = self.point_pressed_key {
-                    if self.readonly_track(pt_key.0)
-                        || self.selection.points.iter().any(|(id, _, _)| self.readonly_track(*id)) {
+                    if self.readonly_track(pt_key.0) || self.is_area(pt_key.0)
+                        || self.selection.points.iter().any(|(id, _, _)| self.readonly_track(*id) || self.is_area(*id)) {
                         self.point_is_dragging = false;
                         self.move_start_cursor = None;
                         self.status = "FoxySync: перемещение точек ОК запрещено".into();
@@ -1301,7 +1343,7 @@ impl App {
                     
                     let points: Vec<_> = self.selection.points.iter().copied().collect();
                     for (track_id, seg_idx, pt_idx) in points {
-                        if self.readonly_track(track_id) { continue; }
+                        if self.readonly_track(track_id) || self.is_area(track_id) { continue; }
                         if let Some(t) = self.tracks.iter_mut().find(|t| t.id == track_id) {
                             let t_m = Arc::make_mut(t);
                             if let Some(seg) = t_m.segments.get_mut(seg_idx) {
@@ -1502,6 +1544,10 @@ impl App {
         let after = simplified.len();
         
         if let Some(target_id) = dt.target_track_id {
+            if self.is_area(target_id) {
+                self.status = t!("area_blocked").into();
+                return;
+            }
             if self.readonly_track(target_id) {
                 self.status = "FoxySync: изменение полученного трека запрещено".into();
                 return;
@@ -1539,7 +1585,7 @@ impl App {
                     description: new_name,
                     ..Default::default()
                 },
-                cached_points: 0,
+                area: None, cached_points: 0,
                 cached_distance_m: 0.0,
             };
             domain::recompute_track_stats(&mut new_track);
@@ -1556,34 +1602,62 @@ impl App {
         self.tracks_cache.clear();
     }
     
-    /// Commit the temporarily edited circle as a regular closed polygon track.
-    fn finish_circle(&mut self) {
-        let Some(draft) = self.circle_draft.as_ref() else { return; };
-        if !draft.can_commit() { return; }
-        let vertices = draft.ring();
-        if vertices.len() < 4 { return; }
-        self.push_undo(t!("msg_0632"));
-        let name = crate::tf!("msg_0633", id = self.next_id);
-        let points = vertices.into_iter().map(|(lon, lat)| domain::TrackPoint {
-            lon, lat, ele: None, time: None, hdop: None, speed_m_s: None,
-        }).collect();
+    fn cancel_area_draft(&mut self) {
+        if self.area_edit.take().is_some() {
+            self.active_tool = crate::Tool::SelectObjects;
+        }
+        self.circle_draft = None;
+        self.ruler_points.clear();
+        self.tracks_cache.clear();
+    }
+
+    fn release_area_drag(&mut self) {
+        if let Some(edit) = &mut self.area_edit { edit.drag = None; }
+        if let Some(draft) = &mut self.circle_draft { draft.dragging_edge = false; }
+        self.tracks_cache.clear();
+    }
+
+    /// Commit an Area without losing the style, name, or ID of an existing one.
+    /// A single Undo step covers the entire editing session, not mouse moves.
+    fn commit_area(&mut self, kind: domain::AreaKind, ring: Vec<(f64, f64)>) {
+        if let Some(edit) = self.area_edit.as_ref() {
+            let id = edit.track_id;
+            let Some(index) = self.tracks.iter().position(|t| t.id == id && t.area.is_some()) else {
+                self.cancel_area_draft();
+                return;
+            };
+            let t = &self.tracks[index];
+            let unchanged = t.area.as_ref() == Some(&kind) && t.segments.len() == 1
+                && t.segments[0].points.len() == ring.len()
+                && t.segments[0].points.iter().zip(&ring).all(|(p, q)| (p.lon, p.lat) == *q);
+            if !unchanged {
+                self.push_undo(t!("area_edit"));
+                crate::area::install_geometry(Arc::make_mut(&mut self.tracks[index]), kind, ring);
+            }
+            self.clear_track_point_selection(id);
+            self.cancel_area_draft();
+            self.active_tool = crate::Tool::Pan;
+            self.status = t!("area_done").into();
+            return;
+        }
+        let (name, color, undo_label) = match &kind {
+            domain::AreaKind::Circle { .. } => (crate::tf!("msg_0633", id = self.next_id),
+                [0x2a, 0x7f, 0xff], t!("msg_0632")),
+            domain::AreaKind::Polygon => (crate::tf!("area_polygon_name", id = self.next_id),
+                [255, 140, 0], t!("area_create_polygon")),
+        };
+        self.push_undo(undo_label);
         let mut track = domain::Track {
             id: self.next_id,
-            name: name.clone(),
-            color: [0x2a, 0x7f, 0xff],
-            visible: true,
-            segments: vec![domain::TrackSegment { points }],
+            name: name.clone(), color, visible: true, segments: Vec::new(),
             source: domain::FileSource::New,
-            props: domain::TrackProps {
-                description: name,
-                line_color: [0x2a, 0x7f, 0xff],
+            props: domain::TrackProps { description: name, line_color: color,
                 poly_type: domain::PolyType::Polygon,
-                ..Default::default()
-            },
-            cached_points: 0,
-            cached_distance_m: 0.0,
+                fill_color: color, fill_type: domain::FillType::Diagonal1,
+                ..Default::default() },
+            area: None, cached_points: 0, cached_distance_m: 0.0,
         };
-        domain::recompute_track_stats(&mut track);
+        crate::area::install_geometry(&mut track, kind, ring);
         let id = track.id;
         self.next_id += 1;
         self.tracks.push(Arc::new(track));
@@ -1591,8 +1665,176 @@ impl App {
         self.selection.waypoints.clear();
         self.selection.points.clear();
         self.selection.tracks.insert(id);
-        self.circle_draft = None;
+        self.pending_track_scroll = Some(id);
+        self.cancel_area_draft();
+        self.status = t!("area_done").into();
+    }
+
+    fn finish_circle(&mut self) {
+        let Some(draft) = self.circle_draft.as_ref() else { return; };
+        if !draft.can_commit() { return; }
+        let ring = draft.ring();
+        if ring.len() < 4 { return; }
+        let kind = domain::AreaKind::Circle { center_lon: draft.center_lon,
+            center_lat: draft.center_lat, radius_m: draft.radius_m };
+        self.commit_area(kind, ring);
+    }
+
+    fn finish_polygon(&mut self) {
+        if self.ruler_points.is_empty() || self.area_edit.as_ref().is_some_and(|edit| edit.drag.is_some()) { return; }
+        let Some(ring) = crate::area::polygon_ring(&self.ruler_points) else {
+            self.status = t!("area_min_vertices").into();
+            return;
+        };
+        self.commit_area(domain::AreaKind::Polygon, ring);
+    }
+
+    /// A locked circle is committed on a tool change. For a new polygon only
+    /// Enter closes it; an already existing area may also finish by switching.
+    fn leave_area_tool(&mut self, next: crate::Tool) {
+        if self.active_tool == next { return; }
+        if self.active_tool == crate::Tool::Circle {
+            self.release_area_drag();
+            self.finish_circle();
+            self.cancel_area_draft();
+        } else if self.active_tool == crate::Tool::Polygon {
+            self.release_area_drag();
+            if self.area_edit.is_some() { self.finish_polygon(); }
+            self.cancel_area_draft();
+        }
+    }
+
+    fn begin_area_edit(&mut self, id: u64) {
+        if self.readonly_track(id) || !self.is_area(id) { return; }
+        // Reopening the same editor must not reset its uncommitted changes.
+        if self.area_edit.as_ref().is_some_and(|edit| edit.track_id == id) { return; }
+        self.leave_area_tool(crate::Tool::SelectObjects);
+        let Some(track) = self.tracks.iter().find(|t| t.id == id) else { return; };
+        let Some(kind) = track.area.clone() else { return; };
+        let vertices = crate::area::vertices(track);
+        let tool = match &kind {
+            domain::AreaKind::Circle { .. } => crate::Tool::Circle,
+            domain::AreaKind::Polygon => crate::Tool::Polygon,
+        };
+        // Follow the normal tool switching rules, including ordinary drafts.
+        let _ = self.update_ui(Message::SelectTool(tool));
+        self.cancel_area_draft();
+        self.active_tool = tool;
+        match kind {
+            domain::AreaKind::Circle { center_lon, center_lat, radius_m } => {
+                let mut draft = crate::circle::CircleDraft::new(center_lon, center_lat);
+                draft.radius_m = radius_m;
+                draft.fixed = true;
+                self.circle_draft = Some(draft);
+                self.status = t!("area_circle_help").into();
+            }
+            domain::AreaKind::Polygon => {
+                if vertices.len() < 3 { return; }
+                self.ruler_points = vertices;
+                self.status = t!("area_polygon_help").into();
+            }
+        }
+        if let Some(t) = self.tracks.iter_mut().find(|t| t.id == id) {
+            Arc::make_mut(t).visible = true;
+        }
+        self.area_edit = Some(crate::area::AreaEdit { track_id: id, drag: None });
+        self.selection.tracks.clear();
+        self.selection.waypoints.clear();
+        self.selection.points.clear();
+        self.selection.tracks.insert(id);
+        self.pending_track_scroll = Some(id);
         self.tracks_cache.clear();
+    }
+
+    fn convert_area_to_track(&mut self, id: u64) {
+        if !self.is_area(id) || self.readonly_track(id) { return; }
+        if self.area_edit.as_ref().is_some_and(|edit| edit.track_id == id) {
+            // Commit the displayed contour first, then convert it.
+            self.leave_area_tool(crate::Tool::SelectObjects);
+            self.active_tool = crate::Tool::SelectObjects;
+        }
+        self.push_undo(t!("area_to_track"));
+        if let Some(t) = self.tracks.iter_mut().find(|t| t.id == id) {
+            Arc::make_mut(t).area = None;
+        }
+        self.tracks_cache.clear();
+    }
+
+    fn area_edit_press(&mut self, p: Point) {
+        use crate::area::AreaDrag;
+        let size = self.last_bounds.get();
+        let (cx, cy, scale) = (self.cx, self.cy, self.scale);
+        let to_screen = |lon, lat| {
+            let (mx, my) = merc_of(lon, lat);
+            Point::new(size.width / 2.0 + ((mx - cx) / scale) as f32,
+                size.height / 2.0 - ((my - cy) / scale) as f32)
+        };
+        let to_geo = |q| crate::circle::map_point_to_geo(q, size, cx, cy, scale);
+        let mut drag = None;
+        if let Some(draft) = &mut self.circle_draft {
+            draft.dragging_edge = false;
+            let center = to_screen(draft.center_lon, draft.center_lat);
+            if (p.x - center.x).hypot(p.y - center.y) <= 12.0 {
+                drag = Some(AreaDrag::CircleCenter);
+            } else {
+                draft.start_edge_drag(p, size, cx, cy, scale);
+            }
+        } else {
+            let points: Vec<_> = self.ruler_points.iter().map(|&(lon, lat)| to_screen(lon, lat)).collect();
+            let nearest = points.iter().enumerate().map(|(i, q)| (i, (p.x - q.x).hypot(p.y - q.y)))
+                .filter(|&(_, d)| d <= 12.0).min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((i, _)) = nearest {
+                if self.modifiers.control() || self.modifiers.command() {
+                    if self.ruler_points.len() > 3 { self.ruler_points.remove(i); }
+                    else { self.status = t!("area_min_vertices").into(); }
+                } else { drag = Some(AreaDrag::Vertex(i)); }
+            } else if self.modifiers.shift() && points.len() >= 3 {
+                let edge = (0..points.len()).map(|i| {
+                    let (q, distance) = crate::area::nearest_on_segment(p, points[i], points[(i + 1) % points.len()]);
+                    (i, q, distance)
+                }).filter(|&(_, _, d)| d <= 12.0).min_by(|a, b| a.2.total_cmp(&b.2));
+                if let Some((i, q, _)) = edge {
+                    self.ruler_points.insert(i + 1, to_geo(q));
+                    drag = Some(AreaDrag::Vertex(i + 1));
+                }
+            } else if crate::area::contains(&points, p) {
+                drag = Some(AreaDrag::Body);
+            }
+        }
+        if let Some(edit) = &mut self.area_edit { edit.drag = drag; }
+        self.tracks_cache.clear();
+    }
+
+    fn area_edit_move(&mut self, p: Point) {
+        use crate::area::AreaDrag;
+        let drag = self.area_edit.as_ref().and_then(|edit| edit.drag);
+        let size = self.last_bounds.get();
+        let (lon, lat) = crate::circle::map_point_to_geo(p, size, self.cx, self.cy, self.scale);
+        let (dx, dy) = self.cursor.map(|previous|
+            ((p.x - previous.x) as f64 * self.scale, (previous.y - p.y) as f64 * self.scale))
+            .unwrap_or((0.0, 0.0));
+        match drag {
+            Some(AreaDrag::CircleCenter) => {
+                if let Some(draft) = &mut self.circle_draft {
+                    let mut center = [(draft.center_lon, draft.center_lat)];
+                    if crate::area::translate(&mut center, dx, dy) {
+                        (draft.center_lon, draft.center_lat) = center[0];
+                    }
+                }
+            }
+            Some(AreaDrag::Vertex(i)) => {
+                if let Some(vertex) = self.ruler_points.get_mut(i) {
+                    *vertex = (lon, lat.clamp(-85.051_128_78, 85.051_128_78));
+                }
+            }
+            Some(AreaDrag::Body) => { crate::area::translate(&mut self.ruler_points, dx, dy); }
+            None => {
+                if let Some(draft) = &mut self.circle_draft { draft.pointer_moved(lon, lat); }
+            }
+        }
+        self.cursor = Some(p);
+        self.tracks_cache.clear();
+        self.refresh_status();
     }
 
     fn finish_drawing(&mut self) {
@@ -1603,6 +1845,10 @@ impl App {
         }
         
         if let Some(target_id) = dt.target_track_id {
+            if self.is_area(target_id) {
+                self.status = t!("area_blocked").into();
+                return;
+            }
             if self.readonly_track(target_id) {
                 self.status = "FoxySync: изменение полученного трека запрещено".into();
                 return;
@@ -1646,7 +1892,7 @@ impl App {
                     description: new_name,
                     ..Default::default()
                 },
-                cached_points: 0,
+                area: None, cached_points: 0,
                 cached_distance_m: 0.0,
             };
             domain::recompute_track_stats(&mut new_track);
@@ -1698,14 +1944,7 @@ impl App {
                 self.cursor = Some(p);
                 self.map_cursor_inside = true;
             }
-            Message::CircleDragReleased => {
-                if let Some(draft) = &mut self.circle_draft {
-                    if draft.dragging_edge {
-                        draft.dragging_edge = false;
-                        self.tracks_cache.clear();
-                    }
-                }
-            }
+            Message::CircleDragReleased => { self.release_area_drag(); }
             Message::MapMiddleReleased => {
                 if self.middle_panning {
                     self.middle_panning = false;
@@ -1723,6 +1962,8 @@ impl App {
                 
                 if self.active_tool == crate::Tool::Pan || self.space_pan_active {
                     self.dragging = true;
+                } else if self.area_edit.is_some() {
+                    self.area_edit_press(p);
                 } else if self.active_tool == crate::Tool::AddWaypoint {
                     self.handle_add_waypoint(p);
                 } else if self.active_tool == crate::Tool::SelectPoints {
@@ -1740,6 +1981,10 @@ impl App {
                     }
                     self.tracks_cache.clear();
                 } else if self.active_tool == crate::Tool::DrawTrack {
+                    if self.modifiers.shift() && self.selection.tracks.len() == 1 && self.has_area_selection() {
+                        self.status = t!("area_blocked").into();
+                        return;
+                    }
                     let sz = self.last_bounds.get();
                     let mx = self.cx + (p.x as f64 - sz.width as f64 / 2.0) * self.scale;
                     let my = self.cy - (p.y as f64 - sz.height as f64 / 2.0) * self.scale;
@@ -1770,6 +2015,10 @@ impl App {
                         self.tracks_cache.clear();
                     }
                 } else if self.active_tool == crate::Tool::Freehand {
+                    if self.modifiers.shift() && self.selection.tracks.len() == 1 && self.has_area_selection() {
+                        self.status = t!("area_blocked").into();
+                        return;
+                    }
                     let sz = self.last_bounds.get();
                     let mx = self.cx + (p.x as f64 - sz.width as f64 / 2.0) * self.scale;
                     let my = self.cy - (p.y as f64 - sz.height as f64 / 2.0) * self.scale;
@@ -1785,13 +2034,13 @@ impl App {
                     self.drawing_track = Some(DrawingTrack { points: vec![(lon, lat)], target_track_id: None });
                     self.freehand_is_drawing = true;
                     self.tracks_cache.clear();
-                } else if self.active_tool == crate::Tool::Ruler {
+                } else if self.active_tool == crate::Tool::Polygon {
                     let sz = self.last_bounds.get();
                     let mx = self.cx + (p.x as f64 - sz.width as f64 / 2.0) * self.scale;
                     let my = self.cy - (p.y as f64 - sz.height as f64 / 2.0) * self.scale;
                     let (lon, lat) = lonlat_of(mx, my);
                     
-                    self.ruler_points.push((lon, lat));
+                    self.ruler_points.push((lon, lat.clamp(-85.051_128_78, 85.051_128_78)));
                     self.tracks_cache.clear();
                 }
             }
@@ -1809,6 +2058,8 @@ impl App {
                     }
                     self.cursor = Some(p);
                     self.maybe_update_declination(false); 
+                } else if self.area_edit.is_some() {
+                    self.area_edit_move(p);
                 } else if self.active_tool == crate::Tool::Circle {
                     let previous_cursor = self.cursor;
                     self.cursor = Some(p);
@@ -1878,7 +2129,7 @@ impl App {
                     self.cursor = Some(p);
                     if (self.active_tool == crate::Tool::DrawTrack
                         && self.drawing_track.as_ref().is_some_and(|dt| !dt.points.is_empty()))
-                        || (self.active_tool == crate::Tool::Ruler && !self.ruler_points.is_empty())
+                        || (self.active_tool == crate::Tool::Polygon && !self.ruler_points.is_empty())
                     {
                         self.tracks_cache.clear();
                     }
@@ -1890,7 +2141,7 @@ impl App {
                 if (self.active_tool == crate::Tool::Circle && self.circle_draft.is_some())
                     || (self.active_tool == crate::Tool::DrawTrack
                         && self.drawing_track.as_ref().is_some_and(|dt| !dt.points.is_empty()))
-                    || (self.active_tool == crate::Tool::Ruler && !self.ruler_points.is_empty())
+                    || (self.active_tool == crate::Tool::Polygon && !self.ruler_points.is_empty())
                 {
                     self.tracks_cache.clear();
                 }
@@ -1906,13 +2157,8 @@ impl App {
                     self.tracks_cache.clear();
                     self.maybe_update_declination(true);
                     self.refresh_status();
-                } else if self.active_tool == crate::Tool::Circle {
-                    if let Some(draft) = &mut self.circle_draft {
-                        if draft.dragging_edge {
-                            draft.dragging_edge = false;
-                            self.tracks_cache.clear();
-                        }
-                    }
+                } else if self.area_edit.is_some() || self.active_tool == crate::Tool::Circle {
+                    self.release_area_drag();
                 } else if self.active_tool == crate::Tool::SelectPoints {
                     self.handle_select_points_release();
                 } else if self.active_tool == crate::Tool::SelectObjects {
@@ -2192,8 +2438,7 @@ impl App {
                 if !is_modal_open && self.active_tool == crate::Tool::Circle && self.circle_draft.is_some() {
                     match &key {
                         iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => {
-                            self.circle_draft = None;
-                            self.tracks_cache.clear();
+                            self.cancel_area_draft();
                             return Task::none();
                         }
                         iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter) => {
@@ -2238,12 +2483,18 @@ impl App {
                 }
                 if !is_modal_open && !self.search_focused {
                     // 1. Инструменты (без модификаторов, с учетом обеих раскладок)
-                    if let iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) = key {
-                        if self.active_tool == crate::Tool::Ruler {
-                            self.ruler_points.clear();
-                            self.tracks_cache.clear();
-                            self.status = t!("msg_0021").into();
-                            return Task::none();
+                    if self.active_tool == crate::Tool::Polygon {
+                        match &key {
+                            iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => {
+                                self.cancel_area_draft();
+                                self.status = t!("area_cancelled").into();
+                                return Task::none();
+                            }
+                            iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter) => {
+                                self.finish_polygon();
+                                return Task::none();
+                            }
+                            _ => {}
                         }
                     }
                     if !modifiers.command() && !modifiers.control() && !modifiers.alt() {
@@ -2255,16 +2506,13 @@ impl App {
                             iced::keyboard::Key::Character(c) if c == "f" || c == t!("msg_0026") => Some(crate::Tool::Freehand),
                             iced::keyboard::Key::Character(c) if c == "c" || c == t!("msg_0635") => Some(crate::Tool::Circle),
                             iced::keyboard::Key::Character(c) if c == "w" || c == t!("msg_0027") => Some(crate::Tool::AddWaypoint),
-                            iced::keyboard::Key::Character(c) if c == "r" || c == t!("msg_0028") => Some(crate::Tool::Ruler),
+                            iced::keyboard::Key::Character(c) if c == "r" || c == t!("msg_0028") => Some(crate::Tool::Polygon),
                             _ => None,
                         };
                         if let Some(t) = tool {
                             self.track_inspection = None;
+                            self.leave_area_tool(t);
                             self.active_tool = t;
-                            // Re-selecting Circle must not discard an unfinished circle.
-                            if t != crate::Tool::Circle {
-                                self.circle_draft = None;
-                            }
                             self.dragging = false;
                             self.canvas_cache.clear();
                             self.grid_cache.clear(); self.wiki_cache.clear();
@@ -2404,6 +2652,10 @@ impl App {
                     self.wiki_cache.clear();
                 }
             }
+            Message::ToggleAreaLabels => {
+                self.show_area_labels = !self.show_area_labels;
+                self.tracks_cache.clear();
+            }
             Message::ToggleDem => {
                 let enabled = !self.dem.enabled;
                 self.dem.set_enabled(enabled);
@@ -2498,17 +2750,10 @@ impl App {
             }
             Message::SelectTool(tool) => {
                 self.track_inspection = None;
-                // Switching away cancels an unfinished circle; it never commits silently.
-                if tool != crate::Tool::Circle {
-                    self.circle_draft = None;
+                if tool == crate::Tool::Polygon && self.active_tool == tool && self.area_edit.is_none() {
+                    self.ruler_points.clear();
                 }
-                if tool != crate::Tool::Ruler || self.active_tool == crate::Tool::Ruler {
-                    // Очищаем, если уходим с линейки ИЛИ кликнули по ней же (чтобы начать заново)
-                    if !self.ruler_points.is_empty() {
-                        self.ruler_points.clear();
-                        self.tracks_cache.clear();
-                    }
-                }
+                self.leave_area_tool(tool);
                 // Если было активное рисование — завершаем
                 if self.freehand_is_drawing {
                     self.finish_freehand();
@@ -2653,9 +2898,8 @@ impl App {
                 self.rubber_band_start = None;
                 self.rubber_band_end = None;
                 self.drawing_track = None;
-                self.circle_draft = None;
+                self.cancel_area_draft();
                 self.freehand_is_drawing = false;
-                self.ruler_points.clear();
                 self.waypoint_crosshair = None;
                 self.track_backup = None;
                 self.waypoint_backup = None;
@@ -3302,6 +3546,10 @@ impl App {
     // 3. Треки (Логика списка)
     // =========================================================================
     fn update_tracks(&mut self, m: Message) {
+        if self.area_edit_is_blocked(&m) {
+            self.status = t!("area_blocked").into();
+            return;
+        }
         if self.sync_edit_is_blocked(&m) {
             self.status = "FoxySync: данные от ОК доступны только для просмотра".into();
             return;
@@ -3415,6 +3663,8 @@ impl App {
                 self.tracks_cache.clear();
                 if dismissed { save_session(self); }
             }
+            Message::EditArea(id) => { self.begin_area_edit(id); }
+            Message::ConvertAreaToTrack(id) => { self.convert_area_to_track(id); }
             Message::OpenTrackProps(id) => {
                 self.modal_drag_offset = Point::ORIGIN;
                 if let Some(t) = self.tracks.iter().find(|t| t.id == id) {
@@ -3567,7 +3817,7 @@ impl App {
                         segments: vec![seg],
                         source: domain::FileSource::New,
                         props: new_props,
-                        cached_points: 0,
+                        area: None, cached_points: 0,
                         cached_distance_m: 0.0,
                     };
                     if i != 0 { self.next_id += 1; }
@@ -3751,7 +4001,7 @@ impl App {
                     segments: vec![domain::TrackSegment { points: part2 }],
                     source: domain::FileSource::New,
                     props: new_props,
-                    cached_points: 0,
+                    area: None, cached_points: 0,
                     cached_distance_m: 0.0,
                 };
                 domain::recompute_track_stats(&mut new_track);
@@ -4675,10 +4925,12 @@ impl App {
                         // remember_save_dir НЕ вызывать
                         if let Some(t_mut) = self.tracks.iter_mut().find(|t| t.id == track_id) {
                             let t_m = Arc::make_mut(t_mut);
-                            t_m.source = domain::FileSource::File {
-                                path: path.clone(),
-                                read_only: false
-                            };
+                            if t_m.area.is_none() {
+                                t_m.source = domain::FileSource::File {
+                                    path: path.clone(),
+                                    read_only: false
+                                };
+                            }
                             t_m.name = t_m.props.description.clone();
                         }
                         self.modal = None;
@@ -4984,6 +5236,10 @@ impl App {
     }
 
     fn update_track_list(&mut self, m: Message) -> Task<Message> {
+        if self.area_edit_is_blocked(&m) {
+            self.status = t!("area_blocked").into();
+            return Task::none();
+        }
         if self.sync_edit_is_blocked(&m) {
             self.status = "FoxySync: данные от ОК доступны только для просмотра".into();
             return Task::none();
@@ -5364,7 +5620,9 @@ impl App {
                 }
             }
         }
-        best.map(|(_, id)| id)
+        best.map(|(_, id)| id).or_else(|| self.tracks.iter().rev().find(|t|
+            t.visible && crate::area::hit_interior(t, p, sz, self.cx, self.cy, self.scale))
+            .map(|t| t.id))
     }
 
     // =========================================================================
@@ -5376,6 +5634,7 @@ impl App {
             crate::util::coords::enforce_named_track_style(draft);
             if let Some(t) = self.tracks.iter_mut().find(|t| t.id == id) {
                 let t_mut = Arc::make_mut(t);
+                if t_mut.area.is_some() { draft.poly_type = domain::PolyType::Polygon; }
                 t_mut.props = draft.clone();
                 t_mut.name = draft.description.clone();
                 t_mut.color = draft.line_color;
@@ -5853,7 +6112,7 @@ mod foxysync_copy_track_tests {
                 lon: 82.3, lat: 55.1, ele: None, time: None, hdop: None, speed_m_s: None,
             }] }],
             source: FileSource::Synced { path: PathBuf::from("/tmp/Route.plt") },
-            props: domain::TrackProps::default(), cached_points: 0, cached_distance_m: 0.0,
+            props: domain::TrackProps::default(), area: None, cached_points: 0, cached_distance_m: 0.0,
         };
         let copy = independent_track_copy(&source, 42, "Route (копия)".into());
         assert_eq!(copy.id, 42);

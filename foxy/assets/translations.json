@@ -792,8 +792,8 @@
     "en": "Add waypoint (W)"
   },
   "msg_0199": {
-    "ru": "Линейка (R)",
-    "en": "Rules (R)"
+    "ru": "Многоугольник: клики, Enter — замкнуть, Esc — отменить (R)",
+    "en": "Polygon: click vertices, Enter to close, Esc to cancel (R)"
   },
   "msg_0200": {
     "ru": "Широта",
@@ -2216,8 +2216,8 @@
     "en": "FIT export requires exactly one selected track"
   },
   "msg_0629": {
-      "ru": "Окружность: 2 клика, изменение радиуса перетаскиванием, Enter/Esc (С)",
-      "en": "Circle: 2 clicks, drag edge to resize, Enter/Esc (C)"
+      "ru": "Окружность: 2 клика, перетаскивание края, Enter или смена инструмента (С)",
+      "en": "Circle: 2 clicks, drag edge to resize, Enter or switch tool (C)"
     },
     "msg_0630": {
       "ru": "Радиус: {value}",
@@ -2250,5 +2250,57 @@
   "msg_0648": {
     "ru": "Создать копию",
     "en": "Create copy"
+  },
+  "area_edit": {
+    "ru": "Редактировать область",
+    "en": "Edit area"
+  },
+  "area_to_track": {
+    "ru": "В трек",
+    "en": "Convert to track"
+  },
+  "area_blocked": {
+    "ru": "Операция недоступна для областей. Используйте «Редактировать область» или «В трек».",
+    "en": "Operation unavailable for areas. Use Edit area or Convert to track."
+  },
+  "area_polygon_name": {
+    "ru": "Многоугольник {id}",
+    "en": "Polygon {id}"
+  },
+  "area_create_polygon": {
+    "ru": "Создать многоугольник",
+    "en": "Create polygon"
+  },
+  "area_min_vertices": {
+    "ru": "Область должна иметь не менее трёх различных вершин",
+    "en": "An area needs at least three distinct vertices"
+  },
+  "area_done": {
+    "ru": "Область сохранена в сеансе",
+    "en": "Area saved in session"
+  },
+  "area_cancelled": {
+    "ru": "Построение области отменено",
+    "en": "Area construction cancelled"
+  },
+  "area_circle_help": {
+    "ru": "Центр — перемещение, контур — радиус. Enter — принять, Esc — отменить.",
+    "en": "Drag center to move, edge to resize. Enter to apply, Esc to cancel."
+  },
+  "area_polygon_help": {
+    "ru": "Вершина — перемещение, Shift+клик на ребре — добавить, Ctrl/Cmd+клик на вершине — удалить, внутри — переместить. Enter/Esc.",
+    "en": "Drag vertex or interior; Shift+click edge to add, Ctrl/Cmd+click vertex to remove. Enter/Esc."
+  },
+  "area_labels_hide": {
+    "ru": "Скрыть плашки областей",
+    "en": "Hide area labels"
+  },
+  "area_labels_show": {
+    "ru": "Показать плашки областей",
+    "en": "Show area labels"
+  },
+  "area_perimeter": {
+    "ru": "Периметр:",
+    "en": "Perimeter:"
   }
 }

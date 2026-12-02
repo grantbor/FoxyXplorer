@@ -434,7 +434,7 @@ mod tests {
             id: 7, name: "test".into(), visible: true, color: [255, 0, 0],
             segments: vec![TrackSegment { points }],
             source: FileSource::New, props: TrackProps::default(),
-            cached_points: 0, cached_distance_m: 0.0,
+            area: None, cached_points: 0, cached_distance_m: 0.0,
         }
     }
 

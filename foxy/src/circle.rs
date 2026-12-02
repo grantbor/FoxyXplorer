@@ -1,4 +1,4 @@
-//! Temporary interactive circle. Committed circles are ordinary polygon tracks.
+//! Interactive circle geometry. Committed Areas store the centre and radius.
 //! Distances and area are measured on a spherical Earth, not in screen pixels.
 use iced::{Point, Size};
 use crate::util::geo::{lonlat_of, merc_of};
