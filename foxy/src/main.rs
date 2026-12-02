@@ -8,6 +8,7 @@ mod dem;
 mod circle;
 mod area;
 mod fullscreen_lists;
+mod kit_download;
 mod domain;
 mod io;
 mod wpt_import;
@@ -411,6 +412,11 @@ pub(crate) enum Message {
     DemTick, DemRendered(u64, Result<Option<Arc<dem::Rendered>>, String>),
     Moved(Point), MapCursorExited, Scrolled(ScrollDelta), Fit,
     PickKit, KitPicked(Option<PathBuf>),
+    OpenKitDownload, CloseKitDownload, KitDownloadInput(String), KitDownloadStart,
+    KitDownloadChecked(Result<kit_download::Plan, kit_download::Error>),
+    KitDownloadFolderPicked(kit_download::Plan, Option<PathBuf>),
+    KitDownloadFinished(Result<PathBuf, kit_download::Error>),
+    KitDownloadProgressTick,
     OsmTileLoaded(BasemapSource, osm::TileId, u64, Result<Vec<u8>, String>),
     OsmRetryTick,
     PickTrack, TracksPicked(Option<Vec<PathBuf>>),
@@ -870,6 +876,7 @@ pub(crate) enum Modal {
     Settings { draft: SettingsDraft },
     FoxyDrop,
     FoxySync,
+    KitDownload { input: String, stage: kit_download::Stage, error: Option<String>, progress: kit_download::Progress },
     FtpConfirm { kind: FtpKind, folder: String, has_grid: bool },
     FtpProgress,
     FtpResult(foxyupload::Report),
@@ -1380,6 +1387,12 @@ impl App {
             iced::system::theme_changes().map(|_| Message::RefreshSystemTheme),
         ];
 
+        // Refresh the download dialog only during an active transfer.
+        if matches!(&self.modal, Some(Modal::KitDownload { stage: kit_download::Stage::Downloading, .. })) {
+            subs.push(iced::time::every(std::time::Duration::from_millis(150))
+                .map(|_| Message::KitDownloadProgressTick));
+        }
+
         // Keep transient messages visible for five seconds even if the cursor
         // moves. Subscribe only while a notice is active.
         if self.status_notice.is_some() {
@@ -1762,6 +1775,13 @@ impl App {
             ].into()
         } else if let Some(Modal::DataLicenses) = &self.modal {
             let modal_ui = self.view_data_licenses_modal();
+            stack![
+                base_ui,
+                modal_backdrop(),
+                container(modal_ui).center_x(Length::Fill).center_y(Length::Fill)
+            ].into()
+        } else if let Some(Modal::KitDownload { input, stage, error, progress }) = &self.modal {
+            let modal_ui = self.view_kit_download_modal(input, *stage, error.as_deref(), progress.snapshot());
             stack![
                 base_ui,
                 modal_backdrop(),

@@ -9,6 +9,10 @@ impl App {
     pub(crate) fn view_top_toolbar(&self) -> Element<'_, Message> {
         row![
             with_tooltip(
+                self.icon_button(lucide_iced::bytes::CLOUD_DOWNLOAD, Message::OpenKitDownload),
+                t!("kit_download_title")
+            ),
+            with_tooltip(
                 self.btn_secondary(t!("msg_0180")).on_press(Message::PickKit),
                 t!("msg_0181")
             ),

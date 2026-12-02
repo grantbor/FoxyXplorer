@@ -1,5 +1,5 @@
 use std::time::{Duration, Instant};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use iced::mouse::ScrollDelta;
 use iced::{Point, Task};
 use coord::CoordFormat;
@@ -826,6 +826,10 @@ impl App {
             // --- Система и прочее ---
             Message::ExternalPathDropped(_) | Message::PickKit | Message::KitPicked(_) | Message::PickTrack | Message::TracksPicked(_)
             | Message::ResolveWptImport(_) | Message::CancelWptImport
+            | Message::OpenKitDownload | Message::CloseKitDownload | Message::KitDownloadInput(_)
+            | Message::KitDownloadStart | Message::KitDownloadChecked(_)
+            | Message::KitDownloadFolderPicked(..) | Message::KitDownloadFinished(_)
+            | Message::KitDownloadProgressTick
             | Message::WindowCloseRequested | Message::ModifiersChanged(_) | Message::OsmTileLoaded(..)
             | Message::OsmRetryTick
             | Message::AutoSaveTick | Message::StatusNoticeTick
@@ -2500,6 +2504,7 @@ impl App {
                             Some(Modal::Settings { .. })              => Message::CloseSettings,
                             Some(Modal::FoxyDrop)                    => Message::CloseFoxyDrop,
                             Some(Modal::FoxySync)                    => Message::CloseFoxySync,
+                            Some(Modal::KitDownload { .. })           => Message::CloseKitDownload,
                             Some(Modal::FtpConfirm { .. }) | Some(Modal::FtpResult(_)) => Message::FtpClose,
                             Some(Modal::FtpProgress)                   => return Task::none(),
                             None                                      => return Task::none(),
@@ -2509,6 +2514,10 @@ impl App {
                 }
                 // Если открыто модальное окно — игнорируем всё, кроме Ctrl+Z/Ctrl+Y/Ctrl+A и стрелок
                 let is_modal_open = self.modal.is_some();
+                // The download dialog owns its input, including Tab and Enter.
+                if matches!(&self.modal, Some(Modal::KitDownload { .. })) {
+                    return Task::none();
+                }
                 // Ctrl+Delete (Cmd+Delete on macOS) removes selected tracks and
                 // waypoints together with one Undo entry, regardless of tool.
                 // Search fields, dialogs and context menus must keep their keys.
@@ -3505,7 +3514,9 @@ impl App {
                         let snapshot = service.snapshot();
                         self.sync_phase = snapshot.phase;
                         self.sync_error = snapshot.message;
-                        if snapshot.peer_left { self.modal = Some(Modal::FoxySync); }
+                        if snapshot.peer_left && !matches!(&self.modal, Some(Modal::KitDownload { .. })) {
+                            self.modal = Some(Modal::FoxySync);
+                        }
                     }
                 }
             }
@@ -3520,8 +3531,8 @@ impl App {
                     }
                     let before = self.sync_phase;
                     if before != snapshot.phase {
-                        if (before == crate::foxysync::Phase::Connected && snapshot.phase == crate::foxysync::Phase::Lost)
-                            || snapshot.peer_left {
+                        if ((before == crate::foxysync::Phase::Connected && snapshot.phase == crate::foxysync::Phase::Lost)
+                            || snapshot.peer_left) && !matches!(&self.modal, Some(Modal::KitDownload { .. })) {
                             self.modal_drag_offset = Point::ORIGIN;
                             self.modal = Some(Modal::FoxySync);
                         }
@@ -5117,6 +5128,88 @@ impl App {
                     return self.update_system(Message::TracksPicked(Some(vec![path])));
                 } else {
                     self.status = crate::tf!("msg_0402", path = path.display());
+                }
+            }
+            Message::OpenKitDownload => {
+                if self.modal.is_none() {
+                    self.modal = Some(Modal::KitDownload {
+                        input: String::new(), stage: crate::kit_download::Stage::Input, error: None,
+                        progress: crate::kit_download::Progress::default(),
+                    });
+                }
+            }
+            Message::CloseKitDownload => {
+                if matches!(&self.modal, Some(Modal::KitDownload { stage: crate::kit_download::Stage::Input, .. })) {
+                    self.modal = None;
+                }
+            }
+            Message::KitDownloadInput(value) => {
+                if let Some(Modal::KitDownload { input, stage: crate::kit_download::Stage::Input, error, .. }) = &mut self.modal {
+                    *input = value;
+                    *error = None;
+                }
+            }
+            Message::KitDownloadStart => {
+                use crate::kit_download::Stage;
+                if let Some(Modal::KitDownload { input, stage, error, progress }) = &mut self.modal {
+                    if *stage != Stage::Input || input.trim().is_empty() { return Task::none(); }
+                    *stage = Stage::Checking;
+                    *error = None;
+                    *progress = crate::kit_download::Progress::default();
+                    let input = input.clone();
+                    return Task::perform(crate::kit_download::check(input), Message::KitDownloadChecked);
+                }
+            }
+            Message::KitDownloadChecked(result) => {
+                use crate::kit_download::Stage;
+                if let Some(Modal::KitDownload { stage, error, .. }) = &mut self.modal {
+                    if *stage != Stage::Checking { return Task::none(); }
+                    match result {
+                        Ok(plan) => {
+                            *stage = Stage::Choosing;
+                            let directory = self.last_kit.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+                            return Task::perform(async move {
+                                let mut dialog = rfd::AsyncFileDialog::new().set_title(t!("kit_download_choose"));
+                                if let Some(dir) = directory { dialog = dialog.set_directory(dir); }
+                                dialog.pick_folder().await.map(|h| h.path().to_path_buf())
+                            }, move |folder| Message::KitDownloadFolderPicked(plan.clone(), folder));
+                        }
+                        Err(e) => { *stage = Stage::Input; *error = Some(e.message()); }
+                    }
+                }
+            }
+            Message::KitDownloadFolderPicked(plan, folder) => {
+                use crate::kit_download::Stage;
+                if let Some(Modal::KitDownload { stage, progress, .. }) = &mut self.modal {
+                    if *stage != Stage::Choosing { return Task::none(); }
+                    if let Some(parent) = folder {
+                        *stage = Stage::Downloading;
+                        *progress = crate::kit_download::Progress::default();
+                        return Task::perform(crate::kit_download::download(plan, parent, progress.clone()), Message::KitDownloadFinished);
+                    }
+                    *stage = Stage::Input;
+                }
+            }
+            // The view reads the latest shared snapshot. No map/cache updates.
+            Message::KitDownloadProgressTick => return Task::none(),
+            Message::KitDownloadFinished(result) => {
+                use crate::kit_download::Stage;
+                if !matches!(&self.modal, Some(Modal::KitDownload { stage: Stage::Downloading, .. })) {
+                    return Task::none();
+                }
+                match result {
+                    Ok(path) => {
+                        self.modal = None;
+                        // Use the same path as the existing Maps button: kit,
+                        // grid, map layers, last kit, FTP and sync lifecycle.
+                        return self.update_system(Message::KitPicked(Some(path)));
+                    }
+                    Err(e) => {
+                        if let Some(Modal::KitDownload { stage, error, .. }) = &mut self.modal {
+                            *stage = Stage::Input;
+                            *error = Some(e.message());
+                        }
+                    }
                 }
             }
             Message::PickKit => {

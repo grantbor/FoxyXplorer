@@ -2302,5 +2302,69 @@
   "area_perimeter": {
     "ru": "Периметр:",
     "en": "Perimeter:"
+  },
+  "kit_download_title": {
+    "ru": "Скачать комплект карт",
+    "en": "Download map kit"
+  },
+  "kit_download_prompt": {
+    "ru": "Введите ссылку на комплект карт",
+    "en": "Enter the map kit URL"
+  },
+  "kit_download_not_found": {
+    "ru": "Комплект карт не обнаружен",
+    "en": "Map kit not found"
+  },
+  "kit_download_error": {
+    "ru": "Не удалось скачать комплект: {detail}",
+    "en": "Failed to download kit: {detail}"
+  },
+  "kit_download_exists": {
+    "ru": "Папка комплекта уже существует. Выберите другое место сохранения.",
+    "en": "The kit folder already exists. Choose another destination."
+  },
+  "kit_download_checking": {
+    "ru": "Проверка ссылки…",
+    "en": "Checking the link…"
+  },
+  "kit_download_choose": {
+    "ru": "Выберите папку для сохранения комплекта",
+    "en": "Choose a parent folder for the map kit"
+  },
+  "kit_download_working": {
+    "ru": "Скачивание и распаковка комплекта…",
+    "en": "Downloading and extracting the kit…"
+  },
+  "kit_download_scan": {
+    "ru": "Составление списка файлов…",
+    "en": "Scanning files…"
+  },
+  "kit_download_transfer": {
+    "ru": "Скачивание комплекта…",
+    "en": "Downloading kit…"
+  },
+  "kit_download_extract": {
+    "ru": "Распаковка архивов…",
+    "en": "Extracting archives…"
+  },
+  "kit_download_publish": {
+    "ru": "Завершение сохранения…",
+    "en": "Finalizing kit…"
+  },
+  "kit_download_found": {
+    "ru": "Найдено файлов: {count}",
+    "en": "Files found: {count}"
+  },
+  "kit_download_progress": {
+    "ru": "Файлы: {done}/{total} ({percent}%) · Скачано: {mib} МиБ",
+    "en": "Files: {done}/{total} ({percent}%) · Downloaded: {mib} MiB"
+  },
+  "kit_download_start": {
+    "ru": "Скачать",
+    "en": "Download"
+  },
+  "kit_download_close": {
+    "ru": "Закрыть",
+    "en": "Close"
   }
 }
