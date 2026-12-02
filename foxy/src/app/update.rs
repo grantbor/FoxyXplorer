@@ -702,7 +702,9 @@ impl App {
             Message::MapPressed(_) | Message::MapReleased(_)
             | Message::MapMiddlePressed(_) | Message::MapMiddleReleased | Message::CircleDragReleased | Message::Moved(_) | Message::MapCursorExited | Message::Scrolled(_)
             | Message::Fit | Message::WindowResized(_) | Message::WindowMoved(_)
-            | Message::DividerPressed | Message::DividerReleased | Message::CursorMoved(_)  => {
+            | Message::DividerPressed | Message::DividerReleased | Message::CursorMoved(_)
+            | Message::FullscreenHeaderPressed(_) | Message::FullscreenPointerReleased
+            | Message::FullscreenGestureCancel => {
                 self.update_view(m);
             }
 
@@ -861,6 +863,17 @@ impl App {
     // If a search hides the clicked map object, clear only that filter.
     // The index is calculated from the actually rendered sidebar rows.
     fn reveal_track_in_sidebar(&mut self, id: u64) -> Option<Task<Message>> {
+        if self.compact_view {
+            if self.fullscreen_lists.open != Some(crate::SidebarKind::Tracks) { return None; }
+            let row = self.tracks.iter().position(|item| item.id == id)?;
+            return Some(iced::widget::operation::scroll_to(
+                crate::TRACKS_SIDEBAR_SCROLL_ID,
+                iced::widget::operation::AbsoluteOffset {
+                    x: None,
+                    y: Some(row as f32 * (crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING)),
+                },
+            ));
+        }
         let track = self.tracks.iter().find(|t| t.id == id)?;
         let query = self.search_tracks.to_lowercase();
         if !track.name.to_lowercase().contains(&query) {
@@ -880,6 +893,17 @@ impl App {
     }
 
     fn reveal_waypoint_in_sidebar(&mut self, id: u64) -> Option<Task<Message>> {
+        if self.compact_view {
+            if self.fullscreen_lists.open != Some(crate::SidebarKind::Waypoints) { return None; }
+            let row = self.waypoints.iter().position(|item| item.id == id)?;
+            return Some(iced::widget::operation::scroll_to(
+                crate::WAYPOINTS_SIDEBAR_SCROLL_ID,
+                iced::widget::operation::AbsoluteOffset {
+                    x: None,
+                    y: Some(row as f32 * (crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING)),
+                },
+            ));
+        }
         let waypoint = self.waypoints.iter().find(|w| w.id == id)?;
         let query = self.search_waypoints.to_lowercase();
         if !waypoint.name.to_lowercase().contains(&query) {
@@ -1961,8 +1985,40 @@ impl App {
                 _ => {}
             }
         }
+        // Pointer moves and wheel events must not edit or zoom the map while
+        // a header is being dragged, including when the pointer leaves it.
+        if self.compact_view && self.fullscreen_lists.has_gesture()
+            && matches!(&m, Message::Moved(_) | Message::Scrolled(_)
+                | Message::MapPressed(_) | Message::MapMiddlePressed(_) | Message::MapReleased(_))
+        {
+            return;
+        }
         match m {
-             
+            Message::FullscreenHeaderPressed(kind) => {
+                if self.compact_view && self.modal.is_none() && self.context_menu.is_none() {
+                    let position = self.fullscreen_lists_bounds().position();
+                    self.fullscreen_lists.begin(kind, self.global_cursor, position);
+                    self.map_cursor_inside = false;
+                    self.tracks_cache.clear();
+                }
+            }
+            Message::FullscreenPointerReleased => {
+                if !self.compact_view { return; }
+                if self.fullscreen_lists.has_gesture() {
+                    self.fullscreen_lists.release();
+                    let bounds = self.fullscreen_lists_bounds();
+                    self.fullscreen_lists.clamp_to(bounds);
+                } else if self.dragging || self.point_press_start.is_some() || self.rubber_band_start.is_some() {
+                    // A map drag can end on the panel, where the normal map
+                    // release is intentionally swallowed. Finish it once at
+                    // the last valid map position instead of leaving it stuck.
+                    if let Some(p) = self.cursor {
+                        self.update_view(Message::MapReleased(p));
+                    }
+                }
+            }
+            Message::FullscreenGestureCancel => self.fullscreen_lists.cancel(),
+
             // MMB is a temporary pan gesture, independent of the selected tool.
             Message::MapMiddlePressed(p) => {
                 self.middle_panning = true;
@@ -2173,6 +2229,12 @@ impl App {
                 }
             }
             Message::MapReleased(p) => {
+                // A release belonging to the floating panel must not be
+                // interpreted as an empty click by the map point editor.
+                if self.compact_view && !self.dragging && self.area_edit.is_none()
+                    && matches!(self.active_tool, crate::Tool::SelectPoints | crate::Tool::SelectObjects)
+                    && self.point_press_start.is_none() && self.rubber_band_start.is_none()
+                { return; }
                 self.cursor = Some(p);
                 
                 if self.dragging {
@@ -2522,6 +2584,11 @@ impl App {
                 }
                 if let iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab) = key {
                     self.compact_view = !self.compact_view;
+                    self.fullscreen_lists.collapse();
+                    self.sidebar_drag = None;
+                    self.search_focused = false;
+                    self.map_cursor_inside = false;
+                    self.tracks_cache.clear();
                 }
                 if !is_modal_open && !self.search_focused {
                     // 1. Инструменты (без модификаторов, с учетом обеих раскладок)
@@ -2738,6 +2805,7 @@ impl App {
                 }
             }
             Message::SidebarDragCancel => {
+                self.fullscreen_lists.cancel();
                 self.sidebar_drag = None;
                 self.tracks_cache.clear();
             }
@@ -2990,6 +3058,15 @@ impl App {
             }
             Message::GlobalCursorMoved(p) => {
                 self.global_cursor = p;
+                if self.compact_view {
+                    self.fullscreen_lists.motion(p);
+                    if (self.fullscreen_lists_contains(p) || self.fullscreen_lists.has_gesture())
+                        && self.map_cursor_inside
+                    {
+                        self.map_cursor_inside = false;
+                        self.tracks_cache.clear();
+                    }
+                }
                 if let Some(drag) = self.sidebar_drag.as_mut() {
                     if (p.x - drag.start.x).hypot(p.y - drag.start.y) >= 5.0 {
                         drag.moved = true;

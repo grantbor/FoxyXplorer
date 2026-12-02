@@ -7,6 +7,7 @@ mod canvas;
 mod dem;
 mod circle;
 mod area;
+mod fullscreen_lists;
 mod domain;
 mod io;
 mod wpt_import;
@@ -434,6 +435,7 @@ pub(crate) enum Message {
     DraftDateYesterday, DraftDateToday, DraftDateChanged(String),
     ApplyTrackProps, ToggleColorPicker(ColorPickerKind),
     WindowResized(Size), WindowMoved(Point), DividerPressed, DividerReleased, CursorMoved(Point),
+    FullscreenHeaderPressed(SidebarKind), FullscreenPointerReleased, FullscreenGestureCancel,
     OpenWaypointProps(u64), CloseWaypointProps, ApplyWaypointProps,
     DraftWpNameChanged(String), DraftWpDescChanged(String), DraftWpEleChanged(String),
     DraftWpTextColorChanged([u8; 3]), DraftWpBgColorChanged([u8; 3]), DraftWpCoordsChanged(String),
@@ -743,6 +745,7 @@ pub(crate) struct App {
     pub(crate) sync_waypoint_slots: HashMap<u64, usize>,
     pub(crate) show_labels: bool,
     pub(crate) compact_view: bool,
+    pub(crate) fullscreen_lists: fullscreen_lists::FullscreenLists,
     pub(crate) declination: f64,
     pub(crate) last_declination_calc: Option<std::time::Instant>,
     pub(crate) format: CoordFormat,
@@ -1111,7 +1114,7 @@ impl App {
                     moving_points: false, move_start_cursor: None,  point_press_start: None, 
                     point_pressed_key: None, point_is_dragging: false, rubber_band_start: None, 
                     rubber_band_end: None, rubber_band_subtract: false, last_point_clicked: None, drawing_track: None, circle_draft: None, area_edit: None, freehand_is_drawing: false, ruler_points: Vec::new(), context_menu: None, global_cursor: Point::ORIGIN, tile_fail_count: HashMap::new(), last_declination_calc: None,
-                    current_theme: initial_theme_kind, ui_theme: ui_theme.clone(), compact_view: false, last_open_dir: None, last_save_dir: None,
+                    current_theme: initial_theme_kind, ui_theme: ui_theme.clone(), compact_view: false, fullscreen_lists: fullscreen_lists::FullscreenLists::default(), last_open_dir: None, last_save_dir: None,
                 
                 };
 
@@ -1197,7 +1200,7 @@ impl App {
             moving_points: false, move_start_cursor: None,  point_press_start: None, 
             point_pressed_key: None, point_is_dragging: false, rubber_band_start: None, 
             rubber_band_end: None, rubber_band_subtract: false, last_point_clicked: None, drawing_track: None, circle_draft: None, area_edit: None, freehand_is_drawing: false, ruler_points: Vec::new(), context_menu: None, global_cursor: Point::ORIGIN, tile_fail_count: HashMap::new(), last_declination_calc: None,
-            current_theme: initial_theme_kind, ui_theme: ui_theme.clone(), compact_view: false, last_open_dir: None, last_save_dir: None,
+            current_theme: initial_theme_kind, ui_theme: ui_theme.clone(), compact_view: false, fullscreen_lists: fullscreen_lists::FullscreenLists::default(), last_open_dir: None, last_save_dir: None,
         };
 
         let kit_path: Option<PathBuf> = if force_osm {
@@ -1417,6 +1420,19 @@ impl App {
                     iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
                         Some(Message::DividerReleased)
                     }
+                    _ => None,
+                }
+            }));
+        }
+        // Subscribe throughout compact mode, not only after mouse-down:
+        // even a very fast header click must see its button release.
+        if self.compact_view {
+            subs.push(iced::event::listen_with(|event, _status, _id| {
+                match event {
+                    iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) =>
+                        Some(Message::FullscreenPointerReleased),
+                    iced::Event::Mouse(iced::mouse::Event::CursorLeft) =>
+                        Some(Message::FullscreenGestureCancel),
                     _ => None,
                 }
             }));
@@ -1661,7 +1677,12 @@ impl App {
                     right_info,
                 ].align_y(Alignment::Center)
             );
-            layout.into()
+            let base: Element<'_, Message> = layout.into();
+            if self.compact_view {
+                stack![base, self.view_fullscreen_lists_overlay()].into()
+            } else {
+                base
+            }
         };
 
         // ---- Модальные окна (промежуточный слой) ----
@@ -1863,6 +1884,8 @@ impl App {
             && self.modal.is_none()
             && self.context_menu.is_none()
             && self.map_cursor_inside
+            && !self.fullscreen_lists_contains(self.global_cursor)
+            && !self.fullscreen_lists.has_gesture()
             && self.cursor.is_some_and(|p| p.x >= 56.0)
             && cursor_icon.is_some();
 

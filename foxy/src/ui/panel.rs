@@ -150,13 +150,76 @@ impl App {
         }
         column![
             self.view_maps_section(),
-            self.view_tracks_section(),
-            self.view_waypoints_section(),
+            self.view_tracks_section(false),
+            self.view_waypoints_section(false),
         ]
         .spacing(12)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+    }
+
+    pub(crate) fn fullscreen_lists_bounds(&self) -> iced::Rectangle {
+        self.fullscreen_lists.bounds(self.window_size, self.right_panel_width,
+            self.tracks.len(), self.waypoints.len())
+    }
+
+    pub(crate) fn fullscreen_lists_contains(&self, point: iced::Point) -> bool {
+        self.compact_view && self.fullscreen_lists_bounds().contains(point)
+    }
+
+    fn fullscreen_list_header(&self, kind: SidebarKind) -> Element<'_, Message> {
+        let title = match kind {
+            SidebarKind::Tracks => format!("{} ({})", t!("msg_0204"), self.tracks.len()),
+            SidebarKind::Waypoints => format!("{} ({})", t!("msg_0205"), self.waypoints.len()),
+        };
+        let open = self.fullscreen_lists.open == Some(kind);
+        let icon = if open { lucide_iced::bytes::CHEVRON_DOWN } else { lucide_iced::bytes::CHEVRON_RIGHT };
+        mouse_area(container(row![
+            lucide_iced::themed_icon(icon, 14.0), text(title).size(14),
+        ].spacing(6).align_y(Alignment::Center))
+            .width(Length::Fill)
+            .height(Length::Fixed(crate::fullscreen_lists::HEADER_HEIGHT))
+            .padding([0, 8]).align_y(Alignment::Center)
+            .style(|theme: &iced::Theme| {
+                let p = theme.extended_palette();
+                container::Style {
+                    background: Some(p.background.weak.color.into()),
+                    border: iced::Border { color: p.background.strong.color, width: 1.0, ..Default::default() },
+                    ..Default::default()
+                }
+            }))
+            .on_press(Message::FullscreenHeaderPressed(kind))
+            .interaction(if self.fullscreen_lists.dragging() { iced::mouse::Interaction::Grabbing }
+                else { iced::mouse::Interaction::Grab })
+            .into()
+    }
+
+    pub(crate) fn view_fullscreen_lists_overlay(&self) -> Element<'_, Message> {
+        let bounds = self.fullscreen_lists_bounds();
+        let open = self.fullscreen_lists.open;
+        let mut content = column![self.fullscreen_list_header(SidebarKind::Tracks)]
+            .spacing(0).width(Length::Fixed(bounds.width));
+        if open == Some(SidebarKind::Tracks) && !self.tracks.is_empty() {
+            content = content.push(self.view_tracks_section(true));
+        }
+        content = content.push(self.fullscreen_list_header(SidebarKind::Waypoints));
+        if open == Some(SidebarKind::Waypoints) && !self.waypoints.is_empty() {
+            content = content.push(self.view_waypoints_section(true));
+        }
+        let panel = container(content).width(Length::Fixed(bounds.width))
+            .style(|theme: &iced::Theme| container::Style {
+                background: Some(theme.extended_palette().background.base.color.into()),
+                ..Default::default()
+            });
+        // Only the actual panel is opaque to input. Its Pin covers the window
+        // for positioning but must not capture clicks outside the panel.
+        let panel = mouse_area(panel)
+            .on_press(Message::None).on_release(Message::None)
+            .on_right_press(Message::None).on_middle_press(Message::None)
+            .on_scroll(|_| Message::None)
+            .interaction(iced::mouse::Interaction::Idle);
+        iced::widget::pin(panel).position(bounds.position()).into()
     }
 
     pub(crate) fn view_maps_section(&self) -> Element<'_, Message> {
@@ -211,7 +274,7 @@ impl App {
         .into()
     }
 
-    fn view_tracks_section(&self) -> Element<'_, Message> {
+    fn view_tracks_section(&self, floating: bool) -> Element<'_, Message> {
         let header = text(format!("{} ({})", t!("msg_0204"), self.tracks.len())).size(14);
 
         let all_visible = self.tracks.iter().all(|t| t.visible);
@@ -237,16 +300,16 @@ impl App {
             container(text(t!("msg_0085")).size(11)).width(Length::Fixed(60.0)).align_x(Alignment::End),
         ].spacing(4);
 
-        let query = self.search_tracks.to_lowercase();
+        let query = if floating { String::new() } else { self.search_tracks.to_lowercase() };
         let mut list = column![].spacing(0).padding([0.0, 12.0]);
         // Keep the same 2 px row spacing at all times; the insertion marker
         // replaces the empty gap instead of occupying the middle of a row.
         let drag_source_index = self.sidebar_drag.as_ref()
-            .filter(|drag| drag.moved && drag.kind == SidebarKind::Tracks)
+            .filter(|drag| !floating && drag.moved && drag.kind == SidebarKind::Tracks)
             .and_then(|drag| self.tracks.iter().position(|item| item.id == drag.source_id));
         let drag_cursor = sidebar_drag_cursor(drag_source_index.is_some());
         let insertion_gap = self.sidebar_drag.as_ref()
-            .filter(|drag| drag.moved && drag.kind == SidebarKind::Tracks)
+            .filter(|drag| !floating && drag.moved && drag.kind == SidebarKind::Tracks)
             .and_then(|drag| {
                 let from = drag_source_index?;
                 let to = self.tracks.iter().position(|item| Some(item.id) == drag.hovered_id)?;
@@ -303,7 +366,9 @@ impl App {
             if t.area.is_some() { crate::area::context_items(&mut context_items, track_id); }
             let name_area = mouse_area(sidebar_name_label(&t.name, selected))
                 .on_right_press(Message::ShowContextMenu(self.global_cursor, context_items));
-            let name_area = if query.is_empty() {
+            let name_area = if floating {
+                name_area.on_press(Message::SelectTrack(track_id))
+            } else if query.is_empty() {
                 name_area
                     .on_press(Message::SidebarDragStart(SidebarKind::Tracks, track_id))
                     .on_release(Message::SidebarDragFinish)
@@ -340,6 +405,14 @@ impl App {
                 .on_exit(Message::SidebarDragLeave(SidebarKind::Tracks, id))
         } else { gap };
         list = list.push(gap.interaction(drag_cursor));
+
+        if floating {
+            return scrollable(list)
+                .width(Length::Fill)
+                .id(crate::TRACKS_SIDEBAR_SCROLL_ID)
+                .height(Length::Fixed(crate::fullscreen_lists::body_height(self.window_size, self.tracks.len())))
+                .into();
+        }
 
         let has_tracks = !self.selection.tracks.is_empty();
         let has_wps = !self.selection.waypoints.is_empty();
@@ -501,7 +574,7 @@ impl App {
         .into()
     }
 
-    fn view_waypoints_section(&self) -> Element<'_, Message> {
+    fn view_waypoints_section(&self, floating: bool) -> Element<'_, Message> {
         let header = text(format!("{} ({})", t!("msg_0205"),  self.waypoints.len())).size(14);
 
         let all_visible = self.waypoints.iter().all(|w| w.visible);
@@ -527,16 +600,16 @@ impl App {
                 .width(Length::Fixed(100.0)).align_x(Alignment::End),
         ].spacing(4);
 
-        let query = self.search_waypoints.to_lowercase();
+        let query = if floating { String::new() } else { self.search_waypoints.to_lowercase() };
         let mut list = column![].spacing(0).padding([0.0, 12.0]);
         // Keep the same 2 px row spacing at all times; the insertion marker
         // replaces the empty gap instead of occupying the middle of a row.
         let drag_source_index = self.sidebar_drag.as_ref()
-            .filter(|drag| drag.moved && drag.kind == SidebarKind::Waypoints)
+            .filter(|drag| !floating && drag.moved && drag.kind == SidebarKind::Waypoints)
             .and_then(|drag| self.waypoints.iter().position(|item| item.id == drag.source_id));
         let drag_cursor = sidebar_drag_cursor(drag_source_index.is_some());
         let insertion_gap = self.sidebar_drag.as_ref()
-            .filter(|drag| drag.moved && drag.kind == SidebarKind::Waypoints)
+            .filter(|drag| !floating && drag.moved && drag.kind == SidebarKind::Waypoints)
             .and_then(|drag| {
                 let from = drag_source_index?;
                 let to = self.waypoints.iter().position(|item| Some(item.id) == drag.hovered_id)?;
@@ -588,7 +661,9 @@ impl App {
                         ContextMenuItem::Action(t!("msg_0075").to_string(), Message::DeleteWaypointById(wp_id)),
                     ],
                 ));
-            let name_area = if query.is_empty() {
+            let name_area = if floating {
+                name_area.on_press(Message::SelectWaypoint(wp_id))
+            } else if query.is_empty() {
                 name_area
                     .on_press(Message::SidebarDragStart(SidebarKind::Waypoints, wp_id))
                     .on_release(Message::SidebarDragFinish)
@@ -629,6 +704,14 @@ impl App {
                 .on_exit(Message::SidebarDragLeave(SidebarKind::Waypoints, id))
         } else { gap };
         list = list.push(gap.interaction(drag_cursor));
+
+        if floating {
+            return scrollable(list)
+                .width(Length::Fill)
+                .id(crate::WAYPOINTS_SIDEBAR_SCROLL_ID)
+                .height(Length::Fixed(crate::fullscreen_lists::body_height(self.window_size, self.waypoints.len())))
+                .into();
+        }
 
         let has_wps = !self.selection.waypoints.is_empty();
         let has_tracks = !self.selection.tracks.is_empty();

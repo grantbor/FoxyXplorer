@@ -370,6 +370,10 @@ impl App {
                     recovery::analyze_with_mode(original, mode)
                 };
                 if self.cleanup_diagnostics {
+                    // The expert inspector lives in the ordinary right panel.
+                    // Keep it accessible when invoked from a compact-mode menu.
+                    self.compact_view = false;
+                    self.fullscreen_lists.collapse();
                     self.track_inspection = Some(TrackInspection {
                         track_id: id, report, movement_mode: mode,
                         focused: None, focused_jump: None, focused_quality: None,

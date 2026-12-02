@@ -59,6 +59,13 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
         if self.app.modal.is_some() {
             return None;
         }
+        // A floating list is not modal: map gestures remain available everywhere
+        // except inside its actual rectangle and during a header drag.
+        if self.app.fullscreen_lists.has_gesture()
+            || cursor.position().is_some_and(|p| self.app.fullscreen_lists_contains(p))
+        {
+            return None;
+        }
 
         // In review mode a click on a red suspicious interval focuses it in
         // the sidebar. The usual map context menu is intentionally disabled.
