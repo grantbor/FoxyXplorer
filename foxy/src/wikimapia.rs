@@ -1,6 +1,8 @@
 //! Read-only, opt-in Wikimapia overlay. No data or credentials in sessions.
 use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+mod cache;
+use cache::{Cache, Region, Stored};
 use crate::util::geo::{lonlat_of, merc_of};
 
 const INTERVAL: Duration = Duration::from_millis(3200);
@@ -87,7 +89,7 @@ pub fn viewport(app: &crate::App) -> Option<Bbox> {
     Some(Bbox { west, south, east, north })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Place {
     pub id: u64,
     pub name: String,
@@ -185,7 +187,7 @@ pub async fn fetch(key: String, bbox: Bbox, page: usize, lang: &'static str) -> 
 
 pub fn place_url(id: u64) -> String { format!("https://wikimapia.org/{id}/") }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Details {
     pub title: String,
     pub description: String,
@@ -194,7 +196,29 @@ pub struct Details {
 }
 
 #[derive(Debug)]
-pub enum DetailStatus { Pending, Loading, Ready(Details), Error(&'static str) }
+pub enum DetailStatus {
+    Pending, Loading, Ready(Details), Error(&'static str),
+    Cached { data: Details, days: u64, refresh: DetailRefresh },
+}
+#[derive(Debug)]
+pub enum DetailRefresh { Pending, Loading, Failed(&'static str) }
+impl DetailStatus {
+    pub fn pending(&self) -> bool {
+        matches!(self, Self::Pending | Self::Cached { refresh: DetailRefresh::Pending, .. })
+    }
+    pub fn loading(&mut self) {
+        if let Self::Cached { refresh, .. } = self { *refresh=DetailRefresh::Loading; }
+        else { *self=Self::Loading; }
+    }
+    pub fn error(&mut self, e: &'static str) {
+        if let Self::Cached { refresh, .. } = self { *refresh=DetailRefresh::Failed(e); }
+        else { *self=Self::Error(e); }
+    }
+}
+
+pub fn age_label(days:u64) -> String {
+    crate::i18n::interpolate("wm_cache_age", &[("days",days.to_string())])
+}
 
 #[derive(Deserialize)]
 struct RawDetails {
@@ -241,9 +265,26 @@ pub async fn fetch_details(key: String, id: u64, lang: &'static str) -> Result<D
 }
 
 struct Dataset {
-    bbox: Bbox, lang: &'static str, places: Vec<Place>, ids: HashSet<u64>,
+    region: Region, bbox: Bbox, lang: &'static str, places: Vec<Place>, ids: HashSet<u64>,
     page: usize, found: usize, vertices: usize, done: bool, incomplete: bool,
     error: Option<&'static str>,
+    cached: Option<Stored<Vec<Place>>>,
+    retry_at: Option<Instant>,
+}
+impl Dataset {
+    fn new(region:Region,lang:&'static str,cached:Option<Stored<Vec<Place>>>) -> Self {
+        let done=cached.as_ref().is_some_and(|c|c.fresh());
+        let found=cached.as_ref().map_or(0,|c|c.value.len());
+        Self { region,bbox:region.bbox(),lang,places:Vec::new(),ids:HashSet::new(),
+            page:1,found,vertices:0,done,incomplete:false,error:None,cached,retry_at:None }
+    }
+    fn restart(&mut self) {
+        self.places.clear(); self.ids.clear(); self.page=1; self.found=0;
+        self.vertices=0; self.done=false; self.incomplete=false; self.error=None; self.retry_at=None;
+    }
+    fn visible(&self) -> &[Place] {
+        self.cached.as_ref().filter(|c|!c.expired()).map_or(self.places.as_slice(),|c|c.value.as_slice())
+    }
 }
 #[derive(Default)]
 pub struct State {
@@ -258,6 +299,7 @@ pub struct State {
     detail_ticket: u64,
     last_request: Option<Instant>,
     blocked_keys: HashMap<String, Instant>,
+    cache: Cache,
 }
 impl State {
     pub fn disable(&mut self) {
@@ -276,16 +318,27 @@ impl State {
     pub fn begin(&mut self, now: Instant) -> Option<(u64,String,Bbox,usize,&'static str)> {
         if !self.enabled || self.flight.is_some() || self.detail_flight.is_some() || self.changed.is_none_or(|t| now.duration_since(t) < DEBOUNCE) { return None; }
         let (view,lang) = self.observed?;
+        self.cache.maintain();
         let reusable = self.data.as_ref().is_some_and(|d| d.lang == lang && d.bbox.contains(view)
-            && (!(d.incomplete || d.error.is_some()) || view.area() >= d.bbox.area()/4.0));
+            && (!d.incomplete || d.cached.is_some() || view.area() >= d.bbox.area()/4.0
+                || Region::for_view(view)==d.region));
         if !reusable {
             self.generation = self.generation.wrapping_add(1);
-            self.data = Some(Dataset { bbox:view.expanded(),lang,places:Vec::new(),ids:HashSet::new(),
-                page:1,found:0,vertices:0,done:false,incomplete:false,error:None });
+            let (region,cached)=match self.cache.area(view,lang) {
+                Some((r,c)) => (r,Some(c)), None => (Region::for_view(view),None),
+            };
+            self.data=Some(Dataset::new(region,lang,cached));
         }
-        let d = self.data.as_ref()?;
+        let d = self.data.as_mut()?;
+        if d.cached.as_ref().is_some_and(|c|c.expired()) {
+            d.cached=None; d.restart();
+        }
+        if d.done && (d.retry_at.is_some_and(|t|now>=t)
+            || (d.retry_at.is_none() && d.cached.as_ref().is_some_and(|c|!c.fresh()))) {
+            d.restart();
+        }
         self.blocked_keys.retain(|_, until| now < *until);
-        if d.done || self.last_request.is_some_and(|t| now.duration_since(t) < INTERVAL)
+        if self.key.is_empty() || d.done || self.last_request.is_some_and(|t| now.duration_since(t) < INTERVAL)
             || self.blocked_keys.contains_key(&self.key) { return None; }
         self.last_request = Some(now); self.flight = Some((self.generation, self.key.clone()));
         Some((self.generation,self.key.clone(),d.bbox,d.page,d.lang))
@@ -299,7 +352,8 @@ impl State {
         if generation != self.generation || !self.enabled { return; }
         let Some(d) = self.data.as_mut() else { return; };
         match result {
-            Err(e) => { d.error=Some(e); d.done=true; d.incomplete=true; }
+            Err(e) => { d.error=Some(e); d.done=true; d.incomplete=true;
+                d.retry_at=Some(now+Duration::from_secs(if e=="wm_rate_error" {300} else {60})); }
             Ok(page) => {
                 if d.page > 1 && d.found != page.found { d.incomplete=true; }
                 d.found=page.found;
@@ -313,11 +367,26 @@ impl State {
                 d.places.sort_by(|a,b| b.area.total_cmp(&a.area));
                 let exhausted = d.page.saturating_mul(page.count) >= page.found;
                 if exhausted || d.page>=MAX_PAGES || added==0 || page.raw_count<page.count {
-                    d.done=true; d.incomplete |= d.places.len()<page.found;
+                    d.done=true; d.incomplete |= d.places.len()!=page.found;
                 } else { d.page+=1; }
             }
         }
+        if d.done && !d.incomplete && d.error.is_none() {
+            let data=Stored::new(std::mem::take(&mut d.places));
+            self.cache.save_area(d.region,d.lang,&data);
+            d.cached=Some(data);
+        } else if d.done && d.cached.is_some() && d.retry_at.is_none() {
+            d.retry_at=Some(now+Duration::from_secs(300));
+        }
     }
+    pub fn cached_details(&mut self,id:u64,lang:&str) -> DetailStatus {
+        match self.cache.details(id,lang) {
+            Some(c) if c.fresh() => DetailStatus::Ready(c.value),
+            Some(c) => DetailStatus::Cached { days:c.days(),data:c.value,refresh:DetailRefresh::Pending },
+            None => DetailStatus::Pending,
+        }
+    }
+    pub fn save_details(&mut self,id:u64,lang:&str,data:&Details) { self.cache.save_details(id,lang,data); }
     pub fn new_detail_ticket(&mut self) -> u64 {
         self.detail_ticket = self.detail_ticket.wrapping_add(1);
         self.detail_ticket
@@ -344,14 +413,20 @@ impl State {
     pub fn places(&self, view: Option<Bbox>) -> &[Place] {
         if !self.enabled || view.is_none() { return &[]; }
         self.data.as_ref().filter(|d| d.lang==crate::i18n::current_lang())
-            .map_or(&[],|d|d.places.as_slice())
+            .map_or(&[],Dataset::visible)
     }
     pub fn status(&self, view: Option<Bbox>) -> String {
         let Some(view) = view else { return crate::t!("wm_zoom").into(); };
-        if self.blocked_keys.get(&self.key).is_some_and(|t| Instant::now()<*t) { return crate::t!("wm_rate_error").into(); }
+        let blocked=self.blocked_keys.get(&self.key).is_some_and(|t| Instant::now()<*t);
         let Some(d) = self.data.as_ref().filter(|d| d.bbox.contains(view) && d.lang==crate::i18n::current_lang())
             else { return crate::t!("wm_loading").into(); };
-        if let Some(e)=d.error { return crate::i18n::translate(e).into(); }
+        let error=if self.key.is_empty() {Some("wm_key_missing")} else if blocked {Some("wm_rate_error")} else {d.error};
+        if let Some(c)=d.cached.as_ref().filter(|c|!c.expired()) {
+            if c.fresh() { return format!("{}: {}",crate::t!("wm_objects"),c.value.len()); }
+            let note=if let Some(e)=error {crate::i18n::translate(e)} else if d.done && d.incomplete {crate::t!("wm_partial")} else {crate::t!("wm_loading")};
+            return format!("{}: {} | {}",age_label(c.days()),c.value.len(),note);
+        }
+        if let Some(e)=error { return crate::i18n::translate(e).into(); }
         let label=if !d.done { crate::t!("wm_loading") } else if d.incomplete { crate::t!("wm_partial") } else { crate::t!("wm_objects") };
         format!("{}: {}/{}",label,d.places.len(),d.found)
     }

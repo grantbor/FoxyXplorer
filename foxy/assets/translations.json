@@ -2494,5 +2494,9 @@
   "wm_source": {
     "ru": "Источник: Wikimapia.org",
     "en": "Source: Wikimapia.org"
+  },
+  "wm_cache_age": {
+    "ru": "Wikimapia: кэш (дней: {days})",
+    "en": "Wikimapia: cached (days: {days})"
   }
 }

@@ -2780,7 +2780,7 @@ impl App {
                 if self.wikimapia.enabled { self.wikimapia.disable(); }
                 else { match crate::wikimapia::load_key(crate::config::load().wikimapia_use_app_key) {
                     Ok(key) => self.wikimapia.enable(key),
-                    Err(err) => self.status = err.into(),
+                    Err(err) => { self.status = err.into(); self.wikimapia.enable(String::new()); },
                 } }
             }
             Message::ToggleWiki => {
@@ -3183,7 +3183,7 @@ impl App {
                 if self.wikimapia.enabled && self.modal.is_none() {
                     let ticket = self.wikimapia.new_detail_ticket();
                     self.modal = Some(Modal::WikimapiaInfo { id, name, ticket,
-                        status: crate::wikimapia::DetailStatus::Pending });
+                        status: self.wikimapia.cached_details(id, crate::i18n::current_lang()) });
                 }
             }
             Message::CloseWikimapiaInfo => {
@@ -3325,7 +3325,7 @@ impl App {
                                         || (!draft.wikimapia_use_app_key && !new_wm_key.is_empty())) {
                                         match crate::wikimapia::load_key(wm_preference) {
                                             Ok(key) => self.wikimapia.change_key(key),
-                                            Err(_) => self.wikimapia.disable(),
+                                            Err(_) => self.wikimapia.change_key(String::new()),
                                         }
                                     }
                                     self.ftp_enabled = new_cfg.ftp_enabled && !self.sync_coordinator_lock;
@@ -5407,16 +5407,16 @@ impl App {
                 let now = Instant::now();
                 self.wikimapia.observe(view, crate::i18n::current_lang(), now);
                 if let Some(Modal::WikimapiaInfo { id, ticket, status, .. }) = &mut self.modal {
-                    if matches!(status, crate::wikimapia::DetailStatus::Pending) {
+                    if status.pending() {
                         match self.wikimapia.begin_details(*ticket, now) {
                             Ok(Some(key)) => {
                                 let (id, ticket) = (*id, *ticket);
-                                *status = crate::wikimapia::DetailStatus::Loading;
+                                status.loading();
                                 return Task::perform(crate::wikimapia::fetch_details(key, id, crate::i18n::current_lang()),
                                     move |result| Message::WikimapiaDetails(ticket, result));
                             }
                             Ok(None) => {}
-                            Err(e) => *status = crate::wikimapia::DetailStatus::Error(e),
+                            Err(e) => status.error(e),
                         }
                     }
                 }
@@ -5432,12 +5432,15 @@ impl App {
             }
             Message::WikimapiaDetails(ticket, result) => {
                 if self.wikimapia.complete_details(ticket, &result, Instant::now()) {
-                    if let Some(Modal::WikimapiaInfo { ticket: current, status, .. }) = &mut self.modal {
+                    if let Some(Modal::WikimapiaInfo { id, ticket: current, status, .. }) = &mut self.modal {
                         if *current == ticket {
-                            *status = match result {
-                                Ok(details) => crate::wikimapia::DetailStatus::Ready(details),
-                                Err(e) => crate::wikimapia::DetailStatus::Error(e),
-                            };
+                            match result {
+                                Ok(details) => {
+                                    self.wikimapia.save_details(*id, crate::i18n::current_lang(), &details);
+                                    *status = crate::wikimapia::DetailStatus::Ready(details);
+                                }
+                                Err(e) => status.error(e),
+                            }
                         }
                     }
                 }

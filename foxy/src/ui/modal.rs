@@ -108,6 +108,8 @@ mod readme_legal_tests {
             "https://wikimapia.org/api/",
             "CC BY-SA 3.0",
             "ShareAlike",
+            "14 дней",
+            "500 МиБ",
         ] {
             assert!(text.contains(notice), "missing Wikimapia notice: {notice}");
         }
@@ -1229,7 +1231,7 @@ impl App {
         let height = (self.window_size.height - 64.0).min(520.0).max(1.0);
         let mut content = column![].spacing(10).width(Length::Fill);
         let title = match status {
-            DetailStatus::Ready(d) if !d.title.is_empty() => d.title.as_str(),
+            DetailStatus::Ready(d) | DetailStatus::Cached { data:d,.. } if !d.title.is_empty() => d.title.as_str(),
             _ if !name.is_empty() => name,
             _ => t!("wm_info"),
         };
@@ -1238,7 +1240,16 @@ impl App {
             DetailStatus::Pending => content = content.push(text(t!("wm_info_wait")).size(14)),
             DetailStatus::Loading => content = content.push(text(t!("wm_info_loading")).size(14)),
             DetailStatus::Error(e) => content = content.push(text(crate::i18n::translate(e)).size(14)),
-            DetailStatus::Ready(d) => {
+            DetailStatus::Ready(d) | DetailStatus::Cached { data:d,.. } => {
+                if let DetailStatus::Cached { days,refresh,.. } = status {
+                    use crate::wikimapia::DetailRefresh;
+                    let note=match refresh {
+                        DetailRefresh::Pending => t!("wm_info_wait"),
+                        DetailRefresh::Loading => t!("wm_info_loading"),
+                        DetailRefresh::Failed(e) => crate::i18n::translate(e),
+                    };
+                    content=content.push(text(format!("{} | {}",crate::wikimapia::age_label(*days),note)).size(12));
+                }
                 if !d.address.is_empty() {
                     content = content.push(text(t!("wm_address")).size(16))
                         .push(text(d.address.as_str()).size(14));
