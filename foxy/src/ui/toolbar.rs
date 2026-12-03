@@ -7,7 +7,18 @@ use crate::t;
 
 impl App {
     pub(crate) fn view_top_toolbar(&self) -> Element<'_, Message> {
-        row![
+        let history_available = self.modal.is_none() && self.context_menu.is_none();
+        let selection_available = self.map_object_actions_available();
+        let has_objects = !self.selection.tracks.is_empty() || !self.selection.waypoints.is_empty();
+        let has_visible = self.tracks.iter().any(|t| t.visible)
+            || self.waypoints.iter().any(|w| w.visible);
+        let action = |icon: &'static [u8], message: Message, enabled: bool, tip: &'static str| {
+            with_tooltip(self.icon_button_disabled(icon).on_press_maybe(enabled.then_some(message)), tip)
+        };
+        // The extra buttons must not make the session/settings controls
+        // unreachable on a small window. Keep the usual layout on wide screens.
+        let narrow = self.window_size.width < 1200.0;
+        let toolbar = row![
             with_tooltip(
                 self.icon_button(lucide_iced::bytes::CLOUD_DOWNLOAD, Message::OpenKitDownload),
                 t!("kit_download_title")
@@ -20,6 +31,7 @@ impl App {
                 self.btn_secondary(t!("msg_0182")).on_press(Message::PickTrack),
                 t!("msg_0183")
             ),
+            text(" | ").size(18),
             with_tooltip(
                 self.icon_toggle_button(
                     lucide_iced::bytes::GRID_3X3,
@@ -100,7 +112,21 @@ impl App {
                 ),
                 t!("msg_0188")
             ),
-            Space::new().width(Length::Fill),
+            text(" | ").size(18),
+            action(lucide_iced::bytes::UNDO_2, Message::UndoEdit,
+                history_available && (!self.undo_stack.is_empty() || self.area_edit.is_some()),
+                t!("toolbar_undo")),
+            action(lucide_iced::bytes::REDO_2, Message::RedoEdit,
+                history_available && !self.redo_stack.is_empty(), t!("toolbar_redo")),
+            action(lucide_iced::bytes::SQUARE_DASHED_PLUS, Message::SelectAllMapObjects,
+                selection_available && has_visible, t!("toolbar_select_all")),
+            action(lucide_iced::bytes::SQUARE_DASHED_X, Message::ClearMapSelection,
+                selection_available && (has_objects || !self.selection.points.is_empty()),
+                t!("toolbar_clear_selection")),
+            Space::new().width(Length::Fixed(8.0)),
+            action(lucide_iced::bytes::TRASH, Message::DeleteSelectedMapObjects,
+                selection_available && has_objects, t!("toolbar_delete_selected")),
+            Space::new().width(if narrow { Length::Fixed(8.0) } else { Length::Fill }),
 
             with_tooltip(
                 self.icon_button(lucide_iced::bytes::FOLDER_OPEN, Message::LoadSessionPrompt),
@@ -169,9 +195,14 @@ impl App {
             ),
             
         ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .into()
+        .spacing(if narrow { 4 } else { 6 })
+        .align_y(Alignment::Center);
+        if narrow {
+            iced::widget::scrollable(toolbar).horizontal()
+                .width(Length::Fill).height(Length::Shrink).into()
+        } else {
+            toolbar.into()
+        }
     }
 
     pub(crate) fn view_tool_palette(&self) -> Element<'_, Message> {

@@ -55,7 +55,8 @@ fn independent_track_copy(source: &domain::Track, id: u64, name: String) -> doma
 fn is_session_removal_message(message: &Message) -> bool {
     matches!(message,
         Message::DeleteTrackById(_) | Message::DeleteSelectedTracks
-        | Message::DeleteWaypointById(_) | Message::DeleteSelectedWaypoints)
+        | Message::DeleteWaypointById(_) | Message::DeleteSelectedWaypoints
+        | Message::DeleteSelectedMapObjects)
 }
 
 /// Reorder in place; source and destination refer to the current unfiltered list.
@@ -125,6 +126,33 @@ fn is_delete_objects_shortcut(
 ) -> bool {
     !ui_blocked && ctrl_or_command
         && matches!(key, iced::keyboard::Key::Named(iced::keyboard::key::Named::Delete))
+}
+
+/// Match both keyboard layouts independently of the interface language.
+fn map_selection_shortcut(key: &iced::keyboard::Key) -> Option<Message> {
+    match key {
+        iced::keyboard::Key::Character(c) if matches!(c.as_str(), "a" | "A" | "ф" | "Ф") =>
+            Some(Message::SelectAllMapObjects),
+        iced::keyboard::Key::Character(c) if matches!(c.as_str(), "d" | "D" | "в" | "В") =>
+            Some(Message::ClearMapSelection),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_map_object_shortcut(key: &iced::keyboard::Key) -> bool {
+    map_selection_shortcut(key).is_some() || is_delete_objects_shortcut(key, true, false)
+}
+
+/// Visibility here is the object's eye toggle, not the current viewport or
+/// sidebar search filter. Areas are stored with tracks. Never select vertices.
+fn selection_for_visible_objects(
+    tracks: &[Arc<domain::Track>], waypoints: &[Arc<domain::Waypoint>],
+) -> Selection {
+    Selection {
+        tracks: tracks.iter().filter(|t| t.visible).map(|t| t.id).collect(),
+        waypoints: waypoints.iter().filter(|w| w.visible).map(|w| w.id).collect(),
+        points: HashSet::new(),
+    }
 }
 
 /// Split one segment, preserving the chosen recorded fix as the common
@@ -717,7 +745,9 @@ impl App {
             Message::ToggleGrid | Message::ToggleUtmGrid | Message::ToggleLabels | Message::ToggleWiki | Message::ToggleAreaLabels | Message::ToggleDem | Message::CycleTrackDisplay | Message::ToggleWikimapia
             | Message::SearchTracksChanged(_) | Message::SearchWaypointsChanged(_) 
             | Message::ModalDragStart | Message::SelectTool(_) 
-            | Message::KeyPressed(_, _) | Message::KeyReleased(_) 
+            | Message::KeyPressed(_, _) | Message::KeyReleased(_)
+            | Message::UndoEdit | Message::RedoEdit | Message::SelectAllMapObjects
+            | Message::ClearMapSelection | Message::DeleteSelectedMapObjects
             | Message::SaveSessionAs | Message::SaveSessionAsPicked(_)
             | Message::LoadSessionPrompt | Message::LoadSessionNoPrompt
             | Message::LoadSessionPicked(_) 
@@ -2413,6 +2443,39 @@ impl App {
         }
     }
 
+    pub(crate) fn map_object_actions_available(&self) -> bool {
+        self.modal.is_none() && self.context_menu.is_none() && self.track_inspection.is_none()
+    }
+
+    fn reset_selection_anchors(&mut self) {
+        self.last_track_clicked = None;
+        self.last_waypoint_clicked = None;
+        self.last_point_clicked = None;
+        self.pending_track_scroll = None;
+        self.pending_waypoint_scroll = None;
+    }
+
+    fn select_all_visible_map_objects(&mut self) {
+        // Replace rather than extend: a previously selected hidden object must
+        // not be included in a subsequent Ctrl+Delete.
+        self.selection = selection_for_visible_objects(&self.tracks, &self.waypoints);
+        self.reset_selection_anchors();
+        self.tracks_cache.clear();
+        self.status = crate::tf!("map_selected_objects", tracks = self.selection.tracks.len(),
+            waypoints = self.selection.waypoints.len());
+    }
+
+    fn clear_map_selection(&mut self) {
+        self.selection = Selection::default();
+        self.reset_selection_anchors();
+        if let Some(Modal::TrackList(state)) = &mut self.modal {
+            state.selected_points.clear();
+            state.last_clicked = None;
+        }
+        self.tracks_cache.clear();
+        self.status = t!("msg_0038").into();
+    }
+
     /// Delete selected tracks and waypoints as one undoable operation.
     /// Do not invoke the two sidebar button handlers here: each pushes its
     /// own Undo state and clears the other kind of selection.
@@ -2447,6 +2510,11 @@ impl App {
 
         let track_ids = std::mem::take(&mut self.selection.tracks);
         let waypoint_ids = std::mem::take(&mut self.selection.waypoints);
+        // Use the same dismissal bookkeeping as the individual list buttons.
+        // Otherwise a synced object could reappear on the next scan.
+        let mut dismissed = false;
+        for id in &track_ids { dismissed |= self.dismiss_sync_track(*id); }
+        for id in &waypoint_ids { dismissed |= self.dismiss_sync_waypoint(*id); }
         self.tracks.retain(|t| !track_ids.contains(&t.id));
         self.waypoints.retain(|w| !waypoint_ids.contains(&w.id));
         self.selection.points.retain(|(id, _, _)| !track_ids.contains(id));
@@ -2465,10 +2533,26 @@ impl App {
             self.pending_waypoint_scroll = None;
         }
         self.tracks_cache.clear();
+        if dismissed { save_session(self); }
     }
 
     fn update_ui(&mut self, m: Message) -> Task<Message> {
         match m {
+            Message::UndoEdit => {
+                if self.modal.is_none() && self.context_menu.is_none() { self.perform_undo(); }
+            }
+            Message::RedoEdit => {
+                if self.modal.is_none() && self.context_menu.is_none() { self.perform_redo(); }
+            }
+            Message::SelectAllMapObjects => {
+                if self.map_object_actions_available() { self.select_all_visible_map_objects(); }
+            }
+            Message::ClearMapSelection => {
+                if self.map_object_actions_available() { self.clear_map_selection(); }
+            }
+            Message::DeleteSelectedMapObjects => {
+                if self.map_object_actions_available() { self.delete_selected_map_objects(); }
+            }
             Message::KeyPressed(key, modifiers) => {
                 // Key events carry modifier state too; it may arrive before a
                 // separate ModifiersChanged notification on some backends.
@@ -2528,15 +2612,16 @@ impl App {
                 // Ctrl+Delete (Cmd+Delete on macOS) removes selected tracks and
                 // waypoints together with one Undo entry, regardless of tool.
                 // Search fields, dialogs and context menus must keep their keys.
-                if is_delete_objects_shortcut(
-                    &key,
-                    modifiers.control() || modifiers.command(),
-                    is_modal_open || self.search_focused || self.context_menu.is_some(),
-                ) {
-                    self.delete_selected_map_objects();
-                    return Task::none();
+                let ctrl_or_command = modifiers.control() || modifiers.command();
+                let map_shortcuts_blocked = !self.map_object_actions_available() || self.search_focused;
+                if is_delete_objects_shortcut(&key, ctrl_or_command, map_shortcuts_blocked) {
+                    return self.update_ui(Message::DeleteSelectedMapObjects);
                 }
-                
+                if ctrl_or_command && !map_shortcuts_blocked {
+                    if let Some(action) = map_selection_shortcut(&key) {
+                        return self.update_ui(action);
+                    }
+                }
 
                 // Existing Areas are edited with SelectPoints, independently
                 // of the tools that create new circles and polygons.
@@ -2726,24 +2811,11 @@ impl App {
                         iced::keyboard::Key::Character(c) 
                             if c == "d" || c == "D" || c == t!("msg_0024") || c == t!("msg_0037") => 
                         {
-                            self.selection.tracks.clear();
-                            self.selection.waypoints.clear();
-                            self.selection.points.clear();
-
-                            // Сбрасываем якоря Shift-диапазона, чтобы следующий Shift-клик
-                            // не выделял «от старой позиции».
-                            self.last_track_clicked = None;
-                            self.last_waypoint_clicked = None;
-                            self.last_point_clicked = None;
-
-                            // Если открыта таблица точек — снимаем выделение и там.
-                            if let Some(Modal::TrackList(state)) = &mut self.modal {
-                                state.selected_points.clear();
-                                state.last_clicked = None;
+                            // The normal map shortcut was handled above. Keep
+                            // the original Ctrl+D operation in the point table.
+                            if matches!(&self.modal, Some(Modal::TrackList(_))) {
+                                self.clear_map_selection();
                             }
-
-                            self.tracks_cache.clear();
-                            self.status = t!("msg_0038").into();
                         }
                         // S | Ы — сохранить сессию
                         iced::keyboard::Key::Character(c) 
@@ -6337,6 +6409,61 @@ mod tracklist_center_tests {
 }
 
 #[cfg(test)]
+mod select_all_objects_tests {
+    use super::*;
+    use iced::keyboard::{key::Named, Key};
+
+    fn track(id: u64, visible: bool, area: Option<domain::AreaKind>) -> Arc<domain::Track> {
+        Arc::new(domain::Track {
+            id, name: format!("Track {id}"), color: [0, 0, 255], visible,
+            segments: Vec::new(), source: domain::FileSource::New,
+            props: domain::TrackProps::default(), area,
+            cached_points: 0, cached_distance_m: 0.0,
+        })
+    }
+
+    #[test]
+    fn selects_only_enabled_tracks_areas_and_waypoints_not_vertices() {
+        let tracks = [track(1, true, None), track(2, false, None),
+            track(3, true, Some(domain::AreaKind::Polygon)),
+            track(4, false, Some(domain::AreaKind::Polygon))];
+        let mut hidden = new_user_waypoint(6, "Hidden".into(), 83.0, 54.0);
+        hidden.visible = false;
+        let waypoints = [Arc::new(new_user_waypoint(5, "Visible".into(), 83.0, 54.0)),
+            Arc::new(hidden)];
+        let selection = selection_for_visible_objects(&tracks, &waypoints);
+        assert_eq!(selection.tracks, HashSet::from([1, 3]));
+        assert_eq!(selection.waypoints, HashSet::from([5]));
+        assert!(selection.points.is_empty());
+    }
+
+    #[test]
+    fn no_visible_objects_yields_an_empty_selection() {
+        let selection = selection_for_visible_objects(&[track(1, false, None)], &[]);
+        assert!(selection.tracks.is_empty());
+        assert!(selection.waypoints.is_empty());
+        assert!(selection.points.is_empty());
+    }
+
+    #[test]
+    fn selection_shortcuts_work_in_both_layouts_and_cases() {
+        for c in ["a", "A", "ф", "Ф"] {
+            let key = Key::Character(c.into());
+            assert!(matches!(map_selection_shortcut(&key), Some(Message::SelectAllMapObjects)));
+            assert!(is_map_object_shortcut(&key));
+        }
+        for c in ["d", "D", "в", "В"] {
+            let key = Key::Character(c.into());
+            assert!(matches!(map_selection_shortcut(&key), Some(Message::ClearMapSelection)));
+            assert!(is_map_object_shortcut(&key));
+        }
+        assert!(is_map_object_shortcut(&Key::Named(Named::Delete)));
+        assert!(!is_map_object_shortcut(&Key::Named(Named::Backspace)));
+        assert!(!is_map_object_shortcut(&Key::Character("s".into())));
+    }
+}
+
+#[cfg(test)]
 mod delete_objects_shortcut_tests {
     use super::is_delete_objects_shortcut;
     use iced::keyboard::{key::Named, Key};
@@ -6418,6 +6545,7 @@ mod foxysync_session_removal_tests {
         assert!(is_session_removal_message(&Message::DeleteSelectedTracks));
         assert!(is_session_removal_message(&Message::DeleteWaypointById(42)));
         assert!(is_session_removal_message(&Message::DeleteSelectedWaypoints));
+        assert!(is_session_removal_message(&Message::DeleteSelectedMapObjects));
     }
 
     #[test]

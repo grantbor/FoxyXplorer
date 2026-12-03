@@ -2510,5 +2510,29 @@
   "wm_cache_age": {
     "ru": "Wikimapia: кэш (дней: {days})",
     "en": "Wikimapia: cached (days: {days})"
+  },
+  "toolbar_undo": {
+    "ru": "Отменить (Ctrl+Z / Cmd+Z)",
+    "en": "Undo (Ctrl+Z / Cmd+Z)"
+  },
+  "toolbar_redo": {
+    "ru": "Повторить (Ctrl+Y / Cmd+Y)",
+    "en": "Redo (Ctrl+Y / Cmd+Y)"
+  },
+  "toolbar_select_all": {
+    "ru": "Выделить все видимые объекты (Ctrl+A / Cmd+A)",
+    "en": "Select all visible objects (Ctrl+A / Cmd+A)"
+  },
+  "toolbar_clear_selection": {
+    "ru": "Снять выделение (Ctrl+D / Cmd+D)",
+    "en": "Clear selection (Ctrl+D / Cmd+D)"
+  },
+  "toolbar_delete_selected": {
+    "ru": "Удалить все выделенные объекты (Ctrl+Delete / Cmd+Delete)",
+    "en": "Delete all selected objects (Ctrl+Delete / Cmd+Delete)"
+  },
+  "map_selected_objects": {
+    "ru": "Выделено: треков и областей — {tracks}, точек — {waypoints}",
+    "en": "Selected: tracks and areas — {tracks}, waypoints — {waypoints}"
   }
 }

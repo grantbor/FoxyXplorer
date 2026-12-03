@@ -432,6 +432,7 @@ pub(crate) enum Message {
     OpenWikimapiaInfo(u64, String), CloseWikimapiaInfo,
     WikimapiaDetails(u64, Result<wikimapia::Details, &'static str>),
     Moved(Point), MapCursorExited, Scrolled(ScrollDelta), Fit,
+    UndoEdit, RedoEdit, SelectAllMapObjects, ClearMapSelection, DeleteSelectedMapObjects,
     PickKit, KitPicked(Option<PathBuf>),
     OpenKitDownload, CloseKitDownload, KitDownloadInput(String), KitDownloadStart,
     KitDownloadChecked(Result<kit_download::Plan, kit_download::Error>),
@@ -1371,11 +1372,20 @@ impl App {
         let mut subs: Vec<Subscription<Message>> = vec![
             // 1. Отслеживаем нажатия клавиш
             // 1. Транслируем все нажатия клавиш в update
-            iced::event::listen_with(|event, _status, _id| {
+            iced::event::listen_with(|event, status, _id| {
                 if let iced::Event::Keyboard(kb_event) = event {
                     match kb_event {
                         iced::keyboard::Event::KeyPressed { key, modifiers, .. } => {
-                            Some(Message::KeyPressed(key, modifiers))
+                            // A focused text field owns its editing shortcuts, even
+                            // before SearchTracksChanged/SearchWaypointsChanged fires.
+                            if status == iced::event::Status::Captured
+                                && (modifiers.control() || modifiers.command())
+                                && crate::app::update::is_map_object_shortcut(&key)
+                            {
+                                None
+                            } else {
+                                Some(Message::KeyPressed(key, modifiers))
+                            }
                         }
                         iced::keyboard::Event::KeyReleased { key, .. } => {
                             Some(Message::KeyReleased(key))
@@ -1620,9 +1630,11 @@ impl App {
         
         // Count only objects that still exist in the current session. This avoids
         // reporting stale selection IDs after an object has been removed.
-        let selected_tracks = self.tracks.iter()
+        let (selected_tracks, selected_track_distance_m) = self.tracks.iter()
             .filter(|track| self.selection.tracks.contains(&track.id))
-            .count();
+            .fold((0usize, 0.0_f64), |(count, distance), track| {
+                (count + 1, distance + track.cached_distance_m)
+            });
         let selected_waypoints = self.waypoints.iter()
             .filter(|waypoint| self.selection.waypoints.contains(&waypoint.id))
             .count();
@@ -1632,19 +1644,23 @@ impl App {
         let total_track_distance_m: f64 = self.tracks.iter()
             .map(|track| track.cached_distance_m)
             .sum();
-        let total_track_length = if total_track_distance_m >= 1000.0 {
-            let rounded_km = format!("{:.1}", total_track_distance_m / 1000.0);
-            format!("{} {}", rounded_km.trim_end_matches(".0"), t!("msg_0259"))
-        } else {
-            format!("{:.0} {}", total_track_distance_m, t!("msg_0258"))
+        let format_length = |distance_m: f64| {
+            if distance_m >= 1000.0 {
+                let rounded_km = format!("{:.1}", distance_m / 1000.0);
+                format!("{} {}", rounded_km.trim_end_matches(".0"), t!("msg_0259"))
+            } else {
+                format!("{:.0} {}", distance_m, t!("msg_0258"))
+            }
         };
+        let total_track_length = format_length(total_track_distance_m);
+        let selected_track_length = format_length(selected_track_distance_m);
 
         let info = format!(
-            "{} {:.2}° (WMM2025)  |  {} {:.2} {}  |  {} {}  |  {} {} ({} {}) {}  |  {} {} ({} {})",
+            "{} {:.2}° (WMM2025)  |  {} {:.2} {}  |  {} {}  |  {} {} ({} {}) {} ({})  |  {} {} ({} {})",
             t!("msg_0214"), self.declination,
             t!("msg_0215"), self.scale, t!("msg_0216"),
             t!("msg_0217"), name,
-            t!("msg_0253"), self.tracks.len(), t!("msg_0255"), selected_tracks, total_track_length,
+            t!("msg_0253"), self.tracks.len(), t!("msg_0255"), selected_tracks, total_track_length, selected_track_length,
             t!("msg_0254"), self.waypoints.len(), t!("msg_0255"), selected_waypoints,
         );
 
