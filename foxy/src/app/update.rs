@@ -731,7 +731,8 @@ impl App {
             | Message::OpenSettings | Message::CloseSettings | Message::ApplySettings
             | Message::SettingsCoordChanged(_)
             | Message::SettingsLangChanged(_) | Message::SettingsToleranceChanged(_)
-            | Message::SettingsGridColorChanged(_) | Message::SettingsThemeChanged(_)
+            | Message::SettingsGridColorChanged(_) | Message::SettingsGridColorManualChanged(_)
+            | Message::SettingsThemeChanged(_)
             | Message::SettingsChooseDropFolder | Message::SettingsDropFolderPicked(_)
             | Message::OpenFoxySync | Message::CloseFoxySync
             | Message::FoxySyncRoleSelected(_) | Message::FoxySyncPeerIpChanged(_)
@@ -3188,6 +3189,7 @@ impl App {
                         lang: cfg.lang.clone(),
                         simplify_tolerance: cfg.simplify_tolerance,
                         grid_color: self.grid_color,
+                        grid_color_manual: self.grid_color_manual,
                         drop_folder: self.drop_service.directory().to_string_lossy().into_owned(),
                         ftp_enabled: cfg.ftp_enabled && !self.sync_coordinator_lock,
                         ftp_host: ftp_profile.as_ref().map(|p| p.host.clone()).unwrap_or_default(),
@@ -3196,6 +3198,7 @@ impl App {
                         ftp_password: String::new(),
                         ui_theme: self.ui_theme.clone(),
                         original_grid_color: self.grid_color,
+                        original_grid_color_manual: self.grid_color_manual,
                         original_ui_theme: self.ui_theme.clone(),
                     },
                 });
@@ -3204,6 +3207,7 @@ impl App {
                 // Cancel/X: revert only live-previewed preferences, do not write config.json.
                 if let Some(Modal::Settings { draft }) = &self.modal {
                     self.grid_color = draft.original_grid_color;
+                    self.grid_color_manual = draft.original_grid_color_manual;
                     self.ui_theme = draft.original_ui_theme.clone();
                     self.theme = crate::theme_for(&self.ui_theme, self.current_theme);
                     self.canvas_cache.clear();
@@ -3248,6 +3252,7 @@ impl App {
                                 lang: draft.lang.clone(),
                                 simplify_tolerance: draft.simplify_tolerance,
                                 grid_color: draft.grid_color,
+                                grid_color_manual: draft.grid_color_manual,
                                 drop_folder: String::new(), // moved to session (legacy config reader remains)
                                 drop_port: crate::config::load().drop_port,
                                 ui_theme: draft.ui_theme.to_string(),
@@ -3269,6 +3274,7 @@ impl App {
                                     self.osm_canvas_cache.clear();
                                     self.tracks_cache.clear();
                                     self.grid_color = new_cfg.grid_color;
+                                    self.grid_color_manual = new_cfg.grid_color_manual;
                                     self.ftp_enabled = new_cfg.ftp_enabled && !self.sync_coordinator_lock;
                                     if !self.ftp_enabled { self.show_wp_ftp_menu = false; }
                                     self.drop_service.set_directory(PathBuf::from(&draft.drop_folder));
@@ -3397,8 +3403,17 @@ impl App {
                     self.tracks_cache.clear();
                 }
             }
+            Message::SettingsGridColorManualChanged(manual) => {
+                if let Some(Modal::Settings { draft }) = &mut self.modal {
+                    draft.grid_color_manual = manual;
+                    self.grid_color_manual = manual;
+                    self.show_color_picker = None;
+                    self.grid_cache.clear(); self.wiki_cache.clear();
+                }
+            }
             Message::SettingsGridColorChanged(color) => {
                 if let Some(Modal::Settings { draft }) = &mut self.modal {
+                    if !draft.grid_color_manual { return Task::none(); }
                     draft.grid_color = color;
                     self.grid_color = color;
                     self.grid_cache.clear(); self.wiki_cache.clear();

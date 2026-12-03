@@ -152,10 +152,12 @@ pub(crate) struct SettingsDraft {
     pub lang: String,
     pub simplify_tolerance: f64,
     pub grid_color: [u8; 3],
+    pub grid_color_manual: bool,
     pub drop_folder: String,
     pub ftp_enabled: bool,
     pub ui_theme: iced::Theme,
     pub original_grid_color: [u8; 3],
+    pub original_grid_color_manual: bool,
     pub original_ui_theme: iced::Theme,
     pub ftp_host: String,
     pub ftp_port: String,
@@ -533,6 +535,7 @@ pub(crate) enum Message {
     SettingsLangChanged(String),
     SettingsToleranceChanged(f64),
     SettingsGridColorChanged([u8; 3]),
+    SettingsGridColorManualChanged(bool),
     SettingsThemeChanged(iced::Theme),
     SettingsChooseDropFolder,
     SettingsDropFolderPicked(Option<PathBuf>),
@@ -718,6 +721,7 @@ pub(crate) struct App {
     pub(crate) show_area_labels: bool,
     pub(crate) dem: dem::State,
     pub(crate) grid_color: [u8; 3],
+    pub(crate) grid_color_manual: bool,
     pub(crate) drop_service: Arc<foxydrop::DropService>,
     pub(crate) drop_phase: foxydrop::Phase,
     pub(crate) drop_address: Option<std::net::SocketAddr>,
@@ -1023,6 +1027,13 @@ impl App {
         }
     }
 
+    pub(crate) fn effective_grid_color(&self) -> [u8; 3] {
+        canvas::grid::effective_grid_color(
+            self.grid_color_manual, self.grid_color, self.online_basemap(),
+            self.layers.get(self.active).map(|layer| layer.name.as_str()),
+        )
+    }
+
     pub(crate) fn osm_active(&self) -> bool {
         self.online_basemap().is_some()
     }
@@ -1068,7 +1079,7 @@ impl App {
             if let Some(session) = session::load_session() {
                 let mut app = App {
                     layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), show_wiki: true, show_area_labels: true, dem: dem::State::default(),
-                    show_grid: true, grid_color: cfg.grid_color, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
+                    show_grid: true, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
                     drop_service: Arc::new(foxydrop::DropService::new(PathBuf::from(if session.foxydrop_folder.is_empty() { &cfg.drop_folder } else { &session.foxydrop_folder }))),
                     drop_phase: foxydrop::Phase::Stopped,
                     drop_address: None,
@@ -1158,7 +1169,7 @@ impl App {
 
         let mut app = App {
             layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), show_wiki: true, show_area_labels: true, dem: dem::State::default(),
-            show_grid: true, grid_color: cfg.grid_color, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
+            show_grid: true, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
             drop_service: Arc::new(foxydrop::DropService::new(PathBuf::from(&cfg.drop_folder))),
             drop_phase: foxydrop::Phase::Stopped,
             drop_address: None,

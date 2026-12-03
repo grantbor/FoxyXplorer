@@ -10,6 +10,9 @@ pub struct Config {
     pub simplify_tolerance: f64,
     #[serde(default = "default_grid_color")]
     pub grid_color: [u8; 3],
+    /// Manual override; keep the chosen color even while automatic mode is active.
+    #[serde(default)]
+    pub grid_color_manual: bool,
     #[serde(default)]
     pub drop_folder: String,
     #[serde(default = "default_drop_port")]
@@ -42,6 +45,7 @@ impl Default for Config {
             lang: "ru".into(),
             simplify_tolerance: 2.2,
             grid_color: default_grid_color(),
+            grid_color_manual: false,
             drop_folder: String::new(),
             drop_port: default_drop_port(),
             ui_theme: default_ui_theme(),
@@ -77,4 +81,30 @@ pub fn save(cfg: &Config) -> Result<(), String> {
     fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
     let s = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     fs::write(path(), s).map_err(|e| format!("write: {e}"))
+}
+
+#[cfg(test)]
+mod grid_color_config_tests {
+    use super::Config;
+
+    #[test]
+    fn legacy_config_defaults_to_auto_but_keeps_saved_color() {
+        let mut cfg = Config::default();
+        cfg.grid_color = [12, 34, 56];
+        let mut json = serde_json::to_value(&cfg).unwrap();
+        json.as_object_mut().unwrap().remove("grid_color_manual");
+        let restored: Config = serde_json::from_value(json).unwrap();
+        assert!(!restored.grid_color_manual);
+        assert_eq!(restored.grid_color, cfg.grid_color);
+    }
+
+    #[test]
+    fn manual_mode_round_trips() {
+        let mut cfg = Config::default();
+        cfg.grid_color_manual = true;
+        cfg.grid_color = [12, 34, 56];
+        let restored: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(restored.grid_color_manual);
+        assert_eq!(restored.grid_color, cfg.grid_color);
+    }
 }

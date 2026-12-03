@@ -1569,7 +1569,19 @@ impl App {
         grid_color_buttons.push(self.chevron_toggle(ColorPickerKind::GridColor));
         let grid_color_row = row(grid_color_buttons).spacing(2);
 
-        let grid_color_picker: Element<'a, Message> = if self.show_color_picker == Some(ColorPickerKind::GridColor) {
+        let grid_color_setting: Element<'a, Message> = if draft.grid_color_manual {
+            row![
+                checkbox(true).label(format!("{} -", crate::t!("msg_0363")))
+                    .on_toggle(Message::SettingsGridColorManualChanged).width(160),
+                grid_color_row,
+            ].align_y(Alignment::Center).spacing(6).into()
+        } else {
+            checkbox(false).label(crate::t!("grid_color_auto"))
+                .on_toggle(Message::SettingsGridColorManualChanged).into()
+        };
+
+        let grid_color_picker: Element<'a, Message> = if draft.grid_color_manual
+            && self.show_color_picker == Some(ColorPickerKind::GridColor) {
             let mut palette_rows: Vec<Element<'a, Message>> = Vec::new();
             for chunk in get_extended_palette().chunks(10) {
                 let buttons: Vec<Element<'a, Message>> = chunk.iter()
@@ -1752,10 +1764,7 @@ impl App {
             ftp_settings,
             separator(),
             // Настраиваемый цвет линий и узлов сетки.
-            row![
-                text(crate::t!("msg_0363")).width(160),
-                grid_color_row,
-            ].align_y(Alignment::Center).spacing(6),
+            grid_color_setting,
             grid_color_picker,
             ].spacing(12).width(Length::Fill)).height(Length::Fill),
 
@@ -1785,7 +1794,7 @@ impl App {
             .width(Length::Fixed(520.0))
             // Высота ограничена реальным размером окна, основная часть прокручивается.
             .height(Length::Fixed(
-                (if self.show_color_picker == Some(ColorPickerKind::GridColor) {
+                (if draft.grid_color_manual && self.show_color_picker == Some(ColorPickerKind::GridColor) {
                     if draft.ftp_enabled { 900.0_f32 } else { 730.0_f32 }
                 } else if draft.ftp_enabled {
                     740.0_f32

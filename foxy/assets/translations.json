@@ -1447,6 +1447,10 @@
     "ru": "Папка FoxyDrop",
     "en": "FoxyDrop folder"
   },
+  "grid_color_auto": {
+    "ru": "Цвет сетки - автовыбор",
+    "en": "Grid color - automatic"
+  },
   "msg_0363": {
     "ru": "Цвет сетки",
     "en": "Grid color"

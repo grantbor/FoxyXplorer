@@ -8,6 +8,63 @@ pub struct GridProgram<'a> {
     pub app: &'a App,
 }
 
+/// Resolve the grid color from the current base map, without changing the
+/// user's saved manual color. Unrecognized local maps use the Topo default.
+pub(crate) fn effective_grid_color(
+    manual: bool,
+    chosen: [u8; 3],
+    online: Option<crate::BasemapSource>,
+    local_name: Option<&str>,
+) -> [u8; 3] {
+    use crate::BasemapSource;
+    if manual { return chosen; }
+    let satellite = match online {
+        Some(BasemapSource::Osm) => false,
+        Some(BasemapSource::Sentinel2 | BasemapSource::Esri) => true,
+        None => local_name.is_some_and(|name| {
+            name.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|part| part.to_ascii_lowercase().starts_with("satel"))
+        }),
+    };
+    if satellite { [255, 255, 255] } else { [255, 0, 0] }
+}
+
+#[cfg(test)]
+mod grid_color_tests {
+    use super::effective_grid_color;
+    use crate::BasemapSource;
+
+    #[test]
+    fn automatic_colors_follow_online_source() {
+        let chosen = [12, 34, 56];
+        assert_eq!(effective_grid_color(false, chosen, Some(BasemapSource::Osm), None), [255, 0, 0]);
+        for source in [BasemapSource::Sentinel2, BasemapSource::Esri] {
+            assert_eq!(effective_grid_color(false, chosen, Some(source), None), [255, 255, 255]);
+        }
+    }
+
+    #[test]
+    fn automatic_colors_follow_kit_map_name() {
+        let chosen = [12, 34, 56];
+        for name in ["Topo", "500m_Topo", "Unknown"] {
+            assert_eq!(effective_grid_color(false, chosen, None, Some(name)), [255, 0, 0]);
+        }
+        for name in ["Satel", "Satell", "500m_SATELL", "Satellite"] {
+            assert_eq!(effective_grid_color(false, chosen, None, Some(name)), [255, 255, 255]);
+        }
+    }
+
+    #[test]
+    fn manual_color_overrides_every_map_and_survives_auto_mode() {
+        let chosen = [12, 34, 56];
+        for source in [None, Some(BasemapSource::Osm), Some(BasemapSource::Sentinel2), Some(BasemapSource::Esri)] {
+            assert_eq!(effective_grid_color(true, chosen, source, Some("Satell")), chosen);
+        }
+        assert_eq!(effective_grid_color(false, chosen, None, Some("Satell")), [255, 255, 255]);
+        assert_eq!(effective_grid_color(true, chosen, None, Some("Satell")), chosen);
+    }
+}
+
 fn draw_scale_bar(
     frame: &mut canvas::Frame,
     bounds: Rectangle,
@@ -124,7 +181,8 @@ impl<'a> canvas::Program<Message> for GridProgram<'a> {
                     )
                 };
 
-                let line_color = Color::from_rgb8(app.grid_color[0], app.grid_color[1], app.grid_color[2]);
+                let [r, g, b] = app.effective_grid_color();
+                let line_color = Color::from_rgb8(r, g, b);
                 for line in &app.lines {
                     let path = CanvasPath::new(|p| {
                         let mut first = true;
