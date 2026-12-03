@@ -2386,5 +2386,113 @@
   "utm_grid_outside": {
     "ru": "Вне зоны покрытия UTM",
     "en": "Outside UTM coverage"
+  },
+  "wm_show": {
+    "ru": "Показать Wikimapia (онлайн, передаёт границы карты)",
+    "en": "Show Wikimapia (online, sends map bounds)"
+  },
+  "wm_hide": {
+    "ru": "Скрыть Wikimapia",
+    "en": "Hide Wikimapia"
+  },
+  "wm_use_app_key": {
+    "ru": "Использовать ключ FoxyXplorer",
+    "en": "Use FoxyXplorer API key"
+  },
+  "wm_personal_key": {
+    "ru": "Личный ключ Wikimapia",
+    "en": "Personal Wikimapia key"
+  },
+  "wm_app_key_unavailable": {
+    "ru": "В этой сборке нет ключа приложения. Используйте личный ключ.",
+    "en": "This build has no application key. Use a personal key."
+  },
+  "wm_app_key_hint": {
+    "ru": "Общий лимит приложения. Сохранённый личный ключ не удаляется.",
+    "en": "Shared application quota. Your saved personal key is retained."
+  },
+  "wm_personal_key_hint": {
+    "ru": "Личный лимит. Пустое поле оставляет ранее сохранённый ключ.",
+    "en": "Personal quota. Leave blank to keep your saved key."
+  },
+  "wm_key_placeholder": {
+    "ru": "Новый ключ (необязательно)",
+    "en": "New key (optional)"
+  },
+  "wm_key_hint": {
+    "ru": "Личный ключ хранится в системном хранилище паролей. При включении слоя границы карты передаются Wikimapia.",
+    "en": "The personal key is stored in the OS credential store. Enabling the layer sends map bounds to Wikimapia."
+  },
+  "wm_key_error": {
+    "ru": "Wikimapia: ошибка хранилища ключей",
+    "en": "Wikimapia: credential store error"
+  },
+  "wm_key_missing": {
+    "ru": "Wikimapia: введите API-ключ в настройках",
+    "en": "Wikimapia: enter an API key in Settings"
+  },
+  "wm_zoom": {
+    "ru": "Wikimapia: увеличьте масштаб",
+    "en": "Wikimapia: zoom in"
+  },
+  "wm_loading": {
+    "ru": "Wikimapia: загрузка",
+    "en": "Wikimapia: loading"
+  },
+  "wm_objects": {
+    "ru": "Wikimapia: объекты",
+    "en": "Wikimapia: objects"
+  },
+  "wm_partial": {
+    "ru": "Wikimapia: неполные данные",
+    "en": "Wikimapia: incomplete data"
+  },
+  "wm_network_error": {
+    "ru": "Wikimapia: ошибка сети или API",
+    "en": "Wikimapia: network or API error"
+  },
+  "wm_rate_error": {
+    "ru": "Wikimapia: лимит запросов",
+    "en": "Wikimapia: rate limit"
+  },
+  "wm_response_error": {
+    "ru": "Wikimapia: некорректный ответ API",
+    "en": "Wikimapia: invalid API response"
+  },
+  "wm_info": {
+    "ru": "Информация об объекте",
+    "en": "Object information"
+  },
+  "wm_open": {
+    "ru": "Открыть в Wikimapia",
+    "en": "Open in Wikimapia"
+  },
+  "wm_info_wait": {
+    "ru": "Ожидание доступного запроса…",
+    "en": "Waiting for an available request…"
+  },
+  "wm_info_loading": {
+    "ru": "Загрузка информации…",
+    "en": "Loading information…"
+  },
+  "wm_address": {
+    "ru": "Адрес",
+    "en": "Address"
+  },
+  "wm_description": {
+    "ru": "Описание",
+    "en": "Description"
+  },
+  "wm_no_description": {
+    "ru": "Описание отсутствует",
+    "en": "No description available"
+  },
+  "wm_categories": {
+    "ru": "Категории",
+    "en": "Categories"
+  },
+  "wm_source": {
+    "ru": "Источник: Wikimapia.org",
+    "en": "Source: Wikimapia.org"
   }
 }

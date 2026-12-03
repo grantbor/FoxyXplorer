@@ -13,6 +13,9 @@ pub struct Config {
     /// Manual override; keep the chosen color even while automatic mode is active.
     #[serde(default)]
     pub grid_color_manual: bool,
+    /// None preserves automatic selection for installations predating app keys.
+    #[serde(default)]
+    pub wikimapia_use_app_key: Option<bool>,
     #[serde(default)]
     pub drop_folder: String,
     #[serde(default = "default_drop_port")]
@@ -46,6 +49,7 @@ impl Default for Config {
             simplify_tolerance: 2.2,
             grid_color: default_grid_color(),
             grid_color_manual: false,
+            wikimapia_use_app_key: None,
             drop_folder: String::new(),
             drop_port: default_drop_port(),
             ui_theme: default_ui_theme(),

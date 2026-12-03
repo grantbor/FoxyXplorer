@@ -14,6 +14,7 @@ mod io;
 mod wpt_import;
 mod osm;
 mod wiki;
+mod wikimapia;
 mod update_check;
 mod session;
 mod undo;
@@ -163,6 +164,8 @@ pub(crate) struct SettingsDraft {
     pub ftp_port: String,
     pub ftp_username: String,
     pub ftp_password: String,
+    pub wikimapia_key: String,
+    pub wikimapia_use_app_key: bool,
 }
 
 /// Recognize ordinary map kits and mapless work kits with a 10-Tracks folder.
@@ -412,6 +415,10 @@ pub(crate) enum Message {
     SidebarDragCancel,
     Layer(usize), ToggleGrid, ToggleUtmGrid, ToggleLabels, ToggleWiki, ToggleAreaLabels, ToggleDem,
     DemTick, DemRendered(u64, Result<Option<Arc<dem::Rendered>>, String>),
+    ToggleWikimapia, WikimapiaTick, WikimapiaPage(u64, Result<wikimapia::Page, &'static str>),
+    SettingsWikimapiaKeyChanged(String), SettingsWikimapiaUseAppKeyChanged(bool),
+    OpenWikimapiaInfo(u64, String), CloseWikimapiaInfo,
+    WikimapiaDetails(u64, Result<wikimapia::Details, &'static str>),
     Moved(Point), MapCursorExited, Scrolled(ScrollDelta), Fit,
     PickKit, KitPicked(Option<PathBuf>),
     OpenKitDownload, CloseKitDownload, KitDownloadInput(String), KitDownloadStart,
@@ -722,6 +729,7 @@ pub(crate) struct App {
     pub(crate) show_wiki: bool,
     pub(crate) show_area_labels: bool,
     pub(crate) dem: dem::State,
+    pub(crate) wikimapia: wikimapia::State,
     pub(crate) grid_color: [u8; 3],
     pub(crate) grid_color_manual: bool,
     pub(crate) drop_service: Arc<foxydrop::DropService>,
@@ -878,6 +886,7 @@ pub(crate) enum Modal {
     },
     About,
     DataLicenses,
+    WikimapiaInfo { id: u64, name: String, ticket: u64, status: wikimapia::DetailStatus },
     //Settings,
     Settings { draft: SettingsDraft },
     FoxyDrop,
@@ -1080,7 +1089,7 @@ impl App {
         if !force_osm {
             if let Some(session) = session::load_session() {
                 let mut app = App {
-                    layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), show_wiki: true, show_area_labels: true, dem: dem::State::default(),
+                    layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
                     show_grid: true, show_utm_grid: false, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
                     drop_service: Arc::new(foxydrop::DropService::new(PathBuf::from(if session.foxydrop_folder.is_empty() { &cfg.drop_folder } else { &session.foxydrop_folder }))),
                     drop_phase: foxydrop::Phase::Stopped,
@@ -1170,7 +1179,7 @@ impl App {
         }
 
         let mut app = App {
-            layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), show_wiki: true, show_area_labels: true, dem: dem::State::default(),
+            layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
             show_grid: true, show_utm_grid: false, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
             drop_service: Arc::new(foxydrop::DropService::new(PathBuf::from(&cfg.drop_folder))),
             drop_phase: foxydrop::Phase::Stopped,
@@ -1417,6 +1426,11 @@ impl App {
         if self.dem.wants_tick() {
             subs.push(iced::time::every(std::time::Duration::from_millis(100))
                 .map(|_| Message::DemTick));
+        }
+
+        if self.wikimapia.enabled || matches!(&self.modal, Some(Modal::WikimapiaInfo { .. })) {
+            subs.push(iced::time::every(std::time::Duration::from_millis(200))
+                .map(|_| Message::WikimapiaTick));
         }
 
         // Retry transient tile errors even if the user stops moving the map.
@@ -1695,7 +1709,19 @@ impl App {
                 self.status_notice.as_ref()
                     .map_or(self.status.as_str(), |(message, _)| message.as_str())
             };
-            layout = layout.push(text(displayed_status));
+            if self.wikimapia.enabled {
+                layout = layout.push(row![
+                    text(displayed_status).width(Length::Fill),
+                    iced::widget::button(text("Wikimapia.org").size(11))
+                        .padding([0, 4]).style(crate::ui::styles::button)
+                        .on_press(Message::OpenUrl("https://wikimapia.org/".into())),
+                    iced::widget::button(text("CC BY-SA 3.0").size(11))
+                        .padding([0, 4]).style(crate::ui::styles::button)
+                        .on_press(Message::OpenUrl("https://creativecommons.org/licenses/by-sa/3.0/".into())),
+                ].align_y(Alignment::Center).spacing(4));
+            } else {
+                layout = layout.push(text(displayed_status));
+            }
             layout = layout.push(
                 row![
                     text(info),
@@ -1793,6 +1819,13 @@ impl App {
                 modal_backdrop(),
                 container(modal_ui).center_x(Length::Fill).center_y(Length::Fill)
             ].into()
+        } else if let Some(Modal::WikimapiaInfo { id, name, status, .. }) = &self.modal {
+            let modal_ui = self.view_wikimapia_info(*id, name, status);
+            stack![
+                base_ui,
+                modal_backdrop(),
+                container(modal_ui).center_x(Length::Fill).center_y(Length::Fill)
+            ].into()
         } else if let Some(Modal::KitDownload { input, stage, error, progress }) = &self.modal {
             let modal_ui = self.view_kit_download_modal(input, *stage, error.as_deref(), progress.snapshot());
             stack![
@@ -1882,6 +1915,8 @@ impl App {
         let map_canvas = Canvas::new(canvas::MapProgram { app: self }).width(Length::Fill).height(Length::Fill);
         let tracks_canvas = Canvas::new(canvas::TrackProgram { app: self }).width(Length::Fill).height(Length::Fill);
         let grid_canvas = Canvas::new(canvas::GridProgram { app: self }).width(Length::Fill).height(Length::Fill);
+        let wikimapia_canvas = Canvas::new(canvas::WikimapiaProgram { app: self }).width(Length::Fill).height(Length::Fill);
+        let wikimapia_hover_canvas = Canvas::new(canvas::WikimapiaHoverProgram { app: self }).width(Length::Fill).height(Length::Fill);
         let wiki_canvas = Canvas::new(canvas::WikiProgram { app: self }).width(Length::Fill).height(Length::Fill);
         let dem_canvas = Canvas::new(canvas::DemProgram { app: self }).width(Length::Fill).height(Length::Fill);
         let dem_legend_canvas = Canvas::new(canvas::DemLegendProgram { app: self }).width(Length::Fill).height(Length::Fill);
@@ -1922,7 +1957,7 @@ impl App {
             && self.cursor.is_some_and(|p| p.x >= 56.0)
             && cursor_icon.is_some();
 
-        let canvases = stack![map_canvas, dem_canvas, wiki_canvas, tracks_canvas, grid_canvas, dem_legend_canvas, attribution_canvas];
+        let canvases = stack![map_canvas, dem_canvas, wikimapia_canvas, wiki_canvas, tracks_canvas, grid_canvas, wikimapia_hover_canvas, dem_legend_canvas, attribution_canvas];
         let contents: Element<'_, Message> = if show_tool_cursor {
             let (index, hotspot_x, hotspot_y) = cursor_icon.unwrap();
             let p = self.cursor.unwrap();

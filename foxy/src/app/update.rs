@@ -714,7 +714,7 @@ impl App {
             | Message::SidebarDragCancel => {
                 return self.update_ui(m);
             }
-            Message::ToggleGrid | Message::ToggleUtmGrid | Message::ToggleLabels | Message::ToggleWiki | Message::ToggleAreaLabels | Message::ToggleDem
+            Message::ToggleGrid | Message::ToggleUtmGrid | Message::ToggleLabels | Message::ToggleWiki | Message::ToggleAreaLabels | Message::ToggleDem | Message::ToggleWikimapia
             | Message::SearchTracksChanged(_) | Message::SearchWaypointsChanged(_) 
             | Message::ModalDragStart | Message::SelectTool(_) 
             | Message::KeyPressed(_, _) | Message::KeyReleased(_) 
@@ -727,9 +727,11 @@ impl App {
             | Message::CopyCoordinates(_, _) | Message::ToggleTheme | Message::RefreshSystemTheme 
             | Message::OpenAbout | Message::CloseAbout
             | Message::OpenDataLicenses | Message::CloseDataLicenses
+            | Message::OpenWikimapiaInfo(..) | Message::CloseWikimapiaInfo
             | Message::CheckForUpdates | Message::UpdateCheckFinished(_)
             | Message::OpenSettings | Message::CloseSettings | Message::ApplySettings
-            | Message::SettingsCoordChanged(_)
+            | Message::SettingsCoordChanged(_) | Message::SettingsWikimapiaKeyChanged(_)
+            | Message::SettingsWikimapiaUseAppKeyChanged(_)
             | Message::SettingsLangChanged(_) | Message::SettingsToleranceChanged(_)
             | Message::SettingsGridColorChanged(_) | Message::SettingsGridColorManualChanged(_)
             | Message::SettingsThemeChanged(_)
@@ -834,7 +836,7 @@ impl App {
             | Message::WindowCloseRequested | Message::ModifiersChanged(_) | Message::OsmTileLoaded(..)
             | Message::OsmRetryTick
             | Message::AutoSaveTick | Message::StatusNoticeTick
-            | Message::DemTick | Message::DemRendered(..) | Message::None => {
+            | Message::DemTick | Message::DemRendered(..) | Message::WikimapiaTick | Message::WikimapiaPage(..) | Message::WikimapiaDetails(..) | Message::None => {
                 return self.update_system(m);
             }
             
@@ -2503,6 +2505,7 @@ impl App {
                             Some(Modal::WaypointProjection { .. })    => Message::CloseWaypointProjection,
                             Some(Modal::About)                        => Message::CloseAbout,
                             Some(Modal::DataLicenses)                 => Message::CloseDataLicenses,
+                            Some(Modal::WikimapiaInfo { .. })         => Message::CloseWikimapiaInfo,
                             Some(Modal::Settings { .. })              => Message::CloseSettings,
                             Some(Modal::FoxyDrop)                    => Message::CloseFoxyDrop,
                             Some(Modal::FoxySync)                    => Message::CloseFoxySync,
@@ -2772,6 +2775,13 @@ impl App {
             Message::ToggleLabels => {
                 self.show_labels = !self.show_labels;
                 self.grid_cache.clear(); self.wiki_cache.clear();
+            }
+            Message::ToggleWikimapia => {
+                if self.wikimapia.enabled { self.wikimapia.disable(); }
+                else { match crate::wikimapia::load_key(crate::config::load().wikimapia_use_app_key) {
+                    Ok(key) => self.wikimapia.enable(key),
+                    Err(err) => self.status = err.into(),
+                } }
             }
             Message::ToggleWiki => {
                 if !self.wiki_points.is_empty() {
@@ -3169,6 +3179,16 @@ impl App {
                     Err(()) => crate::update_check::Status::Failed,
                 };
             }
+            Message::OpenWikimapiaInfo(id, name) => {
+                if self.wikimapia.enabled && self.modal.is_none() {
+                    let ticket = self.wikimapia.new_detail_ticket();
+                    self.modal = Some(Modal::WikimapiaInfo { id, name, ticket,
+                        status: crate::wikimapia::DetailStatus::Pending });
+                }
+            }
+            Message::CloseWikimapiaInfo => {
+                if matches!(&self.modal, Some(Modal::WikimapiaInfo { .. })) { self.modal = None; }
+            }
             Message::OpenUrl(url) => {
                 let _ = open::that(&url);
                 self.status = format!("{} {}", t!("msg_0230"), url);
@@ -3201,6 +3221,8 @@ impl App {
                         ftp_port: ftp_profile.as_ref().map(|p| p.port.to_string()).unwrap_or_else(|| "21".into()),
                         ftp_username: ftp_profile.as_ref().map(|p| p.username.clone()).unwrap_or_default(),
                         ftp_password: String::new(),
+                        wikimapia_key: String::new(),
+                        wikimapia_use_app_key: crate::wikimapia::prefer_application_key(cfg.wikimapia_use_app_key),
                         ui_theme: self.ui_theme.clone(),
                         original_grid_color: self.grid_color,
                         original_grid_color_manual: self.grid_color_manual,
@@ -3251,6 +3273,24 @@ impl App {
                                     return Task::none();
                                 }
                             }
+                            let old_wm_preference = crate::config::load().wikimapia_use_app_key;
+                            let new_wm_key = draft.wikimapia_key.trim();
+                            let has_app_key = crate::wikimapia::has_application_key();
+                            let wm_preference = if has_app_key || !new_wm_key.is_empty() {
+                                Some(draft.wikimapia_use_app_key && has_app_key)
+                            } else { old_wm_preference };
+                            // Do not discard the stored personal key when switching to the app key.
+                            if !draft.wikimapia_use_app_key && !new_wm_key.is_empty() {
+                                if let Err(err) = crate::wikimapia::save_key(new_wm_key) {
+                                    self.status = err.into(); return Task::none();
+                                }
+                            } else if has_app_key && !draft.wikimapia_use_app_key && old_wm_preference != Some(false) {
+                                match crate::wikimapia::has_personal_key() {
+                                    Ok(true) => {},
+                                    Ok(false) => { self.status = crate::t!("wm_key_missing").into(); return Task::none(); },
+                                    Err(err) => { self.status = err.into(); return Task::none(); },
+                                }
+                            }
                             let new_cfg = crate::config::Config {
                                 default_lon: lon,
                                 default_lat: lat,
@@ -3258,6 +3298,7 @@ impl App {
                                 simplify_tolerance: draft.simplify_tolerance,
                                 grid_color: draft.grid_color,
                                 grid_color_manual: draft.grid_color_manual,
+                                wikimapia_use_app_key: wm_preference,
                                 drop_folder: String::new(), // moved to session (legacy config reader remains)
                                 drop_port: crate::config::load().drop_port,
                                 ui_theme: draft.ui_theme.to_string(),
@@ -3280,6 +3321,13 @@ impl App {
                                     self.tracks_cache.clear();
                                     self.grid_color = new_cfg.grid_color;
                                     self.grid_color_manual = new_cfg.grid_color_manual;
+                                    if self.wikimapia.enabled && (old_wm_preference != wm_preference
+                                        || (!draft.wikimapia_use_app_key && !new_wm_key.is_empty())) {
+                                        match crate::wikimapia::load_key(wm_preference) {
+                                            Ok(key) => self.wikimapia.change_key(key),
+                                            Err(_) => self.wikimapia.disable(),
+                                        }
+                                    }
                                     self.ftp_enabled = new_cfg.ftp_enabled && !self.sync_coordinator_lock;
                                     if !self.ftp_enabled { self.show_wp_ftp_menu = false; }
                                     self.drop_service.set_directory(PathBuf::from(&draft.drop_folder));
@@ -3301,6 +3349,14 @@ impl App {
                         }
                     }
                 }
+            }
+            Message::SettingsWikimapiaUseAppKeyChanged(use_app) => {
+                if let Some(Modal::Settings { draft }) = &mut self.modal {
+                    draft.wikimapia_use_app_key = use_app;
+                }
+            }
+            Message::SettingsWikimapiaKeyChanged(s) => {
+                if let Some(Modal::Settings { draft }) = &mut self.modal { draft.wikimapia_key = s; }
             }
             Message::SettingsCoordChanged(s) => {
                 if let Some(Modal::Settings { draft }) = &mut self.modal {
@@ -5345,6 +5401,46 @@ impl App {
             Message::ModifiersChanged(mods) => {
                 self.modifiers = mods;
                 self.capture_marquee_alt();
+            }
+            Message::WikimapiaTick => {
+                let view = crate::wikimapia::viewport(self);
+                let now = Instant::now();
+                self.wikimapia.observe(view, crate::i18n::current_lang(), now);
+                if let Some(Modal::WikimapiaInfo { id, ticket, status, .. }) = &mut self.modal {
+                    if matches!(status, crate::wikimapia::DetailStatus::Pending) {
+                        match self.wikimapia.begin_details(*ticket, now) {
+                            Ok(Some(key)) => {
+                                let (id, ticket) = (*id, *ticket);
+                                *status = crate::wikimapia::DetailStatus::Loading;
+                                return Task::perform(crate::wikimapia::fetch_details(key, id, crate::i18n::current_lang()),
+                                    move |result| Message::WikimapiaDetails(ticket, result));
+                            }
+                            Ok(None) => {}
+                            Err(e) => *status = crate::wikimapia::DetailStatus::Error(e),
+                        }
+                    }
+                }
+                if !self.dragging && !self.middle_panning && self.modal.is_none() {
+                    if let Some((generation,key,bbox,page,lang)) = self.wikimapia.begin(now) {
+                        return Task::perform(crate::wikimapia::fetch(key,bbox,page,lang),
+                            move |result| Message::WikimapiaPage(generation,result));
+                    }
+                }
+            }
+            Message::WikimapiaPage(generation,result) => {
+                self.wikimapia.complete(generation,result,Instant::now());
+            }
+            Message::WikimapiaDetails(ticket, result) => {
+                if self.wikimapia.complete_details(ticket, &result, Instant::now()) {
+                    if let Some(Modal::WikimapiaInfo { ticket: current, status, .. }) = &mut self.modal {
+                        if *current == ticket {
+                            *status = match result {
+                                Ok(details) => crate::wikimapia::DetailStatus::Ready(details),
+                                Err(e) => crate::wikimapia::DetailStatus::Error(e),
+                            };
+                        }
+                    }
+                }
             }
             Message::DemTick => {
                 // The first deadline reads only local DEM data (300 ms).

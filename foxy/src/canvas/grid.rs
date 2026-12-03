@@ -16,17 +16,23 @@ pub(crate) fn effective_grid_color(
     online: Option<crate::BasemapSource>,
     local_name: Option<&str>,
 ) -> [u8; 3] {
-    use crate::BasemapSource;
     if manual { return chosen; }
-    let satellite = match online {
+    if is_satellite_basemap(online, local_name) { [255, 255, 255] } else { [255, 0, 0] }
+}
+
+/// Shared map classification; independent of the manual grid color.
+pub(crate) fn is_satellite_basemap(
+    online: Option<crate::BasemapSource>, local_name: Option<&str>,
+) -> bool {
+    use crate::BasemapSource;
+    match online {
         Some(BasemapSource::Osm) => false,
         Some(BasemapSource::Sentinel2 | BasemapSource::Esri) => true,
         None => local_name.is_some_and(|name| {
             name.split(|c: char| !c.is_ascii_alphanumeric())
                 .any(|part| part.to_ascii_lowercase().starts_with("satel"))
         }),
-    };
-    if satellite { [255, 255, 255] } else { [255, 0, 0] }
+    }
 }
 
 #[cfg(test)]

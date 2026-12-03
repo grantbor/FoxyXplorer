@@ -85,13 +85,32 @@ mod readme_legal_tests {
     fn embedded_readme_has_program_license_and_all_map_sources() {
         let (license, sources) = readme_legal_sections().expect("README legal section markers");
         assert!(license.contains("GNU General Public License"));
-        for source in ["OpenStreetMap", "Sentinel-2", "ESRI", "Copernicus DEM"] {
+        for source in ["OpenStreetMap", "Sentinel-2", "ESRI", "Copernicus DEM", "Wikimapia"] {
             assert!(sources.contains(source), "missing {source} in embedded notices");
         }
         assert!(sources.contains("produced using Copernicus WorldDEM-30"));
         assert!(sources.contains("do not incur any liability"));
         assert!(!sources.contains("### Кэширование и нагрузка"));
         assert!(!sources.contains("### Manual point deletion"));
+    }
+
+    #[test]
+    fn wikimapia_legal_notice_is_visible_in_embedded_readme() {
+        let (_, sources) = readme_legal_sections().expect("README legal section markers");
+        let paragraphs = readme_paragraphs(sources);
+        assert!(paragraphs.iter().any(|(kind, s)|
+            *kind == ReadmeLineKind::Heading && s.starts_with("Wikimapia (")));
+        let text = paragraphs.into_iter().map(|(_, s)| s).collect::<Vec<_>>().join("\n");
+        for notice in [
+            "https://wikimapia.org/",
+            "https://creativecommons.org/licenses/by-sa/3.0/",
+            "https://wikimapia.org/terms_reference.html",
+            "https://wikimapia.org/api/",
+            "CC BY-SA 3.0",
+            "ShareAlike",
+        ] {
+            assert!(text.contains(notice), "missing Wikimapia notice: {notice}");
+        }
     }
 
     #[test]
@@ -1203,6 +1222,61 @@ impl App {
             .into()
     }
 
+    pub(crate) fn view_wikimapia_info<'a>(&'a self, id: u64, name: &'a str,
+        status: &'a crate::wikimapia::DetailStatus) -> Element<'a, Message> {
+        use crate::wikimapia::DetailStatus;
+        let width = (self.window_size.width - 48.0).min(620.0).max(1.0);
+        let height = (self.window_size.height - 64.0).min(520.0).max(1.0);
+        let mut content = column![].spacing(10).width(Length::Fill);
+        let title = match status {
+            DetailStatus::Ready(d) if !d.title.is_empty() => d.title.as_str(),
+            _ if !name.is_empty() => name,
+            _ => t!("wm_info"),
+        };
+        content = content.push(text(title).size(20));
+        match status {
+            DetailStatus::Pending => content = content.push(text(t!("wm_info_wait")).size(14)),
+            DetailStatus::Loading => content = content.push(text(t!("wm_info_loading")).size(14)),
+            DetailStatus::Error(e) => content = content.push(text(crate::i18n::translate(e)).size(14)),
+            DetailStatus::Ready(d) => {
+                if !d.address.is_empty() {
+                    content = content.push(text(t!("wm_address")).size(16))
+                        .push(text(d.address.as_str()).size(14));
+                }
+                content = content.push(text(t!("wm_description")).size(16))
+                    .push(text(if d.description.is_empty() { t!("wm_no_description") }
+                        else { d.description.as_str() }).size(14));
+                if !d.categories.is_empty() {
+                    content = content.push(text(t!("wm_categories")).size(16))
+                        .push(text(d.categories.join(", ")).size(14));
+                }
+            }
+        }
+        let layout = column![
+            text("Wikimapia").size(21),
+            scrollable(container(content).padding([8, 4]).width(Length::Fill)).height(Length::Fill),
+            row![
+                text(t!("wm_source")).size(12),
+                button(text("CC BY-SA 3.0").size(12)).on_press(Message::OpenUrl(
+                    "https://creativecommons.org/licenses/by-sa/3.0/".into())),
+            ].align_y(Alignment::Center).spacing(6),
+            row![
+                self.btn_secondary(t!("wm_open")).on_press(Message::OpenUrl(crate::wikimapia::place_url(id))),
+                Space::new().width(Length::Fill),
+                self.btn(t!("msg_0133")).on_press(Message::CloseWikimapiaInfo),
+            ].align_y(Alignment::Center).spacing(8),
+        ].spacing(12).padding(20).width(Length::Fill).height(Length::Fixed(height));
+        container(layout).style(|theme: &Theme| {
+            let palette = theme.extended_palette();
+            container::Style {
+                background: Some(palette.background.base.color.into()),
+                border: iced::Border { color: palette.background.strong.color, width: 1.0,
+                    radius: crate::ui::styles::border_radius().into() },
+                ..Default::default()
+            }
+        }).width(Length::Fixed(width)).into()
+    }
+
     pub(crate) fn view_about_modal<'a>(&'a self) -> Element<'a, Message> {
         let version = env!("CARGO_PKG_VERSION");
 
@@ -1663,6 +1737,16 @@ impl App {
             style
         };
 
+        let wm_app_checkbox = checkbox(draft.wikimapia_use_app_key).label(t!("wm_use_app_key"));
+        let wm_app_checkbox = if crate::wikimapia::has_application_key() {
+            wm_app_checkbox.on_toggle(Message::SettingsWikimapiaUseAppKeyChanged)
+        } else { wm_app_checkbox };
+        let wm_personal_input = text_input(t!("wm_key_placeholder"), &draft.wikimapia_key)
+            .secure(true).padding(input_pad).style(input_style).width(Length::Fill);
+        let wm_personal_input = if !draft.wikimapia_use_app_key {
+            wm_personal_input.on_input(Message::SettingsWikimapiaKeyChanged)
+        } else { wm_personal_input };
+
         let content = column![
             // Заголовок
             row![
@@ -1766,6 +1850,16 @@ impl App {
             // Настраиваемый цвет линий и узлов сетки.
             grid_color_setting,
             grid_color_picker,
+            separator(),
+            wm_app_checkbox,
+            row![
+                text(t!("wm_personal_key")).width(160),
+                wm_personal_input,
+            ].align_y(Alignment::Center).spacing(6),
+            text(if !crate::wikimapia::has_application_key() { t!("wm_app_key_unavailable") }
+                else if draft.wikimapia_use_app_key { t!("wm_app_key_hint") }
+                else { t!("wm_personal_key_hint") }).size(11),
+            text(t!("wm_key_hint")).size(11),
             ].spacing(12).width(Length::Fill)).height(Length::Fill),
 
             // Кнопки всегда видны, даже если палитра раскрыта.
@@ -1791,15 +1885,15 @@ impl App {
                     ..Default::default()
                 }
             })
-            .width(Length::Fixed(520.0))
+            .width(Length::Fixed(580.0_f32.min((self.window_size.width - 32.0).max(280.0))))
             // Высота ограничена реальным размером окна, основная часть прокручивается.
             .height(Length::Fixed(
                 (if draft.grid_color_manual && self.show_color_picker == Some(ColorPickerKind::GridColor) {
-                    if draft.ftp_enabled { 900.0_f32 } else { 730.0_f32 }
+                    if draft.ftp_enabled { 1050.0_f32 } else { 880.0_f32 }
                 } else if draft.ftp_enabled {
-                    740.0_f32
+                    890.0_f32
                 } else {
-                    540.0_f32
+                    690.0_f32
                 }).min((self.window_size.height - 64.0).max(240.0))
             ))
             .into()

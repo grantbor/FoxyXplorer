@@ -29,6 +29,22 @@ fn grid_node_hit_test(click: Point, pt: Point, name: &str, show_label: bool) -> 
         && click.y >= top && click.y <= top + height
 }
 
+/// Fit a Wikimapia name into the standard 220 px context menu header.
+fn wikimapia_menu_label(name: &str) -> String {
+    // The menu has 4 px outer and 12 px label padding on each side.
+    // Measure using the existing 14 px label helper (16 px extra padding),
+    // conservatively fitting the actual 13 px menu font.
+    let fits = |s: &str| super::waypoint_label::waypoint_label_bounds(Point::ORIGIN, s).width <= 200.0;
+    if fits(name) { return name.to_owned(); }
+    let mut prefix = name.to_owned();
+    while !prefix.is_empty() {
+        prefix.pop();
+        let candidate = format!("{}…", prefix.trim_end());
+        if fits(&candidate) { return candidate; }
+    }
+    "…".to_owned()
+}
+
 fn reference_point_menu(name: &str, lat: f64, lon: f64) -> Vec<crate::ContextMenuItem> {
     let add_label = t!("msg_0246");
     vec![
@@ -307,7 +323,7 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
                 // ============================================================
                 // ПРИОРИТЕТ 5: пустое место
                 // ============================================================
-                let items = vec![
+                let mut items = vec![
                     crate::ContextMenuItem::Action(
                         t!("msg_0073").to_string(),
                         Message::CopyCoordinates(lat, lon),
@@ -317,6 +333,18 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
                         Message::AddWaypointAt(lon, lat),
                     ),
                 ];
+                // Preserve waypoint/track/Wiki priorities and all ordinary
+                // background-map actions. Wikimapia is a read-only extension.
+                if let Some(place) = super::wikimapia::hit_place(self.app, bounds, (mx, my)) {
+                    items.insert(0, crate::ContextMenuItem::Label(wikimapia_menu_label(&place.name)));
+                    items.push(crate::ContextMenuItem::Separator);
+                    items.push(crate::ContextMenuItem::Action(
+                        t!("wm_info").into(), Message::OpenWikimapiaInfo(place.id, place.name.clone()),
+                    ));
+                    items.push(crate::ContextMenuItem::Action(
+                        t!("wm_open").into(), Message::OpenUrl(crate::wikimapia::place_url(place.id)),
+                    ));
+                }
                 return Some(iced::widget::Action::publish(
                     Message::ShowContextMenu(self.app.global_cursor, items),
                 ));
@@ -599,6 +627,16 @@ mod reference_point_context_tests {
     }
 
     #[test]
+    fn wikimapia_menu_label_fits_standard_header() {
+        assert_eq!(wikimapia_menu_label("Школа"), "Школа");
+        let name = "Территория бывшего домостроительного комбината № 1";
+        let label = wikimapia_menu_label(name);
+        assert!(label.ends_with('…'));
+        assert!(name.starts_with(label.trim_end_matches('…')));
+        assert!(super::super::waypoint_label::waypoint_label_bounds(Point::ORIGIN, &label).width <= 200.0);
+    }
+
+    #[test]
     fn context_menu_preserves_reference_point_name_and_coordinates() {
         let items = reference_point_menu("H12", 54.945816, 83.084312);
         assert_eq!(items.len(), 3);
@@ -664,7 +702,10 @@ impl<'a> canvas::Program<Message> for AttributionProgram<'a> {
     ) -> Vec<Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let dem_visible = self.app.dem.visible(self.app.current_dem_view()).is_some();
-        let rows = attribution_rows(self.app.online_basemap(), dem_visible);
+        let mut rows = attribution_rows(self.app.online_basemap(), dem_visible);
+        if self.app.wikimapia.enabled {
+            rows.push(("© Wikimapia.org · CC BY-SA 3.0", 245.0));
+        }
         let right = (bounds.width - 4.0).max(0.0);
         for (row, (text, target_width)) in rows.into_iter().enumerate() {
             // Basemap first (bottom), DEM second (above). With just one
@@ -686,6 +727,17 @@ impl<'a> canvas::Program<Message> for AttributionProgram<'a> {
                 align_y: iced::alignment::Vertical::Center,
                 ..Default::default()
             });
+        }
+        if self.app.wikimapia.enabled {
+            let status = self.app.wikimapia.status(crate::wikimapia::viewport(self.app));
+            let width = 300.0_f32.min((bounds.width - 8.0).max(0.0));
+            let y = attribution_top(bounds.height, self.app.online_basemap().is_some() as usize + dem_visible as usize + 1);
+            if y >= 0.0 && width > 0.0 {
+                frame.fill_rectangle(Point::new(right-width,y),Size::new(width,ONLINE_ATTR_HEIGHT),Color::from_rgba8(0,0,0,0.6));
+                frame.fill_text(canvas::Text {content: status, position: Point::new(right-4.0,y+ONLINE_ATTR_HEIGHT/2.0),
+                    color: Color::WHITE,size:iced::Pixels(11.0),align_x:iced::widget::text::Alignment::Right,
+                    align_y:iced::alignment::Vertical::Center,..Default::default()});
+            }
         }
         vec![frame.into_geometry()]
     }

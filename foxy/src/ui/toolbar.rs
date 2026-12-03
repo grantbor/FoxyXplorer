@@ -60,6 +60,13 @@ impl App {
             ),
             with_tooltip(
                 self.icon_toggle_button(
+                    lucide_iced::bytes::MAP_PINNED,
+                    self.wikimapia.enabled, Message::ToggleWikimapia,
+                ),
+                if self.wikimapia.enabled { t!("wm_hide") } else { t!("wm_show") }
+            ),
+            with_tooltip(
+                self.icon_toggle_button(
                     lucide_iced::bytes::RULER,
                     self.show_area_labels,
                     Message::ToggleAreaLabels,
