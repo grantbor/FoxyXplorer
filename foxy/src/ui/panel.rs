@@ -244,25 +244,25 @@ impl App {
         // Список локальных карт
         for (i, l) in self.layers.iter().enumerate() {
             list = list.push(
-                self.list_item(&l.name, self.active == i, Message::Layer(i))
+                self.list_item(lucide_iced::bytes::FOLDER_KANBAN, &l.name, self.active == i, Message::Layer(i))
             );
         }
         
         // OSM (было)
         let osm_idx = self.layers.len();
         list = list.push(
-            self.list_item("Openstreetmap (HOT)", self.osm_active() && self.active == osm_idx, Message::Layer(osm_idx))
+            self.list_item(lucide_iced::bytes::GLOBE, "Openstreetmap (HOT)", self.osm_active() && self.active == osm_idx, Message::Layer(osm_idx))
         );
         
         // Sentinel-2 (новое)
         let s2_idx = self.layers.len() + 1;
         list = list.push(
-            self.list_item("Sentinel-2 cloudless", self.active == s2_idx, Message::Layer(s2_idx))
+            self.list_item(lucide_iced::bytes::GLOBE, "Sentinel-2 cloudless", self.active == s2_idx, Message::Layer(s2_idx))
         );
         
         let esri_idx = self.layers.len() + 2;
         list = list.push(
-            self.list_item("ESRI World Imagery", self.active == esri_idx, Message::Layer(esri_idx))
+            self.list_item(lucide_iced::bytes::GLOBE, "ESRI World Imagery", self.active == esri_idx, Message::Layer(esri_idx))
         );
         
         column![

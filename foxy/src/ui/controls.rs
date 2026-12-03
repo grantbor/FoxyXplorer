@@ -165,6 +165,7 @@ impl App {
     // =========================================================
     pub fn list_item<'a>(
         &'a self,
+        icon: &'static [u8],
         label: &str,
         is_selected: bool,
         msg: Message,
@@ -199,9 +200,14 @@ impl App {
 
         button(
             container(
-                text(content)
-                    .wrapping(iced::widget::text::Wrapping::None)
-                    .size(14),
+                iced::widget::row![
+                    lucide_iced::themed_icon(icon, 16.0),
+                    text(content)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .size(14),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
             )
             .width(Length::Fill)
             .align_x(Alignment::Start),
