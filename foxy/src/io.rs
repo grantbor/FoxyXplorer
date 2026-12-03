@@ -177,26 +177,19 @@ pub fn load_user_file(path: &Path, next_id: &mut u64) -> Result<LoadedContent, S
             t.name
         };
         
-        let callsign = detect_callsign(&name).unwrap_or_default();
-        
-        let color_from_callsign: Option<[u8; 3]> = match callsign.as_str() {
-            "Veter"   => Some([255, 0, 255]),
-            "BPLA"    => Some([0, 255, 255]),
-            "Bort"    => Some([255, 255, 255]),
-            "Zadacha" => Some([0, 0, 0]),
-            _         => None,
-        };
+        let callsign = crate::util::coords::parse_named_track(&name)
+            .map(|named| named.callsign)
+            .or_else(|| detect_callsign(&name)).unwrap_or_default();
 
-        let color = if let Some(c) = color_from_callsign {
-            c
-        } else if let Some(c) = t.gpx_color.as_deref().and_then(parse_gpx_color) {
+        let source_color = if let Some(c) = t.gpx_color.as_deref().and_then(parse_gpx_color) {
             c
         } else if t.style.color != 0 {
             ozi_to_rgb(t.style.color)
         } else {
             next_color(i)
         };
-        
+        let color = crate::util::coords::imported_track_color(&callsign, source_color);
+
         let mut track = Track {
             id: *next_id,
             name: name.clone(), 
@@ -524,6 +517,36 @@ fn add_wpt_extras(bytes: Vec<u8>, waypoints: &[&Waypoint]) -> Result<Vec<u8>, St
         return Err(crate::tf!("msg_0405", expected = waypoints.len(), actual = count));
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod track_template_import_tests {
+    use super::*;
+
+    #[test]
+    fn airborne_gpx_and_plt_keep_the_three_allowed_colors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut next_id = 1;
+        for callsign in ["BPLA", "Bort"] {
+            for (name, color) in [("White", [255, 255, 255]),
+                ("Cyan", [0, 255, 255]), ("Yellow", [255, 255, 0])]
+            {
+                let gpx = dir.path().join("track.gpx");
+                std::fs::write(&gpx, format!(r#"<gpx version="1.1"><trk><name>20261122_{callsign}7</name><extensions><DisplayColor>{name}</DisplayColor></extensions><trkseg><trkpt lat="55" lon="83"/></trkseg></trk></gpx>"#)).unwrap();
+                let plt = dir.path().join("track.plt");
+                std::fs::write(&plt, format!("OziExplorer Track Point File Version 2.1\nWGS 84\nAltitude is in Feet\nReserved 3\n0,2,{},20261122_{callsign}7,0,0,2,0,-1,0\n1\n55,83,1,-777,0\n", rgb_to_ozi(color))).unwrap();
+                for path in [&gpx, &plt] {
+                    let before = std::fs::read(path).unwrap();
+                    let content = load_user_file(path, &mut next_id).unwrap();
+                    let track = &content.tracks[0];
+                    assert_eq!(track.color, color);
+                    assert_eq!(track.props.line_color, color);
+                    assert_eq!(track.props.line_width, 1.0);
+                    assert_eq!(std::fs::read(path).unwrap(), before);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

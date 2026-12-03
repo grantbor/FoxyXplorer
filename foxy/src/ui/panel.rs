@@ -671,11 +671,25 @@ impl App {
             } else {
                 name_area.on_release(Message::SelectWaypoint(wp_id)).interaction(drag_cursor)
             };
+            let mut coordinate_items = vec![ContextMenuItem::Label(w.name.clone())];
+            for format in [coord::CoordFormat::Decimal, coord::CoordFormat::DegMin, coord::CoordFormat::DegMinSec] {
+                let value = crate::util::coords::format_coordinate_menu_pair(w.lat, w.lon, format);
+                coordinate_items.push(ContextMenuItem::Action(
+                    value.clone(), Message::CopyFormattedCoordinates(value),
+                ));
+            }
+            let coordinate_cell = mouse_area(
+                container(text(coord).size(11).font(iced::Font::MONOSPACE))
+                    .width(Length::Fixed(80.0))
+                    .height(Length::Fill)
+                    .align_x(Alignment::End)
+                    .align_y(Alignment::Center)
+            ).on_right_press(Message::ShowContextMenu(self.global_cursor, coordinate_items));
             let r = row![
                 self.visibility_button(w.visible, Message::ToggleWaypointVisible(w.id, !w.visible)),
                 icon,
                 container(name_area).width(Length::Fill).clip(true),
-                container(text(coord).size(11).font(iced::Font::MONOSPACE)).width(Length::Fixed(80.0)).align_x(Alignment::End),
+                coordinate_cell,
                 container(column![
                     text(date).size(11).font(iced::Font::MONOSPACE),
                     text(time).size(11).font(iced::Font::MONOSPACE),

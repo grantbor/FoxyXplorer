@@ -76,30 +76,50 @@ pub(crate) fn parse_named_track(name: &str) -> Option<NamedTrack> {
     })
 }
 
+/// Bort and BPLA share the same reserved colors. Keep their former default
+/// colors when there is no suitable color to preserve.
+fn airborne_default_color(callsign: &str) -> Option<[u8; 3]> {
+    if callsign.eq_ignore_ascii_case("BPLA") { Some([0, 255, 255]) }
+    else if callsign.eq_ignore_ascii_case("Bort") { Some([255, 255, 255]) }
+    else { None }
+}
+
+fn airborne_track_color(color: [u8; 3]) -> bool {
+    matches!(color, [255, 255, 255] | [0, 255, 255] | [255, 255, 0])
+}
+
 pub(crate) fn exclusive_track_color(color: [u8; 3]) -> bool {
-    matches!(color,
-        [0, 255, 255] | [255, 255, 255] | [255, 0, 255] | [0, 0, 0])
+    airborne_track_color(color) || matches!(color, [255, 0, 255] | [0, 0, 0])
 }
 
 pub(crate) fn fixed_track_color(callsign: &str) -> Option<[u8; 3]> {
     match callsign {
-        "BPLA" => Some([0, 255, 255]),
-        "Bort" => Some([255, 255, 255]),
         "Veter" => Some([255, 0, 255]),
         "Zadacha" => Some([0, 0, 0]),
         _ => None,
     }
 }
 
-/// Keep the existing color if the user clicks an exclusive color for
-/// an ordinary, correctly named track. Never replace that click with red.
+/// The importer also recognizes loose callsigns outside the naming template.
+/// Preserve an explicitly supplied airborne color instead of overwriting it.
+pub(crate) fn imported_track_color(callsign: &str, color: [u8; 3]) -> [u8; 3] {
+    if let Some(default) = airborne_default_color(callsign) {
+        if airborne_track_color(color) { color } else { default }
+    } else {
+        fixed_track_color(callsign).unwrap_or(color)
+    }
+}
+
+/// A prohibited click keeps the existing color, including on legacy tracks.
 pub(crate) fn requested_track_color(
     description: &str,
     current: [u8; 3],
     requested: [u8; 3],
 ) -> [u8; 3] {
     let Some(named) = parse_named_track(description) else { return requested; };
-    if let Some(fixed) = fixed_track_color(&named.callsign) {
+    if airborne_default_color(&named.callsign).is_some() {
+        if airborne_track_color(requested) { requested } else { current }
+    } else if let Some(fixed) = fixed_track_color(&named.callsign) {
         fixed
     } else if exclusive_track_color(requested) {
         current
@@ -108,16 +128,28 @@ pub(crate) fn requested_track_color(
     }
 }
 
-/// Normalize imported and edited tracks whose names match the template.
-/// An already-invalid exclusive color on an ordinary imported track has no
-/// valid prior color to restore, so it receives the normal default red.
+pub(crate) fn apply_callsign_style(props: &mut TrackProps, callsign: &str) {
+    props.line_width = if airborne_default_color(callsign).is_some() { 1.0 } else { 2.0 };
+    props.line_color = imported_track_color(callsign, props.line_color);
+    if airborne_default_color(callsign).is_none() && fixed_track_color(callsign).is_none()
+        && exclusive_track_color(props.line_color)
+    {
+        props.line_color = [255, 0, 0];
+    }
+}
+
+/// Apply the naming template at import or when the user explicitly edits it.
 pub(crate) fn enforce_named_track_style(props: &mut TrackProps) {
     let Some(named) = parse_named_track(&props.description) else { return; };
-    props.line_width = if named.callsign == "BPLA" { 1.0 } else { 2.0 };
-    if let Some(fixed) = fixed_track_color(&named.callsign) {
-        props.line_color = fixed;
-    } else if exclusive_track_color(props.line_color) {
-        props.line_color = [255, 0, 0];
+    apply_callsign_style(props, &named.callsign);
+}
+
+/// Do not silently migrate legacy tracks when editing unrelated properties.
+pub(crate) fn enforce_named_track_style_if_changed(props: &mut TrackProps, previous: &TrackProps) {
+    if props.description != previous.description || props.line_color != previous.line_color
+        || props.line_width != previous.line_width
+    {
+        enforce_named_track_style(props);
     }
 }
 
@@ -143,7 +175,7 @@ mod named_track_tests {
     fn enforces_colors_and_line_widths() {
         for (name, color, width) in [
             ("20261122_BPLA7", [0, 255, 255], 1.0),
-            ("20261122_Bort7", [255, 255, 255], 2.0),
+            ("20261122_Bort7", [255, 255, 255], 1.0),
             ("20261122_Veter7", [255, 0, 255], 2.0),
             ("Zadacha7_20261122", [0, 0, 0], 2.0),
             ("20261122_Lisa7", [255, 0, 0], 2.0),
@@ -159,13 +191,67 @@ mod named_track_tests {
     }
 
     #[test]
+    fn both_airborne_callsigns_allow_all_three_reserved_colors() {
+        for callsign in ["BPLA", "Bort", "bpla", "bort"] {
+            let name = format!("20261122_{callsign}7");
+            for color in [[255, 255, 255], [0, 255, 255], [255, 255, 0]] {
+                let mut props = TrackProps { description: name.clone(), line_color: color,
+                    line_width: 2.0, ..Default::default() };
+                enforce_named_track_style(&mut props);
+                assert_eq!(props.line_width, 1.0);
+                assert_eq!(props.line_color, color);
+                assert_eq!(imported_track_color(callsign, color), color);
+                assert_eq!(requested_track_color(&name, [255, 0, 0], color), color);
+                assert_eq!(requested_track_color(&name, color, [255, 0, 0]), color);
+                assert_eq!(requested_track_color(&name, color, [0, 0, 0]), color);
+                assert_eq!(requested_track_color(&name, color, [255, 0, 255]), color);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_named_tracks_reject_all_three_airborne_colors() {
+        for color in [[255, 255, 255], [0, 255, 255], [255, 255, 0]] {
+            let mut props = TrackProps { description: "20261122_Lisa7".into(),
+                line_color: color, ..Default::default() };
+            enforce_named_track_style(&mut props);
+            assert_eq!(props.line_color, [255, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn unrelated_property_edit_does_not_migrate_legacy_tracks() {
+        for (name, color) in [("20261122_Bort7", [255, 255, 255]),
+            ("20261122_Lisa7", [255, 255, 0])]
+        {
+            let previous = TrackProps { description: name.into(), line_color: color,
+                line_width: 2.0, ..Default::default() };
+            let mut draft = previous.clone();
+            draft.fill_color = [1, 2, 3];
+            enforce_named_track_style_if_changed(&mut draft, &previous);
+            assert_eq!(draft.line_width, previous.line_width);
+            assert_eq!(draft.line_color, previous.line_color);
+            draft.description.push_str("_A");
+            enforce_named_track_style_if_changed(&mut draft, &previous);
+            if name.contains("Bort") {
+                assert_eq!(draft.line_width, 1.0);
+                assert_eq!(draft.line_color, color);
+            } else {
+                assert_eq!(draft.line_color, [255, 0, 0]);
+            }
+        }
+    }
+
+    #[test]
     fn forbidden_click_keeps_the_current_color() {
         let name = "20261122_Lisa7";
         let current = [12, 34, 56];
         assert_eq!(requested_track_color(name, current, [0, 255, 255]), current);
         assert_eq!(requested_track_color(name, current, [0, 0, 0]), current);
         assert_eq!(requested_track_color(name, current, [6, 7, 8]), [6, 7, 8]);
-        assert_eq!(requested_track_color("20261122_BPLA7", current, [6, 7, 8]), [0, 255, 255]);
+        assert_eq!(requested_track_color(name, current, [255, 255, 255]), current);
+        assert_eq!(requested_track_color(name, current, [255, 255, 0]), current);
+        assert_eq!(requested_track_color("20261122_BPLA7", current, [6, 7, 8]), current);
     }
 }
 
@@ -219,9 +305,69 @@ pub fn build_template(d: &TrackProps) -> String {
     }
 }
 
+// Only the waypoint copy menu uses hemisphere-first formatting. Keep the
+// shared coordinate formatter unchanged for the other displays and exports.
+pub(crate) fn format_coordinate_menu_pair(lat: f64, lon: f64, format: coord::CoordFormat) -> String {
+    let prefix = |value, axis| {
+        let formatted = coord::format_coord(value, axis, format);
+        if format == coord::CoordFormat::Decimal {
+            return formatted;
+        }
+        match formatted.rsplit_once(' ') {
+            Some((number, hemisphere)) => format!("{hemisphere} {number}"),
+            None => formatted,
+        }
+    };
+    format!("{}  {}", prefix(lat, coord::Axis::Lat), prefix(lon, coord::Axis::Lon))
+}
+
+// Match the hemisphere letters understood by the single-coordinate parser.
+fn hemisphere_axis(c: char) -> Option<coord::Axis> {
+    match c {
+        'N' | 'n' | 'S' | 's' | 'С' | 'с' | 'Ю' | 'ю' => Some(coord::Axis::Lat),
+        'E' | 'e' | 'W' | 'w' | 'В' | 'в' | 'З' | 'з' => Some(coord::Axis::Lon),
+        _ => None,
+    }
+}
+
+fn parse_hemisphere_pair(input: &str) -> Option<(f64, f64)> {
+    let input = input.trim();
+    let mut letters = input.char_indices().filter_map(|(i, c)|
+        hemisphere_axis(c).map(|axis| (i, c, axis)));
+    let (first, first_char, first_axis) = letters.next()?;
+    let (second, second_char, second_axis) = letters.next()?;
+    if letters.next().is_some() || first_axis != coord::Axis::Lat || second_axis != coord::Axis::Lon {
+        return None;
+    }
+    // Both letters precede their coordinates, or both follow them (our
+    // format_pair output). Do not silently drop a hemisphere or a sign.
+    let split = if first == 0 {
+        second
+    } else if second + second_char.len_utf8() == input.len() {
+        first + first_char.len_utf8()
+    } else {
+        return None;
+    };
+    let (lat, lon) = input.split_at(split);
+    let parse = |value: &str, axis: coord::Axis| {
+        if !value.chars().all(|c| hemisphere_axis(c).is_some() || c.is_whitespace()
+            || c.is_ascii_digit() || matches!(c, '.' | ',' | '°' | 'o' | 'O' | '\'' | '"' | '′' | '″'))
+        {
+            return None;
+        }
+        let value = value.replace('o', "°").replace('O', "°");
+        coord::parse_coord(&value, axis).ok().filter(|v| v.is_finite())
+    };
+    Some((parse(lat, coord::Axis::Lat)?, parse(lon, coord::Axis::Lon)?))
+}
+
 pub fn parse_coords(input: &str, grid: Option<&Grid>, declination: f64) -> Option<(f64, f64)> {
     let trimmed = input.trim();
     if trimmed.is_empty() { return None; }
+
+    if let Some(pair) = parse_hemisphere_pair(trimmed) {
+        return Some(pair);
+    }
 
     if let Some(c) = trimmed.chars().next() {
         if c.is_alphabetic() {
@@ -243,6 +389,15 @@ pub fn parse_coords(input: &str, grid: Option<&Grid>, declination: f64) -> Optio
             }
             return None;
         }
+    }
+
+    // An invalid hemisphere-bearing pair must not fall through to the
+    // permissive legacy numeric parser. Preserve plain numeric inputs,
+    // including scientific notation, which may contain e/E.
+    if trimmed.chars().any(|c| hemisphere_axis(c).is_some())
+        && !trimmed.split_whitespace().all(|p| p.replace(',', ".").parse::<f64>().is_ok())
+    {
+        return None;
     }
 
     // A Latin o/O is a keyboard-friendly alternative to the degree symbol.
@@ -311,6 +466,77 @@ mod coordinate_input_tests {
         assert_pair("55O26'34.87'' 82O12'10.5''", lat, lon);
         assert_pair("55°26'34.87\" 82o12'10.5''", lat, lon);
         assert_pair("-55o26.5' 82o12.25'", -(55.0 + 26.5 / 60.0), 82.0 + 12.25 / 60.0);
+    }
+
+    #[test]
+    fn accepts_hemisphere_prefixes_and_suffixes() {
+        let lat = 54.0 + 45.078 / 60.0;
+        let lon = 83.0 + 3.466 / 60.0;
+        assert_pair("N 54°45.078′ E 083°03.466′", lat, lon);
+        assert_pair("54°45.078′ N 083°03.466′ E", lat, lon);
+        assert_pair("s54°45,078′ w083°03,466′", -lat, -lon);
+        assert_pair("Ю 54°45.078′ З 083°03.466′", -lat, -lon);
+        assert_pair("N 54°44′40″ E 083°03′43″",
+            54.0 + 44.0 / 60.0 + 40.0 / 3600.0,
+            83.0 + 3.0 / 60.0 + 43.0 / 3600.0);
+        assert_pair("S 0°30′ W 0°15′", -0.5, -0.25);
+    }
+
+    #[test]
+    fn accepts_fractional_minutes_and_seconds_with_or_without_hemispheres() {
+        let lat = 54.0 + 45.078 / 60.0;
+        let lon = 83.0 + 3.466 / 60.0;
+        for input in ["N 54°45.078′ E 83°03.466′", "54°45.078′ N 83°03.466′ E",
+            "54°45.078′ 83°03.466′"] {
+            assert_pair(input, lat, lon);
+        }
+        for input in ["S 54°45.078′ W 83°03.466′", "54°45.078′ S 83°03.466′ W",
+            "-54°45.078′ -83°03.466′"] {
+            assert_pair(input, -lat, -lon);
+        }
+        let lat = 54.0 + 44.0 / 60.0 + 40.25 / 3600.0;
+        let lon = 83.0 + 3.0 / 60.0 + 43.75 / 3600.0;
+        for input in ["N 54°44′40.25″ E 83°03′43.75″", "54°44′40.25″ N 83°03′43.75″ E",
+            "54°44′40.25″ 83°03′43.75″", "С 54°44′40,25″ В 83°03′43,75″"] {
+            assert_pair(input, lat, lon);
+        }
+        for input in ["S 54°44′40.25″ W 83°03′43.75″", "54°44′40.25″ S 83°03′43.75″ W",
+            "-54°44′40.25″ -83°03′43.75″", "Ю 54°44′40,25″ З 83°03′43,75″"] {
+            assert_pair(input, -lat, -lon);
+        }
+    }
+
+    #[test]
+    fn coordinate_menu_places_hemisphere_first() {
+        assert_eq!(format_coordinate_menu_pair(54.5, 83.25, coord::CoordFormat::Decimal),
+            "54.500000  83.250000");
+        assert_eq!(format_coordinate_menu_pair(54.5, 83.25, coord::CoordFormat::DegMin),
+            "N 54°30.0000'  E 83°15.0000'");
+        assert_eq!(format_coordinate_menu_pair(-54.5, -83.25, coord::CoordFormat::DegMinSec),
+            "S 54°30'00.00\"  W 83°15'00.00\"");
+    }
+
+    #[test]
+    fn copied_coordinate_formats_roundtrip() {
+        for (lat, lon) in [(54.7513, 83.057766), (-0.5, -0.25), (0.0, 0.0), (-54.7513, 179.99999)] {
+            for format in [coord::CoordFormat::Decimal, coord::CoordFormat::DegMin, coord::CoordFormat::DegMinSec] {
+                for value in [coord::format_pair(lat, lon, format), format_coordinate_menu_pair(lat, lon, format)] {
+                    let (actual_lat, actual_lon) = parse_coords(&value, None, 0.0).unwrap();
+                    assert!((actual_lat - lat).abs() <= 2e-6, "{value}");
+                    assert!((actual_lon - lon).abs() <= 2e-6, "{value}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_hemisphere_pairs() {
+        for input in ["N 54°60′ E 83°3′", "N 91° E 83°", "N 54° E 181°",
+            "54° N 83° N", "54° E 83° N", "N 54° 83°", "54° S 83°",
+            "N -54° E 83°", "N 54° E 83° garbage", "N 54°44′60″ E 83°3′43″"] {
+            assert!(parse_coords(input, None, 0.0).is_none(), "{input}");
+        }
+        assert_pair("5e1 8e1", 50.0, 80.0);
     }
 
     #[test]

@@ -1061,9 +1061,13 @@ impl App {
 
         for (idx, item) in state.items.iter().enumerate() {
             match item {
-                ContextMenuItem::Action(label, _) => {
+                ContextMenuItem::Action(label, action) => {
+                    let label = if matches!(action, Message::CopyFormattedCoordinates(_)) {
+                        text(label.clone()).size(13).font(iced::Font::MONOSPACE)
+                            .wrapping(iced::widget::text::Wrapping::None)
+                    } else { text(label.clone()).size(14) };
                     menu = menu.push(
-                        button(text(label.clone()).size(14))
+                        button(label)
                             .width(Length::Fill)
                             .padding([4, 12])
                             .on_press(Message::ContextMenuSelect(idx))
@@ -1071,8 +1075,13 @@ impl App {
                     );
                 }
                 ContextMenuItem::Label(label) => {
+                    let label = text(label.clone()).size(13);
+                    let label = if state.is_coordinate_menu() {
+                        label.wrapping(iced::widget::text::Wrapping::None)
+                    } else { label };
                     menu = menu.push(
-                        container(text(label.clone()).size(13))
+                        container(label)
+                            .clip(state.is_coordinate_menu())
                             .width(Length::Fill)
                             .padding([4, 12])
                             .style(|theme: &Theme| {
@@ -1113,7 +1122,7 @@ impl App {
                     ..Default::default()
                 }
             })
-            .width(Length::Fixed(220.0))
+            .width(Length::Fixed(state.width()))
             .into()
     }
     pub(crate) fn view_waypoint_projection_modal<'a>(

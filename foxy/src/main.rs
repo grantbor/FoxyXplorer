@@ -97,6 +97,17 @@ pub(crate) struct ContextMenuState {
     pub items: Vec<ContextMenuItem>,
 }
 
+impl ContextMenuState {
+    fn is_coordinate_menu(&self) -> bool {
+        self.items.iter().any(|item| matches!(item,
+            ContextMenuItem::Action(_, Message::CopyFormattedCoordinates(_))))
+    }
+
+    fn width(&self) -> f32 {
+        if self.is_coordinate_menu() { 320.0 } else { 220.0 }
+    }
+}
+
 pub(crate) struct Layer {
     pub(crate) name: String,
     pub(crate) kit_name: String,
@@ -520,6 +531,7 @@ pub(crate) enum Message {
     AddWaypointAt(f64, f64),  // lon, lat
     AddNamedWaypoint(String, f64, f64), // name, lon, lat: copy of grid/Wiki point
     CopyCoordinates(f64, f64),  // lat, lon
+    CopyFormattedCoordinates(String),
     SplitTrackAt(u64, usize, usize), // track_id, seg_idx, pt_idx
     OpenWaypointProjection(u64),
     CloseWaypointProjection,
@@ -1876,12 +1888,19 @@ impl App {
         if let Some(ctx) = &self.context_menu {
             let menu_ui = self.view_context_menu(ctx);
 
+            // Coordinate menus originate near the right edge of the sidebar.
+            // Keep the entire three-format menu inside the window.
+            let (menu_x, menu_y) = if ctx.is_coordinate_menu() {
+                (ctx.x.clamp(0.0, (self.window_size.width - ctx.width()).max(0.0)),
+                 ctx.y.clamp(0.0, (self.window_size.height - 160.0).max(0.0)))
+            } else { (ctx.x, ctx.y) };
+
             // Отступы через Space вместо padding
             let positioned_menu = container(
                 column![
-                    Space::new().height(Length::Fixed(ctx.y)),
+                    Space::new().height(Length::Fixed(menu_y)),
                     row![
-                        Space::new().width(Length::Fixed(ctx.x)),
+                        Space::new().width(Length::Fixed(menu_x)),
                         menu_ui,
                     ]
                 ]

@@ -724,7 +724,8 @@ impl App {
             | Message::SaveAndLoadSession | Message::SaveAndLoadSessionSaved(_) 
             | Message::ConfirmClearAll | Message::ExecuteClearAll | Message::CancelClearAll | Message::GlobalCursorMoved(_) 
             | Message::ShowContextMenu(_, _) | Message::ContextMenuClose | Message::ContextMenuSelect(_) 
-            | Message::CopyCoordinates(_, _) | Message::ToggleTheme | Message::RefreshSystemTheme 
+            | Message::CopyCoordinates(_, _) | Message::CopyFormattedCoordinates(_)
+            | Message::ToggleTheme | Message::RefreshSystemTheme
             | Message::OpenAbout | Message::CloseAbout
             | Message::OpenDataLicenses | Message::CloseDataLicenses
             | Message::OpenWikimapiaInfo(..) | Message::CloseWikimapiaInfo
@@ -3118,7 +3119,9 @@ impl App {
                 }
             }
             Message::CopyCoordinates(lat, lon) => {
-                let text = format!("{:.6} {:.6}", lat, lon);
+                return self.update_ui(Message::CopyFormattedCoordinates(format!("{:.6} {:.6}", lat, lon)));
+            }
+            Message::CopyFormattedCoordinates(text) => {
                 self.status = format!("{} {}", t!("msg_0229"), text);
                 return iced::clipboard::write(text);
             }
@@ -3885,7 +3888,6 @@ impl App {
                     let mut draft = backup.props.clone();
                     // Importers may store the name without populating template fields.
                     let recognized = crate::util::coords::parse_named_track(&draft.description);
-                    let is_named = recognized.is_some();
                     if let Some(named) = recognized {
                         draft.date_str = named.date_str;
                         draft.callsign = named.callsign;
@@ -3893,14 +3895,11 @@ impl App {
                         draft.num2 = named.num2;
                         draft.suffix = named.suffix;
                     }
-                    crate::util::coords::enforce_named_track_style(&mut draft);
                     
                     // 2. Ссылка `t` больше не используется, теперь можно менять self
                     if !self.readonly_track(id) { self.push_undo(t!("msg_0045")); }
                     self.track_backup = if self.readonly_track(id) { None } else { Some(backup) };
                     self.modal = Some(Modal::TrackProps { track_id: id, draft });
-                    // Preview normalization only for tracks with recognized names.
-                    if is_named && !self.readonly_track(id) { self.update_track_preview(id); }
                 }
             }
             Message::ApplyTrackProps => {
@@ -4266,20 +4265,7 @@ impl App {
                 let mut tid = None;
                 if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal {
                     draft.callsign = cs.clone();
-                    draft.line_color = match cs.as_str() {
-                        "Veter" => [255, 0, 255],
-                        "BPLA" => [0, 255, 255],
-                        "Bort" => [255, 255, 255],
-                        "Zadacha" => [0, 0, 0],
-                        _ => draft.line_color,
-                    };
-                    draft.line_width = if cs == "BPLA" { 1.0 } else { 2.0 };
-                    
-                    let is_lisa_like = matches!(cs.as_str(), "Lisa" | "Avtonom" | "Kinolog" | "Pegas");
-                    let forbidden = [[0, 255, 255], [255, 0, 255], [255, 255, 255], [0, 0, 0]];
-                    if is_lisa_like && forbidden.contains(&draft.line_color) {
-                        draft.line_color = [255, 0, 0];
-                    }
+                    crate::util::coords::apply_callsign_style(draft, &cs);
                     draft.description = build_template(draft);
                     tid = Some(*track_id);
                 }
@@ -5967,9 +5953,9 @@ impl App {
     // =========================================================================
     pub(crate) fn update_track_preview(&mut self, id: u64) {
         if let Some(Modal::TrackProps { draft, .. }) = &mut self.modal {
-            // Shared protection for imported names, edited names and line widths.
-            crate::util::coords::enforce_named_track_style(draft);
             if let Some(t) = self.tracks.iter_mut().find(|t| t.id == id) {
+                // Opening properties or changing unrelated fields must not migrate old tracks.
+                crate::util::coords::enforce_named_track_style_if_changed(draft, &t.props);
                 let t_mut = Arc::make_mut(t);
                 if t_mut.area.is_some() { draft.poly_type = domain::PolyType::Polygon; }
                 t_mut.props = draft.clone();
