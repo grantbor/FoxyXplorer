@@ -511,6 +511,10 @@
     "ru": "Км/ч",
     "en": "KPH"
   },
+  "tracklist_gps_speed": {
+    "ru": "GPS км/ч",
+    "en": "GPS km/h"
+  },
   "msg_0129": {
     "ru": "В центр",
     "en": "Center"
@@ -788,8 +792,8 @@
     "en": "Select tracks and waypoints (S)"
   },
   "msg_0195": {
-    "ru": "Редактирование треков и областей (D)",
-    "en": "Edit tracks and areas (D)"
+    "ru": "Редактирование треков и областей (D; Alt+Delete — разрыв между выделенными соседними точками)",
+    "en": "Edit tracks and areas (D; Alt+Delete — break links between selected neighbours)"
   },
   "msg_0196": {
     "ru": "Рисование трек поточечно (T)",
@@ -2534,5 +2538,81 @@
   "map_selected_objects": {
     "ru": "Выделено: треков и областей — {tracks}, точек — {waypoints}",
     "en": "Selected: tracks and areas — {tracks}, waypoints — {waypoints}"
+  },
+  "recovery_untangle_diagnosis": {
+    "ru": "Переплетённые последовательности точек",
+    "en": "Interleaved point sequences"
+  },
+  "recovery_untangle_undo": {
+    "ru": "Распутывание последовательностей трека",
+    "en": "Untangle track sequences"
+  },
+  "recovery_untangle_status": {
+    "ru": "Геометрия распутана; время не восстановлено",
+    "en": "Geometry untangled; timestamps not repaired"
+  },
+  "recovery_untangle_copy": {
+    "ru": "распутана геометрия",
+    "en": "geometry untangled"
+  },
+  "recovery_untangle_warning": {
+    "ru": "Восстанавливается только геометрия. Исходные метки времени сохраняются и могут идти не по порядку. Скорость и длительность на этом участке недостоверны.",
+    "en": "Only geometry is restored. Original timestamps are retained and may be out of order. Speed and duration in this section are unreliable."
+  },
+  "break_track_links_button": {
+    "ru": "Разорвать",
+    "en": "Break"
+  },
+  "break_track_links_undo": {
+    "ru": "Разорвать трек без удаления точек",
+    "en": "Break track links without deleting points"
+  },
+  "break_track_links_status": {
+    "ru": "Разрывов: {count}. Все точки сохранены.",
+    "en": "Links broken: {count}. All points retained."
+  },
+  "recovery_uav_transfers": {
+    "ru": "Перелётов для проверки: {count}. Alt+Delete — разорвать.",
+    "en": "Possible transfers to review: {count}. Alt+Delete — break links."
+  },
+  "recovery_profile_uav": {
+    "ru": "БПЛА",
+    "en": "UAV"
+  },
+  "recovery_duplicates_diagnosis": {
+    "ru": "Полные дубликаты записей",
+    "en": "Identical recorded fixes"
+  },
+  "recovery_duplicates_proposed": {
+    "ru": "Полных дубликатов к исключению: {count}. Уникальные записи сохраняются.",
+    "en": "Exact duplicates to exclude: {count}. Unique fixes are retained."
+  },
+  "recovery_duplicates_removed": {
+    "ru": "Удалено полных дубликатов: {count}",
+    "en": "Exact duplicates removed: {count}"
+  },
+  "recovery_duplicates_copy": {
+    "ru": "без дубликатов",
+    "en": "duplicates removed"
+  },
+  "recovery_pipeline_undo": {
+    "ru": "Восстановление трека и удаление дубликатов",
+    "en": "Restore track and remove exact duplicates"
+  },
+  "recovery_partial_status": {
+    "ru": "Восстановление частичное: время остаётся недостоверным",
+    "en": "Partial restoration: timestamps remain unreliable"
+  },
+  "recovery_residual_review": {
+    "ru": "Подозрительных точек: {count}. Повторите очистку после проверки перелётов.",
+    "en": "Suspect fixes: {count}. Run cleanup again after reviewing transfers."
+  },
+  "recovery_fast_degraded": {
+    "ru": "Серия быстрых смещений при ухудшении HDOP; возврат к близкой позиции",
+    "en": "Sustained fast displacements with degraded HDOP and a return to a nearby position"
+  },
+  "recovery_intermittent_degraded": {
+    "ru": "Перемежающиеся скачки при нестабильном позиционировании; оценка границ по соседним точкам",
+    "en": "Intermittent jumps with unstable positioning; boundaries estimated from neighbouring fixes"
   }
 }

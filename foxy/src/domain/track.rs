@@ -154,6 +154,128 @@ pub fn remove_selected_track_points(
     removed
 }
 
+/// Count only existing links with BOTH endpoints selected, within a segment.
+pub fn selected_track_link_count(segments: &[TrackSegment], selected: &HashSet<(usize, usize)>) -> usize {
+    selected.iter().filter(|&&(seg, point)| {
+        point.checked_add(1).is_some_and(|next| {
+            segments.get(seg).is_some_and(|s| next < s.points.len())
+                && selected.contains(&(seg, next))
+        })
+    }).count()
+}
+
+/// Split at selected links, retaining every original point exactly once.
+/// Segment boundaries are never joined; singleton segments are retained.
+pub fn break_selected_track_links(
+    segments: &mut Vec<TrackSegment>, selected: &HashSet<(usize, usize)>,
+) -> usize {
+    let count = selected_track_link_count(segments, selected);
+    if count == 0 { return 0; }
+    let mut output = Vec::with_capacity(segments.len() + count);
+    for (seg_idx, segment) in std::mem::take(segments).into_iter().enumerate() {
+        if segment.points.is_empty() {
+            output.push(segment);
+            continue;
+        }
+        let mut run = Vec::new();
+        for (i, point) in segment.points.into_iter().enumerate() {
+            if i > 0 && selected.contains(&(seg_idx, i - 1))
+                && selected.contains(&(seg_idx, i)) {
+                output.push(TrackSegment { points: std::mem::take(&mut run) });
+            }
+            run.push(point);
+        }
+        output.push(TrackSegment { points: run });
+    }
+    *segments = output;
+    count
+}
+
+/// Potential non-search transfers. This is a conservative review proposal,
+/// not a classification of recorded flight activity. Use only within a UAV
+/// track, and only on the current (possibly reconstructed) point ordering.
+/// Returned indices are the right endpoints of gaps, zero-based.
+pub fn potential_uav_transfer_links(track: &Track) -> Vec<(usize, usize)> {
+    const MIN_PAUSE: f64 = 120.0;
+    const MAX_NORMAL_DT: f64 = 10.0;
+    const NEAR_STOP_M_S: f64 = 4.0;
+    const FLIGHT_M_S: f64 = 6.0;
+    const SIDE_STEPS: usize = 5;
+    let mut result: Vec<(usize, usize)> = Vec::new();
+    if track.area.is_some() || track.props.poly_type != PolyType::Line { return result; }
+    for (seg_idx, seg) in track.segments.iter().enumerate() {
+        let steps: Vec<Option<(f64, f64)>> = seg.points.windows(2).map(|p| {
+            let dt = p[1].time? - p[0].time?;
+            let d = haversine_m(p[0].lat, p[0].lon, p[1].lat, p[1].lon);
+            (dt.is_finite() && dt > 0.0 && d.is_finite()).then_some((d, dt))
+        }).collect();
+        let mut normal: Vec<f64> = steps.iter().filter_map(|s| {
+            let (d, dt) = (*s)?;
+            (dt <= MAX_NORMAL_DT && d > 0.0).then_some(d)
+        }).collect();
+        if normal.len() < 2 * SIDE_STEPS { continue; }
+        normal.sort_by(f64::total_cmp);
+        let typical_step = normal[normal.len() / 2];
+        let min_gap = (4.0 * typical_step).max(40.0);
+        // Some copter exports record at nearly fixed spatial intervals (e.g.
+        // ~20 m every 6 s). They omit most takeoff/landing samples, so a stop
+        // cannot be required. Only propose distinctly larger unrecorded gaps
+        // for operator review in this independently recognized sampling mode.
+        let regular = |step: Option<(f64, f64)>| {
+            step.is_some_and(|(d, dt)| dt <= MAX_NORMAL_DT
+                && d >= typical_step * 0.6 && d <= typical_step * 1.5)
+        };
+        let mut regular_dt = Vec::new();
+        let mut regular_speeds = Vec::new();
+        for step in steps.iter().copied().filter(|s| regular(*s)) {
+            if let Some((d, dt)) = step {
+                regular_dt.push(dt);
+                regular_speeds.push(d / dt);
+            }
+        }
+        regular_dt.sort_by(f64::total_cmp);
+        regular_speeds.sort_by(f64::total_cmp);
+        let sparse_copter = normal.len() >= 20 && regular_dt.len() * 10 >= normal.len() * 7
+            && regular_dt[regular_dt.len() / 2] >= 4.0
+            && (1.0..FLIGHT_M_S).contains(&regular_speeds[regular_speeds.len() / 2]);
+        let slowing = |side: &[Option<(f64, f64)>], reverse: bool| {
+            // Evaluate each side from its distant samples towards the gap.
+            let mut speeds = [0.0; SIDE_STEPS];
+            for (i, speed) in speeds.iter_mut().enumerate() {
+                let j = if reverse { SIDE_STEPS - 1 - i } else { i };
+                let Some((d, dt)) = side[j] else { return false; };
+                if dt > MAX_NORMAL_DT { return false; }
+                *speed = d / dt;
+            }
+            let flight = speeds[..3].iter().copied().fold(0.0_f64, f64::max);
+            flight >= FLIGHT_M_S && speeds[4] <= NEAR_STOP_M_S
+                && speeds[4] <= flight * 0.5
+        };
+        for (i, step) in steps.iter().enumerate() {
+            let Some((d, dt)) = *step else { continue; };
+            if dt <= MIN_PAUSE || d <= min_gap || i < SIDE_STEPS
+                || i + SIDE_STEPS >= steps.len() { continue; }
+            let stopped = slowing(&steps[i-SIDE_STEPS..i], false)
+                && slowing(&steps[i+1..=i+SIDE_STEPS], true);
+            let sparse_gap = sparse_copter && d >= (6.0 * typical_step).max(100.0)
+                && d <= 55.0 * dt + 20.0
+                && steps[i.saturating_sub(8)..i].iter().filter(|&&s| regular(s)).count() >= 2
+                && steps[i+1..(i+9).min(steps.len())].iter().filter(|&&s| regular(s)).count() >= 2;
+            if stopped || sparse_gap {
+                // Two disjoint pairs separated by a single unselected link
+                // would select that intermediate link as well. Defer the
+                // second pair to the next review instead of implying a cut.
+                let right = i + 1;
+                let previous = result.last().copied().filter(|&(seg, _)| seg == seg_idx);
+                if previous.is_none_or(|(_, previous)| right != previous + 2) {
+                    result.push((seg_idx, right));
+                }
+            }
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod removal_tests {
     use super::*;
@@ -168,6 +290,75 @@ mod removal_tests {
     fn ids(segments: &[TrackSegment]) -> Vec<Vec<usize>> {
         segments.iter().map(|s| s.points.iter()
             .map(|p| (p.lon * 1000.0).round() as usize).collect()).collect()
+    }
+
+    #[test]
+    fn breaks_only_selected_neighbour_links_without_losing_points() {
+        let mut segments = vec![segment(&[0, 1, 2, 3, 4, 5]), segment(&[6, 7, 8])];
+        let selected = HashSet::from([(0, 1), (0, 2), (0, 4), (0, 5), (1, 0), (1, 99)]);
+        assert_eq!(selected_track_link_count(&segments, &selected), 2);
+        assert_eq!(break_selected_track_links(&mut segments, &selected), 2);
+        assert_eq!(ids(&segments), vec![vec![0, 1], vec![2, 3, 4], vec![5], vec![6, 7, 8]]);
+        assert_eq!(segments.iter().flat_map(|s| &s.points).map(|p| p.time.unwrap() as usize)
+            .collect::<Vec<_>>(), (0..9).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn nonadjacent_selection_and_segment_boundary_are_noops() {
+        let mut segments = vec![segment(&[0, 1, 2]), segment(&[3, 4])];
+        let selected = HashSet::from([(0, 0), (0, 2), (1, 0), (1, usize::MAX)]);
+        assert_eq!(break_selected_track_links(&mut segments, &selected), 0);
+        assert_eq!(ids(&segments), vec![vec![0, 1, 2], vec![3, 4]]);
+    }
+
+    #[test]
+    fn uav_transfer_requires_pause_distance_and_stop_restart() {
+        let make = |gap_m: f64, pause: f64, stop: bool| {
+            let slow = if stop { 2.0 } else { 18.0 };
+            let steps = [18.0, 18.0, 16.0, 8.0, slow, gap_m,
+                slow, 8.0, 16.0, 18.0, 18.0];
+            let mut seg = segment(&[0]);
+            let mut x = 0.0;
+            let mut time = 0.0;
+            for (i, d) in steps.iter().enumerate() {
+                x += d;
+                time += if i == 5 { pause } else { 1.0 };
+                seg.points.push(TrackPoint { lat: 0.0, lon: x / 111_194.9266,
+                    ele: None, time: Some(time), hdop: None, speed_m_s: None });
+            }
+            Track { id: 1, name: "BPLA".into(), color: [0; 3], visible: true,
+                segments: vec![seg], source: FileSource::New, props: TrackProps::default(),
+                area: None, cached_points: 0, cached_distance_m: 0.0 }
+        };
+        assert_eq!(potential_uav_transfer_links(&make(100.0, 300.0, true)), vec![(0, 6)]);
+        assert!(potential_uav_transfer_links(&make(20.0, 300.0, true)).is_empty());
+        assert!(potential_uav_transfer_links(&make(100.0, 2.0, true)).is_empty());
+        assert!(potential_uav_transfer_links(&make(100.0, 300.0, false)).is_empty());
+        let mut missing = make(100.0, 300.0, true);
+        missing.segments[0].points[5].time = None;
+        assert!(potential_uav_transfer_links(&missing).is_empty());
+    }
+
+    #[test]
+    fn sparse_slow_copter_flags_only_large_unrecorded_gaps() {
+        let make = |gap_m: f64, pause: f64, normal_dt: f64| {
+            let mut seg = segment(&[0]);
+            let mut x = 0.0;
+            let mut time = 0.0;
+            for i in 0..31 {
+                x += if i == 15 { gap_m } else { 20.0 };
+                time += if i == 15 { pause } else { normal_dt };
+                seg.points.push(TrackPoint { lat: 0.0, lon: x / 111_194.9266,
+                    ele: None, time: Some(time), hdop: None, speed_m_s: None });
+            }
+            Track { id: 1, name: "BPLA".into(), color: [0; 3], visible: true,
+                segments: vec![seg], source: FileSource::New, props: TrackProps::default(),
+                area: None, cached_points: 0, cached_distance_m: 0.0 }
+        };
+        assert_eq!(potential_uav_transfer_links(&make(200.0, 400.0, 6.0)), vec![(0, 16)]);
+        assert!(potential_uav_transfer_links(&make(90.0, 400.0, 6.0)).is_empty());
+        assert!(potential_uav_transfer_links(&make(200.0, 60.0, 6.0)).is_empty());
+        assert!(potential_uav_transfer_links(&make(200.0, 400.0, 1.0)).is_empty());
     }
 
     #[test]

@@ -15,9 +15,24 @@ fn child_text(n: &Node<'_, '_>, name: &str) -> Option<String> {
         .map(|t| t.trim().to_string())
 }
 
+// Some GPX producers use the system locale instead of XML decimal syntax.
+// Accept a single decimal comma, but never mixed separators or non-finite values.
+fn parse_number(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let value = if s.contains(',') {
+        if s.contains('.') || s.bytes().filter(|&b| b == b',').count() != 1 {
+            return None;
+        }
+        s.replace(',', ".").parse::<f64>().ok()?
+    } else {
+        s.parse::<f64>().ok()?
+    };
+    value.is_finite().then_some(value)
+}
+
 fn latlon(n: &Node<'_, '_>) -> Option<(f64, f64)> {
-    let lat: f64 = n.attribute("lat")?.trim().parse().ok()?;
-    let lon: f64 = n.attribute("lon")?.trim().parse().ok()?;
+    let lat = parse_number(n.attribute("lat")?)?;
+    let lon = parse_number(n.attribute("lon")?)?;
     if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
         Some((lat, lon))
     } else {
@@ -30,7 +45,7 @@ fn read_point(n: &Node<'_, '_>, warnings: &mut Vec<String>) -> Option<TrackPoint
         warnings.push("точка без корректных lat/lon пропущена".into());
         return None;
     };
-    let ele_m = child_text(n, "ele").and_then(|s| s.parse::<f64>().ok());
+    let ele_m = child_text(n, "ele").and_then(|s| parse_number(&s));
     let time = match child_text(n, "time") {
         Some(t) => {
             let v = time::parse_iso(&t);
@@ -42,8 +57,8 @@ fn read_point(n: &Node<'_, '_>, warnings: &mut Vec<String>) -> Option<TrackPoint
         None => None,
     };
     let parsed = |value: Option<String>| -> Option<f64> {
-        value.and_then(|v| v.parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0)
+        value.and_then(|v| parse_number(&v))
+            .filter(|v| *v >= 0.0)
     };
     let hdop = parsed(child_text(n, "hdop"));
     // Guru Maps uses <gom:speed> under <extensions>, while some other GPX
@@ -209,6 +224,78 @@ mod tests {
         let back = read(write(&data).as_bytes()).unwrap();
         assert_eq!(back.tracks[0].segments[0][0].hdop, Some(42.125));
         assert_eq!(back.tracks[0].segments[0][0].speed_m_s, Some(2.75));
+    }
+
+    #[test]
+    fn reads_decimal_comma_gpx_and_writes_decimal_point() {
+        let xml = r#"<gpx version="1.0" creator="Rename.Me by hompfull"
+            xmlns:gom="https://gurumaps.app/gpx/v3">
+            <wpt lat="-54,125" lon="83.25"><ele>-12,5</ele><name>Test</name></wpt>
+            <trk><trkseg>
+            <trkpt lat="61,49842683" lon="34,33832597">
+            <time>2024-07-27T09:51:50Z</time><ele>241,25</ele><hdop>1,5</hdop>
+            <extensions><gom:speed>2,75</gom:speed></extensions></trkpt>
+            <trkpt lat="56,53145853" lon="38,02486764"><ele>248</ele>
+            <speed>3,5</speed><hdop>2.25</hdop></trkpt>
+            </trkseg></trk></gpx>"#;
+        let data = read(xml.as_bytes()).unwrap();
+        assert!(data.warnings.is_empty(), "{:?}", data.warnings);
+        assert_eq!(data.waypoints.len(), 1);
+        let w = &data.waypoints[0];
+        assert_eq!((w.lat, w.lon, w.ele_m), (-54.125, 83.25, Some(-12.5)));
+        let points = &data.tracks[0].segments[0];
+        assert_eq!(points.len(), 2);
+        let p = &points[0];
+        assert_eq!((p.lat, p.lon), (61.49842683, 34.33832597));
+        assert_eq!(p.ele_m, Some(241.25));
+        assert_eq!(p.hdop, Some(1.5));
+        assert_eq!(p.speed_m_s, Some(2.75));
+        assert_eq!(time::format_iso(p.time.unwrap()), "2024-07-27T09:51:50Z");
+        assert_eq!(points[1].speed_m_s, Some(3.5));
+        assert_eq!(points[1].hdop, Some(2.25));
+        let out = write(&data);
+        assert!(out.contains(r#"lat="61.4984268" lon="34.3383260""#));
+        assert!(out.contains("<ele>241.25</ele>"));
+        assert!(out.contains("<hdop>1.5</hdop>"));
+        assert!(out.contains("<gom:speed>2.75</gom:speed>"));
+        assert!(!out.contains(','));
+        let back = read(out.as_bytes()).unwrap();
+        assert!(back.warnings.is_empty());
+        assert_eq!(back.waypoints, data.waypoints);
+        let restored = &back.tracks[0].segments[0];
+        assert_eq!(restored.len(), points.len());
+        for (a, b) in restored.iter().zip(points) {
+            assert!((a.lat - b.lat).abs() < 1e-7);
+            assert!((a.lon - b.lon).abs() < 1e-7);
+            assert_eq!(a.ele_m, b.ele_m);
+            assert_eq!(a.time, b.time);
+            assert_eq!(a.hdop, b.hdop);
+            assert_eq!(a.speed_m_s, b.speed_m_s);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_numbers_and_coordinate_ranges() {
+        for invalid in ["1,2,3", "1,234.5", "1.234,5", "NaN", "inf", "-inf", "", "1 234"] {
+            assert_eq!(parse_number(invalid), None, "{invalid}");
+        }
+        assert_eq!(parse_number(" -12,5 "), Some(-12.5));
+        assert_eq!(parse_number("42.125"), Some(42.125));
+        let xml = r#"<gpx><trk><trkseg>
+            <trkpt lat="90,0001" lon="0"/>
+            <trkpt lat="0" lon="-180,0001"/>
+            <trkpt lat="NaN" lon="0"/>
+            <trkpt lat="1,2,3" lon="0"/>
+            <trkpt lat="-90,0" lon="180,0"><ele>NaN</ele>
+            <hdop>-1,5</hdop><speed>-2,5</speed></trkpt>
+            </trkseg></trk></gpx>"#;
+        let data = read(xml.as_bytes()).unwrap();
+        assert_eq!(data.warnings.len(), 4);
+        let points = &data.tracks[0].segments[0];
+        assert_eq!(points.len(), 1);
+        let p = &points[0];
+        assert_eq!((p.lat, p.lon), (-90.0, 180.0));
+        assert_eq!((p.ele_m, p.hdop, p.speed_m_s), (None, None, None));
     }
 
     #[test]

@@ -480,8 +480,9 @@ impl App {
             Message::OpenTrackList(id) | Message::InspectTrack(id)
             | Message::SplitTrackAt(id, _, _) => self.is_area(*id),
             Message::SimplifyTracks | Message::MergeTracks | Message::SplitTrackBySegments
-            | Message::DeleteSelectedPoints { .. } => self.has_area_selection(),
-            Message::DeleteSelectedTrackPoints { .. } | Message::SplitTrackAtPoint(_, _)
+            | Message::DeleteSelectedPoints { .. } | Message::BreakSelectedPointLinks => self.has_area_selection(),
+            Message::DeleteSelectedTrackPoints { .. } | Message::BreakSelectedTrackPointLinks
+            | Message::SplitTrackAtPoint(_, _)
             | Message::StitchSegments => matches!(&self.modal,
                 Some(Modal::TrackList(state)) if self.is_area(state.track_id)),
             Message::DraftTypeChanged(domain::PolyType::Line) => matches!(&self.modal,
@@ -531,7 +532,7 @@ impl App {
             Message::InspectTrack(id) => self.readonly_track(*id),
             Message::SimplifyTracks | Message::MergeTracks
             | Message::SplitTrackBySegments
-            | Message::DeleteSelectedPoints { .. } => self.has_readonly_track_selection(),
+            | Message::DeleteSelectedPoints { .. } | Message::BreakSelectedPointLinks => self.has_readonly_track_selection(),
             Message::SaveTracksPltPicked(Some(path)) | Message::SaveTracksGpxPicked(Some(path))
             | Message::SaveTracksMsPicked(Some(path)) | Message::SaveTracksKmlPicked(Some(path))
             | Message::SaveTracksFitPicked(Some(path)) | Message::SaveWaypointsWptNewPicked(Some(path))
@@ -541,7 +542,8 @@ impl App {
                 || self.waypoints.iter().any(|w| matches!(&w.source,
                     domain::FileSource::Synced { path: p } if p == path))
             },
-            Message::DeleteSelectedTrackPoints { .. } | Message::SplitTrackAtPoint(_, _)
+            Message::DeleteSelectedTrackPoints { .. } | Message::BreakSelectedTrackPointLinks
+            | Message::SplitTrackAtPoint(_, _)
             | Message::StitchSegments => match &self.modal {
                 Some(Modal::TrackList(state)) => self.readonly_track(state.track_id),
                 _ => false,
@@ -809,7 +811,7 @@ impl App {
             | Message::ToggleAllTracksVisible | Message::DeleteSelectedTracks
             | Message::OpenTrackProps(_) | Message::ApplyTrackProps | Message::CloseTrackProps
             | Message::ToggleTrackSaveMenu | Message::SimplifyTracks |  Message::FitTrackToScreen | Message::MergeTracks
-            | Message::DeleteSelectedPoints { .. } | Message::FreehandReleased
+            | Message::DeleteSelectedPoints { .. } | Message::BreakSelectedPointLinks | Message::FreehandReleased
             | Message::DeleteTrackById(_) | Message::CopyTrackById(_) | Message::FitTrackById(_)
             | Message::EditArea(_) | Message::ConvertAreaToTrack(_) | Message::SplitTrackBySegments |  Message::SplitTrackAt(_, _, _)  => {
                 self.update_tracks(m);
@@ -873,7 +875,7 @@ impl App {
             
             // --- Tracklist ----
             Message::OpenTrackList(_) | Message::CloseTrackList | Message::SelectTrackPoint(_, _)
-            | Message::DeleteSelectedTrackPoints { .. }
+            | Message::DeleteSelectedTrackPoints { .. } | Message::BreakSelectedTrackPointLinks
             | Message::CenterOnTrackPoint(_, _) | Message::CenterOnSelectedTrackPoints
             | Message::SplitTrackAtPoint(_, _) | Message::TrackListUp | Message::TrackListDown
             | Message::SelectPointsOutsideGrid | Message::StitchSegments => {
@@ -2614,6 +2616,21 @@ impl App {
                 // Search fields, dialogs and context menus must keep their keys.
                 let ctrl_or_command = modifiers.control() || modifiers.command();
                 let map_shortcuts_blocked = !self.map_object_actions_available() || self.search_focused;
+                if modifiers.alt() && matches!(&key,
+                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Delete)
+                    | iced::keyboard::Key::Named(iced::keyboard::key::Named::Backspace)) {
+                    if !ctrl_or_command && !modifiers.shift() && matches!(&key,
+                        iced::keyboard::Key::Named(iced::keyboard::key::Named::Delete)) {
+                        if matches!(&self.modal, Some(Modal::TrackList(_))) {
+                            return self.update_track_list(Message::BreakSelectedTrackPointLinks);
+                        }
+                        if !map_shortcuts_blocked && self.area_edit.is_none()
+                            && self.active_tool == crate::Tool::SelectPoints {
+                            self.update_tracks(Message::BreakSelectedPointLinks);
+                        }
+                    }
+                    return Task::none();
+                }
                 if is_delete_objects_shortcut(&key, ctrl_or_command, map_shortcuts_blocked) {
                     return self.update_ui(Message::DeleteSelectedMapObjects);
                 }
@@ -4124,7 +4141,9 @@ impl App {
                 self.tracks_cache.clear();
                 self.status = format!("{} {} {}", t!("msg_0233"), n_segments, t!("msg_0234"));
             }
-            Message::DeleteSelectedPoints { leave_gap } => {
+            action @ (Message::DeleteSelectedPoints { .. } | Message::BreakSelectedPointLinks) => {
+                let break_only = matches!(&action, Message::BreakSelectedPointLinks);
+                let leave_gap = matches!(&action, Message::DeleteSelectedPoints { leave_gap: true });
                 if self.modal.is_some() || self.active_tool != crate::Tool::SelectPoints {
                     return;
                 }
@@ -4140,24 +4159,37 @@ impl App {
                 // No-op selections must not create an Undo entry.
                 let has_points = by_track.iter().any(|(id, points)| {
                     self.tracks.iter().find(|t| t.id == *id).is_some_and(|track| {
-                        points.iter().any(|&(seg, point)| track.segments
-                            .get(seg).is_some_and(|s| point < s.points.len()))
+                        if break_only {
+                            track.props.poly_type == domain::PolyType::Line
+                                && domain::selected_track_link_count(&track.segments, points) > 0
+                        } else {
+                            points.iter().any(|&(seg, point)| track.segments
+                                .get(seg).is_some_and(|s| point < s.points.len()))
+                        }
                     })
                 });
                 if !has_points { return; }
 
-                self.push_undo(if leave_gap { t!("msg_0485") } else { t!("msg_0049") });
+                self.push_undo(if break_only { t!("break_track_links_undo") }
+                    else if leave_gap { t!("msg_0485") } else { t!("msg_0049") });
+                let mut broken = 0;
                 for (track_id, selected) in by_track {
                     if let Some(t) = self.tracks.iter_mut().find(|t| t.id == track_id) {
                         let track = Arc::make_mut(t);
-                        domain::remove_selected_track_points(&mut track.segments, &selected, leave_gap);
+                        if break_only {
+                            if track.props.poly_type != domain::PolyType::Line { continue; }
+                            broken += domain::break_selected_track_links(&mut track.segments, &selected);
+                        } else {
+                            domain::remove_selected_track_points(&mut track.segments, &selected, leave_gap);
+                        }
                         domain::recompute_track_stats(track);
                     }
                 }
                 self.selection.points.clear();
                 self.last_point_clicked = None;
                 self.tracks_cache.clear();
-                self.status = (if leave_gap { t!("msg_0486") } else { t!("msg_0050") }).into();
+                self.status = if break_only { crate::tf!("break_track_links_status", count = broken) }
+                    else { (if leave_gap { t!("msg_0486") } else { t!("msg_0050") }).into() };
             }
             Message::FitTrackToScreen => {
                 let ids: Vec<u64> = if !self.selection.tracks.is_empty() {
@@ -5673,6 +5705,7 @@ impl App {
                                 pid, sect: sect_idx + 1, pt_idx,
                                 lat: pt.lat, lon: pt.lon, ele: pt.ele, time: pt.time,
                                 dist_m, kph,
+                                speed_m_s: pt.speed_m_s, hdop: pt.hdop,
                             });
                             pid += 1;
                             prev_pt = Some(pt);
@@ -5751,7 +5784,9 @@ impl App {
                 self.sync_tracklist_selection();
                 self.tracks_cache.clear();
             }
-            Message::DeleteSelectedTrackPoints { leave_gap } => {
+            action @ (Message::DeleteSelectedTrackPoints { .. } | Message::BreakSelectedTrackPointLinks) => {
+                let break_only = matches!(&action, Message::BreakSelectedTrackPointLinks);
+                let leave_gap = matches!(&action, Message::DeleteSelectedTrackPoints { leave_gap: true });
                 if let Some(Modal::TrackList(state)) = &self.modal {
                     let id = state.track_id;
                     // TrackList uses 1-based section numbers; domain uses zero-based.
@@ -5761,22 +5796,35 @@ impl App {
                         .collect();
                     if selected.is_empty() { return Task::none(); }
                     let valid = self.tracks.iter().find(|t| t.id == id).is_some_and(|t| {
-                        selected.iter().any(|&(seg, point)| t.segments
-                            .get(seg).is_some_and(|s| point < s.points.len()))
+                        if break_only {
+                            t.props.poly_type == domain::PolyType::Line
+                                && domain::selected_track_link_count(&t.segments, &selected) > 0
+                        } else {
+                            selected.iter().any(|&(seg, point)| t.segments
+                                .get(seg).is_some_and(|s| point < s.points.len()))
+                        }
                     });
                     if !valid { return Task::none(); }
 
-                    self.push_undo(if leave_gap { t!("msg_0485") } else { t!("msg_0066") });
+                    self.push_undo(if break_only { t!("break_track_links_undo") }
+                        else if leave_gap { t!("msg_0485") } else { t!("msg_0066") });
+                    let mut broken = 0;
                     if let Some(t_mut) = self.tracks.iter_mut().find(|t| t.id == id) {
                         let track = Arc::make_mut(t_mut);
-                        domain::remove_selected_track_points(&mut track.segments, &selected, leave_gap);
+                        if break_only {
+                            broken = domain::break_selected_track_links(&mut track.segments, &selected);
+                        } else {
+                            domain::remove_selected_track_points(&mut track.segments, &selected, leave_gap);
+                        }
                         domain::recompute_track_stats(track);
                     }
                     // After splitting, point and section indices have changed.
                     self.clear_track_point_selection(id);
                     let _ = self.update_track_list(Message::OpenTrackList(id));
                     self.tracks_cache.clear();
-                    if leave_gap { self.status = t!("msg_0486").into(); }
+                    if break_only {
+                        self.status = crate::tf!("break_track_links_status", count = broken);
+                    } else if leave_gap { self.status = t!("msg_0486").into(); }
                 }
             }
             Message::CenterOnTrackPoint(sect, pt_idx) => {
@@ -6308,6 +6356,7 @@ mod tracklist_center_tests {
         TrackRowData {
             pid: pt_idx + 1, sect, pt_idx, lat, lon,
             ele: None, time: None, dist_m: 0.0, kph: 0.0,
+            speed_m_s: None, hdop: None,
         }
     }
 

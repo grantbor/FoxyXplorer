@@ -114,14 +114,10 @@ pub(crate) fn first_pass_source_indices(
     inspect: &TrackInspection, original: &domain::Track,
 ) -> Vec<Vec<(usize, usize)>> {
     if inspect.report.can_reorder {
-        return original.segments.iter().enumerate().map(|(seg_idx, seg)| {
-            let mut indexes: Vec<_> = (0..seg.points.len()).collect();
-            indexes.sort_by(|&a, &b| {
-                seg.points[a].time.unwrap_or(f64::NAN)
-                    .total_cmp(&seg.points[b].time.unwrap_or(f64::NAN))
-            });
-            indexes.into_iter().map(|idx| (seg_idx, idx)).collect()
-        }).collect();
+        return recovery::recovery_indices(original, &inspect.report).unwrap_or_default()
+            .into_iter().enumerate().map(|(seg_idx, indexes)| {
+                indexes.into_iter().map(|idx| (seg_idx, idx)).collect()
+            }).collect();
     }
     let cut = chosen_ranges(inspect, original);
     let mut result: Vec<Vec<(usize,usize)>> = Vec::new();
@@ -305,7 +301,12 @@ fn cleanup_point_selection(
     for episode in &report.quality.episodes {
         add_interval(episode.segment, episode.start, episode.end);
     }
-    for jump in &report.severe_jumps {
+    // Once a concrete range explains a jump, do not also select its healthy
+    // neighbouring fix. Both endpoints are needed only for unresolved jumps.
+    for index in report.unresolved_jump_indices_with_reviews(
+        0..report.ranges.len(), 0..report.quality.episodes.len(),
+    ) {
+        let jump = &report.severe_jumps[index];
         if jump.to_index > 0 {
             add_interval(jump.segment, jump.to_index - 1, jump.to_index);
         }
@@ -320,7 +321,7 @@ fn one_click_auto_profile(
     track: &domain::Track, chronology: &recovery::Report,
 ) -> recovery::MovementMode {
     if chronology.can_reorder {
-        recovery::chronological_segments(track)
+        recovery::restored_segments(track, chronology)
             .map(|ordered| domain::profile::infer_movement_mode(
                 &recovery::with_segments(track, ordered)))
             .unwrap_or(recovery::MovementMode::Unknown)
@@ -337,7 +338,48 @@ fn one_click_profile_label(mode: recovery::MovementMode) -> &'static str {
     }
 }
 
+/// There is no reliable UAV-vs-car classifier in the GPS movement profile.
+/// Use the same named-track/callsign convention as imports, not speed alone.
+fn is_uav_track(track: &domain::Track) -> bool {
+    let named = crate::util::coords::parse_named_track(&track.props.description)
+        .or_else(|| crate::util::coords::parse_named_track(&track.name))
+        .map(|named| named.callsign)
+        .or_else(|| crate::io::detect_callsign(&track.name))
+        .or_else(|| crate::io::detect_callsign(&track.props.description))
+        .unwrap_or_else(|| track.props.callsign.clone());
+    // Legacy copter exports may have no GPX name or callsign; recognize their
+    // explicit filename suffix without classifying an arbitrary fast track.
+    let copter_name = |name: &str| {
+        let lower = name.trim().to_ascii_lowercase();
+        // Empty GPX names are imported as "<file stem>: trk#<n>".
+        let stem = lower.split_once(": trk#").filter(|(_, suffix)|
+            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(lower.as_str(), |(stem, _)| stem);
+        let lower = stem;
+        lower == "copter" || lower.ends_with("_copter")
+            || lower.strip_suffix("copter").is_some_and(|prefix| {
+                prefix.len() == 8 && prefix.bytes().all(|b| b.is_ascii_digit())
+            })
+    };
+    named.eq_ignore_ascii_case("BPLA") || (named.is_empty()
+        && (copter_name(&track.name) || copter_name(&track.props.description)))
+}
+
 impl App {
+    fn select_uav_transfer_links(&mut self, id: u64, links: &[(usize, usize)]) {
+        self.track_inspection = None;
+        self.selection.tracks.clear();
+        self.selection.tracks.insert(id);
+        self.selection.points = links.iter().flat_map(|&(seg, right)| {
+            [(id, seg, right - 1), (id, seg, right)]
+        }).collect();
+        self.last_point_clicked = None;
+        self.active_tool = Tool::SelectPoints;
+        self.dragging = false;
+        self.search_focused = false;
+        self.tracks_cache.clear();
+    }
+
     pub(crate) fn update_recovery(&mut self, m: Message) -> Task<Message> {
         match m {
             Message::InspectTrack(id) => {
@@ -359,7 +401,8 @@ impl App {
                 // selector. Only the ordinary one-click path infers a profile.
                 // If chronology is safely repairable, infer movement from the
                 // reordered geometry, never from its scrambled timestamps.
-                let mode = if self.cleanup_diagnostics {
+                let is_uav = is_uav_track(original);
+                let mode = if self.cleanup_diagnostics || is_uav {
                     recovery::MovementMode::Vehicle
                 } else {
                     one_click_auto_profile(original, &vehicle_report)
@@ -392,16 +435,27 @@ impl App {
                     self.tracks_cache.clear();
                     return Task::none();
                 }
-                // In ordinary launches a single action either reorders a
-                // safely repairable chronology with Undo or selects suspect
-                // fixes for manual point editing; no copies and no deletion.
+                // Transfer suggestions and suspect fixes must NOT share a
+                // selection: Alt+Delete would otherwise split unrelated links.
+                let mut transfers = if is_uav && !report.can_reorder {
+                    domain::potential_uav_transfer_links(original)
+                } else { Vec::new() };
+                // In ordinary launches, commit only exact duplicate removal
+                // and geometrically certified ordering. Then diagnose the
+                // final geometry; all other fixes and transfers are review-only.
+                let mut residual_selection = HashSet::new();
+                let mut residual_extensive = false;
                 if report.can_reorder {
-                    let Some(ordered) = recovery::chronological_segments(original) else {
+                    let Some(ordered) = recovery::restored_segments(original, &report) else {
                         self.status = format!("{} · {}", crate::t!("msg_0603"),
                             one_click_profile_label(mode));
                         return Task::none();
                     };
-                    self.push_undo(crate::t!("msg_0602"));
+                    let untangled = report.diagnosis == recovery::Diagnosis::InterleavedSequences;
+                    let only_duplicates = report.diagnosis == recovery::Diagnosis::DuplicateFixes;
+                    self.push_undo(if report.duplicates_removed > 0 { crate::t!("recovery_pipeline_undo") }
+                        else if untangled { crate::t!("recovery_untangle_undo") }
+                        else { crate::t!("msg_0602") });
                     if let Some(track) = self.tracks.iter_mut().find(|t| t.id == id) {
                         let track = Arc::make_mut(track);
                         track.segments = ordered;
@@ -412,41 +466,72 @@ impl App {
                     self.selection.tracks.insert(id);
                     self.track_inspection = None;
                     self.tracks_cache.clear();
-                    self.status = crate::t!("msg_0601").into();
-                } else if report.reversals > 0 || report.repeated_times > 0 {
-                    // Do not pretend an ambiguous chronology has been fixed.
-                    self.status = crate::t!("msg_0603").into();
-                } else {
-                    let selected = cleanup_point_selection(original, &report);
-                    if selected.is_empty() {
-                        self.status = (if report.missing_times > 0 {
-                            crate::t!("msg_0603")
-                        } else {
-                            crate::t!("msg_0600")
-                        }).into();
-                    } else {
-                        let count = selected.len();
-                        self.track_inspection = None;
-                        self.selection.tracks.clear();
-                        self.selection.tracks.insert(id);
-                        self.selection.points = selected;
-                        self.last_point_clicked = None;
-                        self.active_tool = Tool::SelectPoints;
-                        self.dragging = false;
-                        self.search_focused = false;
-                        self.tracks_cache.clear();
-                        self.status = if report.extensive_damage {
-                            crate::tf!("msg_0605", count = count)
-                        } else {
-                            crate::tf!("msg_0604", count = count)
-                        };
+                    self.status = if only_duplicates { String::new() }
+                        else if untangled { crate::t!("recovery_untangle_status").into() }
+                        else if report.chronology_unresolved { crate::t!("recovery_partial_status").into() }
+                        else { crate::t!("msg_0601").into() };
+                    if report.duplicates_removed > 0 {
+                        let notice = crate::tf!("recovery_duplicates_removed", count = report.duplicates_removed);
+                        self.status = if self.status.is_empty() { notice }
+                            else { format!("{} · {}", self.status, notice) };
                     }
+                    if only_duplicates && report.chronology_unresolved {
+                        self.status = format!("{} · {}", self.status, crate::t!("msg_0603"));
+                    }
+                    if let Some(track) = self.tracks.iter().find(|t| t.id == id) {
+                        let residual = recovery::analyze_with_mode(track, mode);
+                        // The detectors exclude locally ambiguous time intervals.
+                        // Unrelated suspect coordinates remain reviewable.
+                        if !residual.can_reorder {
+                            residual_selection = cleanup_point_selection(track, &residual);
+                            residual_extensive = residual.extensive_damage;
+                        }
+                        if is_uav {
+                            transfers = domain::potential_uav_transfer_links(track);
+                        }
+                    }
+                } else {
+                    residual_selection = cleanup_point_selection(original, &report);
+                    residual_extensive = report.extensive_damage;
+                    self.status = if report.chronology_unresolved {
+                        crate::t!("msg_0603").into()
+                    } else if residual_selection.is_empty() && transfers.is_empty() {
+                        crate::t!("msg_0600").into()
+                    } else { String::new() };
+                }
+                if !transfers.is_empty() {
+                    // Do not mix the previously selected suspect fixes with
+                    // transfer endpoints; review and splitting are explicit.
+                    self.select_uav_transfer_links(id, &transfers);
+                    let notice = crate::tf!("recovery_uav_transfers", count = transfers.len());
+                    self.status = if self.status.is_empty() { notice }
+                        else { format!("{} · {}", self.status, notice) };
+                    if !residual_selection.is_empty() {
+                        self.status = format!("{} · {}", self.status,
+                            crate::tf!("recovery_residual_review", count = residual_selection.len()));
+                    }
+                } else if !residual_selection.is_empty() {
+                    let count = residual_selection.len();
+                    self.track_inspection = None;
+                    self.selection.tracks.clear();
+                    self.selection.tracks.insert(id);
+                    self.selection.points = residual_selection;
+                    self.last_point_clicked = None;
+                    self.active_tool = Tool::SelectPoints;
+                    self.dragging = false;
+                    self.search_focused = false;
+                    self.tracks_cache.clear();
+                    let notice = if residual_extensive { crate::tf!("msg_0605", count = count) }
+                        else { crate::tf!("msg_0604", count = count) };
+                    self.status = if self.status.is_empty() { notice }
+                        else { format!("{} · {}", self.status, notice) };
                 }
                 // Include the automatically chosen profile in EVERY ordinary
                 // cleanup result (healthy, restored, suspects, or warning).
                 // The existing five-second status timeout is unchanged.
                 self.status = format!("{} · {}", self.status,
-                    one_click_profile_label(mode));
+                    if is_uav { crate::t!("recovery_profile_uav") }
+                    else { one_click_profile_label(mode) });
             }
             Message::InspectionClose => {
                 if let Some(inspect) = self.track_inspection.take() {
@@ -782,7 +867,7 @@ impl App {
                     let inspect = self.track_inspection.as_mut().unwrap();
                     if inspect.first_pass_segments.is_none() {
                         let first = if inspect.report.can_reorder {
-                            recovery::chronological_segments(original)
+                            recovery::restored_segments(original, &inspect.report)
                         } else {
                             let ranges = chosen_ranges(inspect, original);
                             if ranges.is_empty() { return Task::none(); }
@@ -813,7 +898,11 @@ impl App {
                 // Commit EXACTLY the confirmed preview. Recomputing only the
                 // first pass here would silently drop the user's second cuts.
                 let segments = inspect.preview_segments.as_ref().unwrap().clone();
-                let label = if inspect.report.can_reorder {
+                let label = if inspect.report.diagnosis == recovery::Diagnosis::InterleavedSequences {
+                    crate::t!("recovery_untangle_copy")
+                } else if inspect.report.diagnosis == recovery::Diagnosis::DuplicateFixes {
+                    crate::t!("recovery_duplicates_copy")
+                } else if inspect.report.can_reorder {
                     crate::t!("msg_0432")
                 } else { crate::t!("msg_0433") };
                 if segments.iter().all(|s| s.points.is_empty()) { return Task::none(); }
@@ -859,6 +948,26 @@ mod inspection_selection_tests {
             verdict, reason: None, bad_fixes: 2, suspect_steps: 1, internal_m: 30.0, bridge_m: 10.0 };
         let episodes = vec![ep(Verdict::Review), ep(Verdict::Suggest), ep(Verdict::Review)];
         assert_eq!(review_indices(&episodes), HashSet::from([0usize, 2usize]));
+    }
+
+    #[test]
+    fn uav_recognition_uses_callsign_not_vehicle_speed() {
+        let mut track = domain::Track {
+            id: 1, name: "BPLA: trk#1".into(), color: [0; 3], visible: true,
+            segments: Vec::new(), source: FileSource::New,
+            props: domain::TrackProps::default(), area: None,
+            cached_points: 0, cached_distance_m: 0.0,
+        };
+        assert!(is_uav_track(&track));
+        track.name = "20240807_Bort1".into();
+        assert!(!is_uav_track(&track));
+        track.name = "20240807_BPLA1".into();
+        assert!(is_uav_track(&track));
+        track.name = "unlabelled".into();
+        track.props.callsign = "BPLA".into();
+        assert!(is_uav_track(&track));
+        track.props.callsign = "Lisa".into();
+        assert!(!is_uav_track(&track));
     }
 
     #[test]
@@ -1054,6 +1163,21 @@ mod one_click_cleanup_tests {
     }
 
     #[test]
+    fn legacy_copter_export_without_callsign_is_recognized() {
+        let mut t = track();
+        t.props.callsign.clear();
+        t.name = "20240727copter: trk#1".into();
+        assert!(is_uav_track(&t));
+        t.name = "20230923_BPLA4_copter: trk#2".into();
+        assert!(is_uav_track(&t));
+        t.name = "20240727car: trk#1".into();
+        assert!(!is_uav_track(&t));
+        t.name = "20240727copter: trk#1".into();
+        t.props.callsign = "Veter".into();
+        assert!(!is_uav_track(&t));
+    }
+
+    #[test]
     fn healthy_track_selects_nothing_and_does_not_change_data() {
         let track = track();
         let report = recovery::analyze_with_mode(&track, recovery::MovementMode::Vehicle);
@@ -1083,6 +1207,32 @@ mod one_click_cleanup_tests {
         assert_eq!(found, expected);
         // Only highlighting; no edit and no derived track.
         assert_eq!(track.segments[0].points.len(), 12);
+    }
+
+    #[test]
+    fn bounded_teleport_selection_preserves_healthy_neighbours() {
+        for (start, end) in [(5usize, 5usize), (4, 7)] {
+            let mut t = track();
+            for point in &mut t.segments[0].points[start..=end] {
+                point.lat += 0.004;
+            }
+            let report = recovery::analyze_with_mode(&t, recovery::MovementMode::Foot);
+            let expected: HashSet<_> = (start..=end)
+                .map(|i| (t.id, 0usize, i)).collect();
+            assert_eq!(cleanup_point_selection(&t, &report), expected);
+        }
+    }
+
+    #[test]
+    fn unresolved_clock_does_not_hide_independent_fix_selection() {
+        let mut t = track();
+        t.segments[0].points[2].time = Some(1.5);
+        t.segments[0].points[1].time = Some(1.75);
+        t.segments[0].points[8].lat += 0.004;
+        let report = recovery::analyze_with_mode(&t, recovery::MovementMode::Foot);
+        assert!(report.chronology_unresolved && !report.can_reorder);
+        assert_eq!(cleanup_point_selection(&t, &report),
+            HashSet::from([(t.id, 0usize, 8usize)]));
     }
 
     #[test]

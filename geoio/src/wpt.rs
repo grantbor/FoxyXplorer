@@ -1,6 +1,6 @@
 //! OziExplorer Waypoint File Version 1.1 (WPT).
-//! Символ, цвета и шрифт при чтении не сохраняются, при записи берутся
-//! значения по умолчанию из файлов сеток Liza Alert.
+//! Цвета текста и фона сохраняются при чтении и записи.
+//! Символ и шрифт не сохраняются; при записи используются значения по умолчанию.
 
 use crate::text::{self, Encoding};
 use crate::time;
@@ -121,6 +121,8 @@ mod tests {
         assert_eq!(d.waypoints.len(), 2);
         let a = &d.waypoints[0];
         assert_eq!(a.name, "A1");
+        assert_eq!(a.text_color, [0, 0, 0]);
+        assert_eq!(a.bg_color, [255, 255, 0]);
         assert!((a.lat - 54.970978).abs() < 1e-9 && (a.lon - 83.058272).abs() < 1e-9);
         assert!(a.ele_m.is_none());
         let want = time::parse_iso("2023-09-21T11:31:21Z").unwrap();
@@ -138,7 +140,8 @@ mod tests {
             ele_m: None,
             time: time::parse_iso("2023-09-21T11:31:21Z"),
             description: String::new(),
-            bg_color: [0, 255, 255], text_color: [0, 0, 0],
+            // В эталоне Ozi фон жёлтый (65535), а не голубой.
+            bg_color: [255, 255, 0], text_color: [0, 0, 0],
         };
         let s = String::from_utf8(write(&[w], Encoding::Utf8)).unwrap();
         let line = s.lines().nth(4).unwrap();
@@ -167,6 +170,8 @@ mod tests {
         let d = read(&bytes).unwrap();
         assert!(d.warnings.is_empty(), "{:?}", d.warnings);
         let b = &d.waypoints[0];
+        assert_eq!(b.bg_color, [0, 255, 255]);
+        assert_eq!(b.text_color, [0, 0, 0]);
         assert_eq!(b.name, "Лагерь; №1");
         assert_eq!(b.description, "у ручья; слева");
         assert!((b.lat + 54.123456).abs() < 1e-7 && (b.lon + 83.654321).abs() < 1e-7);

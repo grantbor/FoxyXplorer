@@ -159,6 +159,99 @@ fn format_date_time(unix: Option<f64>) -> (String, String) {
     }
 }
 
+// Missing receiver measurements must not look like a recorded zero.
+fn format_tracklist_measurement(value: Option<f64>, scale: f64, decimals: usize) -> String {
+    value.filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v * scale)
+        .filter(|v| v.is_finite())
+        .map(|v| format!("{:.*}", decimals, v))
+        .unwrap_or_else(|| "—".into())
+}
+
+// Choose the more legible shade against the actual row background, including
+// selected rows. HDOP bands are presentation only, not cleanup criteria.
+fn tracklist_hdop_color(value: Option<f64>, background: Color) -> Option<Color> {
+    let value = value.filter(|v| v.is_finite() && *v >= 0.0)?;
+    let (dark, light) = if value < 2.0 {
+        ([0, 100, 40], [155, 250, 173]) // green
+    } else if value < 5.0 {
+        return None;
+    } else if value < 10.0 {
+        ([112, 82, 0], [255, 231, 110]) // yellow
+    } else if value < 20.0 {
+        ([155, 59, 0], [255, 208, 142]) // orange
+    } else {
+        ([165, 0, 24], [255, 200, 207]) // red
+    };
+    let dark = Color::from_rgb8(dark[0], dark[1], dark[2]);
+    let light = Color::from_rgb8(light[0], light[1], light[2]);
+
+    fn luminance(c: Color) -> f32 {
+        let linear = |v: f32| {
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+    }
+    let bg = luminance(background);
+    let contrast = |c: Color| {
+        let fg = luminance(c);
+        (bg.max(fg) + 0.05) / (bg.min(fg) + 0.05)
+    };
+    Some(if contrast(dark) >= contrast(light) { dark } else { light })
+}
+
+#[cfg(test)]
+mod tracklist_measurement_tests {
+    use super::{format_tracklist_measurement, tracklist_hdop_color};
+    use iced::Color;
+
+    #[test]
+    fn hdop_color_bands_and_missing_values() {
+        let bg = Color::WHITE;
+        for (value, rgb) in [
+            (0.0, [0, 100, 40]), (1.99, [0, 100, 40]),
+            (5.0, [112, 82, 0]), (9.99, [112, 82, 0]),
+            (10.0, [155, 59, 0]), (19.99, [155, 59, 0]),
+            (20.0, [165, 0, 24]), (100.0, [165, 0, 24]),
+        ] {
+            assert_eq!(tracklist_hdop_color(Some(value), bg),
+                Some(Color::from_rgb8(rgb[0], rgb[1], rgb[2])));
+        }
+        for value in [Some(2.0), Some(4.99), None, Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(tracklist_hdop_color(value, bg), None);
+        }
+    }
+
+    #[test]
+    fn hdop_color_adapts_to_dark_and_selected_backgrounds() {
+        for bg in [Color::BLACK, Color::from_rgb8(73, 77, 179)] {
+            for (value, rgb) in [
+                (1.0, [155, 250, 173]), (5.0, [255, 231, 110]),
+                (10.0, [255, 208, 142]), (20.0, [255, 200, 207]),
+            ] {
+                assert_eq!(tracklist_hdop_color(Some(value), bg),
+                    Some(Color::from_rgb8(rgb[0], rgb[1], rgb[2])));
+            }
+        }
+    }
+
+    #[test]
+    fn receiver_speed_converts_to_kph_and_preserves_zero() {
+        assert_eq!(format_tracklist_measurement(Some(2.75), 3.6, 1), "9.9");
+        assert_eq!(format_tracklist_measurement(Some(0.0), 3.6, 1), "0.0");
+        assert_eq!(format_tracklist_measurement(None, 3.6, 1), "—");
+    }
+
+    #[test]
+    fn hdop_keeps_two_decimals_and_invalid_values_are_missing() {
+        assert_eq!(format_tracklist_measurement(Some(46.629), 1.0, 2), "46.63");
+        for value in [None, Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(format_tracklist_measurement(value, 1.0, 2), "—");
+        }
+        assert_eq!(format_tracklist_measurement(Some(f64::MAX), 3.6, 1), "—");
+    }
+}
+
 impl App {
     // =========================================================
     // Таблица точек (Track List)
@@ -168,20 +261,41 @@ impl App {
         state: &'a crate::TrackListState,
     ) -> Element<'a, Message> {
         let track_name = self.tracks.iter().find(|t| t.id == state.track_id).map(|t| t.name.as_str()).unwrap_or(crate::t!("msg_0420"));
-        let modal_width = (self.window_size.width - 32.0).min(1000.0).max(1.0);
+        let modal_width = (self.window_size.width - 32.0).min(1100.0).max(1.0);
+        // Header and body share exact column widths, including when the body
+        // has a vertical scrollbar. Narrow windows scroll both horizontally.
+        let available_width = (modal_width - 40.0).max(1.0);
+        let table_width = available_width.max(980.0);
+        let weights = [45.0, 35.0, 100.0, 100.0, 68.0, 100.0,
+            84.0, 76.0, 65.0, 88.0, 65.0];
+        // Outer padding 4, scrollbar allowance 20, row padding 8, ten gaps 40.
+        let column_space = table_width - 72.0;
+        let weight_sum: f32 = weights.iter().sum();
+        let col_width = |i: usize| Length::Fixed(column_space * weights[i] / weight_sum);
+        let can_break = self.tracks.iter().find(|t| t.id == state.track_id).is_some_and(|t| {
+            t.area.is_none() && t.props.poly_type == crate::domain::PolyType::Line
+                && !matches!(&t.source, crate::domain::FileSource::Synced { .. })
+                && state.selected_points.iter().any(|&(sect, point)| {
+                    sect.checked_sub(1).and_then(|s| t.segments.get(s)).is_some_and(|seg| {
+                        point.checked_add(1).is_some_and(|next| next < seg.points.len()
+                            && state.selected_points.contains(&(sect, next)))
+                    })
+                })
+        });
         
         let header = container(
             row![
-                text("#").width(Length::FillPortion(40)),
-                text(t!("msg_0123")).width(Length::FillPortion(40)),
-                text(t!("msg_0200")).width(Length::FillPortion(90)),
-                text(t!("msg_0201")).width(Length::FillPortion(90)),
-                text(t!("msg_0123")).width(Length::FillPortion(50)),
-                text(t!("msg_0125")).width(Length::FillPortion(80)),
-                text(t!("msg_0126")).width(Length::FillPortion(60)),
-                text(t!("msg_0127")).width(Length::FillPortion(60)),
-                text(t!("msg_0128")).width(Length::FillPortion(50)),
-                // Space::new().width(Length::Fill) УБРАТЬ
+                text("#").size(14).width(col_width(0)).wrapping(iced::widget::text::Wrapping::None),
+                text(t!("msg_0123")).size(14).width(col_width(1)).wrapping(iced::widget::text::Wrapping::None),
+                text(t!("msg_0200")).size(14).width(col_width(2)).wrapping(iced::widget::text::Wrapping::None),
+                text(t!("msg_0201")).size(14).width(col_width(3)).wrapping(iced::widget::text::Wrapping::None),
+                text(t!("msg_0124")).size(14).width(col_width(4)).wrapping(iced::widget::text::Wrapping::None),
+                text(t!("msg_0125")).size(14).width(col_width(5)).wrapping(iced::widget::text::Wrapping::None),
+                text(t!("msg_0126")).size(14).width(col_width(6)).wrapping(iced::widget::text::Wrapping::None),
+                text(t!("msg_0127")).size(14).width(col_width(7)).wrapping(iced::widget::text::Wrapping::None),
+                text(t!("msg_0128")).size(14).width(col_width(8)).wrapping(iced::widget::text::Wrapping::None),
+                text(t!("tracklist_gps_speed")).size(14).width(col_width(9)).wrapping(iced::widget::text::Wrapping::None),
+                text("HDOP").size(14).width(col_width(10)).wrapping(iced::widget::text::Wrapping::None),
             ].spacing(4).padding(4)
         )
         // ...
@@ -196,9 +310,18 @@ impl App {
 
         let mut list = column![].spacing(crate::TRACK_LIST_ROW_SPACING).width(Length::Fill);
         
+        let palette = self.theme.extended_palette();
         for r in &state.rows {
             let selected = state.selected_points.contains(&(r.sect, r.pt_idx));
             let (d_str, t_str) = format_date_time(r.time);
+            let background = if selected { palette.primary.weak.color } else { palette.background.base.color };
+            let hdop_text = text(format_tracklist_measurement(r.hdop, 1.0, 2))
+                .size(14).width(col_width(10)).wrapping(iced::widget::text::Wrapping::None);
+            let hdop_text = if let Some(color) = tracklist_hdop_color(r.hdop, background) {
+                hdop_text.color(color)
+            } else {
+                hdop_text
+            };
             
             let row_style = if selected {
                 move |theme: &Theme| {
@@ -215,16 +338,17 @@ impl App {
             let r_ui = container(
                 mouse_area(
                     row![
-                        text(r.pid.to_string()).width(Length::FillPortion(40)),
-                        text(r.sect.to_string()).width(Length::FillPortion(40)),
-                        text(format!("{:.6}", r.lat)).width(Length::FillPortion(90)),
-                        text(format!("{:.6}", r.lon)).width(Length::FillPortion(90)),
-                        text(r.ele.map(|e| format!("{:.1}", e)).unwrap_or_default()).width(Length::FillPortion(50)),
-                        text(d_str).width(Length::FillPortion(80)),
-                        text(t_str).width(Length::FillPortion(60)),
-                        text(format!("{:.1}", r.dist_m)).width(Length::FillPortion(60)),
-                        text(format!("{:.1}", r.kph)).width(Length::FillPortion(50)),
-                        // Space::new().width(Length::Fill) УБРАТЬ
+                        text(r.pid.to_string()).size(14).width(col_width(0)).wrapping(iced::widget::text::Wrapping::None),
+                        text(r.sect.to_string()).size(14).width(col_width(1)).wrapping(iced::widget::text::Wrapping::None),
+                        text(format!("{:.6}", r.lat)).size(14).width(col_width(2)).wrapping(iced::widget::text::Wrapping::None),
+                        text(format!("{:.6}", r.lon)).size(14).width(col_width(3)).wrapping(iced::widget::text::Wrapping::None),
+                        text(r.ele.map(|e| format!("{:.1}", e)).unwrap_or_default()).size(14).width(col_width(4)).wrapping(iced::widget::text::Wrapping::None),
+                        text(d_str).size(14).width(col_width(5)).wrapping(iced::widget::text::Wrapping::None),
+                        text(t_str).size(14).width(col_width(6)).wrapping(iced::widget::text::Wrapping::None),
+                        text(format!("{:.1}", r.dist_m)).size(14).width(col_width(7)).wrapping(iced::widget::text::Wrapping::None),
+                        text(format!("{:.1}", r.kph)).size(14).width(col_width(8)).wrapping(iced::widget::text::Wrapping::None),
+                        text(format_tracklist_measurement(r.speed_m_s, 3.6, 1)).size(14).width(col_width(9)).wrapping(iced::widget::text::Wrapping::None),
+                        hdop_text,
                     ].spacing(4).padding([2, 4])
                 ).on_press(Message::SelectTrackPoint(r.sect, r.pt_idx))
             )
@@ -234,6 +358,20 @@ impl App {
 
             list = list.push(r_ui);
         }
+
+        let table = column![
+            container(header).padding(2).width(Length::Fill),
+            container(
+                scrollable(list)
+                    .id(crate::TRACK_LIST_SCROLL_ID)
+                    .height(Length::Fixed(crate::TRACK_LIST_VIEW_HEIGHT))
+            ).padding(2).width(Length::Fill),
+        ].spacing(10).width(Length::Fixed(table_width));
+        let table_ui: Element<'a, Message> = if available_width < table_width {
+            scrollable(table).horizontal().width(Length::Fill).into()
+        } else {
+            table.into()
+        };
 
         let content = column![
             // Заголовок с кнопкой закрытия
@@ -255,12 +393,7 @@ impl App {
                 ).padding(4)
             ].align_y(Alignment::Center).width(Length::Fill),
             
-            container(header).padding(2).width(Length::Fill),
-            container(
-                scrollable(list)
-                    .id(crate::TRACK_LIST_SCROLL_ID)
-                    .height(Length::Fixed(crate::TRACK_LIST_VIEW_HEIGHT))
-            ).padding(2).width(Length::Fill),
+            table_ui,
 
             // Keep all commands on one line and pin Close to the right edge.
             // A minimum content width allows horizontal scrolling on narrow windows.
@@ -295,12 +428,15 @@ impl App {
                             Message::DeleteSelectedTrackPoints { leave_gap: true }
                         )
                     ),
+                    self.btn_secondary(t!("break_track_links_button")).on_press_maybe(
+                        can_break.then_some(Message::BreakSelectedTrackPointLinks)
+                    ),
                     Space::new().width(Length::Fill),
                     self.btn_secondary(t!("msg_0133")).on_press(Message::CloseTrackList),
                 ]
                 .spacing(8)
                 .padding([10, 0])
-                .width(Length::Fixed((modal_width - 40.0).max(820.0)))
+                .width(Length::Fixed((modal_width - 40.0).max(920.0)))
             )
             .horizontal()
             .width(Length::Fill)

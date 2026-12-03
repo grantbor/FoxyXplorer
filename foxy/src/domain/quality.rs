@@ -1,7 +1,7 @@
 //! Multi-signal GPS quality diagnosis. Evidence is not ground truth.
 //! Runs in O(n log n) per segment and never reconstructs coordinates.
 use super::{haversine_m, TrackPoint, TrackSegment};
-use super::recovery::MovementMode;
+use super::recovery::{MovementMode, time_barriers};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict { Suggest, Review }
@@ -9,7 +9,7 @@ pub enum Verdict { Suggest, Review }
 /// Why a v3.4 residual finding needs an operator, rather than an automatic cut.
 /// Each reason is diagnostic evidence, never a claim that the fix is false.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReviewReason { SegmentEdge, TrackTail, QualitySupportedHook, LateralExcursion }
+pub enum ReviewReason { SegmentEdge, TrackTail, QualitySupportedHook, LateralExcursion, FastDegradedExcursion, IntermittentDegradedExcursion }
 
 #[derive(Debug, Clone)]
 pub struct Episode {
@@ -67,8 +67,11 @@ fn bad_movement(a: &TrackPoint, b: &TrackPoint, mode: MovementMode) -> bool {
 }
 
 fn evidence(points: &[TrackPoint], first: usize, last: usize,
-            poor: &[bool], motion: &[bool], segment: usize, mode: MovementMode) -> Option<Episode> {
+            poor: &[bool], motion: &[bool], barriers: &[usize],
+            segment: usize, mode: MovementMode) -> Option<Episode> {
     if first >= points.len() || last >= points.len() || first > last { return None; }
+    if barriers[last.saturating_add(1).min(points.len()-1)]
+        != barriers[first.saturating_sub(1)] { return None; }
     let bad_fixes = poor[first..=last].iter().filter(|&&x| x).count();
     let suspect_steps = motion[first..=last].iter().filter(|&&x| x).count();
     let mut internal_m = 0.0;
@@ -267,6 +270,191 @@ fn residual_vehicle_reviews(points: &[TrackPoint], segment: usize) -> Vec<Episod
     results
 }
 
+/// A short high-frequency run of fast fixes AND degraded receiver geometry.
+/// A fast car on a straight road is not an excursion, even with bad HDOP.
+/// Require a bounded out-and-back geometry, and present it for REVIEW only.
+fn fast_degraded_reviews(points: &[TrackPoint], barriers: &[usize],
+                         segment: usize, mode: MovementMode) -> Vec<Episode> {
+    const FAST: f64 = 100.0 / 3.6;
+    let n = points.len();
+    let mut results = Vec::new();
+    let speed = |i: usize, max_dt: f64| -> Option<f64> {
+        if i == 0 || i >= n || barriers[i] != barriers[i-1] { return None; }
+        let dt = time_delta(&points[i-1], &points[i])?;
+        if dt > max_dt { return None; }
+        let v = dist(&points[i-1], &points[i]) / dt;
+        v.is_finite().then_some(v)
+    };
+    let hdop = |i: usize| valid(points[i].hdop).unwrap_or(0.0);
+    let fast = |i: usize, max_dt: f64| hdop(i) >= 30.0
+        && speed(i, max_dt).is_some_and(|v| v >= FAST);
+    let mut i = 1;
+    while i < n {
+        if !fast(i, 2.5) { i += 1; continue; }
+        let start = i;
+        while i < n && fast(i, 2.5) { i += 1; }
+        if i-start < 3 { continue; }
+        let mut last = i-1;
+        // The degraded excursion can end with a slower sampling rate.
+        while last+1 < n && last+1-start < 300 && fast(last+1, 10.0) { last += 1; }
+        i = last+1;
+        let mut first = start;
+        // Recover one onset fix when both motion and HDOP have deteriorated.
+        if first >= 2 && hdop(first-1) >= 30.0
+            && valid(points[first-2].hdop).is_some_and(|h| hdop(first-1) >= 1.4 * h.max(1.0))
+            && hdop(first) >= hdop(first-1)
+            && speed(first-1, 2.5).is_some_and(|v| v >= 8.0) {
+            first -= 1;
+        }
+        if first == 0 || last+1 >= n || last-first >= 300
+            || barriers[last+1] != barriers[first-1] { continue; }
+        // A sharp return to a distinctly better fix is the right anchor, not
+        // another damaged fix. Do not select it just because its entry is fast.
+        if !valid(points[last+1].hdop).is_some_and(|h| h < 0.6 * hdop(last)) { continue; }
+        let Some(dt) = time_delta(&points[first-1], &points[last+1]) else { continue; };
+        let bridge = dist(&points[first-1], &points[last+1]);
+        let travelled: f64 = points[first-1..=last+1].windows(2)
+            .map(|w| dist(&w[0], &w[1])).sum();
+        let max_bridge = match mode {
+            MovementMode::Foot => 6.0, MovementMode::Vehicle => 55.0,
+            MovementMode::Unknown => 60.0,
+        };
+        if !travelled.is_finite() || !bridge.is_finite() || dt > 300.0
+            || bridge/dt > max_bridge || travelled < 150.0
+            || travelled < 3.0*bridge + 80.0 { continue; }
+        let mut episode = review_episode(points, segment, first, last,
+            ReviewReason::FastDegradedExcursion);
+        episode.bad_fixes = (first..=last).filter(|&j| hdop(j) >= 30.0).count();
+        episode.suspect_steps = (first..=last).filter(|&j| fast(j, 10.0)).count();
+        results.push(episode);
+    }
+    results
+}
+
+/// Find intermittent excursions: a cluster of strong movement anomalies may
+/// have a slow onset, normal-looking fixes inside, and a gradual recovery.
+/// Estimate the receiver's local cadence and HDOP from surrounding samples,
+/// not the entire trip (which may mix foot, vehicle and stationary recording).
+/// This is a bounded, review-only heuristic, never a reconstruction or a cut.
+fn intermittent_degraded_reviews(points: &[TrackPoint], barriers: &[usize],
+                                 segment: usize, mode: MovementMode,
+                                 precise: &[Episode]) -> Vec<Episode> {
+    const FAST: f64 = 100.0 / 3.6;
+    const CONTEXT: usize = 60;
+    const MAX_SIDE_SECONDS: f64 = 180.0;
+    let n = points.len();
+    let mut results: Vec<Episode> = Vec::new();
+    if n < 16 { return results; }
+    let mut dt = vec![0.0; n];
+    let mut step = vec![0.0; n];
+    let mut speed = vec![0.0; n];
+    let hdop: Vec<_> = points.iter().map(|p| valid(p.hdop).unwrap_or(0.0)).collect();
+    for i in 1..n {
+        if barriers[i] != barriers[i-1] { continue; }
+        let Some(t) = time_delta(&points[i-1], &points[i]) else { continue; };
+        let d = dist(&points[i-1], &points[i]);
+        if t > 30.0 || !d.is_finite() { continue; }
+        dt[i] = t;
+        step[i] = d;
+        speed[i] = d/t;
+    }
+    // The return edge can have good HDOP. Require quality evidence in the
+    // cluster, not on every fast edge, and do not insist on consecutive hits.
+    let seeds: Vec<_> = (1..n).filter(|&i| speed[i] >= FAST && step[i] >= 25.0).collect();
+    let lower_quartile = |mut values: Vec<f64>| -> Option<f64> {
+        values.sort_by(f64::total_cmp);
+        values.get(values.len()/4).copied()
+    };
+    let overlaps_precise = |first: usize, last: usize| {
+        let i = precise.partition_point(|ep| ep.end < first);
+        precise.get(i).is_some_and(|ep| ep.start <= last)
+    };
+    let mut k = 0;
+    while k < seeds.len() {
+        let first_seed = seeds[k];
+        let mut last_seed = first_seed;
+        k += 1;
+        while k < seeds.len() {
+            let next = seeds[k];
+            if next-last_seed > 3 || barriers[next] != barriers[last_seed]
+                || time_delta(&points[last_seed], &points[next]).is_none_or(|t| t > 40.0)
+                || dt[last_seed+1..=next].iter().any(|&t| t == 0.0) { break; }
+            last_seed = next;
+            k += 1;
+        }
+        if first_seed == last_seed || last_seed-first_seed > 2*CONTEXT
+            || !hdop[first_seed..=last_seed].iter().any(|&h| h >= 30.0) { continue; }
+        // A more precise continuous-run detector already explains this core.
+        if overlaps_precise(first_seed, last_seed) { continue; }
+        let left = first_seed.saturating_sub(CONTEXT).max(1);
+        let right = last_seed.saturating_add(CONTEXT+1).min(n);
+        let context: Vec<_> = (left..right).filter(|&i| barriers[i] == barriers[first_seed]
+            && dt[i] > 0.0 && (i.saturating_add(3) < first_seed || i > last_seed+3)).collect();
+        if context.len() < 12 { continue; }
+        let Some(cadence) = lower_quartile(context.iter().map(|&i| dt[i]).collect()) else { continue; };
+        let quality_context: Vec<_> = context.iter().map(|&i| hdop[i]).filter(|&h| h > 0.0).collect();
+        if quality_context.len() < 6 { continue; }
+        let Some(base_hdop) = lower_quartile(quality_context) else { continue; };
+        // Lower quartiles provide a robust reference to regular sampling and
+        // better fixes, even when a portion of the context is also degraded.
+        let slow_cadence = (2.5 * cadence.max(0.25)).max(2.5);
+        let degraded_hdop = (1.4 * base_hdop).max(12.0);
+        let unstable = |i: usize| dt[i] > 0.0 && (
+            speed[i] >= FAST || (dt[i] >= slow_cadence && step[i] >= 5.0)
+            || (hdop[i] >= degraded_hdop && speed[i] >= 8.0));
+        let extend = |seed: usize, backwards: bool| {
+            let mut last = seed;
+            let mut healthy = 0;
+            for offset in 1..=CONTEXT {
+                let Some(i) = (if backwards { seed.checked_sub(offset) } else { seed.checked_add(offset) }) else { break; };
+                if i == 0 || i+1 >= n || barriers[i] != barriers[seed] || dt[i] == 0.0 { break; }
+                if (points[i].time.unwrap_or(f64::NAN)-points[seed].time.unwrap_or(f64::NAN)).abs() > MAX_SIDE_SECONDS { break; }
+                if unstable(i) {
+                    last = i;
+                    healthy = 0;
+                } else {
+                    healthy += 1;
+                    // Do not join incidents across a stable island. The last
+                    // accepted unstable fix, not the healthy island, is the boundary.
+                    if healthy >= 3 { break; }
+                }
+            }
+            last
+        };
+        let mut first = extend(first_seed, true);
+        let last = extend(last_seed, false);
+        // A mild onset can precede the core: include one fix only when both
+        // the local speed and the receiver quality are already deteriorating.
+        if first >= 2 && barriers[first-2] == barriers[first] && dt[first-1] > 0.0
+            && speed[first-1] >= 3.0 && speed[first-1] > speed[first-2]
+            && hdop[first-2] > 0.0 && hdop[first-1] >= 1.2*hdop[first-2].max(1.0)
+            && hdop[first] >= hdop[first-1] { first -= 1; }
+        if first == 0 || last+1 >= n || barriers[first-1] != barriers[last+1]
+            || dt[first..=last+1].iter().any(|&t| t == 0.0) { continue; }
+        let Some(duration) = time_delta(&points[first-1], &points[last+1]) else { continue; };
+        let bridge = dist(&points[first-1], &points[last+1]);
+        let travelled: f64 = step[first..=last+1].iter().sum();
+        let max_bridge = match mode {
+            MovementMode::Foot => 6.0, MovementMode::Vehicle => 55.0,
+            MovementMode::Unknown => 60.0,
+        };
+        // Regular fast motion, real pauses, and high HDOP alone must not
+        // trigger this detector. Both anchors and substantial excess path
+        // length are necessary, and the result is still only a review.
+        if !bridge.is_finite() || duration > 300.0 || bridge/duration > max_bridge
+            || travelled < 150.0 || travelled < 2.5*bridge + 80.0 { continue; }
+        if overlaps_precise(first, last) { continue; }
+        let mut ep = review_episode(points, segment, first, last, ReviewReason::IntermittentDegradedExcursion);
+        ep.bad_fixes = hdop[first..=last].iter().filter(|&&h| h >= degraded_hdop).count();
+        ep.suspect_steps = speed[first..=last].iter().filter(|&&v| v >= FAST).count();
+        // Do not combine separate hypotheses into a larger unchecked interval.
+        if results.last().is_none_or(|old| old.end < first) {
+            results.push(ep);
+        }
+    }
+    results
+}
+
 pub fn analyze(segments: &[TrackSegment], mode: MovementMode) -> QualityReport {
     let mut report = QualityReport::default();
     for (segment, seg) in segments.iter().enumerate() {
@@ -279,9 +467,11 @@ pub fn analyze(segments: &[TrackSegment], mode: MovementMode) -> QualityReport {
         sorted_hdops.sort_by(|a,b| a.total_cmp(b));
         let median_hdop = sorted_hdops.get(sorted_hdops.len()/2).copied().unwrap_or(0.0);
         let hdop_limit = 30.0_f64.max(median_hdop * 2.0);
+        let barriers = time_barriers(pts);
         let mut poor = vec![false;pts.len()];
         let mut motion = vec![false;pts.len()];
         for i in 1..pts.len() {
+            if barriers[i] != barriers[i-1] { continue; }
             if let Some(dt) = time_delta(&pts[i-1], &pts[i]) {
                 poor[i] = poor_fix(&pts[i], dt, hdop_limit);
                 motion[i] = bad_movement(&pts[i-1], &pts[i], mode);
@@ -299,7 +489,7 @@ pub fn analyze(segments: &[TrackSegment], mode: MovementMode) -> QualityReport {
             let start=i;
             let mut last=i;
             let mut j=i+1;
-            while j<pts.len() && j-last<=3 {
+            while j<pts.len() && j-last<=3 && barriers[j] == barriers[j-1] {
                 if poor[j] { last=j; }
                 j+=1;
             }
@@ -309,7 +499,7 @@ pub fn analyze(segments: &[TrackSegment], mode: MovementMode) -> QualityReport {
                     !valid(pts[last+1].speed_m_s).is_some_and(|v|v>8.0) {
                     last+1
                 } else { last };
-                if let Some(ep)=evidence(pts,start,end,&poor,&motion,segment,mode) {
+                if let Some(ep)=evidence(pts,start,end,&poor,&motion,&barriers,segment,mode) {
                     proposals.push(ep);
                 }
             }
@@ -324,7 +514,7 @@ pub fn analyze(segments: &[TrackSegment], mode: MovementMode) -> QualityReport {
             let mut finish=begin;
             while finish+1<bad_steps.len() {
                 let a=bad_steps[finish]; let b=bad_steps[finish+1];
-                if b-a>28 || time_delta(&pts[a],&pts[b]).is_none_or(|t|t>150.0) { break; }
+                if b-a>28 || barriers[b] != barriers[a] || time_delta(&pts[a],&pts[b]).is_none_or(|t|t>150.0) { break; }
                 finish+=1;
             }
             if finish>begin {
@@ -332,6 +522,7 @@ pub fn analyze(segments: &[TrackSegment], mode: MovementMode) -> QualityReport {
                 let mut first=first_bad;
                 let min=first_bad.saturating_sub(8).max(1);
                 for p in (min..first_bad).rev() {
+                    if barriers[p] != barriers[first_bad] { break; }
                     if poor[p] { first=p; }
                 }
                 let last = if last_bad+1<pts.len() &&
@@ -339,7 +530,7 @@ pub fn analyze(segments: &[TrackSegment], mode: MovementMode) -> QualityReport {
                      last_bad.saturating_sub(1)
                 } else { last_bad };
                 if last>first {
-                    if let Some(ep)=evidence(pts,first,last,&poor,&motion,segment,mode) {
+                    if let Some(ep)=evidence(pts,first,last,&poor,&motion,&barriers,segment,mode) {
                         proposals.push(ep);
                     }
                 }
@@ -358,7 +549,7 @@ pub fn analyze(segments: &[TrackSegment], mode: MovementMode) -> QualityReport {
                     let overlap = ep.start<=previous.end;
                     let first=previous.start.min(ep.start);
                     let last=previous.end.max(ep.end);
-                    if let Some(combined)=evidence(pts,first,last,&poor,&motion,segment,mode) {
+                    if let Some(combined)=evidence(pts,first,last,&poor,&motion,&barriers,segment,mode) {
                         let poor_share = combined.bad_fixes as f64 / combined.count() as f64;
                         let nearby_poor_run = ep.verdict==Verdict::Suggest
                             && previous.verdict==Verdict::Suggest
@@ -377,6 +568,9 @@ pub fn analyze(segments: &[TrackSegment], mode: MovementMode) -> QualityReport {
         // Suggested intervals; duplicate/covered ranges are not re-listed.
         if mode == MovementMode::Vehicle {
             for residual in residual_vehicle_reviews(pts, segment) {
+                let left = residual.start.saturating_sub(3);
+                let right = (residual.end+1).min(pts.len()-1);
+                if barriers[left] != barriers[right] { continue; }
                 if !merged.iter().any(|existing| existing.start <= residual.end
                     && existing.end >= residual.start) {
                     merged.push(residual);
@@ -384,6 +578,26 @@ pub fn analyze(segments: &[TrackSegment], mode: MovementMode) -> QualityReport {
             }
             merged.sort_by_key(|p| (p.start, p.end));
         }
+        let precise = fast_degraded_reviews(pts, &barriers, segment, mode);
+        let intermittent = intermittent_degraded_reviews(pts, &barriers, segment, mode, &precise);
+        for fast in precise {
+            // Avoid relisting a shorter episode, or counting the good return
+            // anchor as damaged merely because of its extreme incoming edge.
+            if merged.iter().any(|old| old.start <= fast.start && old.end >= fast.end
+                && (old.start < fast.start || old.end > fast.end+1)) { continue; }
+            merged.retain(|old| !(old.start >= fast.start && old.start <= fast.end
+                && old.end <= fast.end+1));
+            merged.push(fast);
+        }
+        for ep in intermittent {
+            if merged.iter().any(|old| old.start <= ep.start && old.end >= ep.end) { continue; }
+            // Preserve independent suggestions; a broader manual review does
+            // not change the confidence of an existing automatic proposal.
+            merged.retain(|old| !(old.verdict == Verdict::Review
+                && old.start >= ep.start && old.end <= ep.end));
+            merged.push(ep);
+        }
+        merged.sort_by_key(|p| (p.start, p.end));
         report.episodes.extend(merged);
     }
     report
@@ -539,6 +753,105 @@ mod tests {
         let unknown=analyze(&seg(pts),MovementMode::Unknown);
         assert!(vehicle.episodes.iter().any(|ep| ep.reason == Some(ReviewReason::SegmentEdge)));
         assert!(unknown.episodes.iter().all(|ep| ep.reason.is_none()));
+    }
+
+    #[test]
+    fn fast_degraded_excursion_includes_onset_but_not_return_anchor() {
+        let mut pts: Vec<_> = (0..5).map(|i| p(i as f64, i as f64,
+            Some(20.0), Some(1.0))).collect();
+        pts.push(p(14.0, 5.0, Some(35.0), Some(12.0)));
+        for i in 6..=12 {
+            pts.push(p(14.0 + (i-5) as f64*40.0, i as f64,
+                Some(40.0 + (i-6) as f64*10.0), Some(35.0)));
+        }
+        pts.push(p(650.0, 20.0, Some(200.0), Some(40.0)));
+        pts.push(p(6.0, 23.0, Some(10.0), None));
+        pts.push(p(7.0, 24.0, Some(10.0), Some(1.0)));
+        for mode in [MovementMode::Foot, MovementMode::Vehicle, MovementMode::Unknown] {
+            let eps = fast_degraded_reviews(&pts, &time_barriers(&pts), 0, mode);
+            assert_eq!(eps.len(), 1);
+            assert_eq!((eps[0].start, eps[0].end), (5, 13));
+            assert_eq!(eps[0].verdict, Verdict::Review);
+            let report = analyze(&seg(pts.clone()), mode);
+            assert!(report.episodes.iter().any(|ep| ep.start <= 6 && ep.end >= 12));
+        }
+        // Quality and speed alone are insufficient on a genuine straight road.
+        for (i, point) in pts.iter_mut().enumerate() {
+            point.lon = 37.0 + i as f64*40.0/64_000.0;
+            point.time = Some(i as f64);
+        }
+        assert!(fast_degraded_reviews(&pts, &time_barriers(&pts), 0,
+            MovementMode::Unknown).is_empty());
+    }
+
+    // Two independent incidents with different spike spacing and a genuine
+    // stretch of movement between them. Coordinates are synthetic; the
+    // detector must work without knowing the recorded point numbers.
+    fn intermittent_example() -> Vec<TrackPoint> {
+        let mut pts: Vec<_> = (0..30).map(|i| p(i as f64, i as f64,
+            Some(5.0), Some(1.0))).collect();
+        let mut append = |x: f64, dt: f64, h: f64, v: f64| {
+            let time = pts.last().unwrap().time.unwrap() + dt;
+            pts.push(p(x, time, Some(h), Some(v)));
+        };
+        for (x, dt, h) in [(70.,5.,12.),(100.,5.,25.),(150.,5.,35.),
+            (310.,4.,45.),(160.,5.,45.),(40.,3.,20.)] {
+            append(x,dt,h,2.0);
+        }
+        for x in 35..51 { append(x as f64,1.0,5.0,1.0); }
+        for (x, dt, h) in [(90.,5.,12.),(120.,5.,25.),(220.,3.,40.),
+            (250.,5.,55.),(80.,4.,45.),(58.,5.,20.)] {
+            append(x,dt,h,2.0);
+        }
+        for x in 55..85 { append(x as f64,1.0,5.0,1.0); }
+        pts
+    }
+
+    #[test]
+    fn intermittent_excursions_keep_the_healthy_island_and_anchors() {
+        let pts = intermittent_example();
+        for mode in [MovementMode::Foot, MovementMode::Vehicle, MovementMode::Unknown] {
+            let barriers = time_barriers(&pts);
+            let eps = intermittent_degraded_reviews(&pts, &barriers, 0, mode, &[]);
+            let ranges: Vec<_> = eps.iter().map(|ep| (ep.start, ep.end)).collect();
+            assert_eq!(ranges, vec![(30,35),(52,57)]);
+            assert!(eps.iter().all(|ep| ep.verdict == Verdict::Review));
+            let q = analyze(&seg(pts.clone()), mode);
+            for (start,end) in ranges {
+                assert!(q.episodes.iter().any(|ep| ep.start <= start && ep.end >= end));
+            }
+        }
+    }
+
+    #[test]
+    fn intermittent_excursions_need_geometry_and_quality_not_just_speed() {
+        let mut pts = intermittent_example();
+        for point in &mut pts { point.hdop = None; }
+        assert!(intermittent_degraded_reviews(&pts, &time_barriers(&pts), 0,
+            MovementMode::Unknown, &[]).is_empty());
+        let mut pts = intermittent_example();
+        for point in &mut pts {
+            // Straight motion at 120 km/h, including irregular sampling.
+            point.lon = 37.0 + point.time.unwrap() * (120.0/3.6) / 64_000.0;
+        }
+        assert!(intermittent_degraded_reviews(&pts, &time_barriers(&pts), 0,
+            MovementMode::Unknown, &[]).is_empty());
+    }
+
+    #[test]
+    fn intermittent_excursions_respect_time_barriers_and_precise_results() {
+        let pts = intermittent_example();
+        let mut barriers = time_barriers(&pts);
+        for b in &mut barriers[33..] { *b += 1; }
+        let eps = intermittent_degraded_reviews(&pts, &barriers, 0,
+            MovementMode::Unknown, &[]);
+        assert!(eps.iter().all(|ep| barriers[ep.start-1] == barriers[ep.end+1]));
+        assert!(eps.iter().any(|ep| ep.start == 52 && ep.end == 57));
+        let precise = vec![review_episode(&pts, 0, 30, 35, ReviewReason::FastDegradedExcursion)];
+        let eps = intermittent_degraded_reviews(&pts, &time_barriers(&pts), 0,
+            MovementMode::Unknown, &precise);
+        assert_eq!(eps.len(),1);
+        assert_eq!((eps[0].start,eps[0].end),(52,57));
     }
 
     #[test]

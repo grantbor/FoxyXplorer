@@ -137,6 +137,8 @@ pub(crate) struct TrackRowData {
     pub time: Option<f64>,
     pub dist_m: f64,
     pub kph: f64,
+    pub speed_m_s: Option<f64>,
+    pub hdop: Option<f64>,
 }
 
 // Fixed row geometry allows scroll_to to center a selected table row reliably.
@@ -474,6 +476,7 @@ pub(crate) enum Message {
     CloseTrackList,
     SelectTrackPoint(usize, usize), // (sect, pt_idx)
     DeleteSelectedTrackPoints { leave_gap: bool }, // false: stitch, true: split around deleted points
+    BreakSelectedTrackPointLinks,
     CenterOnTrackPoint(usize, usize),
     CenterOnSelectedTrackPoints,
     SplitTrackAtPoint(usize, usize),
@@ -485,6 +488,7 @@ pub(crate) enum Message {
     MapPressed(Point), MapReleased(Point),
     MapMiddlePressed(Point), MapMiddleReleased,
     DeleteSelectedPoints { leave_gap: bool }, // Shift+Delete leaves gaps
+    BreakSelectedPointLinks, // Alt+Delete: retain both ends
     InspectTrack(u64),
     InspectionClose,
     InspectionFocus(usize),

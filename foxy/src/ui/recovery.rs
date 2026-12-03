@@ -38,6 +38,8 @@ impl App {
         let track_name = self.tracks.iter().find(|t| t.id == inspect.track_id)
             .map(|t| t.name.as_str()).unwrap_or("-");
         let diagnosis = match report.diagnosis {
+            Diagnosis::InterleavedSequences => crate::t!("recovery_untangle_diagnosis"),
+            Diagnosis::DuplicateFixes => crate::t!("recovery_duplicates_diagnosis"),
             Diagnosis::Chronology => crate::t!("msg_0437"),
             Diagnosis::SuspectCoordinates => crate::t!("msg_0438"),
             Diagnosis::InsufficientData => crate::t!("msg_0439"),
@@ -73,8 +75,21 @@ impl App {
         if report.can_reorder {
             content = content.push(text(crate::tf!("msg_0442", distance = format!("{:.2}", report.reordered_distance_m / 1_000.0))).size(12));
             content = content.push(text(crate::tf!("msg_0476", distance = format_jump_distance(report.reordered_max_step_m))).size(12));
-            content = content.push(text(crate::t!("msg_0461")).size(12));
+            if report.duplicates_removed > 0 {
+                content = content.push(text(crate::tf!("recovery_duplicates_proposed", count = report.duplicates_removed)).size(12));
+            } else {
+                content = content.push(text(crate::t!("msg_0461")).size(12));
+            }
+            if report.chronology_unresolved && report.diagnosis != Diagnosis::InterleavedSequences {
+                content = content.push(text(crate::t!("recovery_partial_status")).size(12));
+            }
+            if report.diagnosis == Diagnosis::InterleavedSequences {
+                content = content.push(text(crate::t!("recovery_untangle_warning")).size(12));
+            }
         } else {
+            if report.chronology_unresolved {
+                content = content.push(text(crate::t!("msg_0603")).size(12));
+            }
             if report.extensive_damage {
                 content = content.push(text(crate::t!("msg_0483")).size(12));
             }
@@ -163,6 +178,8 @@ impl App {
                             ReviewReason::TrackTail => crate::t!("msg_0506"),
                             ReviewReason::QualitySupportedHook => crate::t!("msg_0507"),
                             ReviewReason::LateralExcursion => crate::t!("msg_0508"),
+                            ReviewReason::FastDegradedExcursion => crate::t!("recovery_fast_degraded"),
+                            ReviewReason::IntermittentDegradedExcursion => crate::t!("recovery_intermittent_degraded"),
                         };
                         review = review.push(text(explanation).size(11));
                     }
