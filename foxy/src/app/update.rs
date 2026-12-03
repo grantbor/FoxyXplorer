@@ -714,7 +714,7 @@ impl App {
             | Message::SidebarDragCancel => {
                 return self.update_ui(m);
             }
-            Message::ToggleGrid | Message::ToggleUtmGrid | Message::ToggleLabels | Message::ToggleWiki | Message::ToggleAreaLabels | Message::ToggleDem | Message::ToggleWikimapia
+            Message::ToggleGrid | Message::ToggleUtmGrid | Message::ToggleLabels | Message::ToggleWiki | Message::ToggleAreaLabels | Message::ToggleDem | Message::CycleTrackDisplay | Message::ToggleWikimapia
             | Message::SearchTracksChanged(_) | Message::SearchWaypointsChanged(_) 
             | Message::ModalDragStart | Message::SelectTool(_) 
             | Message::KeyPressed(_, _) | Message::KeyReleased(_) 
@@ -1052,6 +1052,7 @@ impl App {
         self.undo_dirty = true;
     }
     fn apply_session(&mut self, sess: session::Session) {
+        self.track_display_mode = crate::track_display::Mode::Properties;
         self.cancel_area_draft();
         self.track_inspection = None;
         self.sidebar_drag = None;
@@ -2794,6 +2795,10 @@ impl App {
                 self.show_area_labels = !self.show_area_labels;
                 self.tracks_cache.clear();
             }
+            Message::CycleTrackDisplay => {
+                self.track_display_mode = self.track_display_mode.next();
+                self.tracks_cache.clear();
+            }
             Message::ToggleDem => {
                 let enabled = !self.dem.enabled;
                 self.dem.set_enabled(enabled);
@@ -3001,6 +3006,7 @@ impl App {
                 self.modal = None;
             }
             Message::ExecuteClearAll => {
+                self.track_display_mode = crate::track_display::Mode::Properties;
                 self.sidebar_drag = None;
                 self.modal = None;
                 self.track_inspection = None;

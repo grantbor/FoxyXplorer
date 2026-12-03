@@ -8,6 +8,7 @@ mod dem;
 mod circle;
 mod area;
 mod fullscreen_lists;
+mod track_display;
 mod kit_download;
 mod domain;
 mod io;
@@ -424,7 +425,7 @@ pub(crate) enum Message {
     SidebarDragLeave(SidebarKind, u64),
     SidebarDragFinish,
     SidebarDragCancel,
-    Layer(usize), ToggleGrid, ToggleUtmGrid, ToggleLabels, ToggleWiki, ToggleAreaLabels, ToggleDem,
+    Layer(usize), ToggleGrid, ToggleUtmGrid, ToggleLabels, ToggleWiki, ToggleAreaLabels, ToggleDem, CycleTrackDisplay,
     DemTick, DemRendered(u64, Result<Option<Arc<dem::Rendered>>, String>),
     ToggleWikimapia, WikimapiaTick, WikimapiaPage(u64, Result<wikimapia::Page, &'static str>),
     SettingsWikimapiaKeyChanged(String), SettingsWikimapiaUseAppKeyChanged(bool),
@@ -789,6 +790,7 @@ pub(crate) struct App {
     pub(crate) wiki_cache: Cache,
     pub(crate) osm_canvas_cache: Cache,
     pub(crate) tracks_cache: Cache,
+    pub(crate) track_display_mode: track_display::Mode,
     pub(crate) tile_handles: RefCell<HashMap<(usize, usize, u32, u32), Option<ImageHandle>>>,
     pub(crate) dragging: bool,
     pub(crate) middle_panning: bool,
@@ -1132,7 +1134,7 @@ impl App {
                     sync_waypoint_slots: session.sync_waypoint_slots.clone(),
                     cx: 0.0, cy: 0.0, scale: 1.0,
                     canvas_cache: Cache::default(), grid_cache: Cache::default(), wiki_cache: Cache::default(), osm_canvas_cache: Cache::default(),
-                    tracks_cache: Cache::default(),
+                    tracks_cache: Cache::default(), track_display_mode: track_display::Mode::default(),
                     tile_handles: RefCell::new(HashMap::new()), dragging: false, middle_panning: false, cursor: None, map_cursor_inside: false,
                     status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
                     osm_cache: osm::OsmCache::new(&cache_cfg), osm_client: osm::client(), osm_z: 0,
@@ -1221,7 +1223,7 @@ impl App {
                     sync_track_slots: HashMap::new(),
                     sync_waypoint_slots: HashMap::new(),
             cx: 0.0, cy: 0.0, scale: 1.0,
-            canvas_cache: Cache::default(), grid_cache: Cache::default(), wiki_cache: Cache::default(), osm_canvas_cache: Cache::default(), tracks_cache: Cache::default(),
+            canvas_cache: Cache::default(), grid_cache: Cache::default(), wiki_cache: Cache::default(), osm_canvas_cache: Cache::default(), tracks_cache: Cache::default(), track_display_mode: track_display::Mode::default(),
             tile_handles: RefCell::new(HashMap::new()), dragging: false, middle_panning: false, cursor: None, map_cursor_inside: false,
             status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
             osm_cache: osm::OsmCache::new(&cache_cfg), osm_client: osm::client(), osm_z: 0,

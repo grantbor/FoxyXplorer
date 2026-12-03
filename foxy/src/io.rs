@@ -69,7 +69,7 @@ fn parse_gpx_color(s: &str) -> Option<[u8; 3]> {
     }
 }
 
-fn detect_callsign(name: &str) -> Option<String> {
+pub(crate) fn detect_callsign(name: &str) -> Option<String> {
     let upper = name.to_uppercase();
     let table = [
         ("Lisa",    t!("msg_0001")),

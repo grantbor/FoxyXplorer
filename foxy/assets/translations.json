@@ -747,6 +747,18 @@
     "ru": "Включить имена узлов",
     "en": "Show node names"
   },
+  "track_display_properties": {
+    "ru": "Отображение треков: Свойства",
+    "en": "Track display: Properties"
+  },
+  "track_display_rainbow": {
+    "ru": "Отображение треков: радуга",
+    "en": "Track display: Rainbow"
+  },
+  "track_display_chronology": {
+    "ru": "Отображение треков: хронология",
+    "en": "Track display: Chronology"
+  },
   "msg_0188": {
     "ru": "Вместить карту в экран",
     "en": "Fit map to screen"

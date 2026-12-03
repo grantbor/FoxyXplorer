@@ -82,6 +82,18 @@ impl App {
                 if self.dem.enabled { t!("msg_0615") } else { t!("msg_0616") }
             ),
             with_tooltip(
+                self.icon_toggle_button(
+                    lucide_iced::bytes::PALETTE,
+                    !matches!(&self.track_display_mode, crate::track_display::Mode::Properties),
+                    Message::CycleTrackDisplay,
+                ),
+                match &self.track_display_mode {
+                    crate::track_display::Mode::Properties => t!("track_display_properties"),
+                    crate::track_display::Mode::Rainbow(_) => t!("track_display_rainbow"),
+                    crate::track_display::Mode::Chronology => t!("track_display_chronology"),
+                }
+            ),
+            with_tooltip(
                 self.icon_action_button(
                     lucide_iced::bytes::FULLSCREEN,
                     Message::Fit,

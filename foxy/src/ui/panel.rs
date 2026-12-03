@@ -301,6 +301,8 @@ impl App {
         ].spacing(4);
 
         let query = if floating { String::new() } else { self.search_tracks.to_lowercase() };
+        // Use the same temporary colors as the map, including hidden and filtered tracks.
+        let display_colors = self.track_display_mode.colors(&self.tracks);
         let mut list = column![].spacing(0).padding([0.0, 12.0]);
         // Keep the same 2 px row spacing at all times; the insertion marker
         // replaces the empty gap instead of occupying the middle of a row.
@@ -338,10 +340,11 @@ impl App {
                     background: t.area.is_some().then_some(iced::Background::Color(Color::WHITE)),
                     ..Default::default()
                 });
+            let [r, g, b] = display_colors.get(&t.id).copied().unwrap_or(t.color);
             let color_box = container(marker)
                 .center_x(Length::Fixed(12.0)).center_y(Length::Fixed(12.0))
                 .style(move |_| container::Style {
-                    background: Some(iced::Background::Color(Color::from_rgb8(t.color[0], t.color[1], t.color[2]))),
+                    background: Some(iced::Background::Color(Color::from_rgb8(r, g, b))),
                     border: iced::Border { color: Color::from_rgb8(60, 60, 60), width: 1.0, radius: 2.0.into() },
                     ..Default::default()
                 });

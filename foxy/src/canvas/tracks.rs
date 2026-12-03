@@ -367,6 +367,11 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
     ) -> Vec<Geometry> {
         let app = self.app;
         let geom = app.tracks_cache.draw(renderer, bounds.size(), |frame| {
+            let display_colors = app.track_display_mode.colors(&app.tracks);
+            let display_color = |t: &crate::domain::Track| {
+                let [r, g, b] = display_colors.get(&t.id).copied().unwrap_or(t.props.line_color);
+                Color::from_rgb8(r, g, b)
+            };
             let edit_track = app.area_edit.as_ref().and_then(|edit|
                 app.tracks.iter().find(|t| t.id == edit.track_id));
             let edit_props = edit_track.map(|t| &t.props);
@@ -390,7 +395,7 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                 if inspected && app.track_inspection.as_ref().is_some_and(|i| i.preview_segments.is_some()) {
                     continue;
                 }
-                let color = Color::from_rgb8(t.props.line_color[0], t.props.line_color[1], t.props.line_color[2]);
+                let color = display_color(t);
                 let width = t.props.line_width.max(1.0);
                 let is_polygon = t.props.poly_type == crate::domain::PolyType::Polygon;
                 let line_pattern = line_style_pattern(&t.props.line_style);
@@ -414,7 +419,8 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                             p.close();
                         });
                         let alpha = if t.props.fill_type == crate::domain::FillType::Solid { 1.0 } else { 0.3 };
-                        let fill_c = Color::from_rgba8(t.props.fill_color[0], t.props.fill_color[1], t.props.fill_color[2], alpha);
+                        let [r, g, b] = display_colors.get(&t.id).copied().unwrap_or(t.props.fill_color);
+                        let fill_c = Color::from_rgba8(r, g, b, alpha);
                         frame.fill(&path, fill_c);
                     }
 
@@ -567,7 +573,7 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
             // ==========================================
             for t in &app.tracks {
                 if !t.visible || t.area.is_some() { continue; }
-                let color = Color::from_rgb8(t.props.line_color[0], t.props.line_color[1], t.props.line_color[2]);
+                let color = display_color(t);
                 
                 // Проверяем: открыта ли таблица TrackList именно для этого трека
                 let tracklist_state: Option<&crate::TrackListState> = match &app.modal {
