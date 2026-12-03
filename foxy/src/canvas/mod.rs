@@ -1,5 +1,6 @@
 pub mod dem;
 pub mod grid;
+mod utm_grid;
 pub mod map;
 pub mod tracks;
 mod waypoint_label;

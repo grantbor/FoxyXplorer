@@ -410,7 +410,7 @@ pub(crate) enum Message {
     SidebarDragLeave(SidebarKind, u64),
     SidebarDragFinish,
     SidebarDragCancel,
-    Layer(usize), ToggleGrid, ToggleLabels, ToggleWiki, ToggleAreaLabels, ToggleDem,
+    Layer(usize), ToggleGrid, ToggleUtmGrid, ToggleLabels, ToggleWiki, ToggleAreaLabels, ToggleDem,
     DemTick, DemRendered(u64, Result<Option<Arc<dem::Rendered>>, String>),
     Moved(Point), MapCursorExited, Scrolled(ScrollDelta), Fit,
     PickKit, KitPicked(Option<PathBuf>),
@@ -649,6 +649,7 @@ pub(crate) fn build_session(app: &App) -> session::Session {
             scale: app.scale,
             active: app.active,
             show_grid: app.show_grid,
+            show_utm_grid: app.show_utm_grid,
             show_labels: app.show_labels,
             show_wiki: app.show_wiki,
             show_area_labels: app.show_area_labels,
@@ -716,6 +717,7 @@ pub(crate) struct App {
     pub(crate) grid: Option<grid::Grid>,
     pub(crate) lines: Vec<Vec<(f64, f64)>>,
     pub(crate) show_grid: bool,
+    pub(crate) show_utm_grid: bool,
     pub(crate) wiki_points: Vec<wiki::WikiPoint>,
     pub(crate) show_wiki: bool,
     pub(crate) show_area_labels: bool,
@@ -1079,7 +1081,7 @@ impl App {
             if let Some(session) = session::load_session() {
                 let mut app = App {
                     layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), show_wiki: true, show_area_labels: true, dem: dem::State::default(),
-                    show_grid: true, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
+                    show_grid: true, show_utm_grid: false, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
                     drop_service: Arc::new(foxydrop::DropService::new(PathBuf::from(if session.foxydrop_folder.is_empty() { &cfg.drop_folder } else { &session.foxydrop_folder }))),
                     drop_phase: foxydrop::Phase::Stopped,
                     drop_address: None,
@@ -1147,7 +1149,7 @@ impl App {
                 // Локальные карты (active < layers.len()) сохраняются как были.
                 app.active = session.view.active.min(app.layers.len());
                 app.osm_cache.set_source(crate::BasemapSource::Osm);
-                app.show_grid = session.view.show_grid; app.show_labels = session.view.show_labels; app.show_wiki = session.view.show_wiki; app.show_area_labels = session.view.show_area_labels;
+                app.show_grid = session.view.show_grid; app.show_utm_grid = session.view.show_utm_grid; app.show_labels = session.view.show_labels; app.show_wiki = session.view.show_wiki; app.show_area_labels = session.view.show_area_labels;
                 app.dem.set_enabled(session.view.show_dem);
                 let initial_dem_view = app.current_dem_view();
                 app.dem.sync(initial_dem_view);
@@ -1169,7 +1171,7 @@ impl App {
 
         let mut app = App {
             layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), show_wiki: true, show_area_labels: true, dem: dem::State::default(),
-            show_grid: true, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
+            show_grid: true, show_utm_grid: false, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
             drop_service: Arc::new(foxydrop::DropService::new(PathBuf::from(&cfg.drop_folder))),
             drop_phase: foxydrop::Phase::Stopped,
             drop_address: None,

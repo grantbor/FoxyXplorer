@@ -714,7 +714,7 @@ impl App {
             | Message::SidebarDragCancel => {
                 return self.update_ui(m);
             }
-            Message::ToggleGrid | Message::ToggleLabels | Message::ToggleWiki | Message::ToggleAreaLabels | Message::ToggleDem
+            Message::ToggleGrid | Message::ToggleUtmGrid | Message::ToggleLabels | Message::ToggleWiki | Message::ToggleAreaLabels | Message::ToggleDem
             | Message::SearchTracksChanged(_) | Message::SearchWaypointsChanged(_) 
             | Message::ModalDragStart | Message::SelectTool(_) 
             | Message::KeyPressed(_, _) | Message::KeyReleased(_) 
@@ -1092,6 +1092,7 @@ impl App {
         self.active = sess.view.active.min(self.layers.len());
         self.osm_cache.set_source(crate::BasemapSource::Osm);
         self.show_grid = sess.view.show_grid;
+        self.show_utm_grid = sess.view.show_utm_grid;
         self.show_labels = sess.view.show_labels;
         self.show_wiki = sess.view.show_wiki;
         self.show_area_labels = sess.view.show_area_labels;
@@ -2763,6 +2764,10 @@ impl App {
             Message::ToggleGrid => {
                 self.show_grid = !self.show_grid;
                 self.grid_cache.clear(); self.wiki_cache.clear();
+            }
+            Message::ToggleUtmGrid => {
+                self.show_utm_grid = !self.show_utm_grid;
+                self.grid_cache.clear();
             }
             Message::ToggleLabels => {
                 self.show_labels = !self.show_labels;

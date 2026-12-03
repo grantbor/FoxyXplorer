@@ -11,6 +11,8 @@ pub struct SessionView {
     pub scale: f64,
     pub active: usize,
     pub show_grid: bool,
+    #[serde(default)]
+    pub show_utm_grid: bool,
     pub show_labels: bool,
     #[serde(default = "default_show_wiki")]
     pub show_wiki: bool,

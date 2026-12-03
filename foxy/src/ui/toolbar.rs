@@ -38,6 +38,14 @@ impl App {
             ),
             with_tooltip(
                 self.icon_toggle_button(
+                    lucide_iced::bytes::GRID_2X2,
+                    self.show_utm_grid,
+                    Message::ToggleUtmGrid,
+                ),
+                if self.show_utm_grid { t!("utm_grid_hide") } else { t!("utm_grid_show") }
+            ),
+            with_tooltip(
+                self.icon_toggle_button(
                     lucide_iced::bytes::MAP_PIN,
                     self.show_wiki && !self.wiki_points.is_empty(),
                     Message::ToggleWiki,

@@ -2370,5 +2370,21 @@
   "kit_download_close": {
     "ru": "Закрыть",
     "en": "Close"
+  },
+  "utm_grid_show": {
+    "ru": "Показать сетку UTM",
+    "en": "Show UTM grid"
+  },
+  "utm_grid_hide": {
+    "ru": "Скрыть сетку UTM",
+    "en": "Hide UTM grid"
+  },
+  "utm_grid_zoom": {
+    "ru": "UTM — увеличьте масштаб",
+    "en": "UTM — zoom in"
+  },
+  "utm_grid_outside": {
+    "ru": "Вне зоны покрытия UTM",
+    "en": "Outside UTM coverage"
   }
 }

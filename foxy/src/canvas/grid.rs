@@ -239,6 +239,9 @@ impl<'a> canvas::Program<Message> for GridProgram<'a> {
                 }
             }
 
+            if app.show_utm_grid {
+                super::utm_grid::draw(frame, bounds, app);
+            }
             draw_scale_bar(frame, bounds, app.scale, app.cx, app.cy);
         });
         vec![geom]
