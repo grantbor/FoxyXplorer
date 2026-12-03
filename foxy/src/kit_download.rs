@@ -216,18 +216,22 @@ fn extract_all(archives: &[PathBuf]) -> Result<(), Error> {
     for archive in archives {
         let file = std::fs::File::open(archive).map_err(fail)?;
         let mut zip = zip::ZipArchive::new(file).map_err(fail)?;
+        count = count.saturating_add(zip.len());
+        if count > MAX_ENTRIES { return Err(fail("Too many ZIP entries")); }
+        // CVE-2026-115905: verify local and central headers before writing
+        // any files from this archive. The strict check is opt-in in zip 9.
+        zip.validate_header_consistency().map_err(fail)?;
         let parent = archive.parent().ok_or_else(|| fail("Missing archive parent"))?;
         for i in 0..zip.len() {
-            count += 1;
-            if count > MAX_ENTRIES { return Err(fail("Too many ZIP entries")); }
             let mut item = zip.by_index(i).map_err(fail)?;
             if item.unix_mode().is_some_and(|m| !matches!(m & 0o170000, 0 | 0o040000 | 0o100000)) {
                 return Err(fail("Unsupported ZIP entry type"));
             }
-            if item.is_dir() && matches!(item.name(), "./" | ".\\") { continue; }
-            let relative = archive_path(item.name())?;
+            let name = item.name().map_err(fail)?;
+            if item.is_dir() && matches!(name.as_ref(), "./" | ".\\") { continue; }
+            let relative = archive_path(name.as_ref())?;
             let output = parent.join(relative);
-            if item.is_dir() || item.name().ends_with('\\') {
+            if item.is_dir() || name.ends_with('\\') {
                 std::fs::create_dir_all(&output).map_err(fail)?;
                 continue;
             }
@@ -380,6 +384,21 @@ mod tests {
         std::fs::write(&archive, zip_bytes("../escaped.txt", b"bad")).unwrap();
         assert!(extract_all(&[archive]).is_err());
         assert!(!dir.path().join("escaped.txt").exists());
+    }
+
+    #[test]
+    fn extract_rejects_inconsistent_headers_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("maps.zip");
+        let mut bytes = zip_bytes("alpha.txt", b"map contents");
+        // Change just the first (local) occurrence of the harmless filename.
+        let pos = bytes.windows(b"alpha.txt".len())
+            .position(|part| part == b"alpha.txt").unwrap();
+        bytes[pos..pos + b"alpha.txt".len()].copy_from_slice(b"bravo.txt");
+        std::fs::write(&archive, bytes).unwrap();
+        assert!(extract_all(&[archive]).is_err());
+        assert!(!dir.path().join("alpha.txt").exists());
+        assert!(!dir.path().join("bravo.txt").exists());
     }
 
     #[tokio::test]
