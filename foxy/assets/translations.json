@@ -352,12 +352,12 @@
     "en": "Simplify (Douglas-Peuker filter)"
   },
   "track_filter_tooltip": {
-    "ru": "Фильтрация (Ctrl+F / Cmd+F, А)",
-    "en": "Simplify (Douglas-Peuker filter) (Ctrl+F / Cmd+F)"
+    "ru": "Фильтрация (Ctrl+F)",
+    "en": "Simplify (Ctrl+F)"
   },
   "track_cleanup_tooltip": {
-    "ru": "Очистка (Ctrl+R / Cmd+R, К)",
-    "en": "Clean (Ctrl+R / Cmd+R)"
+    "ru": "Очистка (Ctrl+R)",
+    "en": "Clean (Ctrl+R)"
   },
   "msg_0089": {
     "ru": "Объединить выделенные треки в один",
@@ -740,8 +740,8 @@
     "en": "Geodata"
   },
   "msg_0183": {
-    "ru": "Загрузить треки / точки (GPX, PLT, WPT, MS, FIT, KML)",
-    "en": "Load tracks / waypoints (GPX, PLT, WPT, MS, FIT, KML)"
+    "ru": "Загрузить треки / точки (GPX, PLT, WPT, MS, FIT, KML) (Ctrl+G)",
+    "en": "Load tracks / waypoints (GPX, PLT, WPT, MS, FIT, KML) (Ctrl+G)"
   },
   "msg_0184": {
     "ru": "Выключить сетку привязки",
@@ -780,31 +780,31 @@
     "en": "Switch theme"
   },
   "msg_0190": {
-    "ru": "Загрузить сессию",
-    "en": "Load session"
+    "ru": "Загрузить сессию (Ctrl+O)",
+    "en": "Load session (Ctrl+O)"
   },
   "msg_0191": {
-    "ru": "Сохранить сессию",
-    "en": "Save session"
+    "ru": "Сохранить сессию (Ctrl+S)",
+    "en": "Save session (Ctrl+S)"
   },
   "msg_0192": {
     "ru": "Очистить сессию",
     "en": "Clear session"
   },
   "msg_0193": {
-    "ru": "Панормаирование (Q / Пробел (нажать и удерживать, временное переключение))",
-    "en": "Pan (Q / Space (press and hold, temporary switch))"
+    "ru": "Панорамирование (Q / Пробел)",
+    "en": "Pan (Q / Space)"
   },
   "msg_0194": {
     "ru": "Выбор треков или путевых точек (S)",
     "en": "Select tracks and waypoints (S)"
   },
   "msg_0195": {
-    "ru": "Редактирование треков и областей (D; Alt+Delete — разрыв между выделенными соседними точками)",
-    "en": "Edit tracks and areas (D; Alt+Delete — break links between selected neighbours)"
+    "ru": "Редактирование треков и областей (D)",
+    "en": "Edit tracks and areas (D)"
   },
   "msg_0196": {
-    "ru": "Рисование трек поточечно (T)",
+    "ru": "Рисование трека поточечно (T)",
     "en": "Draw track by points (T)"
   },
   "msg_0197": {
@@ -816,8 +816,8 @@
     "en": "Add waypoint (W)"
   },
   "msg_0199": {
-    "ru": "Многоугольник: клики, Enter — замкнуть, Esc — отменить (R)",
-    "en": "Polygon: click vertices, Enter to close, Esc to cancel (R)"
+    "ru": "Многоугольник (R)",
+    "en": "Polygon (R)"
   },
   "msg_0200": {
     "ru": "Широта",
@@ -2244,8 +2244,8 @@
     "en": "FIT export requires exactly one selected track"
   },
   "msg_0629": {
-      "ru": "Окружность: 2 клика, перетаскивание края, Enter или смена инструмента (С)",
-      "en": "Circle: 2 clicks, drag edge to resize, Enter or switch tool (C)"
+      "ru": "Окружность (C)",
+      "en": "Circle (C)"
     },
     "msg_0630": {
       "ru": "Радиус: {value}",
@@ -2316,8 +2316,8 @@
     "en": "Drag center to move, edge to resize. Enter to apply, Esc to cancel."
   },
   "area_polygon_help": {
-    "ru": "Вершина — перемещение, Shift+клик на ребре — добавить, Ctrl/Cmd+клик на вершине — удалить, внутри — переместить. Enter/Esc.",
-    "en": "Drag vertex or interior; Shift+click edge to add, Ctrl/Cmd+click vertex to remove. Enter/Esc."
+    "ru": "Вершина — перемещение, Shift+клик на ребре — добавить, Ctrl+клик на вершине — удалить, внутри — переместить. Enter/Esc.",
+    "en": "Drag vertex or interior; Shift+click edge to add, Ctrl+click vertex to remove. Enter/Esc."
   },
   "area_labels_hide": {
     "ru": "Скрыть плашки областей",
@@ -2524,24 +2524,24 @@
     "en": "Wikimapia: cached (days: {days})"
   },
   "toolbar_undo": {
-    "ru": "Отменить (Ctrl+Z / Cmd+Z)",
-    "en": "Undo (Ctrl+Z / Cmd+Z)"
+    "ru": "Отменить (Ctrl+Z)",
+    "en": "Undo (Ctrl+Z)"
   },
   "toolbar_redo": {
-    "ru": "Повторить (Ctrl+Y / Cmd+Y)",
-    "en": "Redo (Ctrl+Y / Cmd+Y)"
+    "ru": "Повторить (Ctrl+Y)",
+    "en": "Redo (Ctrl+Y)"
   },
   "toolbar_select_all": {
-    "ru": "Выделить все видимые объекты (Ctrl+A / Cmd+A)",
-    "en": "Select all visible objects (Ctrl+A / Cmd+A)"
+    "ru": "Выделить все видимые объекты (Ctrl+A)",
+    "en": "Select all visible objects (Ctrl+A)"
   },
   "toolbar_clear_selection": {
-    "ru": "Снять выделение (Ctrl+D / Cmd+D)",
-    "en": "Clear selection (Ctrl+D / Cmd+D)"
+    "ru": "Снять выделение (Ctrl+D)",
+    "en": "Clear selection (Ctrl+D)"
   },
   "toolbar_delete_selected": {
-    "ru": "Удалить все выделенные объекты (Ctrl+Delete / Cmd+Delete)",
-    "en": "Delete all selected objects (Ctrl+Delete / Cmd+Delete)"
+    "ru": "Удалить все выделенные объекты (Ctrl+Delete)",
+    "en": "Delete all selected objects (Ctrl+Delete)"
   },
   "map_selected_objects": {
     "ru": "Выделено: треков и областей — {tracks}, точек — {waypoints}",
