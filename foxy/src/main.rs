@@ -146,6 +146,155 @@ pub(crate) const TRACK_LIST_ROW_HEIGHT: f32 = 28.0;
 pub(crate) const TRACK_LIST_ROW_SPACING: f32 = 1.0;
 pub(crate) const TRACK_LIST_VIEW_HEIGHT: f32 = 400.0;
 pub(crate) const TRACK_LIST_SCROLL_ID: &str = "track-list-points";
+const TRACK_LIST_OVERSCAN: usize = 8;
+
+fn track_list_step() -> f32 {
+    TRACK_LIST_ROW_HEIGHT + TRACK_LIST_ROW_SPACING
+}
+
+fn track_list_height(len: usize) -> f32 {
+    if len == 0 { 0.0 } else { len as f32 * track_list_step() - TRACK_LIST_ROW_SPACING }
+}
+
+fn track_list_clamp_offset(len: usize, y: f32, viewport_height: f32) -> f32 {
+    let max = (track_list_height(len) - viewport_height).max(0.0);
+    if y.is_finite() { y.clamp(0.0, max) } else { 0.0 }
+}
+
+// Only the viewport and a small overscan buffer need real widgets.
+// The two spacers replace the exact height of the omitted rows, including gaps.
+fn track_list_visible_rows(len: usize, y: f32, viewport_height: f32) -> std::ops::Range<usize> {
+    let y = track_list_clamp_offset(len, y, viewport_height);
+    let step = track_list_step();
+    let first = (y / step).floor() as usize;
+    let end = ((y + viewport_height) / step).ceil() as usize;
+    first.saturating_sub(TRACK_LIST_OVERSCAN).min(len)
+        ..end.saturating_add(TRACK_LIST_OVERSCAN).min(len)
+}
+
+fn track_list_center_offset(len: usize, row: usize, viewport_height: f32) -> f32 {
+    track_list_clamp_offset(len, row as f32 * track_list_step()
+        + TRACK_LIST_ROW_HEIGHT / 2.0 - viewport_height / 2.0, viewport_height)
+}
+
+fn track_list_reveal_offset(len: usize, row: usize, y: f32, viewport_height: f32) -> f32 {
+    let top = row as f32 * track_list_step();
+    let bottom = top + TRACK_LIST_ROW_HEIGHT;
+    let y = if top < y { top } else if bottom > y + viewport_height {
+        bottom - viewport_height
+    } else { y };
+    track_list_clamp_offset(len, y, viewport_height)
+}
+
+// One prefix offset per segment plus a final sentinel. Empty segments are
+// represented too, so one-based section numbers never shift.
+fn track_list_row_index(offsets: &[usize], sect: usize, point: usize) -> Option<usize> {
+    let seg = sect.checked_sub(1)?;
+    let start = *offsets.get(seg)?;
+    let end = *offsets.get(seg.checked_add(1)?)?;
+    (point < end.saturating_sub(start)).then(|| start + point)
+}
+
+#[cfg(test)]
+mod tracklist_virtual_tests {
+    use super::*;
+
+    #[test]
+    fn virtual_rows_cover_viewport_without_changing_content_height() {
+        for len in [0, 1, 13, 14, 15, 30_000, 100_000] {
+            for height in [140.0, 400.0] {
+                for fraction in [0.0, 0.0001, 0.25, 0.5, 0.9999, 1.0] {
+                    let y = (track_list_height(len) - height).max(0.0) * fraction;
+                    let range = track_list_visible_rows(len, y, height);
+                    assert!(range.start <= range.end && range.end <= len);
+                    assert!(range.len() <= 31);
+                    let top = range.start as f32 * track_list_step();
+                    let bottom = (len - range.end) as f32 * track_list_step();
+                    assert_eq!(top + track_list_height(range.len()) + bottom, track_list_height(len));
+                    if len > 0 {
+                        assert!(top <= y);
+                        assert!(top + track_list_height(range.len()) >= (y + height).min(track_list_height(len)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opening_and_keyboard_navigation_reveal_distant_rows() {
+        let len = 30_000;
+        let height = TRACK_LIST_VIEW_HEIGHT;
+        for row in [0, 13, 14, 15_000, len - 1] {
+            let y = track_list_center_offset(len, row, height);
+            assert!(track_list_visible_rows(len, y, height).contains(&row));
+            assert_eq!(track_list_reveal_offset(len, row, y, height), y);
+            for previous in [0.0, track_list_height(len) - height] {
+                let reveal = track_list_reveal_offset(len, row, previous, height);
+                let top = row as f32 * track_list_step();
+                assert!(top >= reveal && top + TRACK_LIST_ROW_HEIGHT <= reveal + height);
+            }
+        }
+        assert_eq!(track_list_center_offset(len, 0, height), 0.0);
+        assert_eq!(track_list_center_offset(len, len - 1, height), track_list_height(len) - height);
+        assert_eq!(track_list_clamp_offset(1, 900_000.0, height), 0.0);
+    }
+
+    #[test]
+    fn selected_link_count_matches_full_scan_after_toggles_and_bulk_selection() {
+        let source = Arc::new(domain::Track {
+            id: 1, name: "virtual-test".into(), color: [0, 0, 0], visible: true,
+            segments: vec![domain::TrackSegment { points: (0..3).map(|i| domain::TrackPoint {
+                lat: 55.0, lon: 37.0 + i as f64 * 0.0001, ele: None, time: None,
+                hdop: None, speed_m_s: None,
+            }).collect() }, domain::TrackSegment { points: Vec::new() },
+                domain::TrackSegment { points: (0..2).map(|i| domain::TrackPoint {
+                    lat: 55.0, lon: 38.0 + i as f64 * 0.0001, ele: None, time: None,
+                    hdop: None, speed_m_s: None,
+                }).collect() }],
+            source: domain::FileSource::New, props: domain::TrackProps::default(),
+            area: None, cached_points: 5, cached_distance_m: 0.0,
+        });
+        let rows = source.segments.iter().enumerate().flat_map(|(seg, segment)|
+            segment.points.iter().enumerate().map(move |(point, p)| TrackRowData {
+                pid: if seg == 0 { point + 1 } else { point + 4 },
+                sect: seg + 1, pt_idx: point, lat: p.lat, lon: p.lon,
+                ele: None, time: None, dist_m: 0.0, kph: 0.0, speed_m_s: None, hdop: None,
+            })).collect();
+        let mut state = TrackListState {
+            track_id: 1, source_track: source, rows, segment_offsets: vec![0, 3, 3, 5],
+            scroll_y: 0.0, viewport_height: TRACK_LIST_VIEW_HEIGHT,
+            selected_points: HashSet::new(), selected_links: 0, last_clicked: None,
+        };
+        for (point, selected, expected) in [
+            ((1, 0), true, 0), ((1, 2), true, 0), ((3, 0), true, 0),
+            ((1, 1), true, 2), ((3, 1), true, 3), ((3, 1), true, 3),
+            ((1, 1), false, 1), ((1, 1), false, 1), ((2, 0), true, 1),
+        ] {
+            state.set_point_selected(point, selected);
+            assert_eq!(state.selected_links, expected);
+            state.refresh_selected_links();
+            assert_eq!(state.selected_links, expected);
+        }
+        state.selected_points = state.rows.iter().map(|r| (r.sect, r.pt_idx)).collect();
+        state.refresh_selected_links();
+        assert_eq!(state.selected_links, 3);
+        state.clear_selected_points();
+        assert_eq!(state.selected_links, 0);
+        assert!(state.selected_points.is_empty());
+    }
+
+    #[test]
+    fn row_lookup_preserves_empty_segments_and_rejects_invalid_points() {
+        let offsets = [0, 3, 3, 5];
+        assert_eq!(track_list_row_index(&offsets, 1, 2), Some(2));
+        assert_eq!(track_list_row_index(&offsets, 2, 0), None);
+        assert_eq!(track_list_row_index(&offsets, 3, 0), Some(3));
+        assert_eq!(track_list_row_index(&offsets, 3, 1), Some(4));
+        for (sect, pt) in [(0, 0), (1, 3), (3, 2), (4, 0), (usize::MAX, usize::MAX)] {
+            assert_eq!(track_list_row_index(&offsets, sect, pt), None);
+        }
+    }
+}
 
 // Fixed row sizes allow deterministic scrolling in both sidebar lists.
 pub(crate) const SIDEBAR_ROW_HEIGHT: f32 = 32.0;
@@ -155,9 +304,52 @@ pub(crate) const WAYPOINTS_SIDEBAR_SCROLL_ID: &str = "sidebar-waypoints";
 
 pub(crate) struct TrackListState {
     pub track_id: u64,
+    // Keep the exact source revision alive while the row indices are in use.
+    pub source_track: Arc<domain::Track>,
     pub rows: Vec<TrackRowData>,
+    pub segment_offsets: Vec<usize>,
+    pub scroll_y: f32,
+    pub viewport_height: f32,
     pub selected_points: HashSet<(usize, usize)>, // (sect, pt_idx)
+    pub selected_links: usize,
     pub last_clicked: Option<(usize, usize)>,
+}
+
+impl TrackListState {
+    fn row_index(&self, sect: usize, point: usize) -> Option<usize> {
+        track_list_row_index(&self.segment_offsets, sect, point)
+    }
+
+    fn visible_rows(&self) -> std::ops::Range<usize> {
+        track_list_visible_rows(self.rows.len(), self.scroll_y, self.viewport_height)
+    }
+
+    fn clear_selected_points(&mut self) {
+        self.selected_points.clear();
+        self.selected_links = 0;
+    }
+
+    fn refresh_selected_links(&mut self) {
+        self.selected_links = self.selected_points.iter().filter(|&&(sect, point)| {
+            point.checked_add(1).is_some_and(|next| self.row_index(sect, next).is_some()
+                && self.selected_points.contains(&(sect, next)))
+        }).count();
+    }
+
+    // Count adjacent selected pairs incrementally so the Break button does
+    // not have to scan the entire selection on every scroll or Ctrl-click.
+    fn set_point_selected(&mut self, point: (usize, usize), selected: bool) {
+        if self.row_index(point.0, point.1).is_none() { return; }
+        let (sect, index) = point;
+        let neighbors = [index.checked_sub(1), index.checked_add(1)].into_iter().flatten()
+            .filter(|&next| self.row_index(sect, next).is_some()
+                && self.selected_points.contains(&(sect, next))).count();
+        if selected {
+            if self.selected_points.insert(point) { self.selected_links += neighbors; }
+        } else if self.selected_points.remove(&point) {
+            self.selected_links -= neighbors;
+        }
+    }
 }
 
 pub(crate) struct SettingsDraft {
@@ -474,6 +666,8 @@ pub(crate) enum Message {
     EditArea(u64), ConvertAreaToTrack(u64),
     OpenTrackList(u64),
     CloseTrackList,
+    TrackListScrolled { track_id: u64, y: f32, height: f32 },
+    TrackListScrollTo { track_id: u64, y: f32 },
     SelectTrackPoint(usize, usize), // (sect, pt_idx)
     DeleteSelectedTrackPoints { leave_gap: bool }, // false: stitch, true: split around deleted points
     BreakSelectedTrackPointLinks,

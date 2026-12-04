@@ -680,6 +680,22 @@ impl App {
         }
         let mut lock_task = self.lock_if_coordinator_started();
         let task = self.dispatch_message(m);
+        // Undo/Redo or a synchronized file replacement may change the track
+        // while its table is open. Do not retain obsolete row indices.
+        let stale_tracklist = match &self.modal {
+            Some(Modal::TrackList(state)) if !self.tracks.iter().any(|track|
+                track.id == state.track_id && Arc::ptr_eq(track, &state.source_track)) =>
+                Some(state.track_id),
+            _ => None,
+        };
+        let refresh_task = if let Some(id) = stale_tracklist {
+            self.clear_track_point_selection(id);
+            if self.tracks.iter().any(|track| track.id == id && track.area.is_none()) {
+                self.update_track_list(Message::OpenTrackList(id))
+            } else {
+                self.update_track_list(Message::CloseTrackList)
+            }
+        } else { Task::none() };
         // A deletion, conversion, or session replacement cannot leave a draft
         // that might later overwrite an unrelated track with a reused ID.
         if self.area_edit.as_ref().is_some_and(|edit| !self.tracks.iter().any(|t|
@@ -723,7 +739,7 @@ impl App {
             self.status_notice = Some((self.status.clone(),
                 Instant::now() + Duration::from_secs(5)));
         }
-        Task::batch([lock_task, task])
+        Task::batch([lock_task, task, refresh_task])
     }
 
     fn dispatch_message(&mut self, m: Message) -> Task<Message> {
@@ -878,7 +894,8 @@ impl App {
             | Message::DeleteSelectedTrackPoints { .. } | Message::BreakSelectedTrackPointLinks
             | Message::CenterOnTrackPoint(_, _) | Message::CenterOnSelectedTrackPoints
             | Message::SplitTrackAtPoint(_, _) | Message::TrackListUp | Message::TrackListDown
-            | Message::SelectPointsOutsideGrid | Message::StitchSegments => {
+            | Message::SelectPointsOutsideGrid | Message::StitchSegments
+            | Message::TrackListScrolled { .. } | Message::TrackListScrollTo { .. } => {
                 return self.update_track_list(m);
             }
         }
@@ -2471,7 +2488,7 @@ impl App {
         self.selection = Selection::default();
         self.reset_selection_anchors();
         if let Some(Modal::TrackList(state)) = &mut self.modal {
-            state.selected_points.clear();
+            state.clear_selected_points();
             state.last_clicked = None;
         }
         self.tracks_cache.clear();
@@ -5637,18 +5654,23 @@ impl App {
     // The map selection (0-based segment number) is the persistent source of truth.
     // TrackList stores a 1-based view of the same selected points for its UI.
     fn sync_tracklist_selection(&mut self) {
-        let Some(Modal::TrackList(state)) = &self.modal else { return };
+        let Some(Modal::TrackList(state)) = &mut self.modal else { return };
+        state.refresh_selected_links();
         let id = state.track_id;
-        let selected = state.selected_points.clone();
-        let last = state.last_clicked;
-
         // Do not remove selections belonging to other tracks.
         self.selection.points.retain(|(track_id, _, _)| *track_id != id);
-        for (sect, pt_idx) in selected {
+        for &(sect, pt_idx) in &state.selected_points {
             if sect > 0 {
                 self.selection.points.insert((id, sect - 1, pt_idx));
             }
         }
+        self.finish_tracklist_selection();
+    }
+
+    fn finish_tracklist_selection(&mut self) {
+        let Some(Modal::TrackList(state)) = &self.modal else { return };
+        let id = state.track_id;
+        let last = state.last_clicked;
         if !state.selected_points.is_empty() {
             // Required for the SelectPoints canvas to display selected diamonds.
             self.selection.tracks.insert(id);
@@ -5684,10 +5706,17 @@ impl App {
                     self.modal_drag_offset = Point::ORIGIN;
                 }
                 if let Some(t) = self.tracks.iter().find(|t| t.id == id) {
-                    let mut rows = Vec::new();
+                    let (old_y, viewport_height) = match &self.modal {
+                        Some(Modal::TrackList(state)) if state.track_id == id =>
+                            (state.scroll_y, state.viewport_height),
+                        _ => (0.0, crate::TRACK_LIST_VIEW_HEIGHT),
+                    };
+                    let mut rows = Vec::with_capacity(t.segments.iter().map(|s| s.points.len()).sum());
+                    let mut segment_offsets = Vec::with_capacity(t.segments.len() + 1);
                     let mut pid = 1;
                     
                     for (sect_idx, seg) in t.segments.iter().enumerate() {
+                        segment_offsets.push(rows.len());
                         let mut prev_pt: Option<&domain::TrackPoint> = None;
                         for (pt_idx, pt) in seg.points.iter().enumerate() {
                             let mut dist_m = 0.0;
@@ -5712,37 +5741,46 @@ impl App {
                         }
                     }
 
+                    segment_offsets.push(rows.len());
                     // Reuse map selections instead of starting with an empty list.
                     let selected_points: HashSet<(usize, usize)> = self.selection.points
                         .iter()
-                        .filter(|(track_id, _, _)| *track_id == id)
-                        .map(|(_, seg_idx, pt_idx)| (*seg_idx + 1, *pt_idx))
-                        .collect();
-                    let first_selected = rows.iter().enumerate()
-                        .find(|(_, r)| selected_points.contains(&(r.sect, r.pt_idx)))
-                        .map(|(idx, r)| (idx, (r.sect, r.pt_idx)));
+                        .filter_map(|&(track_id, seg_idx, pt_idx)| {
+                            if track_id != id { return None; }
+                            let sect = seg_idx.checked_add(1)?;
+                            crate::track_list_row_index(&segment_offsets, sect, pt_idx)?;
+                            Some((sect, pt_idx))
+                        }).collect();
+                    let first_selected = selected_points.iter().filter_map(|&(sect, point)| {
+                        crate::track_list_row_index(&segment_offsets, sect, point)
+                            .map(|index| (index, (sect, point)))
+                    }).min_by_key(|&(index, _)| index);
+                    let scroll_y = if let Some((index, _)) = first_selected {
+                        crate::track_list_center_offset(rows.len(), index, viewport_height)
+                    } else {
+                        crate::track_list_clamp_offset(rows.len(), old_y, viewport_height)
+                    };
 
-                    self.modal = Some(Modal::TrackList(TrackListState {
+                    let mut state = TrackListState {
                         track_id: id,
+                        source_track: Arc::clone(t),
                         rows,
+                        segment_offsets,
+                        scroll_y,
+                        viewport_height,
                         selected_points,
+                        selected_links: 0,
                         last_clicked: first_selected.map(|(_, point)| point),
-                    }));
+                    };
+                    state.refresh_selected_links();
+                    self.modal = Some(Modal::TrackList(state));
                     self.tracks_cache.clear();
-
-                    if let Some((row_idx, _)) = first_selected {
-                        let step = crate::TRACK_LIST_ROW_HEIGHT + crate::TRACK_LIST_ROW_SPACING;
-                        let y = (row_idx as f32 * step
-                            + crate::TRACK_LIST_ROW_HEIGHT / 2.0
-                            - crate::TRACK_LIST_VIEW_HEIGHT / 2.0).max(0.0);
-                        return iced::widget::operation::scroll_to(
-                            crate::TRACK_LIST_SCROLL_ID,
-                            iced::widget::operation::AbsoluteOffset {
-                                x: None,
-                                y: Some(y),
-                            },
-                        );
-                    }
+                    // Set the virtual window before moving the native scrollbar.
+                    // Always issue the operation, including when resetting to zero.
+                    return iced::widget::operation::scroll_to(
+                        crate::TRACK_LIST_SCROLL_ID,
+                        iced::widget::operation::AbsoluteOffset { x: None, y: Some(scroll_y) },
+                    );
                 }
             }
             Message::CloseTrackList => {
@@ -5750,38 +5788,68 @@ impl App {
                 self.modal = None;
                 self.tracks_cache.clear();
             }
+            Message::TrackListScrollTo { track_id, y } => {
+                if let Some(Modal::TrackList(state)) = &mut self.modal {
+                    if state.track_id == track_id {
+                        let y = crate::track_list_clamp_offset(state.rows.len(), y, state.viewport_height);
+                        state.scroll_y = y;
+                        return iced::widget::operation::scroll_to(
+                            crate::TRACK_LIST_SCROLL_ID,
+                            iced::widget::operation::AbsoluteOffset { x: None, y: Some(y) },
+                        );
+                    }
+                }
+            }
+            Message::TrackListScrolled { track_id, y, height } => {
+                if let Some(Modal::TrackList(state)) = &mut self.modal {
+                    if state.track_id == track_id && height.is_finite() && height > 0.0 {
+                        state.viewport_height = height.min(crate::TRACK_LIST_VIEW_HEIGHT);
+                        state.scroll_y = crate::track_list_clamp_offset(state.rows.len(), y, state.viewport_height);
+                    }
+                }
+                // Scrolling only changes the virtual row window, not the map.
+            }
             Message::SelectTrackPoint(sect, pt_idx) => {
                 if let Some(Modal::TrackList(state)) = &mut self.modal {
                     let ctrl = self.modifiers.control() || self.modifiers.command();
                     let shift = self.modifiers.shift();
                     let clicked = (sect, pt_idx);
+                    let Some(end) = state.row_index(sect, pt_idx) else { return Task::none(); };
+                    let id = state.track_id;
+                    let key = (id, sect - 1, pt_idx);
 
                     if shift {
-                        if let Some(last) = state.last_clicked {
-                            if let (Some(start), Some(end)) = (
-                                state.rows.iter().position(|r| r.sect == last.0 && r.pt_idx == last.1),
-                                state.rows.iter().position(|r| r.sect == sect && r.pt_idx == pt_idx),
-                            ) {
-                                let (min, max) = if start < end { (start, end) } else { (end, start) };
-                                for i in min..=max {
-                                    state.selected_points.insert((state.rows[i].sect, state.rows[i].pt_idx));
-                                }
+                        if let Some(start) = state.last_clicked.and_then(|(s, p)| state.row_index(s, p)) {
+                            for i in start.min(end)..=start.max(end) {
+                                let row = &state.rows[i];
+                                let point = (row.sect, row.pt_idx);
+                                state.set_point_selected(point, true);
+                                self.selection.points.insert((id, point.0 - 1, point.1));
                             }
                         } else {
-                            state.selected_points.insert(clicked);
+                            state.set_point_selected(clicked, true);
+                            self.selection.points.insert(key);
                         }
                     } else if ctrl {
-                        if !state.selected_points.remove(&clicked) {
-                            state.selected_points.insert(clicked);
+                        let selected = !state.selected_points.contains(&clicked);
+                        state.set_point_selected(clicked, selected);
+                        if selected {
+                            self.selection.points.insert(key);
+                        } else {
+                            self.selection.points.remove(&key);
                         }
                         state.last_clicked = Some(clicked);
                     } else {
-                        state.selected_points.clear();
-                        state.selected_points.insert(clicked);
+                        // Remove only this track's old selection. Other tracks
+                        // retain their selected points, as before.
+                        state.clear_selected_points();
+                        self.selection.points.retain(|(track_id, _, _)| *track_id != id);
+                        state.set_point_selected(clicked, true);
+                        self.selection.points.insert(key);
                         state.last_clicked = Some(clicked);
                     }
                 }
-                self.sync_tracklist_selection();
+                self.finish_tracklist_selection();
                 self.tracks_cache.clear();
             }
             action @ (Message::DeleteSelectedTrackPoints { .. } | Message::BreakSelectedTrackPointLinks) => {
@@ -5820,16 +5888,17 @@ impl App {
                     }
                     // After splitting, point and section indices have changed.
                     self.clear_track_point_selection(id);
-                    let _ = self.update_track_list(Message::OpenTrackList(id));
+                    let scroll_task = self.update_track_list(Message::OpenTrackList(id));
                     self.tracks_cache.clear();
                     if break_only {
                         self.status = crate::tf!("break_track_links_status", count = broken);
                     } else if leave_gap { self.status = t!("msg_0486").into(); }
+                    return scroll_task;
                 }
             }
             Message::CenterOnTrackPoint(sect, pt_idx) => {
                 if let Some(Modal::TrackList(state)) = &self.modal {
-                    if let Some(row) = state.rows.iter().find(|r| r.sect == sect && r.pt_idx == pt_idx) {
+                    if let Some(row) = state.row_index(sect, pt_idx).and_then(|i| state.rows.get(i)) {
                         let (cx, cy) = merc_of(row.lon, row.lat);
                         self.cx = cx;
                         self.cy = cy;
@@ -5880,8 +5949,7 @@ impl App {
                     }
                 }
                 self.clear_track_point_selection(id);
-                let _ = self.update_track_list(Message::OpenTrackList(id));
-                self.tracks_cache.clear();
+                return self.update_track_list(Message::OpenTrackList(id));
             }
             Message::StitchSegments => {
                     let Some(Modal::TrackList(state)) = &self.modal else {
@@ -5949,7 +6017,7 @@ impl App {
                 // Segment indices changed: discard invalid selections before rebuilding.
                 self.clear_track_point_selection(id);
                 // Переоткрыть TrackList, чтобы обновить индексы строк
-                let _ = self.update_track_list(Message::OpenTrackList(id));
+                let scroll_task = self.update_track_list(Message::OpenTrackList(id));
                 self.tracks_cache.clear();
 
                 self.status = if dedup {
@@ -5957,6 +6025,7 @@ impl App {
                 } else {
                     crate::tf!("msg_0396", distance = format!("{dist:.1}"))
                 };
+                return scroll_task;
             }
             Message::SelectPointsOutsideGrid => {
                 if let Some(Modal::TrackList(state)) = &mut self.modal {
@@ -5976,39 +6045,40 @@ impl App {
                 self.tracks_cache.clear();
             }
             Message::TrackListUp | Message::TrackListDown => {
+                let mut scroll_target = None;
                 if let Some(Modal::TrackList(state)) = &mut self.modal {
                     if state.rows.is_empty() { return Task::none(); }
-
-                    // Находим текущий индекс выделенной точки
-                    let current_idx = state.last_clicked.and_then(|(s, p)| {
-                        state.rows.iter().position(|r| r.sect == s && r.pt_idx == p)
-                    });
-
-                    // Если ничего не выделено — ставим на первую
+                    let current_idx = state.last_clicked.and_then(|(s, p)| state.row_index(s, p));
                     let next_idx = match current_idx {
                         None => 0,
-                        Some(idx) => {
-                            if matches!(m, Message::TrackListUp) {
-                                idx.saturating_sub(1)
-                            } else {
-                                (idx + 1).min(state.rows.len() - 1)
-                            }
-                        }
+                        Some(idx) if matches!(m, Message::TrackListUp) => idx.saturating_sub(1),
+                        Some(idx) => (idx + 1).min(state.rows.len() - 1),
                     };
-
                     let row = &state.rows[next_idx];
                     let new_clicked = (row.sect, row.pt_idx);
-                    
-                    // Если зажат Shift, добавляем к выделению, иначе сбрасываем
-                    let shift = self.modifiers.shift();
-                    if !shift {
-                        state.selected_points.clear();
+                    let id = state.track_id;
+                    if !self.modifiers.shift() {
+                        state.clear_selected_points();
+                        self.selection.points.retain(|(track_id, _, _)| *track_id != id);
                     }
-                    state.selected_points.insert(new_clicked);
+                    state.set_point_selected(new_clicked, true);
+                    self.selection.points.insert((id, new_clicked.0 - 1, new_clicked.1));
                     state.last_clicked = Some(new_clicked);
+                    let y = crate::track_list_reveal_offset(state.rows.len(), next_idx,
+                        state.scroll_y, state.viewport_height);
+                    if y != state.scroll_y {
+                        state.scroll_y = y;
+                        scroll_target = Some(y);
+                    }
                 }
-                self.sync_tracklist_selection();
+                self.finish_tracklist_selection();
                 self.tracks_cache.clear();
+                if let Some(y) = scroll_target {
+                    return iced::widget::operation::scroll_to(
+                        crate::TRACK_LIST_SCROLL_ID,
+                        iced::widget::operation::AbsoluteOffset { x: None, y: Some(y) },
+                    );
+                }
             }
             Message::DeleteTrackById(id) => {
                 let synced = self.readonly_track(id);

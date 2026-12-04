@@ -170,18 +170,19 @@ fn format_tracklist_measurement(value: Option<f64>, scale: f64, decimals: usize)
 
 // Choose the more legible shade against the actual row background, including
 // selected rows. HDOP bands are presentation only, not cleanup criteria.
-fn tracklist_hdop_color(value: Option<f64>, background: Color) -> Option<Color> {
+fn tracklist_hdop_band(value: Option<f64>) -> Option<usize> {
     let value = value.filter(|v| v.is_finite() && *v >= 0.0)?;
-    let (dark, light) = if value < 2.0 {
-        ([0, 100, 40], [155, 250, 173]) // green
-    } else if value < 5.0 {
-        return None;
-    } else if value < 10.0 {
-        ([112, 82, 0], [255, 231, 110]) // yellow
-    } else if value < 20.0 {
-        ([155, 59, 0], [255, 208, 142]) // orange
-    } else {
-        ([165, 0, 24], [255, 200, 207]) // red
+    Some(if value < 2.0 { 0 } else if value < 5.0 { 1 }
+        else if value < 10.0 { 2 } else if value < 20.0 { 3 } else { 4 })
+}
+
+fn tracklist_hdop_color(value: Option<f64>, background: Color) -> Option<Color> {
+    let (dark, light) = match tracklist_hdop_band(value)? {
+        0 => ([0, 100, 40], [155, 250, 173]), // green
+        2 => ([112, 82, 0], [255, 231, 110]), // yellow
+        3 => ([155, 59, 0], [255, 208, 142]), // orange
+        4 => ([165, 0, 24], [255, 200, 207]), // red
+        _ => return None,
     };
     let dark = Color::from_rgb8(dark[0], dark[1], dark[2]);
     let light = Color::from_rgb8(light[0], light[1], light[2]);
@@ -252,6 +253,166 @@ mod tracklist_measurement_tests {
     }
 }
 
+// Native Iced 0.14 scrollbars have a hard-coded 2 px minimum thumb.
+// Keep the native Scrollable for the virtual rows, but give Tracklist a
+// separate rail with a usable thumb and a matching full-range drag mapping.
+const TRACKLIST_SCROLLBAR_WIDTH: f32 = 20.0;
+const TRACKLIST_MIN_THUMB: f32 = 20.0;
+
+#[derive(Clone, Copy)]
+struct TracklistScrollbar {
+    track_id: u64,
+    content_height: f32,
+    viewport_height: f32,
+    scroll_y: f32,
+}
+
+impl TracklistScrollbar {
+    fn max_offset(self) -> f32 {
+        (self.content_height - self.viewport_height).max(0.0)
+    }
+
+    fn thumb(self, rail_height: f32) -> Option<(f32, f32)> {
+        let max_offset = self.max_offset();
+        if max_offset <= 0.0 || rail_height <= 0.0 { return None; }
+        let height = (rail_height * self.viewport_height / self.content_height)
+            .max(TRACKLIST_MIN_THUMB).min(rail_height);
+        let top = self.scroll_y.clamp(0.0, max_offset) / max_offset * (rail_height - height);
+        Some((top, height))
+    }
+
+    fn offset_for_thumb(self, rail_height: f32, top: f32) -> f32 {
+        let Some((_, height)) = self.thumb(rail_height) else { return 0.0; };
+        let travel = rail_height - height;
+        if travel <= 0.0 { return 0.0; }
+        (top / travel).clamp(0.0, 1.0) * self.max_offset()
+    }
+
+    fn scroll_action(self, y: f32) -> iced::widget::Action<Message> {
+        iced::widget::Action::publish(Message::TrackListScrollTo {
+            track_id: self.track_id,
+            y: y.clamp(0.0, self.max_offset()),
+        }).and_capture()
+    }
+}
+
+impl iced::widget::canvas::Program<Message> for TracklistScrollbar {
+    // Track id and the offset of the grab point within the thumb.
+    type State = Option<(u64, f32)>;
+
+    fn update(
+        &self, drag: &mut Self::State, event: &iced::Event,
+        bounds: iced::Rectangle, cursor: iced::mouse::Cursor,
+    ) -> Option<iced::widget::Action<Message>> {
+        use iced::mouse::{Button, Event, ScrollDelta};
+        use iced::widget::Action;
+        if drag.is_some_and(|(id, _)| id != self.track_id) { *drag = None; }
+        if matches!(event, iced::Event::Window(iced::window::Event::Unfocused)) {
+            return drag.take().map(|_| Action::request_redraw());
+        }
+        if matches!(event, iced::Event::Mouse(Event::ButtonReleased(Button::Left))) {
+            return drag.take().map(|_| Action::request_redraw().and_capture());
+        }
+        let Some((top, height)) = self.thumb(bounds.height) else {
+            *drag = None;
+            return None;
+        };
+        match event {
+            iced::Event::Mouse(Event::ButtonPressed(Button::Left)) => {
+                let p = cursor.position_in(bounds)?;
+                if p.y >= top && p.y <= top + height {
+                    *drag = Some((self.track_id, p.y - top));
+                    Some(Action::request_redraw().and_capture())
+                } else {
+                    // Clicking the rail jumps to that position and starts a drag.
+                    *drag = Some((self.track_id, height / 2.0));
+                    Some(self.scroll_action(self.offset_for_thumb(bounds.height, p.y - height / 2.0)))
+                }
+            }
+            iced::Event::Mouse(Event::CursorMoved { .. }) => {
+                let (_, grab) = (*drag)?;
+                let p = cursor.position()?;
+                Some(self.scroll_action(self.offset_for_thumb(bounds.height, p.y - bounds.y - grab)))
+            }
+            iced::Event::Mouse(Event::WheelScrolled { delta }) if cursor.position_in(bounds).is_some() => {
+                let dy = match delta {
+                    ScrollDelta::Lines { y, .. } => y * crate::track_list_step() * 3.0,
+                    ScrollDelta::Pixels { y, .. } => *y,
+                };
+                Some(self.scroll_action(self.scroll_y - dy))
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self, drag: &Self::State, renderer: &iced::Renderer, theme: &Theme,
+        bounds: iced::Rectangle, cursor: iced::mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        use iced::widget::canvas::Frame;
+        let mut frame = Frame::new(renderer, bounds.size());
+        if let Some((top, height)) = self.thumb(bounds.height) {
+            let palette = theme.extended_palette();
+            let width = 8.0_f32.min(bounds.width);
+            let x = (bounds.width - width) / 2.0;
+            frame.fill_rectangle(iced::Point::new(x, 0.0),
+                iced::Size::new(width, bounds.height), palette.background.weak.color);
+            let active = drag.is_some_and(|(id, _)| id == self.track_id)
+                || cursor.position_in(bounds).is_some();
+            let color = if active { palette.primary.base.color } else { palette.background.strong.text };
+            frame.fill_rectangle(iced::Point::new(x, top), iced::Size::new(width, height), color);
+        }
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self, drag: &Self::State, bounds: iced::Rectangle, cursor: iced::mouse::Cursor,
+    ) -> iced::mouse::Interaction {
+        use iced::mouse::Interaction;
+        if drag.is_some_and(|(id, _)| id == self.track_id) { Interaction::Grabbing }
+        else if self.max_offset() > 0.0 && cursor.position_in(bounds).is_some() { Interaction::Grab }
+        else { Interaction::default() }
+    }
+}
+
+#[cfg(test)]
+mod tracklist_scrollbar_tests {
+    use super::*;
+
+    #[test]
+    fn tracklist_thumb_has_minimum_height_and_reaches_both_ends() {
+        for len in [15, 20, 100, 30_000, 100_000] {
+            let mut bar = TracklistScrollbar { track_id: 1,
+                content_height: crate::track_list_height(len), viewport_height: 400.0,
+                scroll_y: 0.0 };
+            let (top, height) = bar.thumb(400.0).unwrap();
+            assert_eq!(top, 0.0);
+            assert!(height >= 20.0 && height < 400.0);
+            if len >= 30_000 { assert_eq!(height, 20.0); }
+            bar.scroll_y = bar.max_offset();
+            let (top, _) = bar.thumb(400.0).unwrap();
+            assert!((top + height - 400.0).abs() < 0.001);
+            assert_eq!(bar.offset_for_thumb(400.0, top), bar.max_offset());
+            assert_eq!(bar.offset_for_thumb(400.0, -100.0), 0.0);
+            assert_eq!(bar.offset_for_thumb(400.0, 500.0), bar.max_offset());
+            bar.scroll_y = bar.max_offset() * 0.375;
+            let (top, _) = bar.thumb(400.0).unwrap();
+            assert!((bar.offset_for_thumb(400.0, top) - bar.scroll_y).abs() < 0.5);
+        }
+    }
+
+    #[test]
+    fn tracklist_thumb_is_hidden_when_content_fits() {
+        for len in [0, 1, 13] {
+            let bar = TracklistScrollbar { track_id: 1,
+                content_height: crate::track_list_height(len), viewport_height: 400.0,
+                scroll_y: 0.0 };
+            assert!(bar.thumb(400.0).is_none());
+            assert_eq!(bar.offset_for_thumb(400.0, 100.0), 0.0);
+        }
+    }
+}
+
 impl App {
     // =========================================================
     // Таблица точек (Track List)
@@ -275,12 +436,7 @@ impl App {
         let can_break = self.tracks.iter().find(|t| t.id == state.track_id).is_some_and(|t| {
             t.area.is_none() && t.props.poly_type == crate::domain::PolyType::Line
                 && !matches!(&t.source, crate::domain::FileSource::Synced { .. })
-                && state.selected_points.iter().any(|&(sect, point)| {
-                    sect.checked_sub(1).and_then(|s| t.segments.get(s)).is_some_and(|seg| {
-                        point.checked_add(1).is_some_and(|next| next < seg.points.len()
-                            && state.selected_points.contains(&(sect, next)))
-                    })
-                })
+                && state.selected_links > 0
         });
         
         let header = container(
@@ -311,13 +467,20 @@ impl App {
         let mut list = column![].spacing(crate::TRACK_LIST_ROW_SPACING).width(Length::Fill);
         
         let palette = self.theme.extended_palette();
-        for r in &state.rows {
+        // Five bands per background, instead of recalculating contrast for
+        // every row (including on selection and scrolling).
+        let hdop_palette = [palette.background.base.color, palette.primary.weak.color]
+            .map(|background| [1.0, 3.0, 7.0, 15.0, 25.0]
+                .map(|value| tracklist_hdop_color(Some(value), background)));
+        let visible = state.visible_rows();
+        for r in &state.rows[visible.clone()] {
             let selected = state.selected_points.contains(&(r.sect, r.pt_idx));
             let (d_str, t_str) = format_date_time(r.time);
-            let background = if selected { palette.primary.weak.color } else { palette.background.base.color };
             let hdop_text = text(format_tracklist_measurement(r.hdop, 1.0, 2))
                 .size(14).width(col_width(10)).wrapping(iced::widget::text::Wrapping::None);
-            let hdop_text = if let Some(color) = tracklist_hdop_color(r.hdop, background) {
+            let hdop_color = tracklist_hdop_band(r.hdop)
+                .and_then(|band| hdop_palette[if selected { 1 } else { 0 }][band]);
+            let hdop_text = if let Some(color) = hdop_color {
                 hdop_text.color(color)
             } else {
                 hdop_text
@@ -359,13 +522,36 @@ impl App {
             list = list.push(r_ui);
         }
 
+        // Preserve the original content height and native scrolling, even
+        // when only a few dozen rows have been constructed.
+        let step = crate::track_list_step();
+        let virtual_list = column![
+            Space::new().height(Length::Fixed(visible.start as f32 * step)),
+            list,
+            Space::new().height(Length::Fixed((state.rows.len() - visible.end) as f32 * step)),
+        ].width(Length::Fill);
+        let track_id = state.track_id;
         let table = column![
             container(header).padding(2).width(Length::Fill),
-            container(
-                scrollable(list)
+            container(row![
+                scrollable(virtual_list)
                     .id(crate::TRACK_LIST_SCROLL_ID)
-                    .height(Length::Fixed(crate::TRACK_LIST_VIEW_HEIGHT))
-            ).padding(2).width(Length::Fill),
+                    .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::hidden()))
+                    .on_scroll(move |viewport| Message::TrackListScrolled {
+                        track_id,
+                        y: viewport.absolute_offset().y,
+                        height: viewport.bounds().height,
+                    })
+                    .width(Length::Fill)
+                    .height(Length::Fixed(crate::TRACK_LIST_VIEW_HEIGHT)),
+                iced::widget::canvas::Canvas::new(TracklistScrollbar {
+                    track_id,
+                    content_height: crate::track_list_height(state.rows.len()),
+                    viewport_height: state.viewport_height,
+                    scroll_y: state.scroll_y,
+                }).width(Length::Fixed(TRACKLIST_SCROLLBAR_WIDTH))
+                    .height(Length::Fixed(crate::TRACK_LIST_VIEW_HEIGHT)),
+            ].spacing(0).width(Length::Fill)).padding(2).width(Length::Fill),
         ].spacing(10).width(Length::Fixed(table_width));
         let table_ui: Element<'a, Message> = if available_width < table_width {
             scrollable(table).horizontal().width(Length::Fill).into()
