@@ -351,6 +351,14 @@
     "ru": "Упростить (фильтр Дугласа-Пекера)",
     "en": "Simplify (Douglas-Peuker filter)"
   },
+  "track_filter_tooltip": {
+    "ru": "Фильтрация (Ctrl+F / Cmd+F, А)",
+    "en": "Simplify (Douglas-Peuker filter) (Ctrl+F / Cmd+F)"
+  },
+  "track_cleanup_tooltip": {
+    "ru": "Очистка (Ctrl+R / Cmd+R, К)",
+    "en": "Clean (Ctrl+R / Cmd+R)"
+  },
   "msg_0089": {
     "ru": "Объединить выделенные треки в один",
     "en": "Join selected tracks"

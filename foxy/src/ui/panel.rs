@@ -443,7 +443,7 @@ impl App {
                 } else {
                     self.icon_button_disabled(lucide_iced::bytes::FUNNEL)
                 },
-                t!("msg_0088")
+                t!("track_filter_tooltip")
             ),
             with_tooltip(
                 if one_track && !has_areas {
@@ -451,7 +451,7 @@ impl App {
                 } else {
                     self.icon_button_disabled(lucide_iced::bytes::BROOM_SPARKLES)
                 },
-                t!("msg_0431")
+                t!("track_cleanup_tooltip")
             ),
             with_tooltip(
                 if one_track && !has_areas {

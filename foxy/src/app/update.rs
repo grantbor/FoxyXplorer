@@ -139,8 +139,36 @@ fn map_selection_shortcut(key: &iced::keyboard::Key) -> Option<Message> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackProcessingShortcut {
+    Filter,
+    Clean,
+}
+
+fn track_processing_shortcut(key: &iced::keyboard::Key) -> Option<TrackProcessingShortcut> {
+    match key {
+        iced::keyboard::Key::Character(c) if matches!(c.as_str(), "f" | "F" | "а" | "А") =>
+            Some(TrackProcessingShortcut::Filter),
+        iced::keyboard::Key::Character(c) if matches!(c.as_str(), "r" | "R" | "к" | "К") =>
+            Some(TrackProcessingShortcut::Clean),
+        _ => None,
+    }
+}
+
+impl TrackProcessingShortcut {
+    fn action(self, tracks: &HashSet<u64>, has_areas: bool) -> Option<Message> {
+        if has_areas { return None; }
+        match self {
+            Self::Filter if !tracks.is_empty() => Some(Message::SimplifyTracks),
+            Self::Clean if tracks.len() == 1 => tracks.iter().next().copied().map(Message::InspectTrack),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) fn is_map_object_shortcut(key: &iced::keyboard::Key) -> bool {
     map_selection_shortcut(key).is_some() || is_delete_objects_shortcut(key, true, false)
+        || track_processing_shortcut(key).is_some()
 }
 
 /// Visibility here is the object's eye toggle, not the current viewport or
@@ -2660,6 +2688,15 @@ impl App {
                 if ctrl_or_command && !map_shortcuts_blocked {
                     if let Some(action) = map_selection_shortcut(&key) {
                         return self.update_ui(action);
+                    }
+                    if !modifiers.alt() && !modifiers.shift() {
+                        if let Some(shortcut) = track_processing_shortcut(&key) {
+                            if let Some(action) = shortcut.action(&self.selection.tracks, self.has_area_selection()) {
+                                // Same dispatcher and protections as the sidebar buttons.
+                                return self.update(action);
+                            }
+                            return Task::none();
+                        }
                     }
                 }
 
@@ -6568,6 +6605,36 @@ mod select_all_objects_tests {
         assert!(selection.tracks.is_empty());
         assert!(selection.waypoints.is_empty());
         assert!(selection.points.is_empty());
+    }
+
+    #[test]
+    fn track_processing_shortcuts_work_in_both_layouts_and_cases() {
+        for (chars, expected) in [(["f", "F", "а", "А"], TrackProcessingShortcut::Filter),
+            (["r", "R", "к", "К"], TrackProcessingShortcut::Clean)] {
+            for c in chars {
+                let key = Key::Character(c.into());
+                assert_eq!(track_processing_shortcut(&key), Some(expected));
+                assert!(is_map_object_shortcut(&key));
+            }
+        }
+        assert_eq!(track_processing_shortcut(&Key::Character("g".into())), None);
+    }
+
+    #[test]
+    fn track_processing_shortcuts_respect_selection() {
+        let empty = HashSet::new();
+        let one = HashSet::from([42]);
+        let multiple = HashSet::from([42, 43]);
+        let filter = TrackProcessingShortcut::Filter;
+        let clean = TrackProcessingShortcut::Clean;
+        assert!(filter.action(&empty, false).is_none());
+        assert!(clean.action(&empty, false).is_none());
+        assert!(matches!(filter.action(&one, false), Some(Message::SimplifyTracks)));
+        assert!(matches!(filter.action(&multiple, false), Some(Message::SimplifyTracks)));
+        assert!(matches!(clean.action(&one, false), Some(Message::InspectTrack(42))));
+        assert!(clean.action(&multiple, false).is_none());
+        assert!(filter.action(&one, true).is_none());
+        assert!(clean.action(&one, true).is_none());
     }
 
     #[test]
