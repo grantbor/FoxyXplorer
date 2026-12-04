@@ -271,7 +271,7 @@ impl App {
     fn capture_marquee_alt(&mut self) {
         if self.rubber_band_start.is_some() && self.modifiers.alt() && !self.rubber_band_subtract {
             self.rubber_band_subtract = true;
-            self.tracks_cache.clear();
+            self.tracks_cache.clear_decorations();
         }
     }
 
@@ -1444,12 +1444,13 @@ impl App {
                 }
             } else if self.rubber_band_start.is_some() {
                 self.rubber_band_end = Some(p);
-                self.tracks_cache.clear();
+                self.tracks_cache.clear_decorations();
             }
         }
     }
 
     fn handle_select_points_release(&mut self) {
+        let moved_geometry = self.moving_points;
         self.capture_marquee_alt();
         let ctrl = self.modifiers.control() || self.modifiers.command();
         let shift = self.modifiers.shift();
@@ -1498,7 +1499,12 @@ impl App {
         self.rubber_band_start = None;
         self.rubber_band_end = None;
         self.rubber_band_subtract = false;
-        self.tracks_cache.clear();
+        if moved_geometry {
+            self.tracks_cache.clear();
+        } else {
+            self.tracks_cache.clear_point_selection();
+            self.tracks_cache.clear_decorations();
+        }
     }
 
     fn handle_select_objects_move(&mut self, p: Point) {
@@ -1510,7 +1516,7 @@ impl App {
                 self.point_is_dragging = true;
                 if self.rubber_band_start.is_some() {
                     self.rubber_band_end = Some(p);
-                    self.tracks_cache.clear();
+                    self.tracks_cache.clear_decorations();
                 }
             }
         }
@@ -2833,7 +2839,6 @@ impl App {
                                     state.selected_points.insert((r.sect, r.pt_idx));
                                 }
                                 self.sync_tracklist_selection();
-                                self.tracks_cache.clear();
                             }
                         }
                         // G | П — открыть Геоданные (как кнопка «Геоданные» в тулбаре)
@@ -5671,14 +5676,18 @@ impl App {
         let Some(Modal::TrackList(state)) = &self.modal else { return };
         let id = state.track_id;
         let last = state.last_clicked;
-        if !state.selected_points.is_empty() {
-            // Required for the SelectPoints canvas to display selected diamonds.
-            self.selection.tracks.insert(id);
-        }
+        let newly_selected_track = !state.selected_points.is_empty()
+            && self.selection.tracks.insert(id);
         if let Some((sect, pt_idx)) = last.filter(|(sect, _)| *sect > 0) {
             self.last_point_clicked = Some((id, sect - 1, pt_idx));
         } else if self.last_point_clicked.is_some_and(|(track_id, _, _)| track_id == id) {
             self.last_point_clicked = None;
+        }
+        if newly_selected_track {
+            // The white track outline and marker eligibility can change.
+            self.tracks_cache.clear();
+        } else {
+            self.tracks_cache.clear_point_selection();
         }
     }
 
@@ -5850,7 +5859,6 @@ impl App {
                     }
                 }
                 self.finish_tracklist_selection();
-                self.tracks_cache.clear();
             }
             action @ (Message::DeleteSelectedTrackPoints { .. } | Message::BreakSelectedTrackPointLinks) => {
                 let break_only = matches!(&action, Message::BreakSelectedTrackPointLinks);
@@ -6042,7 +6050,6 @@ impl App {
                     }
                 }
                 self.sync_tracklist_selection();
-                self.tracks_cache.clear();
             }
             Message::TrackListUp | Message::TrackListDown => {
                 let mut scroll_target = None;
@@ -6072,7 +6079,6 @@ impl App {
                     }
                 }
                 self.finish_tracklist_selection();
-                self.tracks_cache.clear();
                 if let Some(y) = scroll_target {
                     return iced::widget::operation::scroll_to(
                         crate::TRACK_LIST_SCROLL_ID,

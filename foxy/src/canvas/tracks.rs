@@ -1,7 +1,95 @@
-use iced::widget::canvas::{self, Geometry, Path as CanvasPath};
+use iced::widget::canvas::{self, Cache, Geometry, Path as CanvasPath};
+use std::cell::{Ref, RefCell};
+use std::collections::{HashMap, HashSet};
 use iced::{Color, Point, Rectangle, Renderer, Theme};
 use crate::util::geo::merc_of;
 use crate::{App, Message};
+
+/// Keep the expensive paths and ordinary diamonds alive while the operator
+/// changes only point selection. Existing full invalidations still clear all
+/// layers, including previews and derived display colors.
+#[derive(Default)]
+pub(crate) struct TrackRenderCache {
+    lines: Cache,
+    markers: Cache,
+    selected_markers: Cache,
+    decorations: Cache,
+    table_crosshair: Cache,
+    display_colors: RefCell<Option<HashMap<u64, [u8; 3]>>>,
+}
+
+impl TrackRenderCache {
+    pub(crate) fn clear(&self) {
+        self.lines.clear();
+        self.markers.clear();
+        self.clear_point_selection();
+        self.clear_decorations();
+        *self.display_colors.borrow_mut() = None;
+    }
+
+    pub(crate) fn clear_point_selection(&self) {
+        self.selected_markers.clear();
+        self.table_crosshair.clear();
+    }
+
+    pub(crate) fn clear_decorations(&self) {
+        self.decorations.clear();
+    }
+
+    fn colors(&self, app: &App) -> Ref<'_, HashMap<u64, [u8; 3]>> {
+        {
+            let mut colors = self.display_colors.borrow_mut();
+            colors.get_or_insert_with(|| app.track_display_mode.colors(&app.tracks));
+        }
+        Ref::map(self.display_colors.borrow(), |colors| colors.as_ref().unwrap())
+    }
+}
+
+fn show_point_markers(visible: bool, is_area: bool, editing: bool,
+    track_selected: bool, table_open: bool) -> bool {
+    visible && !is_area && ((editing && track_selected) || table_open)
+}
+
+// TrackList is authoritative for its own track, with one-based sections;
+// other tracks keep the map's zero-based selection. Do not scan every vertex
+// to build the selected layer, and keep drawing order deterministic.
+fn selected_marker_indices(
+    map: &HashSet<(u64, usize, usize)>,
+    table: Option<(u64, &HashSet<(usize, usize)>)>,
+) -> HashMap<u64, Vec<(usize, usize)>> {
+    let mut by_track: HashMap<u64, Vec<(usize, usize)>> = HashMap::new();
+    for &(id, segment, point) in map {
+        if table.is_some_and(|(table_id, _)| id == table_id) { continue; }
+        by_track.entry(id).or_default().push((segment, point));
+    }
+    if let Some((id, points)) = table {
+        by_track.insert(id, points.iter().filter_map(|&(section, point)|
+            section.checked_sub(1).map(|segment| (segment, point))).collect());
+    }
+    for points in by_track.values_mut() {
+        points.sort_unstable();
+    }
+    by_track
+}
+
+fn draw_point_marker(frame: &mut canvas::Frame, bounds: Rectangle, sp: Point,
+    color: Color, fill: Color) {
+    if !sp.x.is_finite() || !sp.y.is_finite()
+        || sp.x < -10.0 || sp.x > bounds.width + 10.0
+        || sp.y < -10.0 || sp.y > bounds.height + 10.0 {
+        return;
+    }
+    let r = 8.0;
+    let diamond = CanvasPath::new(|p| {
+        p.move_to(Point::new(sp.x, sp.y - r));
+        p.line_to(Point::new(sp.x + r, sp.y));
+        p.line_to(Point::new(sp.x, sp.y + r));
+        p.line_to(Point::new(sp.x - r, sp.y));
+        p.close();
+    });
+    frame.fill(&diamond, fill);
+    frame.stroke(&diamond, canvas::Stroke::default().with_color(color).with_width(2.0));
+}
 
 pub struct TrackProgram<'a> {
     pub app: &'a App,
@@ -366,24 +454,32 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
         _cursor: iced::mouse::Cursor,
     ) -> Vec<Geometry> {
         let app = self.app;
-        let geom = app.tracks_cache.draw(renderer, bounds.size(), |frame| {
-            let display_colors = app.track_display_mode.colors(&app.tracks);
-            let display_color = |t: &crate::domain::Track| {
-                let [r, g, b] = display_colors.get(&t.id).copied().unwrap_or(t.props.line_color);
-                Color::from_rgb8(r, g, b)
-            };
-            let edit_track = app.area_edit.as_ref().and_then(|edit|
-                app.tracks.iter().find(|t| t.id == edit.track_id));
-            let edit_props = edit_track.map(|t| &t.props);
-            let hw_f = bounds.width as f64 / 2.0;
-            let hh_f = bounds.height as f64 / 2.0;
-            let to_screen = |mx: f64, my: f64| -> Point {
-                Point::new(
-                    (hw_f + (mx - app.cx) / app.scale) as f32,
-                    (hh_f - (my - app.cy) / app.scale) as f32,
-                )
-            };
+        let cache = &app.tracks_cache;
+        let display_colors = cache.colors(app);
+        let display_color = |t: &crate::domain::Track| {
+            let [r, g, b] = display_colors.get(&t.id).copied().unwrap_or(t.props.line_color);
+            Color::from_rgb8(r, g, b)
+        };
+        let hw_f = bounds.width as f64 / 2.0;
+        let hh_f = bounds.height as f64 / 2.0;
+        let to_screen = |mx: f64, my: f64| -> Point {
+            Point::new(
+                (hw_f + (mx - app.cx) / app.scale) as f32,
+                (hh_f - (my - app.cy) / app.scale) as f32,
+            )
+        };
+        let table = match &app.modal {
+            Some(crate::Modal::TrackList(state)) => Some(state),
+            _ => None,
+        };
+        let draw_markers_for = |t: &crate::domain::Track| {
+            show_point_markers(t.visible, t.area.is_some(),
+                app.active_tool == crate::Tool::SelectPoints,
+                app.selection.tracks.contains(&t.id),
+                table.is_some_and(|state| state.track_id == t.id))
+        };
 
+        let lines = cache.lines.draw(renderer, bounds.size(), |frame| {
             // ==========================================
             // ПРОХОД 1: Рисуем линии треков
             // ==========================================
@@ -425,7 +521,7 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                     }
 
                     // Путь для линии
-                    let mut stroke_pts = screen_pts.clone();
+                    let mut stroke_pts = screen_pts;
                     if is_polygon && stroke_pts.len() >= 2 {
                         stroke_pts.push(stroke_pts[0]);
                     }
@@ -568,64 +664,43 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                 }
             }
 
-            // ==========================================
-            // ПРОХОД 2: Рисуем точки треков (ромбы)
-            // ==========================================
+        });
+
+        // The white marker layer is independent of point selection. In
+        // particular a click in a 30k-row TrackList does not project 30k fixes.
+        let markers = cache.markers.draw(renderer, bounds.size(), |frame| {
             for t in &app.tracks {
-                if !t.visible || t.area.is_some() { continue; }
+                if !draw_markers_for(t) { continue; }
                 let color = display_color(t);
-                
-                // Проверяем: открыта ли таблица TrackList именно для этого трека
-                let tracklist_state: Option<&crate::TrackListState> = match &app.modal {
-                    Some(crate::Modal::TrackList(state)) if state.track_id == t.id => Some(state),
-                    _ => None,
-                };
-                
-                // Рисуем, если активен SelectPoints И трек выделен, ИЛИ открыта таблица этого трека
-                let is_editing_tool = app.active_tool == crate::Tool::SelectPoints;
-                let draw_points = (app.selection.tracks.contains(&t.id) && is_editing_tool) || tracklist_state.is_some();
-
-                if draw_points {
-                    for (seg_idx, seg) in t.segments.iter().enumerate() {
-                        for (pt_idx, pt) in seg.points.iter().enumerate() {
-                            let (mx, my) = merc_of(pt.lon, pt.lat);
-                            let sp = to_screen(mx, my);
-
-                            if sp.x < -10.0 || sp.x > bounds.width + 10.0 || sp.y < -10.0 || sp.y > bounds.height + 10.0 { 
-                                continue; 
-                            }
-
-                            // Проверяем выделение
-                            let is_pt_selected = if let Some(state) = tracklist_state {
-                                // Если таблица открыта — смотрим её выделение (sect = seg_idx + 1)
-                                state.selected_points.contains(&(seg_idx + 1, pt_idx))
-                            } else {
-                                // Иначе — обычное выделение на карте
-                                app.selection.points.contains(&(t.id, seg_idx, pt_idx))
-                            };
-
-                            let fill_color = if is_pt_selected { 
-                                Color::from_rgb8(0x2a, 0x7f, 0xff) 
-                            } else { 
-                                Color::WHITE 
-                            };
-
-                            let r = 8.0; 
-                            let diamond = CanvasPath::new(|p| {
-                                p.move_to(Point::new(sp.x, sp.y - r));
-                                p.line_to(Point::new(sp.x + r, sp.y));
-                                p.line_to(Point::new(sp.x, sp.y + r));
-                                p.line_to(Point::new(sp.x - r, sp.y));
-                                p.close();
-                            });
-
-                            frame.fill(&diamond, fill_color);
-                            frame.stroke(&diamond, canvas::Stroke::default().with_color(color).with_width(2.0));
-                        }
+                for seg in &t.segments {
+                    for pt in &seg.points {
+                        let (mx, my) = merc_of(pt.lon, pt.lat);
+                        draw_point_marker(frame, bounds, to_screen(mx, my), color, Color::WHITE);
                     }
                 }
             }
+        });
+        let selected = cache.selected_markers.draw(renderer, bounds.size(), |frame| {
+            let by_track = selected_marker_indices(&app.selection.points,
+                table.map(|state| (state.track_id, &state.selected_points)));
+            let fill = Color::from_rgb8(0x2a, 0x7f, 0xff);
+            for t in &app.tracks {
+                if !draw_markers_for(t) { continue; }
+                let Some(points) = by_track.get(&t.id) else { continue; };
+                let color = display_color(t);
+                for &(segment, point) in points {
+                    let Some(pt) = t.segments.get(segment).and_then(|s| s.points.get(point))
+                        else { continue; };
+                    let (mx, my) = merc_of(pt.lon, pt.lat);
+                    draw_point_marker(frame, bounds, to_screen(mx, my), color, fill);
+                }
+            }
+        });
 
+        let decorations = cache.decorations.draw(renderer, bounds.size(), |frame| {
+            let edit_track = app.area_edit.as_ref().and_then(|edit|
+                app.tracks.iter().find(|t| t.id == edit.track_id));
+            let edit_props = edit_track.map(|t| &t.props);
             // ==========================================
             // ИЗМЕРЕНИЯ ПРИ ПЕРЕТАСКИВАНИИ ОДНОЙ ТОЧКИ
             // ==========================================
@@ -1079,6 +1154,8 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                 }
             }
 
+        });
+        let table_crosshair = cache.table_crosshair.draw(renderer, bounds.size(), |frame| {
             // ==========================================
             // ПРИЦЕЛ ИЗ ТАБЛИЦЫ ТРЕКОВ (TrackList)
             // ==========================================
@@ -1097,6 +1174,33 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                 }
             }
         });
-        vec![geom]
+        vec![lines, markers, selected, decorations, table_crosshair]
+    }
+}
+
+#[cfg(test)]
+mod track_render_cache_tests {
+    use super::*;
+
+    #[test]
+    fn markers_keep_visibility_and_tool_rules() {
+        assert!(!show_point_markers(false, false, true, true, true));
+        assert!(!show_point_markers(true, true, true, true, true));
+        assert!(!show_point_markers(true, false, false, true, false));
+        assert!(!show_point_markers(true, false, true, false, false));
+        assert!(show_point_markers(true, false, true, true, false));
+        assert!(show_point_markers(true, false, false, false, true));
+    }
+
+    #[test]
+    fn table_overrides_only_its_own_track_and_converts_sections() {
+        let map = HashSet::from([(1, 0, 9), (2, 1, 4), (2, 0, 2)]);
+        let table = HashSet::from([(2, 8), (1, 3), (0, 0)]);
+        let result = selected_marker_indices(&map, Some((1, &table)));
+        assert_eq!(result[&1], vec![(0, 3), (1, 8)]);
+        assert_eq!(result[&2], vec![(0, 2), (1, 4)]);
+        let empty = HashSet::new();
+        assert!(selected_marker_indices(&map, Some((1, &empty)))[&1].is_empty());
+        assert_eq!(selected_marker_indices(&map, None)[&1], vec![(0, 9)]);
     }
 }
