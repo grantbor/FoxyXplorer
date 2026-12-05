@@ -106,7 +106,9 @@ pub struct Track {
     pub segments: Vec<TrackSegment>,
     pub source: FileSource,
     pub props: TrackProps,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Compact MessagePack encodes struct fields in order; an absent area
+    // must occupy its own slot (nil), just like other optional fields.
+    #[serde(default)]
     pub area: Option<AreaKind>,
     
     #[serde(skip)]

@@ -750,8 +750,27 @@ impl App {
     }
 
     pub(crate) fn update(&mut self, m: Message) -> Task<Message> {
-        // Diagnostic messages must not trigger the ordinary map/DEM scheduler.
+        // Autosave and diagnostic messages must not trigger the ordinary map/DEM scheduler.
         match &m {
+            Message::AutoSaveTick => {
+                // Snapshot on the UI thread, serialize and sync on a worker.
+                let session = crate::build_session(self);
+                let autosave = self.autosave.clone();
+                let generation = autosave.begin();
+                return Task::perform(async move {
+                    tokio::task::spawn_blocking(move || autosave.run(generation, session, false))
+                        .await.unwrap_or_else(|e| {
+                            eprintln!("FoxyXplorer: autosave worker failed: {e}");
+                            None
+                        })
+                }, Message::AutoSaveFinished);
+            }
+            Message::AutoSaveFinished(elapsed) => {
+                if let (Some(perf), Some(elapsed)) = (&self.perf, elapsed) {
+                    perf.session_save.record(*elapsed);
+                }
+                return Task::none();
+            }
             Message::PerfTick => {
                 if let Some(perf) = &self.perf { perf.sample(self); }
                 return Task::none();
@@ -849,7 +868,8 @@ impl App {
 
     fn dispatch_message(&mut self, m: Message) -> Task<Message> {
         match m {
-            Message::PerfTick | Message::PerfCopy | Message::PerfReset => return Task::none(),
+            Message::PerfTick | Message::PerfCopy | Message::PerfReset
+            | Message::AutoSaveTick | Message::AutoSaveFinished(_) => return Task::none(),
             // --- View & Canvas ---
             Message::MapPressed(_) | Message::MapReleased(_)
             | Message::MapMiddlePressed(_) | Message::MapMiddleReleased | Message::CircleDragReleased | Message::Moved(_) | Message::MapCursorExited | Message::Scrolled(_)
@@ -991,7 +1011,7 @@ impl App {
             | Message::KitDownloadAcceptFtp | Message::KitDownloadFtpFinished(_) | Message::KitDownloadCopyFtpLog
             | Message::WindowCloseRequested | Message::ModifiersChanged(_) | Message::OsmTileLoaded(..)
             | Message::OsmRetryTick
-            | Message::AutoSaveTick | Message::StatusNoticeTick
+            | Message::StatusNoticeTick
             | Message::DemTick | Message::DemRendered(..) | Message::WikimapiaTick | Message::WikimapiaPage(..) | Message::WikimapiaDetails(..) | Message::None => {
                 return self.update_system(m);
             }
@@ -1229,8 +1249,8 @@ impl App {
         self.sync_imported.clear();
         self.sync_importing.clear();
         self.sync_owners.clear();
-        self.tracks = sess.tracks.into_iter().map(Arc::new).collect();
-        self.waypoints = sess.waypoints.into_iter().map(Arc::new).collect();
+        self.tracks = sess.tracks;
+        self.waypoints = sess.waypoints;
         self.next_id = sess.next_id;
         for t in &mut self.tracks {
             domain::recompute_track_stats(Arc::make_mut(t));
@@ -3328,7 +3348,7 @@ impl App {
                 self.tile_handles.borrow_mut().clear();
                 
                 // --- Файлы сессии на диске ---
-                session::clear_session_files();
+                self.autosave.clear();
                 
                 self.status = t!("msg_0042").into();
                 
@@ -5884,12 +5904,6 @@ impl App {
                 self.grid_cache.clear(); self.wiki_cache.clear();
                 self.osm_canvas_cache.clear();
                 self.tracks_cache.clear();
-            }
-            Message::AutoSaveTick => {
-                save_session(self);
-                // Статус не трогаем — чтобы не мигала надпись каждые 5 минут.
-                // Если хочется обратной связи, раскомментируйте:
-                // self.status = format!("Автосохранение: {}", chrono::Local::now().format("%H:%M"));
             }
             Message::None => {}
             _ => {}

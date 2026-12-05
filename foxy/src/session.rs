@@ -1,10 +1,22 @@
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use crate::domain::{Track, Waypoint};
 
+// The seven-byte signature identifies Foxy binary sessions; the last byte
+// is the encoding/schema version. Compact MessagePack structs are positional:
+// bump this version and provide a decoder or reject files if their layout changes.
+const BINARY_MAGIC: &[u8; 8] = b"FOXYSES\x01";
+pub(crate) const SESSION_VERSION: u32 = 1;
+const IO_BUFFER_SIZE: usize = 64 * 1024;
+
 fn default_show_wiki() -> bool { true }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionView {
     pub cx: f64,
     pub cy: f64,
@@ -25,18 +37,18 @@ pub struct SessionView {
     pub window_pos: Option<(f32, f32)>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     pub version: u32,
     pub last_kit: Option<PathBuf>,
     /// Last explicitly opened/saved session, retained by the local autosave.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub last_session_file: Option<PathBuf>,
     pub view: SessionView,
     #[serde(default)]
     pub theme: Option<String>, 
-    pub tracks: Vec<Track>,
-    pub waypoints: Vec<Waypoint>,
+    pub tracks: Vec<Arc<Track>>,
+    pub waypoints: Vec<Arc<Waypoint>>,
     pub next_id: u64,
     /// User-dismissed FoxySync map objects persist between connection and app restarts.
     #[serde(default)]
@@ -80,33 +92,128 @@ pub fn save_last_kit(path: &Path) {
 }
 
 pub fn session_path() -> PathBuf {
+    foxy_config_dir().join("session.foxy")
+}
+
+fn legacy_session_path() -> PathBuf {
     foxy_config_dir().join("session.json")
 }
 
+/// The old autosave is a migration source only when no new autosave exists.
+/// Never silently replace a broken new autosave with an outdated JSON one.
+fn load_autosave(path: &Path, legacy: &Path) -> io::Result<Session> {
+    match File::open(path) {
+        Ok(file) => read_session(file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => read_session(File::open(legacy)?),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn load_session() -> Option<Session> {
-    let path = session_path();
-    let content = std::fs::read_to_string(path).ok()?;
-    let session: Session = serde_json::from_str(&content).ok()?;
-    if session.version == 1 {
-        Some(session)
-    } else {
-        None
+    match load_autosave(&session_path(), &legacy_session_path()) {
+        Ok(session) => Some(session),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            eprintln!("FoxyXplorer: autosave read failed: {e}");
+            None
+        }
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+// Remember a successful autosave without retaining strong references to its
+// geometry. Arc::make_mut dissociates weak references even when it can mutate
+// without cloning the value; a changed object therefore has a new identity.
+struct SessionStamp {
+    metadata: Session,
+    tracks: Vec<Weak<Track>>,
+    waypoints: Vec<Weak<Waypoint>>,
+}
+
+impl SessionStamp {
+    fn new(mut session: Session) -> Self {
+        let tracks = std::mem::take(&mut session.tracks).into_iter()
+            .map(|track| Arc::downgrade(&track)).collect();
+        let waypoints = std::mem::take(&mut session.waypoints).into_iter()
+            .map(|waypoint| Arc::downgrade(&waypoint)).collect();
+        Self { metadata: session, tracks, waypoints }
     }
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+
+    fn matches(&self, session: &Session) -> bool {
+        // Exhaustive destructuring deliberately makes new persistent fields
+        // a compile-time reminder to update this comparison.
+        let Session { version, last_kit, last_session_file, view, theme,
+            tracks, waypoints, next_id, sync_dismissed, sync_track_slots,
+            sync_waypoint_slots, last_open_dir, last_save_dir,
+            ftp_remote_folder, foxydrop_folder } = session;
+        let m = &self.metadata;
+        m.version == *version && m.last_kit == *last_kit
+            && m.last_session_file == *last_session_file && m.view == *view
+            && m.theme == *theme && m.next_id == *next_id
+            && m.sync_dismissed == *sync_dismissed
+            && m.sync_track_slots == *sync_track_slots
+            && m.sync_waypoint_slots == *sync_waypoint_slots
+            && m.last_open_dir == *last_open_dir && m.last_save_dir == *last_save_dir
+            && m.ftp_remote_folder == *ftp_remote_folder
+            && m.foxydrop_folder == *foxydrop_folder
+            && self.tracks.len() == tracks.len()
+            && self.waypoints.len() == waypoints.len()
+            && self.tracks.iter().zip(tracks).all(|(a, b)| a.as_ptr() == Arc::as_ptr(b))
+            && self.waypoints.iter().zip(waypoints).all(|(a, b)| a.as_ptr() == Arc::as_ptr(b))
     }
 }
 
-pub fn write_session(session: &Session) {
-    if let Ok(json) = serde_json::to_string_pretty(session) {
-        atomic_write(&session_path(), json.as_bytes());
+#[derive(Default)]
+struct AutosaveState {
+    generation: AtomicU64,
+    // Serializes disk writes, including forced saves and session reset.
+    last_saved: Mutex<Option<SessionStamp>>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Autosave(Arc<AutosaveState>);
+
+impl Autosave {
+    // Allocate on the UI thread, not when a worker eventually starts.
+    pub(crate) fn begin(&self) -> u64 {
+        self.0.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    }
+
+    pub(crate) fn run(&self, generation: u64, session: Session, force: bool)
+        -> Option<Duration>
+    {
+        self.write(generation, session, force, &session_path()).map(|(elapsed, result)| {
+            if let Err(e) = result { eprintln!("FoxyXplorer: autosave write failed: {e}"); }
+            elapsed
+        })
+    }
+
+    fn write(&self, generation: u64, session: Session, force: bool, path: &Path)
+        -> Option<(Duration, io::Result<()>)>
+    {
+        let mut last_saved = self.0.last_saved.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0.generation.load(Ordering::SeqCst) != generation {
+            return None;
+        }
+        if !force && path.is_file() && last_saved.as_ref().is_some_and(|s| s.matches(&session)) {
+            return None;
+        }
+        let started = Instant::now();
+        let result = write_session_to(&session, path);
+        if result.is_ok() { *last_saved = Some(SessionStamp::new(session)); }
+        Some((started.elapsed(), result))
+    }
+
+    // Invalidate queued snapshots before waiting for a running write. The
+    // lock is held across deletion, so no old worker can resurrect the file.
+    fn reset_with(&self, clear: impl FnOnce()) {
+        self.begin();
+        let mut last_saved = self.0.last_saved.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        *last_saved = None;
+    }
+
+    pub(crate) fn clear(&self) {
+        self.reset_with(clear_session_files);
     }
 }
 
@@ -127,29 +234,59 @@ pub fn suggested_save_file(kit: Option<&Path>, previous: Option<&Path>) -> (Stri
     (name, None)
 }
 
-pub fn write_session_to(session: &Session, path: &Path) -> std::io::Result<()> {
-    use std::io::Write;
-    let json = serde_json::to_string_pretty(session).map_err(std::io::Error::other)?;
+pub fn write_session_to(session: &Session, path: &Path) -> io::Result<()> {
+    if session.version != SESSION_VERSION {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported session version"));
+    }
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    // Use a unique temporary file in the same directory, so an error cannot
-    // leave a half-written session or overwrite an unrelated .json.tmp file.
+    // Stream the binary payload into a unique temporary file on the same
+    // filesystem. Never truncate the existing session on a failed write.
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(json.as_bytes())?;
-    tmp.flush()?;
+    {
+        let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, tmp.as_file_mut());
+        writer.write_all(BINARY_MAGIC)?;
+        rmp_serde::encode::write(&mut writer, session).map_err(io::Error::other)?;
+        writer.flush()?;
+    }
+    tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
-pub fn load_session_from(path: &std::path::Path) -> Option<Session> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let session: Session = serde_json::from_str(&content).ok()?;
-    if session.version == 1 { Some(session) } else { None }
+fn read_session(file: File) -> io::Result<Session> {
+    let mut reader = BufReader::with_capacity(IO_BUFFER_SIZE, file);
+    // Peek at the format without loading the complete file into memory.
+    let mut header = [0u8; BINARY_MAGIC.len()];
+    reader.read_exact(&mut header)?;
+    let session: Session = if &header == BINARY_MAGIC {
+        let session = rmp_serde::decode::from_read(&mut reader).map_err(io::Error::other)?;
+        if !reader.fill_buf()?.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "trailing binary session data"));
+        }
+        session
+    } else if header.starts_with(&BINARY_MAGIC[..7]) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported binary session version"));
+    } else {
+        // Existing .json and JSON-encoded .foxy files remain readable.
+        reader.rewind()?;
+        serde_json::from_reader(reader).map_err(io::Error::other)?
+    };
+    if session.version != SESSION_VERSION {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported session version"));
+    }
+    Ok(session)
 }
 
-pub fn clear_session_files() {
+pub fn load_session_from(path: &Path) -> Option<Session> {
+    read_session(File::open(path).ok()?).ok()
+}
+
+fn clear_session_files() {
     let _ = std::fs::remove_file(session_path());
+    // Do not allow a reset session to resurrect its legacy autosave.
+    let _ = std::fs::remove_file(legacy_session_path());
     let _ = std::fs::remove_file(last_kit_path());
 }
 
@@ -242,12 +379,12 @@ mod trk_session_tests {
             "tracks": [], "waypoints": [], "next_id": 0
         })).unwrap();
         let loaded = crate::io::load_user_file(&source, &mut session.next_id).unwrap();
-        session.tracks = loaded.tracks;
-        session.waypoints = loaded.waypoints;
+        session.tracks = loaded.tracks.into_iter().map(Arc::new).collect();
+        session.waypoints = loaded.waypoints.into_iter().map(Arc::new).collect();
         assert_eq!(session.tracks[0].name, "Field");
         assert!(matches!(&session.tracks[0].source,
             crate::domain::FileSource::File { read_only: true, .. }));
-        assert!(crate::io::save_any(&[&session.tracks[0]], &[], &source).is_err());
+        assert!(crate::io::save_any(&[session.tracks[0].as_ref()], &[], &source).is_err());
         assert_eq!(std::fs::read(&source).unwrap(), bytes);
         write_session_to(&session, &session_path).unwrap();
         std::fs::remove_file(&source).unwrap();
@@ -259,5 +396,252 @@ mod trk_session_tests {
         assert_eq!((p.lat, p.lon, p.ele, p.time), (55.0, 83.0, Some(123.456), Some(1_700_000_000.123)));
         assert_eq!((p.hdop, p.speed_m_s), (None, None));
         assert_eq!(restored.waypoints[0].time, Some(1_700_000_000.123));
+    }
+}
+
+#[cfg(test)]
+mod binary_session_tests {
+    use super::*;
+    use crate::domain::{AreaKind, FileSource, TrackPoint, TrackProps, TrackSegment};
+
+    fn sample() -> Session {
+        let mut session: Session = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "last_kit": "maps/kit",
+            "last_session_file": "previous.foxy",
+            "view": {
+                "cx": 123.5, "cy": -345.25, "scale": 2.0, "active": 2,
+                "show_grid": false, "show_utm_grid": true, "show_labels": false,
+                "show_wiki": false, "show_area_labels": true, "show_dem": true,
+                "format_str": "Decimal", "window_size": [1130.0, 880.0],
+                "window_pos": [100.0, 200.0]
+            },
+            "theme": "light", "tracks": [], "waypoints": [], "next_id": 9,
+            "last_open_dir": "open", "last_save_dir": "save",
+            "ftp_remote_folder": "kit", "foxydrop_folder": "drop"
+        })).unwrap();
+        let track = Track {
+            id: 1, name: "Маршрут".into(), color: [15, 25, 35], visible: true,
+            segments: vec![
+                TrackSegment { points: vec![TrackPoint {
+                    lon: f64::from_bits(0x4054_c123_4567_89ab), lat: 55.0,
+                    ele: Some(123.456), time: Some(1_700_000_000.123),
+                    hdop: Some(0.7), speed_m_s: Some(3.2),
+                }] },
+                TrackSegment { points: vec![TrackPoint {
+                    lon: 83.1, lat: 55.1, ele: None, time: None,
+                    hdop: None, speed_m_s: None,
+                }] },
+            ],
+            source: FileSource::File { path: "test.trk".into(), read_only: true },
+            props: TrackProps::default(), area: None,
+            cached_points: 2, cached_distance_m: 123.0,
+        };
+        let mut circle = track.clone();
+        circle.id = 2;
+        circle.source = FileSource::New;
+        circle.area = Some(AreaKind::Circle { center_lon: 83.0, center_lat: 55.0, radius_m: 100.0 });
+        session.tracks = vec![Arc::new(track), Arc::new(circle)];
+        let path = PathBuf::from("kit/10-Tracks/synced.wpt");
+        session.waypoints = vec![Arc::new(Waypoint {
+            id: 3, name: "Точка".into(), lon: 83.0, lat: 55.0,
+            ele: None, time: Some(1_700_000_000.123), symbol: Some("flag".into()),
+            description: Some("описание".into()), visible: true,
+            source: FileSource::Synced { path: path.clone() },
+            text_color: [1, 2, 3], bg_color: [4, 5, 6], category_code: Some("A".into()),
+            azimuth: Some(270), timezone_id: Some("Asia/Novosibirsk".into()),
+            utc_offset_minutes: Some(420),
+        })];
+        session.sync_dismissed.hide_waypoint(&path, 4);
+        session.sync_track_slots.insert(1, 0);
+        session.sync_waypoint_slots.insert(3, 5);
+        session
+    }
+
+    #[test]
+    fn autosave_skips_unchanged_state_but_detects_view_and_object_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.foxy");
+        let saver = Autosave::default();
+        let mut current = sample();
+        let write = |session: &Session| saver.write(saver.begin(), session.clone(), false, &path);
+        write(&current).unwrap().1.unwrap();
+        assert!(write(&current).is_none());
+        assert_eq!(Arc::strong_count(&current.tracks[0]), 1);
+        assert_eq!(Arc::strong_count(&current.waypoints[0]), 1);
+        current.view.cx += 10.0;
+        write(&current).unwrap().1.unwrap();
+        assert!(write(&current).is_none());
+        Arc::make_mut(&mut current.tracks[0]).name = "changed".into();
+        write(&current).unwrap().1.unwrap();
+        assert_eq!(load_session_from(&path).unwrap().tracks[0].name, "changed");
+        Arc::make_mut(&mut current.waypoints[0]).lon += 0.1;
+        write(&current).unwrap().1.unwrap();
+        assert_eq!(load_session_from(&path).unwrap().waypoints[0].lon, current.waypoints[0].lon);
+        current.tracks.reverse();
+        write(&current).unwrap().1.unwrap();
+        assert_eq!(load_session_from(&path).unwrap().tracks[0].id, current.tracks[0].id);
+        assert!(write(&current).is_none());
+    }
+
+    #[test]
+    fn autosave_snapshot_is_isolated_from_later_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.foxy");
+        let saver = Autosave::default();
+        let mut current = sample();
+        let snapshot = current.clone();
+        let generation = saver.begin();
+        let previous_name = snapshot.tracks[0].name.clone();
+        Arc::make_mut(&mut current.tracks[0]).name = "later edit".into();
+        let worker = saver.clone();
+        let target = path.clone();
+        std::thread::spawn(move || worker.write(generation, snapshot, false, &target))
+            .join().unwrap().unwrap().1.unwrap();
+        assert_eq!(load_session_from(&path).unwrap().tracks[0].name, previous_name);
+        saver.write(saver.begin(), current, false, &path).unwrap().1.unwrap();
+        assert_eq!(load_session_from(&path).unwrap().tracks[0].name, "later edit");
+    }
+
+    #[test]
+    fn autosave_failed_write_is_retried_and_missing_file_recreated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.foxy");
+        let saver = Autosave::default();
+        let current = sample();
+        std::fs::create_dir(&path).unwrap();
+        assert!(saver.write(saver.begin(), current.clone(), false, &path).unwrap().1.is_err());
+        std::fs::remove_dir(&path).unwrap();
+        saver.write(saver.begin(), current.clone(), false, &path).unwrap().1.unwrap();
+        assert!(saver.write(saver.begin(), current.clone(), false, &path).is_none());
+        std::fs::remove_file(&path).unwrap();
+        saver.write(saver.begin(), current, false, &path).unwrap().1.unwrap();
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn autosave_old_worker_cannot_overwrite_forced_save_or_resurrect_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.foxy");
+        let saver = Autosave::default();
+        let old = sample();
+        let queued = saver.begin();
+        let mut current = old.clone();
+        current.next_id = 123;
+        saver.write(saver.begin(), current.clone(), true, &path).unwrap().1.unwrap();
+        assert!(saver.write(queued, old, false, &path).is_none());
+        assert_eq!(load_session_from(&path).unwrap().next_id, 123);
+        let queued = saver.begin();
+        saver.reset_with(|| std::fs::remove_file(&path).unwrap());
+        assert!(saver.write(queued, current.clone(), false, &path).is_none());
+        assert!(!path.exists());
+        saver.write(saver.begin(), current, false, &path).unwrap().1.unwrap();
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn autosave_detects_sync_metadata_and_forced_save_is_not_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.foxy");
+        let saver = Autosave::default();
+        let mut current = sample();
+        saver.write(saver.begin(), current.clone(), false, &path).unwrap().1.unwrap();
+        current.sync_dismissed.hide_track(Path::new("kit/10-Tracks/test.plt"), 2);
+        saver.write(saver.begin(), current.clone(), false, &path).unwrap().1.unwrap();
+        assert!(load_session_from(&path).unwrap().sync_dismissed.track_hidden(Path::new("kit/10-Tracks/test.plt"), 2));
+        assert!(saver.write(saver.begin(), current.clone(), false, &path).is_none());
+        saver.write(saver.begin(), current, true, &path).unwrap().1.unwrap();
+    }
+
+    #[test]
+    fn binary_round_trip_preserves_all_persistent_fields_and_float_bits() {
+        let original = sample();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.foxy");
+        write_session_to(&original, &path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(BINARY_MAGIC));
+        let restored = load_session_from(&path).unwrap();
+        // JSON Value is used solely to compare every serialized field;
+        // the actual file above is MessagePack, not JSON.
+        assert_eq!(serde_json::to_value(&original).unwrap(), serde_json::to_value(&restored).unwrap());
+        let a = &original.tracks[0].segments[0].points[0];
+        let b = &restored.tracks[0].segments[0].points[0];
+        assert_eq!(a.lon.to_bits(), b.lon.to_bits());
+        assert_eq!(a.time.unwrap().to_bits(), b.time.unwrap().to_bits());
+        assert_eq!(restored.tracks[0].cached_points, 0);
+        assert_eq!(restored.tracks[0].cached_distance_m, 0.0);
+        assert!(restored.tracks[0].area.is_none());
+        assert_eq!(restored.tracks[1].area, original.tracks[1].area);
+    }
+
+    #[test]
+    fn legacy_autosave_is_used_only_if_new_file_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("session.json");
+        let path = dir.path().join("session.foxy");
+        let mut original = sample();
+        let json = serde_json::to_vec_pretty(&original).unwrap();
+        std::fs::write(&legacy, &json).unwrap();
+        assert_eq!(load_autosave(&path, &legacy).unwrap().next_id, 9);
+        // The same old JSON encoding may have been stored in a named .foxy file.
+        std::fs::write(&path, &json).unwrap();
+        assert_eq!(load_session_from(&path).unwrap().next_id, 9);
+        original.next_id = 42;
+        write_session_to(&original, &path).unwrap();
+        assert_eq!(load_autosave(&path, &legacy).unwrap().next_id, 42);
+        assert_eq!(std::fs::read(&legacy).unwrap(), json);
+        std::fs::write(&path, BINARY_MAGIC).unwrap();
+        assert!(load_autosave(&path, &legacy).is_err());
+    }
+
+    #[test]
+    fn binary_rejects_truncation_trailing_data_and_unknown_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.foxy");
+        write_session_to(&sample(), &path).unwrap();
+        let valid = std::fs::read(&path).unwrap();
+        for len in [0, 7, 8, valid.len() / 2, valid.len() - 1] {
+            std::fs::write(&path, &valid[..len]).unwrap();
+            assert!(load_session_from(&path).is_none(), "accepted truncation at {len}");
+        }
+        let mut invalid = valid.clone();
+        invalid.push(0);
+        std::fs::write(&path, invalid).unwrap();
+        assert!(load_session_from(&path).is_none());
+        let mut invalid = valid;
+        invalid[7] = 2;
+        std::fs::write(&path, invalid).unwrap();
+        assert!(load_session_from(&path).is_none());
+    }
+
+    #[test]
+    fn invalid_version_cannot_replace_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.foxy");
+        let mut original = sample();
+        write_session_to(&original, &path).unwrap();
+        let valid = std::fs::read(&path).unwrap();
+        original.version = 2;
+        assert!(write_session_to(&original, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), valid);
+    }
+
+    #[test]
+    fn compact_binary_is_smaller_than_previous_pretty_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.foxy");
+        let mut session = sample();
+        let track = Arc::make_mut(&mut session.tracks[0]);
+        track.segments[0].points = (0..4096).map(|i| TrackPoint {
+            lon: 83.0 + f64::from(i) * 0.00001, lat: 55.0 + f64::from(i) * 0.00001,
+            ele: Some(100.0), time: Some(1_700_000_000.0 + f64::from(i)),
+            hdop: Some(0.9), speed_m_s: None,
+        }).collect();
+        let json_len = serde_json::to_vec_pretty(&session).unwrap().len() as u64;
+        write_session_to(&session, &path).unwrap();
+        let binary_len = std::fs::metadata(&path).unwrap().len();
+        assert!(binary_len < json_len);
+        assert_eq!(load_session_from(&path).unwrap().tracks[0].segments[0].points.len(), 4096);
     }
 }

@@ -805,6 +805,7 @@ pub(crate) enum Message {
     ExecuteProjection,
     ToggleTheme,
     AutoSaveTick,
+    AutoSaveFinished(Option<std::time::Duration>),
     OpenAbout,
     CloseAbout,
     OpenDataLicenses,
@@ -970,7 +971,7 @@ pub(crate) fn build_session(app: &App) -> session::Session {
 
     
     session::Session {
-        version: 1,
+        version: session::SESSION_VERSION,
         last_kit: app.last_kit.clone(),
         last_session_file: app.last_session_file.clone(),
         last_open_dir: app.last_open_dir.clone(),
@@ -996,8 +997,8 @@ pub(crate) fn build_session(app: &App) -> session::Session {
             AppTheme::Light => "light".to_string(),
             AppTheme::Dark  => "dark".to_string(),
         }),
-        tracks: app.tracks.iter().map(|t| t.as_ref().clone()).collect(),
-        waypoints: app.waypoints.iter().map(|w| w.as_ref().clone()).collect(),
+        tracks: app.tracks.clone(),
+        waypoints: app.waypoints.clone(),
         next_id: app.next_id,
         sync_dismissed: app.sync_dismissed.clone(),
         sync_track_slots: app.sync_track_slots.clone(),
@@ -1008,7 +1009,7 @@ pub(crate) fn build_session(app: &App) -> session::Session {
 pub(crate) fn save_session(app: &App) {
     let started = app.perf.as_ref().map(|_| std::time::Instant::now());
     let sess = build_session(app);
-    session::write_session(&sess);
+    let _ = app.autosave.run(app.autosave.begin(), sess, true);
     if let (Some(perf), Some(started)) = (&app.perf, started) {
         perf.session_save.record(started.elapsed());
     }
@@ -1119,6 +1120,7 @@ pub(crate) struct App {
     pub(crate) status_notice: Option<(String, std::time::Instant)>,
     pub(crate) last_geom_ms: Cell<f64>,
     pub(crate) perf: Option<perf::Perf>,
+    pub(crate) autosave: session::Autosave,
     pub(crate) last_bounds: Cell<Size>,
     pub(crate) osm_cache: osm::OsmCache,
     pub(crate) osm_client: reqwest::Client,
@@ -1380,7 +1382,7 @@ impl App {
         self.online_basemap().is_some()
     }
     
-    fn new(initial_theme_kind: AppTheme, first_session_read: Option<std::time::Duration>) -> (App, Task<Message>) {
+    fn new(initial_theme_kind: AppTheme, first_session_read: Option<std::time::Duration>, restored: Option<session::Session>) -> (App, Task<Message>) {
         let args: Vec<String> = std::env::args().collect();
         // --- Читаем пользовательский конфиг ---
         let cfg = crate::config::load();
@@ -1405,11 +1407,6 @@ impl App {
         };
 
         if !force_osm {
-            let started = perf.as_ref().map(|_| std::time::Instant::now());
-            let restored = session::load_session();
-            if let (Some(perf), Some(started)) = (&perf, started) {
-                perf.session_read.record(started.elapsed());
-            }
             if let Some(session) = restored {
                 let mut app = App {
                     layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
@@ -1445,10 +1442,10 @@ impl App {
                     canvas_cache: Cache::default(), grid_cache: Cache::default(), wiki_cache: Cache::default(), osm_canvas_cache: Cache::default(),
                     tracks_cache: canvas::tracks::TrackRenderCache::default(), track_display_mode: track_display::Mode::default(),
                     tile_handles: RefCell::new(ozf_cache::TileCache::new()), dragging: false, middle_panning: false, cursor: None, map_cursor_inside: false,
-                    status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), perf, last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
+                    status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), perf, autosave: session::Autosave::default(), last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
                     osm_cache: osm::OsmCache::new(&cache_cfg), osm_client: osm::client(), osm_z: 0,
-                    tracks: session.tracks.into_iter().map(Arc::new).collect(), 
-                    waypoints: session.waypoints.into_iter().map(Arc::new).collect(), 
+                    tracks: session.tracks,
+                    waypoints: session.waypoints,
                     next_id: session.next_id, selection: Selection::default(),
                     ftp_enabled: cfg.ftp_enabled, ftp_job: None, ftp_remote_folder: session.ftp_remote_folder.clone(), last_kit: session.last_kit.clone(), last_session_file: session.last_session_file.clone(), modifiers: iced::keyboard::Modifiers::default(),
                     last_track_clicked: None, last_waypoint_clicked: None,
@@ -1534,7 +1531,7 @@ impl App {
             cx: 0.0, cy: 0.0, scale: 1.0,
             canvas_cache: Cache::default(), grid_cache: Cache::default(), wiki_cache: Cache::default(), osm_canvas_cache: Cache::default(), tracks_cache: canvas::tracks::TrackRenderCache::default(), track_display_mode: track_display::Mode::default(),
             tile_handles: RefCell::new(ozf_cache::TileCache::new()), dragging: false, middle_panning: false, cursor: None, map_cursor_inside: false,
-            status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), perf, last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
+            status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), perf, autosave: session::Autosave::default(), last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
             osm_cache: osm::OsmCache::new(&cache_cfg), osm_client: osm::client(), osm_z: 0,
             tracks: Vec::new(), waypoints: Vec::new(), next_id: 0,
             selection: Selection::default(),
@@ -2403,7 +2400,7 @@ fn main() -> iced::Result {
         }
     };
 
-    // 2. Читаем сессию (как было)
+    // Read the autosave once, then reuse it for both window settings and App.
     let perf_enabled = std::env::args().skip(1).any(|arg| arg == "--perf");
     let started = perf_enabled.then(std::time::Instant::now);
     let session = session::load_session();
@@ -2436,9 +2433,12 @@ fn main() -> iced::Result {
         if let Some((w, h)) = s.view.window_size { window_settings.size = Size::new(w, h); }
         if let Some((x, y)) = s.view.window_pos { window_settings.position = iced::window::Position::Specific(Point::new(x, y)); }
     }
-    i18n::set_lang("ru");   // default    
+    i18n::set_lang("ru");   // default
+    // Iced's boot callback implements Fn, not FnOnce. Move the session out
+    // through interior mutability so the callback retains no duplicate data.
+    let startup_session = RefCell::new(session);
     iced::application(
-        move || App::new(initial_mode, first_session_read),
+        move || App::new(initial_mode, first_session_read, startup_session.borrow_mut().take()),
         App::update,
         App::view,
     )

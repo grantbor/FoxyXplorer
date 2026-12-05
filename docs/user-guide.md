@@ -248,13 +248,20 @@ C:\Users\<user>\AppData\Local\foxy\esri\z\x\y.jpg`
 
 Это не касается карт из комплекта, дублировать такой большой объем представляется неразумным.
 
+Новые сессии записываются в бинарном формате MessagePack с заголовком FoxyXplorer.
+Расширение именованных сессий по-прежнему `.foxy`. Старые JSON-сессии можно открыть;
+при новом сохранении используется бинарный формат, который старые версии приложения не читают.
+
 Автосохраненные файлы сессий:
 
-**Linux:** ~/.config/foxy/session.json
+**Linux:** ~/.config/foxy/session.foxy
 
-**Windows:**  C:\Users\<Имя_пользователя>\AppData\Roaming\foxy\session.json
+**Windows:**  C:\Users\<Имя_пользователя>\AppData\Roaming\foxy\session.foxy
 
-**MacOS:**  /Users/<Имя_пользователя>/Library/Application Support/foxy/session.json
+**MacOS:**  /Users/<Имя_пользователя>/Library/Application Support/foxy/session.foxy
+
+При первом запуске без `session.foxy` приложение читает старый `session.json`, если он существует.
+Старый файл не перезаписывается; при сбросе сессии удаляются оба файла автосохранения.
 
 ### Undo | Redo
 
