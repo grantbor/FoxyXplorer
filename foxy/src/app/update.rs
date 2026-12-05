@@ -957,7 +957,8 @@ impl App {
             | Message::OpenKitDownload | Message::CloseKitDownload | Message::KitDownloadInput(_)
             | Message::KitDownloadStart | Message::KitDownloadChecked(_)
             | Message::KitDownloadFolderPicked(..) | Message::KitDownloadFinished(_)
-            | Message::KitDownloadProgressTick
+            | Message::KitDownloadProgressTick | Message::KitDownloadCheckFtp(_)
+            | Message::KitDownloadAcceptFtp | Message::KitDownloadFtpFinished(_) | Message::KitDownloadCopyFtpLog
             | Message::WindowCloseRequested | Message::ModifiersChanged(_) | Message::OsmTileLoaded(..)
             | Message::OsmRetryTick
             | Message::AutoSaveTick | Message::StatusNoticeTick
@@ -2525,6 +2526,7 @@ impl App {
         if self.sync_coordinator_lock { return Task::none(); }
         self.sync_coordinator_lock = true;
         self.ftp_enabled = false;
+        if let Some(Modal::KitDownload { ftp_progress, .. }) = &self.modal { ftp_progress.cancel(); }
         if let Some(job) = &self.ftp_job { job.cancel(); }
         self.show_wp_ftp_menu = false;
         self.drop_restart_after_stop = false;
@@ -5442,14 +5444,31 @@ impl App {
                     self.modal = Some(Modal::KitDownload {
                         input: String::new(), stage: crate::kit_download::Stage::Input, error: None,
                         progress: crate::kit_download::Progress::default(),
+                        ftp_progress: crate::kit_download::Progress::default(),
+                        ftp_profile: if self.ftp_enabled { crate::foxyupload::load_profile().ok().flatten() } else { None },
+                        check_ftp: false, ftp_offer: None, ftp_read_job: None,
                     });
                 }
             }
             Message::CloseKitDownload => {
-                if let Some(Modal::KitDownload { stage: crate::kit_download::Stage::Downloading, progress, .. }) = &self.modal {
-                    progress.cancel();
-                } else if matches!(&self.modal, Some(Modal::KitDownload { stage: crate::kit_download::Stage::Input, .. })) {
-                    self.modal = None;
+                use crate::kit_download::Stage;
+                if let Some(Modal::KitDownload { stage, progress, ftp_progress, .. }) = &self.modal {
+                    match stage {
+                        Stage::Downloading => { progress.cancel(); ftp_progress.cancel(); }
+                        Stage::FtpFetching => ftp_progress.cancel(),
+                        Stage::Input | Stage::FtpOffer => self.modal = None,
+                        _ => {}
+                    }
+                }
+            }
+            Message::KitDownloadCopyFtpLog => {
+                if let Some(Modal::KitDownload { ftp_read_job: Some(job), .. }) = &self.modal {
+                    return iced::clipboard::write(job.snapshot().log.into_iter().rev().collect::<Vec<_>>().join("\n"));
+                }
+            }
+            Message::KitDownloadCheckFtp(value) => {
+                if let Some(Modal::KitDownload { stage: crate::kit_download::Stage::Input, ftp_profile, check_ftp, .. }) = &mut self.modal {
+                    *check_ftp = value && self.ftp_enabled && ftp_profile.is_some();
                 }
             }
             Message::KitDownloadInput(value) => {
@@ -5460,11 +5479,12 @@ impl App {
             }
             Message::KitDownloadStart => {
                 use crate::kit_download::Stage;
-                if let Some(Modal::KitDownload { input, stage, error, progress }) = &mut self.modal {
+                if let Some(Modal::KitDownload { input, stage, error, progress, ftp_read_job, .. }) = &mut self.modal {
                     if *stage != Stage::Input || input.trim().is_empty() { return Task::none(); }
                     *stage = Stage::Checking;
                     *error = None;
                     *progress = crate::kit_download::Progress::default();
+                    *ftp_read_job = None;
                     let input = input.clone();
                     return Task::perform(crate::kit_download::check(input), Message::KitDownloadChecked);
                 }
@@ -5489,12 +5509,15 @@ impl App {
             }
             Message::KitDownloadFolderPicked(plan, folder) => {
                 use crate::kit_download::Stage;
-                if let Some(Modal::KitDownload { stage, progress, .. }) = &mut self.modal {
+                if let Some(Modal::KitDownload { stage, progress, ftp_progress, ftp_profile, check_ftp, .. }) = &mut self.modal {
                     if *stage != Stage::Choosing { return Task::none(); }
                     if let Some(parent) = folder {
                         *stage = Stage::Downloading;
                         *progress = crate::kit_download::Progress::default();
-                        return Task::perform(crate::kit_download::download(plan, parent, progress.clone()), Message::KitDownloadFinished);
+                        *ftp_progress = crate::kit_download::Progress::default();
+                        let profile = if *check_ftp && self.ftp_enabled { ftp_profile.clone() } else { None };
+                        return Task::perform(crate::kit_download::download_with_ftp(plan, parent, progress.clone(),
+                            profile, ftp_progress.clone()), Message::KitDownloadFinished);
                     }
                     *stage = Stage::Input;
                 }
@@ -5502,22 +5525,79 @@ impl App {
             // The view reads the latest shared snapshot. No map/cache updates.
             Message::KitDownloadProgressTick => return Task::none(),
             Message::KitDownloadFinished(result) => {
-                use crate::kit_download::Stage;
+                use crate::kit_download::{Stage, FtpOffer};
                 if !matches!(&self.modal, Some(Modal::KitDownload { stage: Stage::Downloading, .. })) {
                     return Task::none();
                 }
                 match result {
-                    Ok(path) => {
-                        self.modal = None;
-                        // Use the same path as the existing Maps button: kit,
-                        // grid, map layers, last kit, FTP and sync lifecycle.
-                        return self.update_system(Message::KitPicked(Some(path)));
+                    Ok(outcome) => {
+                        let Some(Modal::KitDownload { input, progress, ftp_progress, ftp_profile, check_ftp, .. }) = self.modal.take() else { return Task::none(); };
+                        let path = outcome.path;
+                        // Same path as Maps: kit, grid, map layers, last kit,
+                        // FTP and sync lifecycle. Compare against the actual loaded grid.
+                        let task = self.update_system(Message::KitPicked(Some(path.clone())));
+                        if self.last_kit.as_deref() == Some(path.as_path()) && !progress.snapshot().cancelled {
+                            if let Some(result) = outcome.ftp {
+                                let result = if self.ftp_enabled { result } else { Err(t!("kit_ftp_setup").into()) };
+                                let offer = FtpOffer::new(path, result, self.grid.as_ref());
+                                self.modal = Some(Modal::KitDownload { input, stage: Stage::FtpOffer,
+                                    error: None, progress, ftp_progress, ftp_profile, check_ftp, ftp_offer: Some(offer), ftp_read_job: None });
+                            }
+                        }
+                        return task;
                     }
                     Err(e) => {
                         if let Some(Modal::KitDownload { stage, error, .. }) = &mut self.modal {
                             *stage = Stage::Input;
                             *error = Some(e.message());
                         }
+                    }
+                }
+            }
+            Message::KitDownloadAcceptFtp => {
+                use crate::kit_download::Stage;
+                if let Some(Modal::KitDownload { stage, ftp_offer: Some(offer), ftp_profile: Some(profile), ftp_progress,
+                    ftp_read_job, .. }) = &mut self.modal {
+                    if *stage != Stage::FtpOffer || !self.ftp_enabled || self.last_kit.as_ref() != Some(&offer.kit) { return Task::none(); }
+                    if let Some(manifest) = offer.manifest.as_ref() {
+                        use crate::foxyupload::GridMatch;
+                        if manifest.compare_grid(self.grid.as_ref()) == GridMatch::Different { return Task::none(); }
+                        if manifest.counts() == (0, 0) { return Task::none(); }
+                        *stage = Stage::FtpFetching;
+                        *ftp_progress = crate::kit_download::Progress::default();
+                        let job = crate::foxyupload::Job::new(0);
+                        let worker = crate::foxyupload::fetch_kit(profile.clone(), manifest.clone(), offer.kit.clone(), job.clone());
+                        *ftp_read_job = Some(job);
+                        let progress = ftp_progress.clone();
+                        return Task::perform(async move { worker.wait(&progress).await }, Message::KitDownloadFtpFinished);
+                    }
+                }
+            }
+            Message::KitDownloadFtpFinished(result) => {
+                use crate::kit_download::Stage;
+                let Some(Modal::KitDownload { stage, ftp_offer: Some(offer), .. }) = &mut self.modal else { return Task::none(); };
+                if *stage != Stage::FtpFetching { return Task::none(); }
+                *stage = Stage::FtpOffer;
+                offer.manifest = None;
+                match result {
+                    Ok(paths) if self.ftp_enabled && self.last_kit.as_ref() == Some(&offer.kit) => {
+                        offer.message = crate::tf!("kit_ftp_saved", count = paths.len());
+                        // Keep the FTP result available after the ordinary import,
+                        // including its optional waypoint-conflict dialog.
+                        let ftp_result = self.modal.take();
+                        let task = self.update_system(Message::TracksPicked(Some(paths)));
+                        if let Some(Modal::WptImportConflicts { ftp_result: pending, .. }) = &mut self.modal {
+                            *pending = ftp_result.map(Box::new);
+                        } else if self.modal.is_none() {
+                            self.modal = ftp_result;
+                        }
+                        return task;
+                    }
+                    result => {
+                        offer.message = match result {
+                            Ok(_) => t!("kit_ftp_import_skipped").into(),
+                            Err(error) => crate::tf!("kit_ftp_error", error = error),
+                        };
                     }
                 }
             }
@@ -5606,7 +5686,7 @@ impl App {
                 let batch = Batch { files, next_id: parsed_next_id };
                 let conflicts = batch.find_conflicts(&self.waypoints);
                 if conflicts.total > 0 {
-                    self.modal = Some(Modal::WptImportConflicts { batch, conflicts });
+                    self.modal = Some(Modal::WptImportConflicts { batch, conflicts, ftp_result: None });
                 } else {
                     self.apply_wpt_import_batch(batch, Resolution::LoadAll);
                 }
@@ -5616,18 +5696,22 @@ impl App {
                 if !matches!(self.modal.as_ref(), Some(Modal::WptImportConflicts { .. })) {
                     return Task::none();
                 }
-                if let Some(Modal::WptImportConflicts { batch, .. }) = self.modal.take() {
+                if let Some(Modal::WptImportConflicts { batch, ftp_result, .. }) = self.modal.take() {
                     self.apply_wpt_import_batch(batch, resolution);
+                    self.modal = ftp_result.map(|result| *result);
                 }
             }
             Message::CancelWptImport => {
                 if matches!(self.modal.as_ref(), Some(Modal::WptImportConflicts { .. })) {
-                    self.modal = None;
+                    if let Some(Modal::WptImportConflicts { ftp_result, .. }) = self.modal.take() {
+                        self.modal = ftp_result.map(|result| *result);
+                    }
                     self.status = t!("msg_0249").to_owned();
                 }
             }
 
             Message::WindowCloseRequested => {
+                if let Some(Modal::KitDownload { progress, ftp_progress, .. }) = &self.modal { progress.cancel(); ftp_progress.cancel(); }
                 if let Some(job) = &self.ftp_job { job.cancel(); }
                 save_session(self);
                 return iced::exit();

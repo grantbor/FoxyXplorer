@@ -2419,6 +2419,90 @@
     "ru": "Закрыть",
     "en": "Close"
   },
+  "kit_ftp_check": {
+    "ru": "Проверить наличие треков и точек",
+    "en": "Check for tracks and waypoints"
+  },
+  "kit_ftp_setup": {
+    "ru": "Настройте ftp-клиент",
+    "en": "Configure the FTP client"
+  },
+  "kit_ftp_matches": {
+    "ru": "Обнаружена папка {folder}, сетка привязки совпадает, {tracks}, {points}. Загрузить?",
+    "en": "Folder {folder} found, reference grid matches, {tracks}, {points}. Load?"
+  },
+  "kit_ftp_missing_grid": {
+    "ru": "Обнаружена папка {folder}, сетка привязки отсутствует, {tracks}, {points}. Загрузить?",
+    "en": "Folder {folder} found, reference grid is missing, {tracks}, {points}. Load?"
+  },
+  "kit_ftp_different": {
+    "ru": "Обнаружена папка {folder}, но сетка привязки отличается от текущей. Автоматическая загрузка невозможна.",
+    "en": "Folder {folder} found, but its reference grid differs from the current one. Automatic import is not possible."
+  },
+  "kit_ftp_track_one": {
+    "ru": "трек",
+    "en": "track"
+  },
+  "kit_ftp_track_few": {
+    "ru": "трека",
+    "en": "tracks"
+  },
+  "kit_ftp_track_many": {
+    "ru": "треков",
+    "en": "tracks"
+  },
+  "kit_ftp_point_file_one": {
+    "ru": "файл точек",
+    "en": "waypoint file"
+  },
+  "kit_ftp_point_file_few": {
+    "ru": "файла точек",
+    "en": "waypoint files"
+  },
+  "kit_ftp_point_file_many": {
+    "ru": "файлов точек",
+    "en": "waypoint files"
+  },
+  "kit_ftp_no_folder": {
+    "ru": "Папка {folder} на FTP-сервере не найдена или недоступна.",
+    "en": "Folder {folder} was not found or is inaccessible on the FTP server."
+  },
+  "kit_ftp_error": {
+    "ru": "Ошибка FTP: {error}",
+    "en": "FTP error: {error}"
+  },
+  "kit_ftp_load": {
+    "ru": "Загрузить",
+    "en": "Load"
+  },
+  "kit_ftp_checking": {
+    "ru": "Проверка треков и точек на FTP-сервере…",
+    "en": "Checking for tracks and waypoints on the FTP server…"
+  },
+  "kit_ftp_fetching": {
+    "ru": "Скачивание треков и точек с FTP-сервера…",
+    "en": "Downloading tracks and waypoints from the FTP server…"
+  },
+  "kit_ftp_limit": {
+    "ru": "Превышено ограничение объёма данных FTP.",
+    "en": "FTP data size limit exceeded."
+  },
+  "kit_ftp_names": {
+    "ru": "Недопустимое имя файла или каталога FTP.",
+    "en": "Invalid FTP file or directory name."
+  },
+  "kit_ftp_changed": {
+    "ru": "Содержимое FTP-папки или сетка изменились после проверки. Автоматическая загрузка отменена.",
+    "en": "The FTP folder contents or grid changed after the check. Automatic import was cancelled."
+  },
+  "kit_ftp_saved": {
+    "ru": "Скачивание с FTP завершено. Сохранено файлов: {count}.",
+    "en": "FTP download complete. Files saved: {count}."
+  },
+  "kit_ftp_import_skipped": {
+    "ru": "Файлы сохранены, но автоматический импорт отменён: активный комплект или настройки FTP изменились.",
+    "en": "Files saved, but automatic import was cancelled: the active kit or FTP settings changed."
+  },
   "utm_grid_show": {
     "ru": "Показать сетку UTM",
     "en": "Show UTM grid"

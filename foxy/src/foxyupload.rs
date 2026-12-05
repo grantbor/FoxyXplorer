@@ -1,4 +1,4 @@
-//! FoxyUpload: a small passive-mode plain FTP client, with no temporary remote filenames.
+//! FoxyUpload: a small passive-mode plain FTP client for uploads and kit imports.
 //! The complete PLT/WPT/GPX files are prepared by the UI before the network job starts.
 //! WARNING: standard FTP sends credentials and data without encryption.
 use serde::{Deserialize, Serialize};
@@ -139,7 +139,7 @@ impl Drop for SocketGuard {
 }
 
 impl Job {
-    fn new(total: usize) -> Self {
+    pub(crate) fn new(total: usize) -> Self {
         Self(Arc::new(Mutex::new(JobState {
             started: Instant::now(), total, completed: 0, cancelled: false,
             log: VecDeque::new(), report: None, sockets: [None, None],
@@ -219,6 +219,11 @@ impl Job {
         Ok(SocketGuard { job: self.clone(), slot })
     }
     fn completed(&self) { self.0.lock().unwrap().completed += 1; }
+    fn set_total(&self, total: usize) {
+        let mut state = self.0.lock().unwrap();
+        state.total = total;
+        state.completed = 0;
+    }
     fn wait(&self, duration: Duration) -> FtpResult<()> {
         let until = Instant::now() + duration;
         loop {
@@ -283,7 +288,7 @@ struct Client {
     _registration: SocketGuard,
 }
 impl Client {
-    fn connect(profile: &Profile, folder: &str, job: &Job) -> FtpResult<Self> {
+    fn login(profile: &Profile, job: &Job) -> FtpResult<Self> {
         let address = format!("{}:{}", profile.host, profile.port);
         job.check()?;
         job.log(format!("DNS: {}", redact(&profile.host, &profile.username, &profile.password)));
@@ -316,6 +321,11 @@ impl Client {
             _ => return Err(FtpError::permanent(format!("FTP USER: {}", r.code))),
         }
         ftp.command_expect("TYPE I", 200, crate::t!("msg_0276"))?;
+        Ok(ftp)
+    }
+
+    fn connect(profile: &Profile, folder: &str, job: &Job) -> FtpResult<Self> {
+        let mut ftp = Self::login(profile, job)?;
         let reply = ftp.command(&format!("CWD {}", folder))?;
         if reply.code != 250 {
             // Create only if missing. If another client creates it concurrently, CWD still succeeds.
@@ -456,6 +466,94 @@ impl Client {
             n => Err(FtpError::temp(format!("NLST: {} {n}", crate::t!("msg_0281")))),
         }
     }
+    /// Receive a bounded data transfer. Do not accept partial content unless
+    /// the server also confirms the transfer on the control connection.
+    fn receive(&mut self, command: &str, output: &mut impl Write, limit: u64) -> FtpResult<u64> {
+        let (mut data, registration) = self.passive_socket()?;
+        let reply = self.command(command)?;
+        if !matches!(reply.code, 125 | 150) {
+            return Err(FtpError::temp(format!("{}: FTP {}", command, reply.code)));
+        }
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            self.job.check()?;
+            if Instant::now() >= deadline { return Err(FtpError::temp(format!("{command}: timeout"))); }
+            let n = data.read(&mut buf).map_err(|e| FtpError::temp(format!("FTP data: {e}")))?;
+            if n == 0 { break; }
+            total += n as u64;
+            if total > limit { return Err(FtpError::permanent(crate::t!("kit_ftp_limit"))); }
+            output.write_all(&buf[..n]).map_err(|e| FtpError::permanent(e.to_string()))?;
+        }
+        drop(data);
+        drop(registration);
+        self.job.check()?;
+        let finish = self.read_reply()?;
+        if !matches!(finish.code, 226 | 250) {
+            return Err(FtpError::temp(format!("{}: FTP {}", command, finish.code)));
+        }
+        self.job.log(format!("{}: {total} bytes", command.split_whitespace().next().unwrap_or("FTP")));
+        Ok(total)
+    }
+
+    fn kit_listing(&mut self, folder: &str) -> FtpResult<Vec<String>> {
+        // MLSD is preferred because it distinguishes files from directories.
+        // Older FTP servers may only support NLST, as used by FoxyUpload.
+        let mut listing = Vec::new();
+        let (mut data, registration) = self.passive_socket()?;
+        let reply = self.command("MLSD")?;
+        if matches!(reply.code, 500 | 501 | 502 | 504) {
+            drop(data);
+            drop(registration);
+            self.receive("NLST", &mut listing, 4 * 1024 * 1024)?;
+            let names = std::str::from_utf8(&listing)
+                .map_err(|_| FtpError::permanent(crate::t!("kit_ftp_names")))?;
+            return kit_names(names.lines().map(|line| {
+                let line = line.strip_prefix("./").unwrap_or(line);
+                line.strip_prefix(folder).and_then(|tail| tail.strip_prefix('/')).unwrap_or(line)
+            }));
+        }
+        if !matches!(reply.code, 125 | 150) {
+            return Err(FtpError::temp(format!("MLSD: FTP {}", reply.code)));
+        }
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        let mut buf = [0u8; 8192];
+        loop {
+            self.job.check()?;
+            if Instant::now() >= deadline { return Err(FtpError::temp("MLSD: timeout")); }
+            let n = data.read(&mut buf).map_err(|e| FtpError::temp(format!("MLSD: {e}")))?;
+            if n == 0 { break; }
+            if listing.len() + n > 4 * 1024 * 1024 {
+                return Err(FtpError::permanent(crate::t!("kit_ftp_limit")));
+            }
+            listing.extend_from_slice(&buf[..n]);
+        }
+        drop(data);
+        drop(registration);
+        let finish = self.read_reply()?;
+        if !matches!(finish.code, 226 | 250) {
+            return Err(FtpError::temp(format!("MLSD: FTP {}", finish.code)));
+        }
+        let names = std::str::from_utf8(&listing)
+            .map_err(|_| FtpError::permanent(crate::t!("kit_ftp_names")))?;
+        let mut files = Vec::new();
+        for line in names.lines().filter(|line| !line.is_empty()) {
+            let (facts, name) = line.split_once(' ')
+                .ok_or_else(|| FtpError::permanent(crate::t!("kit_ftp_names")))?;
+            if facts.split(';').any(|fact| fact.eq_ignore_ascii_case("type=file")) {
+                files.push(name);
+            } else if !facts.split(';').any(|fact| ["type=dir", "type=cdir", "type=pdir"].iter()
+                .any(|kind| fact.eq_ignore_ascii_case(kind)))
+                && ["plt", "wpt", "gpx"].iter().any(|ext| extension(name, ext)) {
+                // An unrecognized type might be a grid; do not silently assume
+                // that the remote grid is absent.
+                return Err(FtpError::permanent(crate::t!("kit_ftp_names")));
+            }
+        }
+        kit_names(files.into_iter())
+    }
+
     fn delete_existing(&mut self, name: &str) -> FtpResult<()> {
         // DELE 550 can mean 'not found' (or no permission); STOR will reveal permission errors.
         let r = self.command(&format!("DELE {}", name))?;
@@ -540,6 +638,217 @@ impl Client {
         }
         Ok(())
     }
+}
+
+// The kit browser deliberately uses only CWD, listing and RETR. It must not
+// call the upload connection helper, which creates missing remote directories.
+const GRID_LIMIT: u64 = 32 * 1024 * 1024;
+const GRID_BATCH_LIMIT: u64 = 64 * 1024 * 1024;
+const GEODATA_LIMIT: u64 = 512 * 1024 * 1024;
+const BATCH_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+const KIT_FILE_LIMIT: usize = 10_000;
+
+fn extension(name: &str, ext: &str) -> bool {
+    Path::new(name).extension().and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+fn kit_names<'a>(names: impl Iterator<Item = &'a str>) -> FtpResult<Vec<String>> {
+    let mut result = Vec::new();
+    for name in names {
+        if !["plt", "wpt", "gpx"].iter().any(|ext| extension(name, ext)) { continue; }
+        if !crate::kit_download::safe_name(name) || name.trim_start() != name || name.len() > 240 {
+            return Err(FtpError::permanent(crate::t!("kit_ftp_names")));
+        }
+        result.push(name.to_owned());
+        if result.len() > KIT_FILE_LIMIT { return Err(FtpError::permanent(crate::t!("kit_ftp_limit"))); }
+    }
+    result.sort();
+    result.dedup();
+    Ok(result)
+}
+
+// The named intersections are the actual reference grid. Ignore XML formatting,
+// waypoint order, and decorative GPX track lines. No coordinate tolerance is
+// assumed: even a shifted node must prevent an automatic import.
+fn grid_nodes(mut grid: grid::Grid) -> Vec<grid::Node> {
+    grid.nodes.sort_by(|a, b| a.name.cmp(&b.name)
+        .then_with(|| a.lat.total_cmp(&b.lat)).then_with(|| a.lon.total_cmp(&b.lon)));
+    grid.nodes
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct KitManifest {
+    pub(crate) folder: String,
+    files: Vec<String>,
+    // None for a GPX which could not be parsed as a reference grid.
+    grids: Vec<(String, Option<Vec<grid::Node>>)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GridMatch { Missing, Matches, Different }
+
+impl KitManifest {
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.files.iter().filter(|n| extension(n, "plt")).count(),
+         self.files.iter().filter(|n| extension(n, "wpt")).count())
+    }
+    pub(crate) fn compare_grid(&self, local: Option<&grid::Grid>) -> GridMatch {
+        if self.grids.is_empty() { return GridMatch::Missing; }
+        let Some(local) = local else { return GridMatch::Different; };
+        let nodes = grid_nodes(local.clone());
+        if !nodes.is_empty() && self.grids.iter().all(|(_, remote)| remote.as_ref() == Some(&nodes)) {
+            GridMatch::Matches
+        } else { GridMatch::Different }
+    }
+}
+
+fn enter_kit(profile: &Profile, folder: &str, job: &Job) -> FtpResult<Option<Client>> {
+    profile.validate().map_err(FtpError::permanent)?;
+    validate_folder(folder).map_err(FtpError::permanent)?;
+    let mut ftp = Client::login(profile, job)?;
+    let reply = ftp.command(&format!("CWD {folder}"))?;
+    match reply.code {
+        250 => Ok(Some(ftp)),
+        550 => { ftp.quit(); Ok(None) },
+        code => Err(FtpError::temp(format!("CWD: FTP {code}"))),
+    }
+}
+
+fn read_kit_manifest(ftp: &mut Client, folder: &str) -> FtpResult<KitManifest> {
+    let mut files = Vec::new();
+    let mut grids = Vec::new();
+    let mut total = 0u64;
+    for name in ftp.kit_listing(folder)? {
+        if extension(&name, "gpx") {
+            let mut bytes = Vec::new();
+            total += ftp.receive(&format!("RETR {name}"), &mut bytes, GRID_LIMIT.min(GRID_BATCH_LIMIT - total))?;
+            let nodes = grid::Grid::from_gpx(&geoio::text::decode(&bytes)).ok().map(grid_nodes);
+            grids.push((name, nodes));
+        } else { files.push(name); }
+    }
+    Ok(KitManifest { folder: folder.into(), files, grids })
+}
+
+/// The same cancellable, socket-owning worker mechanism as FoxyUpload. Dropping
+/// the pending result (e.g. HTTPS failure) cancels FTP without blocking the GUI.
+pub(crate) struct KitRead<T> {
+    job: Job,
+    receiver: tokio::sync::oneshot::Receiver<Result<T, String>>,
+    finished: bool,
+}
+impl<T> Drop for KitRead<T> {
+    fn drop(&mut self) {
+        if !self.finished { self.job.cancel(); }
+    }
+}
+impl<T: Send + 'static> KitRead<T> {
+    fn start(profile: Profile, job: Job, operation: impl FnOnce(&Profile, &Job) -> FtpResult<T> + Send + 'static) -> Self {
+        let worker = job.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let spawned = std::thread::Builder::new().name("foxy-ftp-read".into()).spawn(move || {
+            let result = operation(&profile, &worker)
+                .map_err(|e| redact(&e.message, &profile.username, &profile.password));
+            if let Err(error) = &result {
+                worker.log(format!("{}: {error}", crate::t!("ftp_error")));
+            }
+            let _ = sender.send(result);
+        });
+        if let Err(error) = spawned {
+            job.log(format!("{}: {error}", crate::t!("msg_0336")));
+        }
+        Self { job, receiver, finished: false }
+    }
+    pub(crate) async fn wait(mut self, progress: &crate::kit_download::Progress) -> Result<T, String> {
+        let result = tokio::select! {
+            result = &mut self.receiver => result,
+            _ = progress.cancelled() => {
+                self.job.cancel();
+                (&mut self.receiver).await
+            }
+        };
+        self.finished = true;
+        result.map_err(|_| crate::t!("msg_0336").to_string())?
+    }
+}
+
+pub(crate) fn scan_kit(profile: Profile, folder: String) -> KitRead<Option<KitManifest>> {
+    KitRead::start(profile, Job::new(0), move |profile, job| {
+        let Some(mut ftp) = enter_kit(profile, &folder, job)? else { return Ok(None); };
+        let manifest = read_kit_manifest(&mut ftp, &folder)?;
+        ftp.quit();
+        Ok(Some(manifest))
+    })
+}
+
+// Keep downloads out of the visible tracks folder until every RETR succeeded.
+// A name collision must never overwrite a local file; retain the extension and
+// add a numeric suffix. On failure roll back only files created by this batch.
+fn persist_imports(staged: Vec<(String, tempfile::NamedTempFile)>, directory: &Path, job: &Job) -> FtpResult<Vec<PathBuf>> {
+    let mut published = Vec::new();
+    let result = (|| {
+        for (name, mut file) in staged {
+            let path = Path::new(&name);
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("geodata");
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("plt");
+            let mut index = 0;
+            loop {
+                job.check()?;
+                let destination = directory.join(if index == 0 { name.clone() } else { format!("{stem} ({index}).{ext}") });
+                match file.persist_noclobber(&destination) {
+                    Ok(_) => { published.push(destination); break; }
+                    Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && index < 10_000 => {
+                        file = e.file;
+                        index += 1;
+                    }
+                    Err(e) => return Err(FtpError::permanent(e.error.to_string())),
+                }
+            }
+        }
+        job.check()?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        for path in &published { let _ = std::fs::remove_file(path); }
+        return Err(e);
+    }
+    Ok(published)
+}
+
+pub(crate) fn fetch_kit(profile: Profile, manifest: KitManifest, kit: PathBuf, job: Job) -> KitRead<Vec<PathBuf>> {
+    job.set_total(manifest.files.len());
+    KitRead::start(profile, job, move |profile, job| {
+        job.log(crate::t!("kit_ftp_fetching"));
+        let Some(mut ftp) = enter_kit(profile, &manifest.folder, job)? else {
+            return Err(FtpError::permanent(crate::t!("kit_ftp_changed")));
+        };
+        // The confirmation applies to the actual listing and grid seen earlier.
+        // Recheck before any geodata download and once more before publication.
+        if read_kit_manifest(&mut ftp, &manifest.folder)? != manifest {
+            return Err(FtpError::permanent(crate::t!("kit_ftp_changed")));
+        }
+        let directory = kit.join("10-Tracks");
+        std::fs::create_dir_all(&directory).map_err(|e| FtpError::permanent(e.to_string()))?;
+        if !std::fs::symlink_metadata(&directory).map_err(|e| FtpError::permanent(e.to_string()))?.file_type().is_dir() {
+            return Err(FtpError::permanent(crate::t!("kit_ftp_names")));
+        }
+        let mut staged = Vec::new();
+        let mut total = 0u64;
+        for name in &manifest.files {
+            job.check()?;
+            let mut file = tempfile::NamedTempFile::new_in(&directory).map_err(|e| FtpError::permanent(e.to_string()))?;
+            total += ftp.receive(&format!("RETR {name}"), file.as_file_mut(), GEODATA_LIMIT.min(BATCH_LIMIT - total))?;
+            staged.push((name.clone(), file));
+            job.completed();
+        }
+        if read_kit_manifest(&mut ftp, &manifest.folder)? != manifest {
+            return Err(FtpError::permanent(crate::t!("kit_ftp_changed")));
+        }
+        ftp.quit();
+        let paths = persist_imports(staged, &directory, job)?;
+        job.log(crate::tf!("kit_ftp_saved", count = paths.len()));
+        Ok(paths)
+    })
 }
 
 fn send_with_retry(plan: &Plan, file: &Path, grid: bool, job: &Job) -> Result<bool, String> {
@@ -637,6 +946,175 @@ mod tests {
         assert!(bad.validate().is_err());
         bad.host = "example.com".into(); bad.password = "p\nWORD".into();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn kit_ftp_grid_comparison_is_order_independent_and_fail_closed() {
+        let local = grid::Grid::from_gpx(r#"<gpx><wpt lat="55" lon="83"><name>A1</name></wpt><wpt lat="56" lon="84"><name>B1</name></wpt></gpx>"#).unwrap();
+        let remote = grid::Grid::from_gpx(r#"<gpx><wpt lat="56.0" lon="84.0"><name>B1</name></wpt><wpt lat="55.0" lon="83.0"><name>A1</name></wpt></gpx>"#).unwrap();
+        let mut manifest = KitManifest { folder: "kit".into(), files: vec!["a.PLT".into(), "b.wpt".into()],
+            grids: vec![("grid.gpx".into(), Some(grid_nodes(remote)))] };
+        assert_eq!(manifest.counts(), (1, 1));
+        assert_eq!(manifest.compare_grid(Some(&local)), GridMatch::Matches);
+        assert_eq!(manifest.compare_grid(None), GridMatch::Different);
+        let mut shifted = local.clone();
+        shifted.nodes[0].lat += 0.00001;
+        assert_eq!(manifest.compare_grid(Some(&shifted)), GridMatch::Different);
+        let offer = crate::kit_download::FtpOffer::new("kit".into(), Ok(Some(manifest.clone())), Some(&shifted));
+        assert!(offer.manifest.is_none());
+        manifest.grids.push(("broken.gpx".into(), None));
+        assert_eq!(manifest.compare_grid(Some(&local)), GridMatch::Different);
+        manifest.grids.clear();
+        assert_eq!(manifest.compare_grid(Some(&local)), GridMatch::Missing);
+        assert!(crate::kit_download::FtpOffer::new("kit".into(), Ok(Some(manifest)), Some(&local)).manifest.is_some());
+        assert!(crate::kit_download::FtpOffer::new("kit".into(), Ok(None), Some(&local)).manifest.is_none());
+    }
+
+    #[test]
+    fn kit_ftp_names_reject_traversal_and_keep_unicode_and_case() {
+        assert!(kit_names(["../grid.gpx"].into_iter()).is_err());
+        assert!(kit_names(["a\\b.plt"].into_iter()).is_err());
+        assert!(kit_names(["NUL.wpt"].into_iter()).is_err());
+        assert_eq!(kit_names(["Лиса.PLT", "points.WpT", "image.png", "points.WpT"].into_iter()).unwrap(),
+            vec!["points.WpT".to_string(), "Лиса.PLT".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn kit_ftp_scan_and_confirmed_fetch_are_read_only_and_preserve_local_files() {
+        for legacy in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let profile = test_plan(&listener, Vec::new()).profile;
+            let server = std::thread::spawn(move || {
+                let mut requests = Vec::new();
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    stream.write_all(b"220 Ready\r\n").unwrap();
+                    let mut passive = None;
+                    loop {
+                        let mut line = String::new();
+                        assert!(reader.read_line(&mut line).unwrap() > 0);
+                        let cmd = line.trim_end();
+                        let (verb, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
+                        match verb {
+                            "USER" => stream.write_all(b"331 test-user accepted\r\n").unwrap(),
+                            "PASS" => stream.write_all(b"230 test-password accepted\r\n").unwrap(),
+                            "TYPE" => stream.write_all(b"200 Binary\r\n").unwrap(),
+                            "CWD" => { assert_eq!(arg, "kit"); stream.write_all(b"250 OK\r\n").unwrap(); }
+                            "EPSV" => {
+                                let data = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                                write!(stream, "229 Entering Extended Passive Mode (|||{}|)\r\n", data.local_addr().unwrap().port()).unwrap();
+                                passive = Some(data);
+                            }
+                            "MLSD" if legacy => {
+                                drop(passive.take());
+                                stream.write_all(b"502 Unsupported\r\n").unwrap();
+                            }
+                            "MLSD" | "NLST" | "RETR" => {
+                                let content: &[u8] = match (verb, arg) {
+                                    ("MLSD", _) => b"type=file; track.PLT\r\ntype=file; points.wpt\r\ntype=file; grid.gpx\r\ntype=dir; directory.plt\r\n",
+                                    ("NLST", _) => b"track.PLT\r\npoints.wpt\r\ngrid.gpx\r\n",
+                                    ("RETR", "track.PLT") => b"new track",
+                                    ("RETR", "points.wpt") => b"points",
+                                    ("RETR", "grid.gpx") => b"<gpx><wpt lat=\"55\" lon=\"83\"><name>A1</name></wpt></gpx>",
+                                    _ => panic!("unexpected data command: {cmd}"),
+                                };
+                                requests.push(cmd.to_owned());
+                                stream.write_all(b"150 Opening data\r\n").unwrap();
+                                let (mut data, _) = passive.take().unwrap().accept().unwrap();
+                                data.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                                data.write_all(content).unwrap();
+                                drop(data);
+                                stream.write_all(b"226 Transfer complete\r\n").unwrap();
+                            }
+                            "QUIT" => { stream.write_all(b"221 Bye\r\n").unwrap(); break; }
+                            _ => panic!("read-only client sent unexpected command: {cmd}"),
+                        }
+                    }
+                }
+                requests
+            });
+            let progress = crate::kit_download::Progress::default();
+            let manifest = scan_kit(profile.clone(), "kit".into()).wait(&progress).await.unwrap().unwrap();
+            assert_eq!(manifest.counts(), (1, 1));
+            let local = grid::Grid::from_gpx(r#"<gpx><wpt lat="55" lon="83"><name>A1</name></wpt></gpx>"#).unwrap();
+            assert_eq!(manifest.compare_grid(Some(&local)), GridMatch::Matches);
+            let kit = tempfile::tempdir().unwrap();
+            let tracks = kit.path().join("10-Tracks");
+            std::fs::create_dir(&tracks).unwrap();
+            std::fs::write(tracks.join("track.PLT"), b"old track").unwrap();
+            // The interactive download gets a fresh journal, not the background scan journal.
+            let job = Job::new(0);
+            assert!(job.snapshot().log.is_empty());
+            let paths = fetch_kit(profile, manifest, kit.path().to_path_buf(), job.clone()).wait(&progress).await.unwrap();
+            let fetched = job.snapshot();
+            assert!(!fetched.cancelled);
+            assert_eq!((fetched.completed, fetched.total), (2, 2));
+            assert!(fetched.log.iter().any(|line| line.contains("> RETR track.PLT")));
+            assert!(fetched.log.iter().any(|line| line.contains("< 226 Transfer complete")));
+            assert_eq!(fetched.log.iter().filter(|line| line.contains("> CWD kit")).count(), 1);
+            assert!(fetched.log.iter().any(|line| line.contains("> USER ***")));
+            assert!(fetched.log.iter().any(|line| line.contains("> PASS ***")));
+            assert!(fetched.log.iter().all(|line| !line.contains("test-user") && !line.contains("test-password")));
+            assert_eq!(paths.len(), 2);
+            assert_eq!(std::fs::read(tracks.join("track.PLT")).unwrap().as_slice(), b"old track");
+            assert_eq!(std::fs::read(tracks.join("track (1).PLT")).unwrap().as_slice(), b"new track");
+            assert_eq!(std::fs::read(tracks.join("points.wpt")).unwrap().as_slice(), b"points");
+            assert!(!tracks.join("grid.gpx").exists());
+            let requests = server.join().unwrap();
+            assert_eq!(requests.iter().filter(|cmd| *cmd == "RETR track.PLT").count(), 1);
+            assert_eq!(requests.iter().filter(|cmd| *cmd == "RETR points.wpt").count(), 1);
+            assert_eq!(requests.iter().filter(|cmd| *cmd == "RETR grid.gpx").count(), 3);
+            assert!(requests[1] == "RETR grid.gpx"); // scan retrieved only the grid
+        }
+    }
+
+    #[tokio::test]
+    async fn kit_ftp_missing_folder_is_not_created() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let profile = test_plan(&listener, Vec::new()).profile;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            stream.write_all(b"220 Ready\r\n").unwrap();
+            for (verb, response) in [("USER", "331 Password\r\n"), ("PASS", "230 OK\r\n"),
+                ("TYPE", "200 Binary\r\n"), ("CWD", "550 Not found\r\n"), ("QUIT", "221 Bye\r\n")] {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                assert_eq!(line.split_whitespace().next(), Some(verb));
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        assert!(scan_kit(profile, "missing".into()).wait(&crate::kit_download::Progress::default()).await.unwrap().is_none());
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn kit_ftp_read_error_and_cancel_keep_log() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let profile = test_plan(&listener, Vec::new()).profile;
+        let job = Job::new(0);
+        let read: KitRead<()> = KitRead::start(profile.clone(), job.clone(), |profile, _| {
+            Err(FtpError::permanent(format!("server rejected {} / {}", profile.username, profile.password)))
+        });
+        let progress = crate::kit_download::Progress::default();
+        assert_eq!(read.wait(&progress).await.unwrap_err(), "server rejected *** / ***");
+        let snapshot = job.snapshot();
+        assert!(!snapshot.cancelled);
+        assert!(snapshot.log.iter().any(|line| line.contains("server rejected *** / ***")));
+        assert!(snapshot.log.iter().all(|line| !line.contains("test-user") && !line.contains("test-password")));
+
+        let job = Job::new(0);
+        let read = KitRead::start(profile, job.clone(), |_, job| job.wait(Duration::from_secs(30)));
+        let progress = crate::kit_download::Progress::default();
+        progress.cancel();
+        assert!(read.wait(&progress).await.is_err());
+        let snapshot = job.snapshot();
+        assert!(snapshot.cancelled);
+        assert!(snapshot.log.len() >= 2); // cancellation request and final error
     }
 
     fn test_plan(listener: &std::net::TcpListener, files: Vec<PathBuf>) -> Plan {

@@ -689,7 +689,9 @@ pub(crate) enum Message {
     OpenKitDownload, CloseKitDownload, KitDownloadInput(String), KitDownloadStart,
     KitDownloadChecked(Result<kit_download::Plan, kit_download::Error>),
     KitDownloadFolderPicked(kit_download::Plan, Option<PathBuf>),
-    KitDownloadFinished(Result<PathBuf, kit_download::Error>),
+    KitDownloadFinished(Result<kit_download::Outcome, kit_download::Error>),
+    KitDownloadCheckFtp(bool), KitDownloadAcceptFtp, KitDownloadCopyFtpLog,
+    KitDownloadFtpFinished(Result<Vec<PathBuf>, String>),
     KitDownloadProgressTick,
     OsmTileLoaded(BasemapSource, osm::TileId, u64, Result<Vec<u8>, String>),
     OsmRetryTick,
@@ -1203,7 +1205,8 @@ pub(crate) enum Modal {
     TrackList(TrackListState),
     ConfirmClearAll,
     ConfirmLoadSession,
-    WptImportConflicts { batch: wpt_import::Batch, conflicts: wpt_import::Conflicts },
+    WptImportConflicts { batch: wpt_import::Batch, conflicts: wpt_import::Conflicts,
+        ftp_result: Option<Box<Modal>> },
     WaypointProjection {
         from_id: u64,
         azimuth_input: String,
@@ -1216,7 +1219,10 @@ pub(crate) enum Modal {
     Settings { draft: SettingsDraft },
     FoxyDrop,
     FoxySync,
-    KitDownload { input: String, stage: kit_download::Stage, error: Option<String>, progress: kit_download::Progress },
+    KitDownload { input: String, stage: kit_download::Stage, error: Option<String>,
+        progress: kit_download::Progress, ftp_progress: kit_download::Progress,
+        ftp_profile: Option<foxyupload::Profile>, check_ftp: bool, ftp_offer: Option<kit_download::FtpOffer>,
+        ftp_read_job: Option<foxyupload::Job> },
     FtpConfirm { kind: FtpKind, folder: String, has_grid: bool },
     FtpProgress,
     FtpResult(foxyupload::Report, foxyupload::Snapshot),
@@ -1726,7 +1732,8 @@ impl App {
         }
 
         // Refresh the download dialog only during an active transfer.
-        if matches!(&self.modal, Some(Modal::KitDownload { stage: kit_download::Stage::Downloading, .. })) {
+        if matches!(&self.modal, Some(Modal::KitDownload {
+            stage: kit_download::Stage::Downloading | kit_download::Stage::FtpFetching, .. })) {
             subs.push(iced::time::every(std::time::Duration::from_millis(150))
                 .map(|_| Message::KitDownloadProgressTick));
         }
@@ -2145,8 +2152,11 @@ impl App {
                 modal_backdrop(),
                 container(modal_ui).center_x(Length::Fill).center_y(Length::Fill)
             ].into()
-        } else if let Some(Modal::KitDownload { input, stage, error, progress }) = &self.modal {
-            let modal_ui = self.view_kit_download_modal(input, *stage, error.as_deref(), progress.snapshot());
+        } else if let Some(Modal::KitDownload { input, stage, error, progress, ftp_profile, check_ftp, ftp_offer, ftp_progress, ftp_read_job }) = &self.modal {
+            let snapshot = if *stage == kit_download::Stage::FtpFetching { ftp_progress.snapshot() } else { progress.snapshot() };
+            let modal_ui = self.view_kit_download_modal(input, *stage, error.as_deref(), snapshot,
+                self.ftp_enabled && ftp_profile.is_some(), *check_ftp, ftp_offer.as_ref(),
+                ftp_read_job.as_ref().map(foxyupload::Job::snapshot));
             stack![
                 base_ui,
                 modal_backdrop(),

@@ -2,7 +2,7 @@ use iced::widget::{column, container, progress_bar, row, scrollable, text, text_
 use iced::{Alignment, Element, Length, Theme};
 use crate::{App, FtpKind, Message, Modal};
 
-fn ftp_log(snapshot: &crate::foxyupload::Snapshot, height: f32) -> Element<'static, Message> {
+pub(super) fn ftp_log(snapshot: &crate::foxyupload::Snapshot, height: f32) -> Element<'static, Message> {
     let mut lines = column![].spacing(3).width(Length::Fill);
     for line in &snapshot.log {
         lines = lines.push(text(line.clone()).size(12).font(iced::Font::MONOSPACE));

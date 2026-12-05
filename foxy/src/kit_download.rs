@@ -22,7 +22,7 @@ pub(crate) struct Plan {
 struct Entry { url: Url, path: PathBuf, directory: bool }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Stage { Input, Checking, Choosing, Downloading }
+pub(crate) enum Stage { Input, Checking, Choosing, Downloading, FtpOffer, FtpFetching }
 
 // Progress counts published files, not bytes. Nested listings are discovered
 // in priority order; the known file count can grow during the download.
@@ -33,6 +33,7 @@ pub(crate) enum ProgressPhase {
     Downloading,
     Extracting,
     Publishing,
+    CheckingFtp,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -71,7 +72,7 @@ impl Progress {
         if self.snapshot().cancelled { Err(Error::Cancelled) } else { Ok(()) }
     }
 
-    async fn cancelled(&self) {
+    pub(crate) async fn cancelled(&self) {
         if !self.snapshot().cancelled { self.1.notified().await; }
     }
 
@@ -96,7 +97,7 @@ fn fail(e: impl std::fmt::Display) -> Error { Error::Failed(e.to_string()) }
 
 // A portable, single filename: no traversal, device names, ADS, separators,
 // or Windows trailing-dot/space aliases. Keep actual Unicode names intact.
-fn safe_name(name: &str) -> bool {
+pub(crate) fn safe_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
     let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         || ["COM", "LPT"].iter().any(|prefix| stem.strip_prefix(*prefix)
@@ -457,6 +458,81 @@ pub(crate) async fn download(plan: Plan, parent: PathBuf, progress: Progress) ->
         // The kit is already usable by other applications. Never roll it back.
         Err(e) => Err(Error::Partial { path: destination, detail: e.message() }),
     }
+}
+
+/// HTTPS always retains its normal success/failure semantics. FTP errors are
+/// independent, and cannot prevent a successfully downloaded kit from opening.
+#[derive(Debug, Clone)]
+pub(crate) struct Outcome {
+    pub(crate) path: PathBuf,
+    pub(crate) ftp: Option<Result<Option<crate::foxyupload::KitManifest>, String>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FtpOffer {
+    pub(crate) kit: PathBuf,
+    pub(crate) message: String,
+    pub(crate) manifest: Option<crate::foxyupload::KitManifest>,
+}
+
+fn ftp_count_form(n: usize) -> usize {
+    if crate::i18n::current_lang() != "ru" { return if n == 1 { 0 } else { 2 }; }
+    match (n % 10, n % 100) {
+        (_, 11..=14) => 2,
+        (1, _) => 0,
+        (2..=4, _) => 1,
+        _ => 2,
+    }
+}
+
+impl FtpOffer {
+    pub(crate) fn new(kit: PathBuf, result: Result<Option<crate::foxyupload::KitManifest>, String>, local: Option<&grid::Grid>) -> Self {
+        use crate::foxyupload::GridMatch;
+        let folder = kit.file_name().unwrap_or_default().to_string_lossy();
+        let (message, manifest) = match result {
+            Ok(Some(manifest)) => {
+                let (tracks, points) = manifest.counts();
+                let tracks = format!("{} {}", tracks, [crate::t!("kit_ftp_track_one"), crate::t!("kit_ftp_track_few"), crate::t!("kit_ftp_track_many")][ftp_count_form(tracks)]);
+                let points = format!("{} {}", points, [crate::t!("kit_ftp_point_file_one"), crate::t!("kit_ftp_point_file_few"), crate::t!("kit_ftp_point_file_many")][ftp_count_form(points)]);
+                match manifest.compare_grid(local) {
+                    GridMatch::Different => (crate::tf!("kit_ftp_different", folder = folder), None),
+                    state => {
+                        let message = if state == GridMatch::Matches {
+                            crate::tf!("kit_ftp_matches", folder = folder, tracks = tracks, points = points)
+                        } else {
+                            crate::tf!("kit_ftp_missing_grid", folder = folder, tracks = tracks, points = points)
+                        };
+                        (message, Some(manifest))
+                    }
+                }
+            }
+            Ok(None) => (crate::tf!("kit_ftp_no_folder", folder = folder), None),
+            Err(error) => (crate::tf!("kit_ftp_error", error = error), None),
+        };
+        Self { kit, message, manifest }
+    }
+}
+
+pub(crate) async fn download_with_ftp(plan: Plan, parent: PathBuf, progress: Progress,
+    profile: Option<crate::foxyupload::Profile>, ftp_progress: Progress) -> Result<Outcome, Error> {
+    // The detached FTP worker starts before the first HTTPS transfer is awaited.
+    let scan = profile.map(|profile| crate::foxyupload::scan_kit(profile, plan.name.clone()));
+    let has_ftp = scan.is_some();
+    let maps = async {
+        let path = download(plan, parent, progress.clone()).await?;
+        if has_ftp { progress.update(|p| p.phase = ProgressPhase::CheckingFtp); }
+        Ok::<_, Error>(path)
+    };
+    let ftp = async {
+        let result = match scan {
+            Some(scan) => Some(scan.wait(&ftp_progress).await),
+            None => None,
+        };
+        Ok::<_, Error>(result)
+    };
+    // A map failure drops the FTP future and closes its sockets immediately.
+    let (path, ftp) = tokio::try_join!(maps, ftp)?;
+    Ok(Outcome { path, ftp })
 }
 
 #[cfg(test)]

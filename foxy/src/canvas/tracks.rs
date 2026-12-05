@@ -168,7 +168,8 @@ mod selected_point_measurement_tests {
     #[test]
     fn magnetic_azimuth_follows_track_direction_and_declination() {
         let (distance, azimuth) = magnetic_segment_measurement((0.0, 0.0), (0.01, 0.0), 10.0).unwrap();
-        assert!((distance - 1113.2).abs() < 1.0);
+        // Haversine uses a spherical Earth radius of 6,371 km.
+        assert!((distance - 1111.949).abs() < 1.0);
         assert!((azimuth - 80.0).abs() < 1e-5);
 
         let (_, north_azimuth) = magnetic_segment_measurement((0.0, 0.0), (0.0, 0.01), 10.0).unwrap();
