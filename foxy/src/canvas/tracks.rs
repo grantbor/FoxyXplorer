@@ -1,9 +1,163 @@
 use iced::widget::canvas::{self, Cache, Geometry, Path as CanvasPath};
 use std::cell::{Ref, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::{Arc, Weak};
+use crate::domain::Track;
 use iced::{Color, Point, Rectangle, Renderer, Theme};
 use crate::util::geo::merc_of;
 use crate::{App, Message};
+
+// Cache bounds in the same coordinate system as the projected vertices. Blocks
+// contain consecutive EDGES, sharing one endpoint with the neighboring block.
+// This also retains a crossing edge whose two endpoints are off screen.
+const CULL_BLOCK_EDGES: usize = 128;
+
+#[derive(Clone, Copy, Debug)]
+struct ProjectedBounds {
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+impl ProjectedBounds {
+    fn of(points: &[(f64, f64)]) -> Option<Self> {
+        let &(x, y) = points.first()?;
+        let mut b = Self { min_x: x, max_x: x, min_y: y, max_y: y };
+        for &(x, y) in points {
+            if !x.is_finite() || !y.is_finite() { return None; }
+            b.min_x = b.min_x.min(x);
+            b.max_x = b.max_x.max(x);
+            b.min_y = b.min_y.min(y);
+            b.max_y = b.max_y.max(y);
+        }
+        Some(b)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CullView {
+    cx: f64,
+    cy: f64,
+    scale: f64,
+    hw: f64,
+    hh: f64,
+    margin: f64,
+}
+
+impl CullView {
+    fn overlaps(self, b: ProjectedBounds) -> bool {
+        // Use the same transform as the renderer, including its f32 rounding.
+        // Invalid inputs must never be a reason to discard a path.
+        if !self.scale.is_finite() || self.scale <= 0.0 || !self.margin.is_finite() {
+            return true;
+        }
+        let left = (self.hw + (b.min_x - self.cx) / self.scale) as f32 as f64;
+        let right = (self.hw + (b.max_x - self.cx) / self.scale) as f32 as f64;
+        let top = (self.hh - (b.max_y - self.cy) / self.scale) as f32 as f64;
+        let bottom = (self.hh - (b.min_y - self.cy) / self.scale) as f32 as f64;
+        if ![left, right, top, bottom, self.hw, self.hh].iter().all(|v| v.is_finite()) {
+            return true;
+        }
+        left <= 2.0 * self.hw + self.margin && right >= -self.margin
+            && top <= 2.0 * self.hh + self.margin && bottom >= -self.margin
+    }
+}
+
+struct CullBlock {
+    range: Range<usize>,
+    bounds: ProjectedBounds,
+}
+
+struct SegmentCull {
+    bounds: Option<ProjectedBounds>,
+    blocks: Vec<CullBlock>,
+}
+
+impl SegmentCull {
+    fn new(points: &[(f64, f64)]) -> Self {
+        let bounds = ProjectedBounds::of(points);
+        let mut blocks = Vec::new();
+        if bounds.is_some() && points.len() > CULL_BLOCK_EDGES + 1 {
+            for start in (0..points.len() - 1).step_by(CULL_BLOCK_EDGES) {
+                let end = (start + CULL_BLOCK_EDGES + 1).min(points.len());
+                // The complete segment has already been checked for finiteness.
+                let bounds = ProjectedBounds::of(&points[start..end]).unwrap();
+                blocks.push(CullBlock { range: start..end, bounds });
+            }
+        }
+        Self { bounds, blocks }
+    }
+
+    fn visible_ranges(&self, len: usize, view: CullView, whole_path: bool) -> Vec<Range<usize>> {
+        if len < 2 { return Vec::new(); }
+        if self.bounds.is_some_and(|b| !view.overlaps(b)) { return Vec::new(); }
+        // Closed polygons and patterned strokes retain their complete path if
+        // potentially visible. Never alter winding, closure or dash phase.
+        if whole_path || self.blocks.is_empty() { return vec![0..len]; }
+        let mut runs: Vec<Range<usize>> = Vec::new();
+        for block in &self.blocks {
+            if !view.overlaps(block.bounds) { continue; }
+            if let Some(last) = runs.last_mut() {
+                if last.end - 1 == block.range.start {
+                    last.end = block.range.end;
+                    continue;
+                }
+            }
+            runs.push(block.range.clone());
+        }
+        runs
+    }
+}
+
+// Derived geometry only. A weak reference identifies the exact Track version
+// without retaining its data or causing Arc::make_mut to clone its vertices.
+// A weak reference also prevents address reuse while an entry is cached.
+struct ProjectedTrack {
+    source: Weak<Track>,
+    segments: Vec<Vec<(f64, f64)>>,
+    culling: Vec<SegmentCull>,
+    vertices: usize,
+}
+
+#[derive(Default)]
+struct ProjectionCache {
+    tracks: HashMap<u64, ProjectedTrack>,
+}
+
+impl ProjectionCache {
+    fn retain_current(&mut self, tracks: &[Arc<Track>], inspected: Option<u64>) {
+        let current: HashSet<_> = tracks.iter()
+            .filter(|t| t.visible || inspected == Some(t.id))
+            .map(|t| (t.id, Arc::as_ptr(t)))
+            .collect();
+        self.tracks.retain(|id, entry| current.contains(&(*id, entry.source.as_ptr())));
+    }
+
+    // Return the projected segments and the number of newly projected vertices.
+    // Keep f64 until the existing screen transform: no rounding or simplification.
+    fn get(&mut self, track: &Arc<Track>) -> (&[Vec<(f64, f64)>], usize, &[SegmentCull]) {
+        let mut rebuilt = 0;
+        let entry = self.tracks.entry(track.id).or_insert_with(|| ProjectedTrack {
+            source: Weak::new(), segments: Vec::new(), culling: Vec::new(), vertices: 0,
+        });
+        if entry.source.as_ptr() != Arc::as_ptr(track) {
+            let segments: Vec<Vec<_>> = track.segments.iter().map(|segment| {
+                segment.points.iter().map(|p| merc_of(p.lon, p.lat)).collect()
+            }).collect();
+            rebuilt = segments.iter().map(Vec::len).sum();
+            let culling = segments.iter().map(|seg| SegmentCull::new(seg)).collect();
+            *entry = ProjectedTrack { source: Arc::downgrade(track), segments, culling, vertices: rebuilt };
+        }
+        (&entry.segments, rebuilt, &entry.culling)
+    }
+
+    fn stats(&self) -> (usize, usize, usize) {
+        let vertices: usize = self.tracks.values().map(|entry| entry.vertices).sum();
+        (self.tracks.len(), vertices, vertices.saturating_mul(std::mem::size_of::<(f64, f64)>()))
+    }
+}
 
 /// Keep the expensive paths and ordinary diamonds alive while the operator
 /// changes only point selection. Existing full invalidations still clear all
@@ -16,6 +170,7 @@ pub(crate) struct TrackRenderCache {
     decorations: Cache,
     table_crosshair: Cache,
     display_colors: RefCell<Option<HashMap<u64, [u8; 3]>>>,
+    projections: RefCell<ProjectionCache>,
 }
 
 impl TrackRenderCache {
@@ -34,6 +189,10 @@ impl TrackRenderCache {
 
     pub(crate) fn clear_decorations(&self) {
         self.decorations.clear();
+    }
+
+    pub(crate) fn projection_stats(&self) -> (usize, usize, usize) {
+        self.projections.borrow().stats()
     }
 
     fn colors(&self, app: &App) -> Ref<'_, HashMap<u64, [u8; 3]>> {
@@ -486,6 +645,8 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
         let mut line_points = 0usize;
         let lines = cache.lines.draw(renderer, bounds.size(), |frame| {
             lines_rebuilt = true;
+            let mut projections = cache.projections.borrow_mut();
+            projections.retain_current(&app.tracks, app.track_inspection.as_ref().map(|i| i.track_id));
             // ==========================================
             // ПРОХОД 1: Рисуем линии треков
             // ==========================================
@@ -502,14 +663,36 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                 let is_polygon = t.props.poly_type == crate::domain::PolyType::Polygon;
                 let line_pattern = line_style_pattern(&t.props.line_style);
 
-                for seg in &t.segments {
-                    if seg.points.len() < 2 { continue; }
-                    if app.perf.is_some() { line_points = line_points.saturating_add(seg.points.len()); }
+                let (segments, rebuilt, culling) = projections.get(t);
+                if let Some(perf) = &app.perf { perf.record_projection(rebuilt); }
+                // Leave room for antialiasing, joins and the white selection
+                // outline. Cuts are at original vertices beyond this margin.
+                let cull_view = CullView { cx: app.cx, cy: app.cy, scale: app.scale,
+                    hw: hw_f, hh: hh_f, margin: 16.0 + 8.0 * (width as f64 + 2.0) };
+                for (seg, cull) in segments.iter().zip(culling) {
+                    let runs = cull.visible_ranges(seg.len(), cull_view, is_polygon || !line_pattern.is_empty());
+                    if runs.is_empty() { continue; }
+                    if app.perf.is_some() {
+                        for run in &runs { line_points = line_points.saturating_add(run.len()); }
+                    }
+                    if !is_polygon && line_pattern.is_empty() {
+                        // A single stroke preserves the original draw order and
+                        // selection outline; each disjoint run starts a new path.
+                        let path = CanvasPath::new(|p| {
+                            for run in &runs {
+                                let mut pts = seg[run.clone()].iter();
+                                if let Some(&(mx, my)) = pts.next() { p.move_to(to_screen(mx, my)); }
+                                for &(mx, my) in pts { p.line_to(to_screen(mx, my)); }
+                            }
+                        });
+                        if app.selection.tracks.contains(&t.id) {
+                            frame.stroke(&path, canvas::Stroke::default().with_color(Color::WHITE).with_width(width + 2.0));
+                        }
+                        frame.stroke(&path, canvas::Stroke::default().with_color(color).with_width(width));
+                        continue;
+                    }
 
-                    let screen_pts: Vec<Point> = seg.points.iter().map(|pt| {
-                        let (mx, my) = merc_of(pt.lon, pt.lat);
-                        to_screen(mx, my)
-                    }).collect();
+                    let screen_pts: Vec<Point> = seg.iter().map(|&(mx, my)| to_screen(mx, my)).collect();
 
                     // Заливка для полигона
                     if is_polygon && t.props.fill_type != crate::domain::FillType::None {
@@ -682,12 +865,14 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
             }
         }
         let markers = cache.markers.draw(renderer, bounds.size(), |frame| {
+            let mut projections = cache.projections.borrow_mut();
             for t in &app.tracks {
                 if !draw_markers_for(t) { continue; }
                 let color = display_color(t);
-                for seg in &t.segments {
-                    for pt in &seg.points {
-                        let (mx, my) = merc_of(pt.lon, pt.lat);
+                let (segments, rebuilt, _) = projections.get(t);
+                if let Some(perf) = &app.perf { perf.record_projection(rebuilt); }
+                for seg in segments {
+                    for &(mx, my) in seg {
                         draw_point_marker(frame, bounds, to_screen(mx, my), color, Color::WHITE);
                     }
                 }
@@ -1218,5 +1403,157 @@ mod track_render_cache_tests {
         let empty = HashSet::new();
         assert!(selected_marker_indices(&map, Some((1, &empty)))[&1].is_empty());
         assert_eq!(selected_marker_indices(&map, None)[&1], vec![(0, 9)]);
+    }
+}
+
+#[cfg(test)]
+mod projection_cache_tests {
+    use super::*;
+    use crate::domain::{FileSource, TrackPoint, TrackSegment};
+
+    fn track(id: u64) -> Arc<Track> {
+        let point = |lon, lat| TrackPoint { lon, lat, ele: None, time: None, hdop: None, speed_m_s: None };
+        Arc::new(Track {
+            id, name: String::new(), color: [0; 3], visible: true,
+            segments: vec![TrackSegment { points: vec![point(37.1, 55.2), point(37.2, 55.3)] },
+                TrackSegment { points: vec![] }, TrackSegment { points: vec![point(-179.0, -70.0)] }],
+            source: FileSource::New, props: Default::default(), area: None,
+            cached_points: 3, cached_distance_m: 0.0,
+        })
+    }
+
+    #[test]
+    fn projection_reuses_exact_coordinates_and_segment_boundaries() {
+        let t = track(1);
+        let mut cache = ProjectionCache::default();
+        let (segments, rebuilt, _) = cache.get(&t);
+        assert_eq!(rebuilt, 3);
+        assert_eq!(segments.len(), 3);
+        for (projected, original) in segments.iter().zip(&t.segments) {
+            assert_eq!(projected.len(), original.points.len());
+            for (&(x, y), p) in projected.iter().zip(&original.points) {
+                let expected = merc_of(p.lon, p.lat);
+                assert_eq!((x.to_bits(), y.to_bits()), (expected.0.to_bits(), expected.1.to_bits()));
+            }
+        }
+        assert_eq!(cache.get(&t).1, 0);
+        assert_eq!(cache.stats(), (1, 3, 48));
+        assert_eq!(Arc::strong_count(&t), 1);
+    }
+
+    #[test]
+    fn same_id_and_point_count_after_edit_cannot_reuse_old_projection() {
+        let mut t = track(1);
+        let mut cache = ProjectionCache::default();
+        let old = cache.get(&t).0[0][0];
+        Arc::make_mut(&mut t).segments[0].points[0].lon += 0.01;
+        let (segments, rebuilt, _) = cache.get(&t);
+        assert_eq!(rebuilt, 3);
+        assert_ne!(segments[0][0], old);
+        assert_eq!(segments[0][0], merc_of(37.1 + 0.01, 55.2));
+    }
+
+    #[test]
+    fn undo_redo_and_replacement_with_same_id_are_safe() {
+        let mut t = track(1);
+        let undo = t.clone();
+        let mut cache = ProjectionCache::default();
+        let old = cache.get(&t).0[0][0];
+        Arc::make_mut(&mut t).segments[0].points[0].lat += 1.0;
+        let edited = cache.get(&t).0[0][0];
+        assert_ne!(old, edited);
+        assert_eq!(cache.get(&undo).0[0][0], old);
+        assert_eq!(cache.get(&t).0[0][0], edited);
+        let replacement = track(1);
+        assert_eq!(cache.get(&replacement).0[0][0], old);
+    }
+
+    #[test]
+    fn prune_drops_hidden_removed_and_replaced_tracks_even_if_undo_owns_them() {
+        let a = track(1);
+        let b = track(2);
+        let c = track(3);
+        let mut cache = ProjectionCache::default();
+        for t in [&a, &b, &c] { cache.get(t); }
+        cache.retain_current(&[a.clone(), b.clone()], None);
+        assert_eq!(cache.stats(), (2, 6, 96));
+        let mut hidden = b.clone();
+        Arc::make_mut(&mut hidden).visible = false;
+        cache.retain_current(&[a.clone(), hidden.clone()], None);
+        assert_eq!(cache.stats(), (1, 3, 48));
+        cache.get(&hidden);
+        cache.retain_current(&[a.clone(), hidden], Some(2));
+        assert_eq!(cache.stats(), (2, 6, 96));
+        cache.retain_current(&[track(1)], None);
+        assert_eq!(cache.stats(), (0, 0, 0));
+    }
+}
+
+#[cfg(test)]
+mod spatial_culling_tests {
+    use super::*;
+
+    fn view() -> CullView {
+        CullView { cx: 0.0, cy: 0.0, scale: 1.0, hw: 10.0, hh: 10.0, margin: 0.0 }
+    }
+
+    #[test]
+    fn culling_preserves_crossing_edges_and_inclusive_boundaries() {
+        let crossing = [(-100.0, 0.0), (100.0, 0.0)];
+        assert_eq!(SegmentCull::new(&crossing).visible_ranges(2, view(), false), vec![0..2]);
+        let boundary = [(10.0, -100.0), (10.0, 100.0)];
+        assert_eq!(SegmentCull::new(&boundary).visible_ranges(2, view(), false), vec![0..2]);
+        let outside = [(11.0, -100.0), (11.0, 100.0)];
+        assert!(SegmentCull::new(&outside).visible_ranges(2, view(), false).is_empty());
+        assert_eq!(SegmentCull::new(&outside).visible_ranges(2, CullView { margin: 2.0, ..view() }, false), vec![0..2]);
+    }
+
+    #[test]
+    fn culling_retains_crossing_edge_at_block_boundary_and_merges_adjacent_blocks() {
+        let mut points = vec![(-100.0, 0.0); 4 * CULL_BLOCK_EDGES + 1];
+        let boundary = 2 * CULL_BLOCK_EDGES;
+        points[boundary] = (100.0, 0.0);
+        points[boundary + 1..].fill((100.0, 0.0));
+        let runs = SegmentCull::new(&points).visible_ranges(points.len(), view(), false);
+        assert_eq!(runs, vec![CULL_BLOCK_EDGES..boundary + 1]);
+        let all_visible = CullView { hw: 200.0, ..view() };
+        assert_eq!(SegmentCull::new(&points).visible_ranges(points.len(), all_visible, false), vec![0..points.len()]);
+    }
+
+    #[test]
+    fn culling_does_not_bridge_disjoint_visible_runs() {
+        let n = 6 * CULL_BLOCK_EDGES + 1;
+        let mut points = vec![(100.0, 100.0); n];
+        points[1] = (0.0, 0.0);
+        points[n - 2] = (0.0, 0.0);
+        let runs = SegmentCull::new(&points).visible_ranges(n, view(), false);
+        assert_eq!(runs, vec![0..CULL_BLOCK_EDGES + 1, 5 * CULL_BLOCK_EDGES..n]);
+        // Every original edge with a potentially visible bounding box is in
+        // exactly one run; no new edge is introduced between the two runs.
+        for (i, edge) in points.windows(2).enumerate() {
+            if view().overlaps(ProjectedBounds::of(edge).unwrap()) {
+                assert_eq!(runs.iter().filter(|r| r.contains(&i) && r.contains(&(i + 1))).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn culling_keeps_whole_polygons_and_patterned_paths_if_potentially_visible() {
+        let mut polygon = vec![(-100.0, -100.0); 3 * CULL_BLOCK_EDGES];
+        polygon.extend([(100.0, -100.0), (100.0, 100.0), (-100.0, 100.0)]);
+        let n = polygon.len();
+        let cull = SegmentCull::new(&polygon);
+        assert_eq!(cull.visible_ranges(n, view(), true), vec![0..n]);
+        assert!(cull.visible_ranges(n, CullView { cx: 1000.0, ..view() }, true).is_empty());
+    }
+
+    #[test]
+    fn culling_fails_open_for_invalid_data_and_ignores_empty_segments() {
+        let invalid = [(f64::NAN, 0.0), (100.0, 100.0)];
+        assert_eq!(SegmentCull::new(&invalid).visible_ranges(2, view(), false), vec![0..2]);
+        let outside = [(100.0, 100.0), (200.0, 200.0)];
+        assert_eq!(SegmentCull::new(&outside).visible_ranges(2, CullView { scale: 0.0, ..view() }, false), vec![0..2]);
+        assert!(SegmentCull::new(&[]).visible_ranges(0, view(), false).is_empty());
+        assert!(SegmentCull::new(&outside[..1]).visible_ranges(1, view(), false).is_empty());
     }
 }

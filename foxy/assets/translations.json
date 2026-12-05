@@ -2831,6 +2831,14 @@
     "ru": "Вершин в последнем построении обычных линий",
     "en": "Vertices in last normal line build"
   },
+  "perf_projection_cache": {
+    "ru": "Кэш Меркатора (треки / вершины)",
+    "en": "Mercator cache (tracks / vertices)"
+  },
+  "perf_projection_rebuilt": {
+    "ru": "Пересчитано вершин за интервал",
+    "en": "Projected vertices in interval"
+  },
   "perf_misses": {
     "ru": "промахов за интервал",
     "en": "misses in interval"
