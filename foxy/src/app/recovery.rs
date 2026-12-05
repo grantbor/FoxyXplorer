@@ -388,6 +388,28 @@ impl App {
                     return Task::none();
                 }
                 if self.modal.is_some() { return Task::none(); }
+                // Repair overwhelming singleton fragmentation before the existing
+                // per-segment detectors. The expert inspector remains non-mutating.
+                let automatic_links = if !self.cleanup_diagnostics {
+                    self.tracks.iter().find(|t| t.id == id)
+                        .filter(|t| !is_uav_track(t))
+                        .map(|t| domain::automatic_segment_joins(t)).unwrap_or_default()
+                } else { Vec::new() };
+                let mut joined = 0;
+                if !automatic_links.is_empty() {
+                    self.push_undo(crate::t!("join_track_links_undo"));
+                    if let Some(track) = self.tracks.iter_mut().find(|t| t.id == id) {
+                        let track = Arc::make_mut(track);
+                        joined = domain::join_segment_links(&mut track.segments, &automatic_links);
+                        domain::recompute_track_stats(track);
+                    }
+                    self.track_inspection = None;
+                    self.selection.points.clear();
+                    self.last_point_clicked = None;
+                    self.selection.tracks.clear();
+                    self.selection.tracks.insert(id);
+                    self.tracks_cache.clear();
+                }
                 let Some(original) = self.tracks.iter().find(|t| t.id == id) else {
                     return Task::none();
                 };
@@ -453,9 +475,11 @@ impl App {
                     };
                     let untangled = report.diagnosis == recovery::Diagnosis::InterleavedSequences;
                     let only_duplicates = report.diagnosis == recovery::Diagnosis::DuplicateFixes;
-                    self.push_undo(if report.duplicates_removed > 0 { crate::t!("recovery_pipeline_undo") }
-                        else if untangled { crate::t!("recovery_untangle_undo") }
-                        else { crate::t!("msg_0602") });
+                    if joined == 0 {
+                        self.push_undo(if report.duplicates_removed > 0 { crate::t!("recovery_pipeline_undo") }
+                            else if untangled { crate::t!("recovery_untangle_undo") }
+                            else { crate::t!("msg_0602") });
+                    }
                     if let Some(track) = self.tracks.iter_mut().find(|t| t.id == id) {
                         let track = Arc::make_mut(track);
                         track.segments = ordered;
@@ -495,10 +519,20 @@ impl App {
                     residual_extensive = report.extensive_damage;
                     self.status = if report.chronology_unresolved {
                         crate::t!("msg_0603").into()
-                    } else if residual_selection.is_empty() && transfers.is_empty() {
+                    } else if joined == 0 && residual_selection.is_empty() && transfers.is_empty() {
                         crate::t!("msg_0600").into()
                     } else { String::new() };
                 }
+                // Candidate indices refer to the final, possibly reordered track.
+                // Join suggestions must never be mixed with deletion or break
+                // suggestions, because they use the same point-selection model.
+                let (join_count, join_points) = self.tracks.iter().find(|t| t.id == id)
+                    .map(|track| {
+                        let links = domain::segment_join_candidates(track);
+                        let selected = domain::segment_join_review_points(track, &links);
+                        (domain::selected_segment_joins(&track.segments, &selected).len(), selected)
+                    }).unwrap_or_default();
+                let other_review = !transfers.is_empty() || !residual_selection.is_empty();
                 if !transfers.is_empty() {
                     // Do not mix the previously selected suspect fixes with
                     // transfer endpoints; review and splitting are explicit.
@@ -525,6 +559,31 @@ impl App {
                         else { crate::tf!("msg_0604", count = count) };
                     self.status = if self.status.is_empty() { notice }
                         else { format!("{} · {}", self.status, notice) };
+                }
+                if join_count > 0 {
+                    if other_review {
+                        let notice = crate::tf!("recovery_join_deferred", count = join_count);
+                        self.status = if self.status.is_empty() { notice }
+                            else { format!("{} · {}", self.status, notice) };
+                    } else {
+                        self.track_inspection = None;
+                        self.selection.tracks.clear();
+                        self.selection.tracks.insert(id);
+                        self.selection.points = join_points.into_iter().map(|(seg, point)| (id, seg, point)).collect();
+                        self.last_point_clicked = None;
+                        self.active_tool = Tool::SelectPoints;
+                        self.dragging = false;
+                        self.search_focused = false;
+                        self.tracks_cache.clear();
+                        let notice = crate::tf!("recovery_join_review", count = join_count);
+                        self.status = if self.status.is_empty() || self.status == crate::t!("msg_0600") { notice }
+                            else { format!("{} · {}", self.status, notice) };
+                    }
+                }
+                if joined > 0 {
+                    let notice = crate::tf!("recovery_join_auto_status", count = joined);
+                    self.status = if self.status.is_empty() { notice }
+                        else { format!("{} · {}", notice, self.status) };
                 }
                 // Include the automatically chosen profile in EVERY ordinary
                 // cleanup result (healthy, restored, suspects, or warning).

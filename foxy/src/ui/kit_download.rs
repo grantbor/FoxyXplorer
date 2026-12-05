@@ -16,7 +16,8 @@ impl App {
         }
         let mut content = column![text(t!("kit_download_title")).size(21)].spacing(12);
         if stage == Stage::Downloading || stage == Stage::Choosing {
-            let phase = if stage == Stage::Choosing { t!("kit_download_choose") } else {
+            let phase = if stage == Stage::Choosing { t!("kit_download_choose") }
+            else if progress.cancelled { t!("kit_download_cancelling") } else {
                 match progress.phase {
                     ProgressPhase::Scanning => t!("kit_download_scan"),
                     ProgressPhase::Downloading => t!("kit_download_transfer"),
@@ -28,8 +29,9 @@ impl App {
                 .push(progress_bar(0.0..=100.0, progress.percent())
                     .length(Length::Fill).girth(Length::Fixed(28.0)));
             if stage == Stage::Downloading {
-                let detail = if progress.phase == ProgressPhase::Scanning {
-                    crate::tf!("kit_download_found", count = progress.files)
+                let detail = if progress.pending_directories > 0 {
+                    crate::tf!("kit_download_progress_discovering", done = progress.completed,
+                        total = progress.files, mib = format!("{:.1}", progress.bytes as f64 / 1_048_576.0))
                 } else {
                     crate::tf!("kit_download_progress", done = progress.completed,
                         total = progress.files, percent = format!("{:.0}", progress.percent().floor()),
@@ -47,10 +49,12 @@ impl App {
             content = content.push(text(error).size(14).color(Color::from_rgb8(210, 80, 65)));
         }
         let mut start = self.btn(t!("kit_download_start"));
-        let mut close = self.btn_secondary(t!("kit_download_close"));
+        let mut close = self.btn_secondary(if stage == Stage::Downloading { t!("kit_download_cancel") } else { t!("kit_download_close") });
         if editable {
             close = close.on_press(Message::CloseKitDownload);
             if !input.trim().is_empty() { start = start.on_press(Message::KitDownloadStart); }
+        } else if stage == Stage::Downloading && !progress.cancelled {
+            close = close.on_press(Message::CloseKitDownload);
         }
         content = content.push(row![Space::new().width(Length::Fill), start, close]
             .spacing(8).align_y(Alignment::Center));

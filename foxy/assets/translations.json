@@ -740,8 +740,8 @@
     "en": "Geodata"
   },
   "msg_0183": {
-    "ru": "Загрузить треки / точки (GPX, PLT, WPT, MS, FIT, KML) (Ctrl+G)",
-    "en": "Load tracks / waypoints (GPX, PLT, WPT, MS, FIT, KML) (Ctrl+G)"
+    "ru": "Загрузить треки / точки (GPX, PLT, WPT, MS, FIT, KML, TRK) (Ctrl+G)",
+    "en": "Load tracks / waypoints (GPX, PLT, WPT, MS, FIT, KML, TRK) (Ctrl+G)"
   },
   "msg_0184": {
     "ru": "Выключить сетку привязки",
@@ -2279,6 +2279,10 @@
     "ru": "Создать копию",
     "en": "Create copy"
   },
+  "track_edit": {
+    "ru": "Редактировать трек",
+    "en": "Edit track"
+  },
   "area_edit": {
     "ru": "Редактировать область",
     "en": "Edit area"
@@ -2386,6 +2390,26 @@
   "kit_download_progress": {
     "ru": "Файлы: {done}/{total} ({percent}%) · Скачано: {mib} МиБ",
     "en": "Files: {done}/{total} ({percent}%) · Downloaded: {mib} MiB"
+  },
+  "kit_download_progress_discovering": {
+    "ru": "Файлы: {done}/{total} (список уточняется) · Скачано: {mib} МиБ",
+    "en": "Files: {done}/{total} (still discovering) · Downloaded: {mib} MiB"
+  },
+  "kit_download_cancel": {
+    "ru": "Отмена",
+    "en": "Cancel"
+  },
+  "kit_download_cancelling": {
+    "ru": "Отмена загрузки…",
+    "en": "Cancelling download…"
+  },
+  "kit_download_cancelled": {
+    "ru": "Загрузка отменена.",
+    "en": "Download cancelled."
+  },
+  "kit_download_partial": {
+    "ru": "{detail} Уже сохранённые файлы оставлены в папке: {path}",
+    "en": "{detail} Published files remain in: {path}"
   },
   "kit_download_start": {
     "ru": "Скачать",
@@ -2567,6 +2591,30 @@
     "ru": "Восстанавливается только геометрия. Исходные метки времени сохраняются и могут идти не по порядку. Скорость и длительность на этом участке недостоверны.",
     "en": "Only geometry is restored. Original timestamps are retained and may be out of order. Speed and duration in this section are unreliable."
   },
+  "join_track_links_button": {
+    "ru": "Соединить",
+    "en": "Join"
+  },
+  "join_track_links_undo": {
+    "ru": "Соединить сегменты без удаления точек",
+    "en": "Join segments without deleting points"
+  },
+  "join_track_links_status": {
+    "ru": "Восстановлено связей: {count}. Все точки сохранены.",
+    "en": "Links restored: {count}. All points retained."
+  },
+  "recovery_join_auto_status": {
+    "ru": "Автоматически восстановлено связей: {count}.",
+    "en": "Links automatically restored: {count}."
+  },
+  "recovery_join_review": {
+    "ru": "Разрывов для проверки: {count}. Alt+Backspace — соединить.",
+    "en": "Gaps to review: {count}. Alt+Backspace — join."
+  },
+  "recovery_join_deferred": {
+    "ru": "Возможны разрывы: {count}. Повторите очистку после проверки текущего выделения.",
+    "en": "Possible gaps: {count}. Run cleanup again after reviewing the current selection."
+  },
   "break_track_links_button": {
     "ru": "Разорвать",
     "en": "Break"
@@ -2622,5 +2670,65 @@
   "recovery_intermittent_degraded": {
     "ru": "Перемежающиеся скачки при нестабильном позиционировании; оценка границ по соседним точкам",
     "en": "Intermittent jumps with unstable positioning; boundaries estimated from neighbouring fixes"
+  },
+  "ftp_job_started": {
+    "ru": "Начало FTP-загрузки",
+    "en": "Starting FTP upload"
+  },
+  "ftp_cancel_requested": {
+    "ru": "Запрошена отмена; закрытие сетевых соединений",
+    "en": "Cancellation requested; closing network connections"
+  },
+  "ftp_cancelled": {
+    "ru": "Загрузка отменена",
+    "en": "Upload cancelled"
+  },
+  "ftp_cancelled_status": {
+    "ru": "Загрузка отменена; подтверждено файлов: {uploaded}",
+    "en": "Upload cancelled; confirmed files: {uploaded}"
+  },
+  "ftp_wait_greeting": {
+    "ru": "Ожидание приветствия сервера (220)",
+    "en": "Waiting for server greeting (220)"
+  },
+  "ftp_wait_transfer_reply": {
+    "ru": "Ожидание подтверждения передачи (226/250)",
+    "en": "Waiting for transfer confirmation (226/250)"
+  },
+  "ftp_retry_wait": {
+    "ru": "Повтор через {seconds} с",
+    "en": "Retry in {seconds} s"
+  },
+  "ftp_attempt": {
+    "ru": "{file}: попытка {attempt}/{total}",
+    "en": "{file}: attempt {attempt}/{total}"
+  },
+  "ftp_file_confirmed": {
+    "ru": "Передача файла подтверждена",
+    "en": "File transfer confirmed"
+  },
+  "ftp_error": {
+    "ru": "Ошибка",
+    "en": "Error"
+  },
+  "ftp_log_heading": {
+    "ru": "Журнал FTP (последние 240 строк, новые сверху)",
+    "en": "FTP log (last 240 lines, newest first)"
+  },
+  "ftp_cancelling": {
+    "ru": "Отмена загрузки… Завершение текущей сетевой операции",
+    "en": "Cancelling upload… Finishing current network operation"
+  },
+  "ftp_progress_count": {
+    "ru": "Обработано: {done}/{total} · {seconds} с",
+    "en": "Processed: {done}/{total} · {seconds} s"
+  },
+  "ftp_cancel_warning": {
+    "ru": "При отмене текущий файл на сервере может отсутствовать или быть неполным. Локальные файлы сохранены.",
+    "en": "On cancellation the current server file may be missing or incomplete. Local files are retained."
+  },
+  "ftp_copy_log": {
+    "ru": "Копировать журнал",
+    "en": "Copy log"
   }
 }

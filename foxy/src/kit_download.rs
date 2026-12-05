@@ -1,4 +1,4 @@
-//! Download a LizaAlert kit into a staging directory, then open it normally.
+//! Download a LizaAlert kit in priority order, publishing each completed file.
 use std::{collections::{BTreeMap, VecDeque}, path::{Path, PathBuf}, time::Duration, sync::{Arc, Mutex}};
 use reqwest::{Client, Url};
 use scraper::{Html, Selector};
@@ -24,8 +24,8 @@ struct Entry { url: Url, path: PathBuf, directory: bool }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stage { Input, Checking, Choosing, Downloading }
 
-// The denominator is the number of remote files, not their byte sizes.
-// Discover the complete list before transferring any file so it never changes.
+// Progress counts published files, not bytes. Nested listings are discovered
+// in priority order; the known file count can grow during the download.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ProgressPhase {
     #[default]
@@ -41,22 +41,38 @@ pub(crate) struct ProgressSnapshot {
     pub(crate) files: usize,
     pub(crate) completed: usize,
     pub(crate) bytes: u64,
+    pub(crate) pending_directories: usize,
+    pub(crate) cancelled: bool,
 }
 
 impl ProgressSnapshot {
     pub(crate) fn percent(&self) -> f32 {
         if self.files == 0 { return 0.0; }
-        (100.0 * self.completed.min(self.files) as f32 / self.files as f32).clamp(0.0, 100.0)
+        let percent = 100.0 * self.completed.min(self.files) as f32 / self.files as f32;
+        percent.clamp(0.0, if self.pending_directories > 0 { 99.0 } else { 100.0 })
     }
 }
 
 // The worker publishes small snapshots; no message is queued for every chunk.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Progress(Arc<Mutex<ProgressSnapshot>>);
+pub(crate) struct Progress(Arc<Mutex<ProgressSnapshot>>, Arc<tokio::sync::Notify>);
 
 impl Progress {
     pub(crate) fn snapshot(&self) -> ProgressSnapshot {
         *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.update(|p| p.cancelled = true);
+        self.1.notify_one();
+    }
+
+    fn check_cancelled(&self) -> Result<(), Error> {
+        if self.snapshot().cancelled { Err(Error::Cancelled) } else { Ok(()) }
+    }
+
+    async fn cancelled(&self) {
+        if !self.snapshot().cancelled { self.1.notified().await; }
     }
 
     fn update(&self, change: impl FnOnce(&mut ProgressSnapshot)) {
@@ -65,12 +81,14 @@ impl Progress {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum Error { NotFound, Failed(String) }
+pub(crate) enum Error { NotFound, Failed(String), Cancelled, Partial { path: PathBuf, detail: String } }
 impl Error {
     pub(crate) fn message(&self) -> String {
         match self {
             Self::NotFound => crate::t!("kit_download_not_found").into(),
             Self::Failed(detail) => crate::tf!("kit_download_error", detail = detail),
+            Self::Cancelled => crate::t!("kit_download_cancelled").into(),
+            Self::Partial { path, detail } => crate::tf!("kit_download_partial", path = path.display(), detail = detail),
         }
     }
 }
@@ -181,12 +199,22 @@ pub(crate) async fn check(input: String) -> Result<Plan, Error> {
 }
 
 async fn download_file(client: &Client, url: &Url, destination: &Path, total: &mut u64, progress: &Progress) -> Result<(), Error> {
-    let mut response = client.get(url.clone()).send().await.map_err(fail)?;
-    if !response.status().is_success() { return Err(fail(format!("{}: {}", destination.display(), response.status()))); }
+    let mut response = tokio::select! {
+        biased;
+        _ = progress.cancelled() => return Err(Error::Cancelled),
+        result = client.get(url.clone()).send() => result.map_err(fail)?,
+    };
+    if !response.status().is_success() { return Err(fail(format!("{}: {}", url, response.status()))); }
     let expected = response.content_length();
     let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(destination).await.map_err(fail)?;
     let mut received = 0u64;
-    while let Some(chunk) = response.chunk().await.map_err(fail)? {
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = progress.cancelled() => return Err(Error::Cancelled),
+            result = response.chunk() => result.map_err(fail)?,
+        };
+        let Some(chunk) = chunk else { break };
         received += chunk.len() as u64;
         *total = total.saturating_add(chunk.len() as u64);
         if *total > MAX_BYTES { return Err(fail("Download size limit exceeded")); }
@@ -210,19 +238,23 @@ fn archive_path(name: &str) -> Result<PathBuf, Error> {
     Ok(result)
 }
 
-fn extract_all(archives: &[PathBuf]) -> Result<(), Error> {
-    let mut total = 0u64;
-    let mut count = 0usize;
+#[derive(Default)]
+struct ExtractionBudget { bytes: u64, entries: usize }
+
+fn extract_archives(archives: &[PathBuf], budget: &mut ExtractionBudget, progress: &Progress) -> Result<(), Error> {
+    use std::io::{Read, Write};
     for archive in archives {
+        progress.check_cancelled()?;
         let file = std::fs::File::open(archive).map_err(fail)?;
         let mut zip = zip::ZipArchive::new(file).map_err(fail)?;
-        count = count.saturating_add(zip.len());
-        if count > MAX_ENTRIES { return Err(fail("Too many ZIP entries")); }
+        budget.entries = budget.entries.saturating_add(zip.len());
+        if budget.entries > MAX_ENTRIES { return Err(fail("Too many ZIP entries")); }
         // CVE-2026-115905: verify local and central headers before writing
         // any files from this archive. The strict check is opt-in in zip 9.
         zip.validate_header_consistency().map_err(fail)?;
         let parent = archive.parent().ok_or_else(|| fail("Missing archive parent"))?;
         for i in 0..zip.len() {
+            progress.check_cancelled()?;
             let mut item = zip.by_index(i).map_err(fail)?;
             if item.unix_mode().is_some_and(|m| !matches!(m & 0o170000, 0 | 0o040000 | 0o100000)) {
                 return Err(fail("Unsupported ZIP entry type"));
@@ -235,84 +267,196 @@ fn extract_all(archives: &[PathBuf]) -> Result<(), Error> {
                 std::fs::create_dir_all(&output).map_err(fail)?;
                 continue;
             }
-            // Never replace an archive that is still needed for extraction.
-            if output.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) && output.exists() {
-                return Err(fail("ZIP archive would overwrite another archive"));
-            }
-            total = total.saturating_add(item.size());
-            if total > MAX_BYTES { return Err(fail("Unpacked size limit exceeded")); }
+            budget.bytes = budget.bytes.saturating_add(item.size());
+            if budget.bytes > MAX_BYTES { return Err(fail("Unpacked size limit exceeded")); }
             std::fs::create_dir_all(output.parent().unwrap_or(parent)).map_err(fail)?;
-            let mut out = std::fs::File::create(&output).map_err(fail)?;
-            // Enforce the advertised size even if a damaged archive lies.
+            // No archive entry can overwrite another entry or the ZIP itself.
+            let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&output).map_err(fail)?;
             let expected = item.size();
-            let actual = std::io::copy(&mut std::io::Read::take(&mut item, expected.saturating_add(1)), &mut out).map_err(fail)?;
+            let mut actual = 0u64;
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                progress.check_cancelled()?;
+                let n = item.read(&mut buffer).map_err(fail)?;
+                if n == 0 { break; }
+                actual = actual.saturating_add(n as u64);
+                if actual > expected { return Err(fail("ZIP entry exceeds advertised size")); }
+                out.write_all(&buffer[..n]).map_err(fail)?;
+            }
             if actual != expected { return Err(fail("Incomplete ZIP entry")); }
         }
     }
     Ok(())
 }
 
-// Reserve the final name exclusively. No existing directory is ever merged
-// or replaced. Roll back our own directory if publishing fails.
-fn publish(staging: &Path, destination: &Path) -> Result<(), Error> {
-    std::fs::create_dir(destination).map_err(fail)?;
-    let result = (|| {
-        for entry in std::fs::read_dir(staging)? {
-            let entry = entry?;
-            std::fs::rename(entry.path(), destination.join(entry.file_name()))?;
-        }
-        Ok::<(), std::io::Error>(())
-    })();
-    if let Err(e) = result {
-        let _ = std::fs::remove_dir_all(destination);
-        return Err(fail(e));
+#[cfg(test)]
+fn extract_all(archives: &[PathBuf]) -> Result<(), Error> {
+    extract_archives(archives, &mut ExtractionBudget::default(), &Progress::default())
+}
+
+// A decimal prefix is a priority, not a lexicographic string: 2 < 10.
+// Numbered directories are handled in the same order as numbered files.
+fn ordered(mut entries: Vec<Entry>) -> Vec<Entry> {
+    fn prefix(path: &Path) -> Option<u64> {
+        let name = path.file_name()?.to_str()?;
+        let (prefix, _) = name.split_once('-')?;
+        if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        prefix.parse().ok()
+    }
+    entries.sort_by(|a, b| {
+        let x = prefix(&a.path);
+        let y = prefix(&b.path);
+        (x.is_none(), x, &a.path).cmp(&(y.is_none(), y, &b.path))
+    });
+    entries
+}
+
+fn directory(path: &Path) -> Result<(), Error> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(()),
+        Ok(_) => Err(fail(format!("Not a regular directory: {}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(path).map_err(fail),
+        Err(e) => Err(fail(e)),
+    }
+}
+
+fn target_directory(root: &Path, relative: &Path) -> Result<PathBuf, Error> {
+    // Recheck each parent because the kit is now visible during the transfer.
+    let meta = std::fs::symlink_metadata(root).map_err(fail)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() { return Err(fail("Missing or unsafe kit directory")); }
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else { return Err(fail("Unsafe destination path")); };
+        path.push(name);
+        directory(&path)?;
+    }
+    Ok(path)
+}
+
+// Check the whole batch before publishing any file. Existing directories can
+// be shared by different ZIPs, but never overwrite an already available file.
+fn collect_publication(staging: &Path, dest: &Path, files: &mut Vec<(PathBuf, PathBuf)>, dirs: &mut Vec<PathBuf>) -> Result<(), Error> {
+    match std::fs::symlink_metadata(dest) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => (),
+        Ok(_) => return Err(fail(format!("Destination conflict: {}", dest.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(fail(e)),
+    }
+    dirs.push(dest.to_path_buf());
+    for entry in std::fs::read_dir(staging).map_err(fail)? {
+        let entry = entry.map_err(fail)?;
+        let path = dest.join(entry.file_name());
+        let ty = entry.file_type().map_err(fail)?;
+        if ty.is_dir() {
+            collect_publication(&entry.path(), &path, files, dirs)?;
+        } else if ty.is_file() {
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => return Err(fail(format!("Destination conflict: {}", path.display()))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(fail(e)),
+            }
+            files.push((entry.path(), path));
+        } else { return Err(fail("Unsupported staged entry type")); }
     }
     Ok(())
 }
 
-pub(crate) async fn download(plan: Plan, parent: PathBuf, progress: Progress) -> Result<PathBuf, Error> {
-    progress.update(|p| *p = ProgressSnapshot::default());
-    let destination = parent.join(&plan.name);
-    if std::fs::symlink_metadata(&destination).is_ok() { return Err(Error::Failed(crate::t!("kit_download_exists").into())); }
-    let staging = tempfile::Builder::new().prefix(".foxy-kit-").tempdir_in(&parent).map_err(fail)?;
-    let client = client()?;
-    let mut queue: VecDeque<Entry> = plan.entries.into();
+fn publish_file(staging: &Path, destination: &Path, archive: &Path) -> Result<(), Error> {
     let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    collect_publication(staging, destination, &mut files, &mut dirs)?;
+    // Directory order is parent-first. Publish the original ZIP last, after
+    // its extracted files are visible. Never expose a partly written file.
+    for dir in dirs { directory(&dir)?; }
+    files.sort_by(|(a, _), (b, _)| (a.as_path() == archive, a).cmp(&(b.as_path() == archive, b)));
+    for (from, to) in files {
+        tempfile::TempPath::try_from_path(from).map_err(fail)?
+            .persist_noclobber(to).map_err(fail)?;
+    }
+    Ok(())
+}
+
+async fn transfer(plan: Plan, parent: &Path, destination: &Path, progress: &Progress) -> Result<(), Error> {
+    let client = client()?;
+    let mut queue: VecDeque<Entry> = ordered(plan.entries).into();
+    progress.update(|p| {
+        p.files = queue.iter().filter(|e| !e.directory).count();
+        p.pending_directories = queue.len() - p.files;
+    });
     let mut count = 0usize;
+    let mut total = 0u64;
+    let mut budget = ExtractionBudget::default();
     while let Some(entry) = queue.pop_front() {
+        progress.check_cancelled()?;
         count += 1;
         if count > MAX_ENTRIES { return Err(fail("Too many files")); }
-        let path = staging.path().join(&entry.path);
         if entry.directory {
-            tokio::fs::create_dir(&path).await.map_err(fail)?;
-            let children = read_listing(&client, &entry.url, &plan.root).await.map_err(|e| match e {
-                Error::NotFound => fail(format!("Missing directory: {}", entry.path.display())),
-                other => other,
-            })?;
+            progress.update(|p| p.phase = ProgressPhase::Scanning);
+            let children = tokio::select! {
+                biased;
+                _ = progress.cancelled() => return Err(Error::Cancelled),
+                result = read_listing(&client, &entry.url, &plan.root) => result.map_err(|e| match e {
+                    Error::NotFound => fail(format!("Missing directory: {}", entry.path.display())),
+                    other => other,
+                })?,
+            };
             if queue.len().saturating_add(children.len()).saturating_add(count) > MAX_ENTRIES { return Err(fail("Too many files")); }
-            queue.extend(children);
-        } else {
-            files.push((entry.url, path));
-            progress.update(|p| p.files = files.len());
+            target_directory(destination, &entry.path)?;
+            progress.update(|p| {
+                let dirs = children.iter().filter(|e| e.directory).count();
+                p.files += children.len() - dirs;
+                p.pending_directories = p.pending_directories - 1 + dirs;
+            });
+            // Depth-first: finish a numbered directory before later prefixes.
+            for child in ordered(children).into_iter().rev() { queue.push_front(child); }
+            continue;
         }
-    }
-    progress.update(|p| p.phase = ProgressPhase::Downloading);
-    let mut archives = Vec::new();
-    let mut total = 0u64;
-    for (url, path) in files {
-        download_file(&client, &url, &path, &mut total, &progress).await?;
+        let relative_parent = entry.path.parent().unwrap_or_else(|| Path::new(""));
+        target_directory(destination, relative_parent)?;
+        let destination_root = destination.to_path_buf();
+        let relative_parent = relative_parent.to_path_buf();
+        // Same filesystem as the kit, but private and outside its tree.
+        let staging = tempfile::Builder::new().prefix(".foxy-kit-").tempdir_in(parent).map_err(fail)?;
+        let name = entry.path.file_name().ok_or_else(|| fail("Missing filename"))?;
+        let path = staging.path().join(name);
+        progress.update(|p| p.phase = ProgressPhase::Downloading);
+        download_file(&client, &entry.url, &path, &mut total, progress).await?;
+        progress.check_cancelled()?;
+        let worker_progress = progress.clone();
+        budget = tokio::task::spawn_blocking(move || {
+            let mut budget = budget;
+            if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+                worker_progress.update(|p| p.phase = ProgressPhase::Extracting);
+                extract_archives(&[path.clone()], &mut budget, &worker_progress)?;
+            }
+            worker_progress.check_cancelled()?;
+            worker_progress.update(|p| p.phase = ProgressPhase::Publishing);
+            // Once publication starts, finish this batch even on cancellation.
+            let dest = target_directory(&destination_root, &relative_parent)?;
+            publish_file(staging.path(), &dest, &path)?;
+            Ok::<_, Error>(budget)
+        }).await.map_err(fail)??;
         progress.update(|p| p.completed += 1);
-        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) { archives.push(path); }
     }
-    archives.sort();
-    progress.update(|p| p.phase = ProgressPhase::Extracting);
-    // Extract on a blocking worker, keeping the staging guard alive there.
-    tokio::task::spawn_blocking(move || {
-        extract_all(&archives)?;
-        progress.update(|p| p.phase = ProgressPhase::Publishing);
-        publish(staging.path(), &destination)?;
-        Ok(destination)
-    }).await.map_err(fail)?
+    progress.update(|p| p.phase = ProgressPhase::Publishing);
+    Ok(())
+}
+
+pub(crate) async fn download(plan: Plan, parent: PathBuf, progress: Progress) -> Result<PathBuf, Error> {
+    progress.update(|p| *p = ProgressSnapshot { cancelled: p.cancelled, ..Default::default() });
+    progress.check_cancelled()?;
+    let destination = parent.join(&plan.name);
+    // Reserve the kit name immediately, without merging an existing kit.
+    match std::fs::create_dir(&destination) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(Error::Failed(crate::t!("kit_download_exists").into())),
+        Err(e) => return Err(fail(e)),
+    }
+    match transfer(plan, &parent, &destination, &progress).await {
+        Ok(()) => Ok(destination),
+        // The kit is already usable by other applications. Never roll it back.
+        Err(e) => Err(Error::Partial { path: destination, detail: e.message() }),
+    }
 }
 
 #[cfg(test)]
@@ -401,18 +545,94 @@ mod tests {
         assert!(!dir.path().join("bravo.txt").exists());
     }
 
+    #[test]
+    fn damaged_archive_never_reaches_publication() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir_in(dir.path()).unwrap();
+        let destination = dir.path().join("kit");
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(destination.join("2-Coordinates.txt"), b"already published").unwrap();
+        let archive = staging.path().join("3-Points.zip");
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer.start_file("Data/valid.gpx", zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(b"valid").unwrap();
+        writer.start_file("../escape.gpx", zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(b"bad").unwrap();
+        std::fs::write(&archive, writer.finish().unwrap().into_inner()).unwrap();
+        assert!(extract_all(&[archive]).is_err());
+        drop(staging);
+        assert!(!destination.join("Data").exists());
+        assert!(!destination.join("3-Points.zip").exists());
+        assert!(!dir.path().join("escape.gpx").exists());
+        assert_eq!(std::fs::read(destination.join("2-Coordinates.txt")).unwrap(), b"already published");
+    }
+
+    #[test]
+    fn priority_is_numeric_and_unnumbered_entries_are_last() {
+        let (root, _) = normalize("test").unwrap();
+        let html = "<a href='10-Tracks/'>T</a><a href='README'>R</a><a href='4-Garmin.zip'>G</a><a href='2-Coordinates.txt'>C</a><a href='1-Read_Me_ver_3.txt'>M</a><a href='3-Points.zip'>P</a>";
+        let paths: Vec<_> = ordered(listing(html, &root, &root).unwrap()).into_iter()
+            .map(|e| e.path).collect();
+        assert_eq!(paths, ["1-Read_Me_ver_3.txt", "2-Coordinates.txt", "3-Points.zip", "4-Garmin.zip", "10-Tracks", "README"].map(PathBuf::from).to_vec());
+    }
+
+    #[test]
+    fn progress_does_not_finish_before_discovering_directories() {
+        let mut snapshot = ProgressSnapshot { files: 3, completed: 3, pending_directories: 1, ..Default::default() };
+        assert!(snapshot.percent() < 100.0);
+        snapshot.pending_directories = 0;
+        assert_eq!(snapshot.percent(), 100.0);
+    }
+
     #[tokio::test]
-    async fn local_http_download_extracts_and_cleans_up_on_error() {
+    async fn local_http_download_publishes_in_order_and_preserves_partial_kit() {
         use axum::{Router, routing::get};
-        let root_html = "<a href='2-Coordinates.txt'>C</a><a href='3-Points.zip'>P</a><a href='4-Garmin.zip'>G</a><a href='10-Tracks/'>T</a>";
+        let dir = tempfile::tempdir().unwrap();
+        let kit = dir.path().join("test");
+        let at_readme = kit.clone();
+        let at_coords = kit.clone();
+        let at_points = kit.clone();
+        let at_garmin = kit.clone();
+        let at_tracks = kit.clone();
+        let at_last = kit.clone();
+        let cancel_progress = Progress::default();
+        let cancel_at_server = cancel_progress.clone();
+        // Intentionally unsorted listing and a numbered nested directory.
+        let root_html = "<a href='10-Tracks/'>T</a><a href='11-Last.txt'>L</a><a href='4-Garmin.zip'>G</a><a href='2-Coordinates.txt'>C</a><a href='1-Read_Me_ver_3.txt'>M</a><a href='3-Points.zip'>P</a>";
         let router = Router::new()
             .route("/maps/test/", get(move || async move { root_html }))
-            .route("/maps/test/2-Coordinates.txt", get(|| async { "coordinates" }))
-            .route("/maps/test/3-Points.zip", get(|| async { zip_bytes("Data/points.gpx", b"points") }))
-            .route("/maps/test/4-Garmin.zip", get(|| async { zip_bytes("Garmin/map.img", b"map") }))
-            .route("/maps/test/10-Tracks/", get(|| async { "<a href='../'>Parent</a><a href='track.plt'>Track</a>" }))
+            .route("/maps/test/1-Read_Me_ver_3.txt", get(move || async move {
+                assert!(at_readme.is_dir());
+                "readme"
+            }))
+            .route("/maps/test/2-Coordinates.txt", get(move || async move {
+                assert_eq!(std::fs::read(at_coords.join("1-Read_Me_ver_3.txt")).unwrap(), b"readme");
+                "coordinates"
+            }))
+            .route("/maps/test/3-Points.zip", get(move || async move {
+                assert_eq!(std::fs::read(at_points.join("2-Coordinates.txt")).unwrap(), b"coordinates");
+                zip_bytes("Data/points.gpx", b"points")
+            }))
+            .route("/maps/test/4-Garmin.zip", get(move || async move {
+                assert!(at_garmin.join("3-Points.zip").is_file());
+                assert_eq!(std::fs::read(at_garmin.join("Data/points.gpx")).unwrap(), b"points");
+                zip_bytes("Garmin/map.img", b"map")
+            }))
+            .route("/maps/test/10-Tracks/", get(move || async move {
+                assert!(at_tracks.join("Garmin/map.img").is_file());
+                "<a href='../'>Parent</a><a href='track.plt'>Track</a>"
+            }))
             .route("/maps/test/10-Tracks/track.plt", get(|| async { "track" }))
-            .route("/maps/test/damaged.zip", get(|| async { "not a ZIP archive" }));
+            .route("/maps/test/11-Last.txt", get(move || async move {
+                assert_eq!(std::fs::read(at_last.join("10-Tracks/track.plt")).unwrap(), b"track");
+                "last"
+            }))
+            .route("/maps/test/5-damaged.zip", get(|| async { "not a ZIP archive" }))
+            .route("/maps/test/5-cancel.txt", get(move || async move {
+                cancel_at_server.cancel();
+                "cancelled"
+            }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -420,46 +640,80 @@ mod tests {
         let entries = read_listing(&client().unwrap(), &root, &root).await.unwrap();
         assert!(has_required(&entries));
         let plan = Plan { name: "test".into(), root: root.clone(), entries };
-        let dir = tempfile::tempdir().unwrap();
         let progress = Progress::default();
         let dest = download(plan.clone(), dir.path().to_path_buf(), progress.clone()).await.unwrap();
         let snapshot = progress.snapshot();
         assert_eq!(snapshot.phase, ProgressPhase::Publishing);
-        assert_eq!(snapshot.files, 4);
-        assert_eq!(snapshot.completed, 4);
+        assert_eq!(snapshot.files, 6);
+        assert_eq!(snapshot.completed, 6);
         assert_eq!(snapshot.percent(), 100.0);
         assert!(snapshot.bytes > 0);
         assert_eq!(std::fs::read(dest.join("Data/points.gpx")).unwrap(), b"points");
         assert_eq!(std::fs::read(dest.join("10-Tracks/track.plt")).unwrap(), b"track");
         assert!(dest.join("3-Points.zip").is_file());
-        // Missing HTTP file: neither a published kit nor staging data remains.
-        let mut broken = plan.clone();
-        broken.name = "broken".into();
-        broken.entries.push(Entry { url: root.join("missing.txt").unwrap(), path: PathBuf::from("missing.txt"), directory: false });
-        assert!(download(broken, dir.path().to_path_buf(), Progress::default()).await.is_err());
-        assert!(!dir.path().join("broken").exists());
-        let mut damaged = plan;
-        damaged.name = "damaged".into();
-        damaged.entries.push(Entry { url: root.join("damaged.zip").unwrap(), path: PathBuf::from("damaged.zip"), directory: false });
-        assert!(download(damaged, dir.path().to_path_buf(), Progress::default()).await.is_err());
-        assert!(!dir.path().join("damaged").exists());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // A pre-existing kit is still rejected without changing its files.
+        assert!(download(plan.clone(), dir.path().to_path_buf(), Progress::default()).await.is_err());
+        assert_eq!(std::fs::read(dest.join("1-Read_Me_ver_3.txt")).unwrap(), b"readme");
+        // Errors and cancellation keep completed files, but neither the failed
+        // file nor a later priority is visible in the partial kit.
+        for (name, filename, progress) in [
+            ("broken", "5-missing.txt", Progress::default()),
+            ("damaged", "5-damaged.zip", Progress::default()),
+            ("cancelled", "5-cancel.txt", cancel_progress),
+        ] {
+            let mut partial = plan.clone();
+            partial.name = name.into();
+            partial.entries.push(Entry { url: root.join(filename).unwrap(), path: PathBuf::from(filename), directory: false });
+            let result = download(partial, dir.path().to_path_buf(), progress.clone()).await;
+            let partial_dest = dir.path().join(name);
+            assert!(matches!(result, Err(Error::Partial { path, .. }) if path == partial_dest));
+            assert_eq!(progress.snapshot().completed, 4);
+            assert_eq!(std::fs::read(partial_dest.join("Data/points.gpx")).unwrap(), b"points");
+            assert!(partial_dest.join("4-Garmin.zip").is_file());
+            assert!(!partial_dest.join(filename).exists());
+            assert!(!partial_dest.join("10-Tracks").exists());
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
         server.abort();
     }
 
     #[test]
-    fn publish_never_replaces_existing_directory() {
+    fn publication_merges_directories_but_never_replaces_files() {
         let dir = tempfile::tempdir().unwrap();
         let staging = dir.path().join("staging");
         let dest = dir.path().join("kit");
-        std::fs::create_dir(&staging).unwrap();
-        std::fs::create_dir(&dest).unwrap();
-        std::fs::write(staging.join("file"), b"new").unwrap();
-        std::fs::write(dest.join("file"), b"old").unwrap();
-        assert!(publish(&staging, &dest).is_err());
-        assert_eq!(std::fs::read(dest.join("file")).unwrap(), b"old");
-        std::fs::remove_dir_all(&dest).unwrap();
-        publish(&staging, &dest).unwrap();
-        assert_eq!(std::fs::read(dest.join("file")).unwrap(), b"new");
+        std::fs::create_dir_all(staging.join("Data")).unwrap();
+        std::fs::create_dir_all(dest.join("Data")).unwrap();
+        std::fs::write(staging.join("Data/file"), b"new").unwrap();
+        std::fs::write(staging.join("Data/second"), b"second").unwrap();
+        let archive = staging.join("maps.zip");
+        std::fs::write(&archive, b"zip").unwrap();
+        std::fs::write(dest.join("Data/file"), b"old").unwrap();
+        assert!(publish_file(&staging, &dest, &archive).is_err());
+        assert_eq!(std::fs::read(dest.join("Data/file")).unwrap(), b"old");
+        assert!(!dest.join("Data/second").exists());
+        assert!(!dest.join("maps.zip").exists());
+        std::fs::remove_file(dest.join("Data/file")).unwrap();
+        publish_file(&staging, &dest, &archive).unwrap();
+        assert_eq!(std::fs::read(dest.join("Data/file")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dest.join("Data/second")).unwrap(), b"second");
+        assert!(dest.join("maps.zip").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_directory_symlink_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("kit");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("Data")).unwrap();
+        assert!(target_directory(&root, Path::new("Data")).is_err());
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(staging.join("Data")).unwrap();
+        std::fs::write(staging.join("Data/file"), b"new").unwrap();
+        assert!(publish_file(&staging, &root, &staging.join("maps.zip")).is_err());
+        assert!(!outside.join("file").exists());
     }
 }

@@ -30,7 +30,7 @@ fn safe_name(raw: &str) -> Option<(String, String)> {
     let name = raw.rsplit(|ch| ch == '/' || ch == '\\').next()?.trim();
     let (stem, ext) = name.rsplit_once('.')?;
     let ext = ext.to_ascii_lowercase();
-    if !matches!(ext.as_str(), "gpx" | "ms" | "plt" | "kml" | "wpt" | "fit") { return None; }
+    if !matches!(ext.as_str(), "gpx" | "ms" | "plt" | "kml" | "wpt" | "fit" | "trk") { return None; }
 
     let mut clean = String::new();
     for ch in stem.trim().trim_matches('.').chars() {
@@ -121,6 +121,7 @@ mod tests {
         assert_eq!(safe_name("../photo.jpg"), None);
         assert_eq!(safe_name("C:\\temp\\track.GPX"), Some(("track".into(), "gpx".into())));
         assert_eq!(safe_name("../../very?bad.wpt"), Some(("very_bad".into(), "wpt".into())));
+        assert_eq!(safe_name("track.TRK"), Some(("track".into(), "trk".into())));
         assert_eq!(safe_name("course.fit"), Some(("course".into(), "fit".into())));
         assert_eq!(safe_name("C:\\gps\\activity.FIT"), Some(("activity".into(), "fit".into())));
     }

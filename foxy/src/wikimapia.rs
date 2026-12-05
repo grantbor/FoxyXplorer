@@ -128,17 +128,126 @@ struct RawPage { folder: Vec<RawPlace>, page: usize, count: usize, found: String
 #[derive(Debug, Clone)]
 pub struct Page { places: Vec<Place>, found: usize, count: usize, raw_count: usize }
 
+// Diagnostic output deliberately excludes URLs, query parameters, arbitrary
+// server strings and raw response bodies: any of them may contain credentials.
+fn debug_enabled() -> bool {
+    std::env::var_os("FOXY_WIKIMAPIA_DEBUG").is_some_and(|v| v == "1")
+}
+
+fn json_kind(value: Option<&serde_json::Value>) -> &'static str {
+    use serde_json::Value;
+    match value {
+        None => "missing", Some(Value::Null) => "null", Some(Value::Bool(_)) => "bool",
+        Some(Value::Number(_)) => "number", Some(Value::String(_)) => "string",
+        Some(Value::Array(_)) => "array", Some(Value::Object(_)) => "object",
+    }
+}
+
+fn field_shape(value: &serde_json::Value, fields: &[&str]) -> String {
+    fields.iter().map(|field| format!("{}={}", field, json_kind(value.get(*field))))
+        .collect::<Vec<_>>().join(" ")
+}
+
+fn api_error_hint(value: &serde_json::Value) -> &'static str {
+    // Classify known kinds of error text, but never print the text itself.
+    let mut texts = Vec::new();
+    for field in ["error", "message", "description", "debug", "err", "errors"] {
+        if let Some(v) = value.get(field) {
+            if let Some(s) = v.as_str() { texts.push(s); }
+            for sub in ["message", "error", "description", "text", "reason"] {
+                if let Some(s) = v.get(sub).and_then(|v| v.as_str()) { texts.push(s); }
+            }
+        }
+    }
+    let text = texts.join(" ").to_ascii_lowercase();
+    if ["rate limit", "too many", "quota", "request limit", "limit exceeded", "requests limit", "key limit has been reached"]
+        .iter().any(|&needle| text.contains(needle)) { "possible_rate_limit" }
+    else if ["api key", "apikey", "invalid key", "wrong key", "access key", "key is"]
+        .iter().any(|&needle| text.contains(needle)) { "possible_key_error" }
+    else if ["forbidden", "denied", "unauthorized", "blocked"].iter().any(|&needle| text.contains(needle)) { "possible_access_error" }
+    else if ["bbox", "bounding box", "parameter", "argument"].iter().any(|&needle| text.contains(needle)) { "possible_parameter_error" }
+    else if ["internal", "unavailable", "maintenance", "overload"].iter().any(|&needle| text.contains(needle)) { "possible_server_error" }
+    else { "unknown" }
+}
+
+// Wikimapia may report an API failure in a successful HTTP response.
+fn api_error_code(value: &serde_json::Value) -> Option<i64> {
+    let number = |v: &serde_json::Value| v.as_i64().or_else(|| v.as_str()?.parse().ok());
+    value.get("debug").and_then(|v| v.get("code")).and_then(number)
+        .or_else(|| value.get("error").and_then(|v| v.get("code")).and_then(number))
+        .or_else(|| value.get("code").and_then(number))
+}
+
+fn report_schema_error(bytes: &[u8], method: &'static str, error: &serde_json::Error) -> &'static str {
+    eprintln!("[Wikimapia] {}: JSON decode failed: category={:?} line={} column={} bytes={}",
+        method, error.classify(), error.line(), error.column(), bytes.len());
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        let first = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
+        eprintln!("[Wikimapia] {}: body_kind={}", method, match first {
+            Some(b'<') => "html_or_xml", Some(b'{' | b'[') => "malformed_json",
+            None => "empty", _ => "other",
+        });
+        return "wm_response_error";
+    };
+    eprintln!("[Wikimapia] {}: root={} {}", method, json_kind(Some(&value)),
+        field_shape(&value, &["error", "errors", "message", "code", "status", "debug"]));
+    if value.get("error").is_some() || value.get("errors").is_some() || value.get("message").is_some()
+        || value.get("debug").is_some() || value.get("code").is_some() {
+        let code = api_error_code(&value);
+        let hint = api_error_hint(&value);
+        eprintln!("[Wikimapia] {}: error_code={:?} hint={}", method, code, hint);
+        if code == Some(1004) || hint == "possible_rate_limit" {
+            eprintln!("[Wikimapia] {}: API rate limit; requests paused for 300 seconds", method);
+            return "wm_rate_error";
+        }
+    }
+    if method == "box" {
+        eprintln!("[Wikimapia] box: {}", field_shape(&value, &["folder", "page", "count", "found"]));
+        if let Some(folder) = value.get("folder").and_then(|v| v.as_array()) {
+            for (index, place) in folder.iter().enumerate() {
+                if serde_json::from_value::<RawPlace>(place.clone()).is_err() {
+                    eprintln!("[Wikimapia] box: invalid folder[{}]: {}", index,
+                        field_shape(place, &["id", "name", "polygon"]));
+                    if let Some(vertices) = place.get("polygon").and_then(|v| v.as_array()) {
+                        if let Some((i, vertex)) = vertices.iter().enumerate()
+                            .find(|(_, v)| serde_json::from_value::<Vertex>((**v).clone()).is_err()) {
+                            eprintln!("[Wikimapia] box: invalid polygon[{}]: {}", i,
+                                field_shape(vertex, &["x", "y"]));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    } else {
+        eprintln!("[Wikimapia] place.getbyid: {}", field_shape(&value,
+            &["id", "is_deleted", "title", "description", "tags", "location"]));
+    }
+    "wm_response_error"
+}
+
 fn parse_page(bytes: &[u8], expected: usize) -> Result<Page, &'static str> {
-    let raw: RawPage = serde_json::from_slice(bytes).map_err(|_| "wm_response_error")?;
-    let found = raw.found.parse::<usize>().map_err(|_| "wm_response_error")?;
+    let raw: RawPage = serde_json::from_slice(bytes).map_err(|e| {
+        report_schema_error(bytes, "box", &e)
+    })?;
+    let found = raw.found.parse::<usize>().map_err(|_| {
+        eprintln!("[Wikimapia] box: found is not an unsigned integer"); "wm_response_error"
+    })?;
     if raw.page != expected || raw.count == 0 || raw.count > PAGE_SIZE
-        || raw.folder.len() > raw.count { return Err("wm_response_error"); }
+        || raw.folder.len() > raw.count {
+        eprintln!("[Wikimapia] box: invalid pagination: expected_page={} actual_page={} count={} folder_len={} found={}",
+            expected, raw.page, raw.count, raw.folder.len(), found);
+        return Err("wm_response_error");
+    }
     let raw_count = raw.folder.len();
     let mut places = Vec::new();
     let mut total = 0;
     for raw in raw.folder {
         total += raw.polygon.len();
-        if total > MAX_VERTICES { return Err("wm_response_error"); }
+        if total > MAX_VERTICES {
+            eprintln!("[Wikimapia] box: vertex limit exceeded: {} > {}", total, MAX_VERTICES);
+            return Err("wm_response_error");
+        }
         if raw.polygon.len() < 3 || raw.polygon.iter().any(|p| {
             !(-180.0..=180.0).contains(&p.x) || !(-85.05112878..=85.05112878).contains(&p.y)
         }) { continue; }
@@ -159,6 +268,7 @@ fn parse_page(bytes: &[u8], expected: usize) -> Result<Page, &'static str> {
 }
 
 async fn fetch_bytes(query: &[(&str, &str)]) -> Result<Vec<u8>, &'static str> {
+    let method = if query.iter().any(|&(k,v)| k == "function" && v == "box") { "box" } else { "place.getbyid" };
     // Never log reqwest errors: their URL may contain the API key.
     let client = reqwest::Client::builder().https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -168,12 +278,31 @@ async fn fetch_bytes(query: &[(&str, &str)]) -> Result<Vec<u8>, &'static str> {
     let mut response = client.get("https://api.wikimapia.org/")
         .query(query)
         .send().await.map_err(|_| "wm_network_error")?;
-    if response.status().as_u16() == 429 { return Err("wm_rate_error"); }
-    if !response.status().is_success() { return Err("wm_network_error"); }
+    let status = response.status();
+    let content_type = response.headers().get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok()).map(|v| v.to_ascii_lowercase());
+    let content_kind = match content_type.as_deref() {
+        Some(v) if v.contains("json") => "json",
+        Some(v) if v.contains("html") => "html",
+        Some(v) if v.starts_with("text/") => "text",
+        Some(_) => "other", None => "missing",
+    };
+    if debug_enabled() || !status.is_success() {
+        eprintln!("[Wikimapia] {}: HTTP {} content_type={} content_length={:?}",
+            method, status.as_u16(), content_kind, response.content_length());
+    }
+    if status.as_u16() == 429 { return Err("wm_rate_error"); }
+    if !status.is_success() { return Err("wm_network_error"); }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "wm_network_error")? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_BODY { return Err("wm_response_error"); }
+        if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
+            eprintln!("[Wikimapia] {}: body limit exceeded: {} bytes", method, MAX_BODY);
+            return Err("wm_response_error");
+        }
         bytes.extend_from_slice(&chunk);
+    }
+    if debug_enabled() {
+        eprintln!("[Wikimapia] {}: received {} bytes", method, bytes.len());
     }
     Ok(bytes)
 }
@@ -182,7 +311,15 @@ pub async fn fetch(key: String, bbox: Bbox, page: usize, lang: &'static str) -> 
     let bbox = bbox.query(); let page_str = page.to_string();
     let bytes = fetch_bytes(&[("key",key.as_str()),("function","box"),("bbox",bbox.as_str()),
         ("count","100"),("page",page_str.as_str()),("language",lang),("format","json")]).await?;
-    parse_page(&bytes,page)
+    let result = parse_page(&bytes,page);
+    if debug_enabled() {
+        match &result {
+            Ok(p) => eprintln!("[Wikimapia] box: page={} found={} raw_count={} polygons={}",
+                page, p.found, p.raw_count, p.places.len()),
+            Err(_) => eprintln!("[Wikimapia] box: rejected page={}", page),
+        }
+    }
+    result
 }
 
 pub fn place_url(id: u64) -> String { format!("https://wikimapia.org/{id}/") }
@@ -243,8 +380,13 @@ fn clean_text(value: &str, limit: usize, multiline: bool) -> String {
 }
 
 fn parse_details(bytes: &[u8], id: u64) -> Result<Details, &'static str> {
-    let raw: RawDetails = serde_json::from_slice(bytes).map_err(|_| "wm_response_error")?;
-    if raw.id != id || raw.is_deleted { return Err("wm_response_error"); }
+    let raw: RawDetails = serde_json::from_slice(bytes).map_err(|e| {
+        report_schema_error(bytes, "place.getbyid", &e)
+    })?;
+    if raw.id != id || raw.is_deleted {
+        eprintln!("[Wikimapia] place.getbyid: id_matches={} deleted={}", raw.id == id, raw.is_deleted);
+        return Err("wm_response_error");
+    }
     let address = raw.location.map(|loc| {
         let parts = [loc.street, loc.housenumber, loc.city, loc.state, loc.country];
         parts.into_iter().flatten().map(|s| clean_text(&s, 200, false))
@@ -436,6 +578,35 @@ impl State {
 mod tests {
     use super::*;
     const SAMPLE: &str=r#"{"folder":[{"id":"55","name":"test","polygon":[{"x":2.0,"y":48.0},{"x":2.1,"y":48.0},{"x":2.0,"y":48.1}]}],"page":1,"count":100,"found":"1"}"#;
+    #[test]
+    fn diagnostics_classify_error_envelopes_without_exposing_text() {
+        let v = serde_json::json!({"error":{"code":42,"message":"Rate limit exceeded; secret"}});
+        assert_eq!(api_error_hint(&v), "possible_rate_limit");
+        assert_eq!(field_shape(&v, &["error", "folder"]), "error=object folder=missing");
+        let v = serde_json::json!({"message":"Invalid API key: secret"});
+        assert_eq!(api_error_hint(&v), "possible_key_error");
+        assert_eq!(api_error_hint(&serde_json::json!({"message":"secret"})), "unknown");
+    }
+    #[test]
+    fn nested_debug_rate_limit_is_not_a_schema_error() {
+        let body = br#"{"debug":{"code":1004,"message":"Key limit has been reached"}}"#;
+        assert_eq!(body.len(), 62);
+        assert_eq!(parse_page(body, 1).unwrap_err(), "wm_rate_error");
+        assert_eq!(parse_details(body, 55).err(), Some("wm_rate_error"));
+        let value: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(api_error_code(&value), Some(1004));
+        assert_eq!(api_error_hint(&value), "possible_rate_limit");
+        assert_eq!(parse_page(br#"{"debug":{"code":"1004"}}"#, 1).unwrap_err(), "wm_rate_error");
+        assert_eq!(parse_page(br#"{"debug":{"code":9999,"message":"unknown"}}"#, 1).unwrap_err(), "wm_response_error");
+    }
+    #[test]
+    fn diagnostic_paths_preserve_rejection() {
+        assert!(parse_page(b"<html>temporary error</html>", 1).is_err());
+        assert!(parse_page(br#"{"error":{"code":42,"message":"quota exceeded"}}"#, 1).is_err());
+        assert!(parse_page(br#"{"folder":[],"page":1,"count":100,"found":0}"#, 1).is_err());
+        assert!(parse_page(br#"{"folder":[{"id":"55","polygon":null}],"page":1,"count":100,"found":"1"}"#, 1).is_err());
+        assert!(parse_page(SAMPLE.as_bytes(), 2).is_err());
+    }
     #[test]
     fn details_schema_and_optional_fields() {
         let d = parse_details(br#"{"id":55,"title":"Tower","description":"First\nSecond","tags":[{"title":"tower"},{"title":null}],"location":{"street":"Champ de Mars","housenumber":"5","city":"Paris"},"photos":[],"comments":[]}"#, 55).unwrap();

@@ -9,6 +9,7 @@ pub mod ms;
 pub mod wpt;
 pub mod kml;
 pub mod fit;
+pub mod trk;
 
 pub const FEET: f64 = 0.3048;
 

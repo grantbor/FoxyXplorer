@@ -80,7 +80,7 @@ pub fn safe_relative(path: &Path) -> bool {
 pub fn is_geo_extension(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str())
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(),
-            "gpx" | "plt" | "wpt" | "ms" | "fit" | "kml"))
+            "gpx" | "plt" | "wpt" | "ms" | "fit" | "kml" | "trk"))
 }
 
 pub fn is_exchange_extension(path: &Path) -> bool {

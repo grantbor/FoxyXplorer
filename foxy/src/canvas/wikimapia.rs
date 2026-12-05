@@ -130,6 +130,7 @@ mod tests {
     #[test]
     fn overlay_colors_follow_base_map() {
         assert_eq!(overlay_color(Some(BasemapSource::Osm),None),[255,0,0]);
+        assert_eq!(overlay_color(Some(BasemapSource::OpenTopoMap),None),[255,0,0]);
         assert_eq!(overlay_color(Some(BasemapSource::Sentinel2),None),[255,215,0]);
         assert_eq!(overlay_color(Some(BasemapSource::Esri),None),[255,215,0]);
         assert_eq!(overlay_color(None,Some("Topo")),[255,0,0]);

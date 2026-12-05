@@ -191,6 +191,112 @@ pub fn break_selected_track_links(
     count
 }
 
+/// A join is the boundary between two immediately adjacent nonempty segments.
+/// Both endpoints must be selected; unlike Stitch, this never drops a fix.
+pub fn selected_segment_joins(segments: &[TrackSegment], selected: &HashSet<(usize, usize)>) -> Vec<usize> {
+    segments.windows(2).enumerate().filter_map(|(i, pair)| {
+        let last = pair[0].points.len().checked_sub(1)?;
+        (!pair[1].points.is_empty() && selected.contains(&(i, last))
+            && selected.contains(&(i + 1, 0))).then_some(i)
+    }).collect()
+}
+
+/// Join original boundaries in one linear pass, so earlier joins cannot shift
+/// later boundary indices. Preserve empty segments and every original fix.
+pub fn join_segment_links(segments: &mut Vec<TrackSegment>, links: &[usize]) -> usize {
+    let links: HashSet<_> = links.iter().copied().filter(|&i| {
+        i.checked_add(1).and_then(|next| segments.get(next)).is_some_and(|s| !s.points.is_empty())
+            && segments.get(i).is_some_and(|s| !s.points.is_empty())
+    }).collect();
+    if links.is_empty() { return 0; }
+    let mut output: Vec<TrackSegment> = Vec::with_capacity(segments.len() - links.len());
+    for (i, segment) in std::mem::take(segments).into_iter().enumerate() {
+        if i > 0 && links.contains(&(i - 1)) {
+            output.last_mut().expect("validated join boundary").points.extend(segment.points);
+        } else {
+            output.push(segment);
+        }
+    }
+    *segments = output;
+    links.len()
+}
+
+fn timed_step(a: &TrackPoint, b: &TrackPoint) -> Option<(f64, f64)> {
+    let dt = b.time? - a.time?;
+    let d = haversine_m(a.lat, a.lon, b.lat, b.lon);
+    (dt.is_finite() && dt > 0.0 && d.is_finite()).then_some((d, dt))
+}
+
+/// Conservative proposals only: genuine long pauses, missing time and
+/// implausible motion never become automatic joins. Infer cadence from
+/// existing recorded links when possible, otherwise from short boundaries.
+pub fn segment_join_candidates(track: &Track) -> Vec<usize> {
+    if track.segments.len() < 2 || track.area.is_some() || track.props.poly_type != PolyType::Line {
+        return Vec::new();
+    }
+    let boundaries: Vec<_> = track.segments.windows(2).map(|p| {
+        timed_step(p[0].points.last()?, p[1].points.first()?)
+    }).collect();
+    let mut samples: Vec<_> = track.segments.iter().flat_map(|s| s.points.windows(2))
+        .filter_map(|p| timed_step(&p[0], &p[1]))
+        .filter(|&(_, dt)| dt <= 30.0).collect();
+    if samples.len() < 8 {
+        samples.extend(boundaries.iter().flatten().copied().filter(|&(_, dt)| dt <= 30.0));
+    }
+    // With little reference data, use conservative floors for review.
+    let median = |mut v: Vec<f64>, fallback: f64| {
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(fallback)
+    };
+    let dt = median(samples.iter().map(|s| s.1).collect(), 5.0);
+    let step = median(samples.iter().map(|s| s.0).collect(), 5.0);
+    let speed = median(samples.iter().map(|s| s.0 / s.1).collect(), 1.0);
+    boundaries.iter().enumerate().filter_map(|(i, s)| {
+        let (d, t) = (*s)?;
+        (t <= (2.0 * dt).clamp(2.0, 30.0)
+            && d <= (4.0 * step).clamp(30.0, 200.0)
+            && d / t <= (3.0 * speed).clamp(6.0, 70.0)).then_some(i)
+    }).collect()
+}
+
+/// Automatic repair is reserved for overwhelming singleton fragmentation.
+/// Ordinary multi-segment tracks, especially reviewed UAV transfers, are not
+/// automatically joined. The 90% test still permits a real gap to survive.
+pub fn automatic_segment_joins(track: &Track) -> Vec<usize> {
+    let n = track.segments.len();
+    if n < 20 || track.segments.iter().filter(|s| s.points.len() == 1).count() * 5 < n * 4
+        || track.segments.iter().any(|s| s.points.is_empty()
+            || s.points.iter().any(|p| !p.time.is_some_and(f64::is_finite))
+            || s.points.windows(2).any(|p| timed_step(&p[0], &p[1]).is_none())) {
+        return Vec::new();
+    }
+    let candidates: Vec<_> = segment_join_candidates(track).into_iter().filter(|&i| {
+        timed_step(track.segments[i].points.last().unwrap(), &track.segments[i+1].points[0])
+            .is_some_and(|(d, dt)| d / dt <= 12.0)
+    }).collect();
+    if candidates.len() * 10 >= (n - 1) * 9 { candidates } else { Vec::new() }
+}
+
+/// Select only endpoints that cannot implicitly select a rejected boundary.
+/// Two singleton segments between candidates could otherwise bridge a real
+/// gap. Defer the later candidate in that exceptional case to another pass.
+pub fn segment_join_review_points(track: &Track, links: &[usize]) -> HashSet<(usize, usize)> {
+    let mut selected = HashSet::new();
+    let allowed: HashSet<_> = links.iter().copied().collect();
+    let mut ordered: Vec<_> = allowed.iter().copied().collect();
+    ordered.sort_unstable();
+    for i in ordered {
+        let Some(last) = track.segments.get(i).and_then(|s| s.points.len().checked_sub(1)) else { continue; };
+        if track.segments.get(i + 1).is_none_or(|s| s.points.is_empty()) { continue; }
+        if i > 0 && last == 0 && !allowed.contains(&(i - 1))
+            && track.segments[i - 1].points.len().checked_sub(1)
+                .is_some_and(|p| selected.contains(&(i - 1, p))) { continue; }
+        selected.insert((i, last));
+        selected.insert((i + 1, 0));
+    }
+    selected
+}
+
 /// Potential non-search transfers. This is a conservative review proposal,
 /// not a classification of recorded flight activity. Use only within a UAV
 /// track, and only on the current (possibly reconstructed) point ordering.
@@ -309,6 +415,69 @@ mod removal_tests {
         let selected = HashSet::from([(0, 0), (0, 2), (1, 0), (1, usize::MAX)]);
         assert_eq!(break_selected_track_links(&mut segments, &selected), 0);
         assert_eq!(ids(&segments), vec![vec![0, 1, 2], vec![3, 4]]);
+    }
+
+    fn fragmented_track(count: usize) -> Track {
+        let segments = (0..count).map(|i| {
+            let mut s = segment(&[i]);
+            s.points[0].lon = i as f64 * 0.00002;
+            s.points[0].time = Some(i as f64 * 5.0);
+            s
+        }).collect();
+        Track {
+            id: 1, name: "fragmented".into(), color: [0; 3], visible: true,
+            segments, source: FileSource::New, props: TrackProps::default(),
+            area: None, cached_points: count, cached_distance_m: 0.0,
+        }
+    }
+
+    #[test]
+    fn joins_multiple_boundaries_in_original_order_without_deduplication() {
+        let mut segments = vec![segment(&[0, 1]), segment(&[1, 2]),
+            segment(&[3]), segment(&[4, 5]), segment(&[6])];
+        let selected = HashSet::from([(0, 1), (1, 0), (1, 1), (2, 0), (3, 1), (4, 0)]);
+        let links = selected_segment_joins(&segments, &selected);
+        assert_eq!(links, vec![0, 1, 3]);
+        assert_eq!(join_segment_links(&mut segments, &links), 3);
+        assert_eq!(ids(&segments), vec![vec![0, 1, 1, 2, 3], vec![4, 5, 6]]);
+        assert_eq!(segments.iter().map(|s| s.points.len()).sum::<usize>(), 8);
+    }
+
+    #[test]
+    fn pathological_singletons_are_joined_but_long_pause_is_preserved() {
+        let mut track = fragmented_track(100);
+        // A genuine gap inside otherwise pathological fragmentation.
+        for seg in &mut track.segments[50..] {
+            seg.points[0].time = seg.points[0].time.map(|t| t + 600.0);
+        }
+        let links = automatic_segment_joins(&track);
+        assert_eq!(links.len(), 98);
+        assert!(!links.contains(&49));
+        assert_eq!(join_segment_links(&mut track.segments, &links), 98);
+        assert_eq!(track.segments.iter().map(|s| s.points.len()).collect::<Vec<_>>(), vec![50, 50]);
+        assert!(automatic_segment_joins(&track).is_empty());
+        assert!(segment_join_candidates(&track).is_empty());
+    }
+
+    #[test]
+    fn small_fragmentation_requires_manual_review_and_missing_time_never_auto_joins() {
+        let mut track = fragmented_track(4);
+        assert_eq!(segment_join_candidates(&track), vec![0, 1, 2]);
+        assert!(automatic_segment_joins(&track).is_empty());
+        track = fragmented_track(30);
+        track.segments[10].points[0].time = None;
+        assert!(automatic_segment_joins(&track).is_empty());
+        let candidates = segment_join_candidates(&track);
+        assert!(!candidates.contains(&9) && !candidates.contains(&10));
+    }
+
+    #[test]
+    fn review_selection_never_implicitly_joins_a_rejected_boundary() {
+        let track = fragmented_track(4);
+        let selected = segment_join_review_points(&track, &[2, 0]);
+        assert_eq!(selected_segment_joins(&track.segments, &selected), vec![0]);
+        let selected = segment_join_review_points(&track, &[0, 1, 2]);
+        assert_eq!(selected_segment_joins(&track.segments, &selected), vec![0, 1, 2]);
     }
 
     #[test]

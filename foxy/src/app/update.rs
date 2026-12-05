@@ -294,6 +294,37 @@ fn ftp_folder_name(kit: Option<&std::path::Path>, saved: &str) -> String {
 }
 
 impl App {
+    fn session_save_dialog(&self) -> rfd::AsyncFileDialog {
+        let (name, directory) = session::suggested_save_file(
+            self.last_kit.as_deref(), self.last_session_file.as_deref(),
+        );
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_file_name(&name)
+            .add_filter(crate::t!("msg_0423"), &["foxy"]);
+        if let Some(directory) = directory {
+            dialog = dialog.set_directory(directory);
+        }
+        dialog
+    }
+
+    fn save_named_session(&mut self, path: PathBuf) -> bool {
+        let mut sess = crate::build_session(self);
+        // The name is local UI state, not the identity of a portable file.
+        // Loading a moved/copied .foxy must remember the actual opened path.
+        sess.last_session_file = None;
+        match session::write_session_to(&sess, &path) {
+            Ok(()) => {
+                self.status = format!("{} {}", t!("msg_0227"), path.display());
+                self.last_session_file = Some(path);
+                true
+            }
+            Err(e) => {
+                self.status = crate::tf!("msg_0388", error = format!("{}: {e}", path.display()));
+                false
+            }
+        }
+    }
+
     /// Latched for the current gesture. If modifier notifications arrive after
     /// the mouse-down event, the gesture must not become a replacing selection.
     fn capture_marquee_alt(&mut self) {
@@ -392,8 +423,12 @@ impl App {
 
     fn update_ftp(&mut self, message: Message) -> Task<Message> {
         // Guard entry points as well as buttons: no FTP job can start while disabled.
-        if !self.ftp_enabled && !matches!(&message, Message::FtpFinished(_) | Message::FtpClose) {
+        if !self.ftp_enabled && !matches!(&message, Message::FtpProgressTick | Message::FtpCancel | Message::FtpCopyLog | Message::FtpClose) {
             self.status = crate::t!("msg_0329").into();
+            return Task::none();
+        }
+        if self.ftp_job.is_some() && !matches!(&message,
+            Message::FtpProgressTick | Message::FtpCancel | Message::FtpCopyLog | Message::FtpClose) {
             return Task::none();
         }
         match message {
@@ -459,29 +494,39 @@ impl App {
                 };
                 self.ftp_remote_folder = folder;
                 crate::save_session(self);
+                self.ftp_job = Some(crate::foxyupload::Job::start(plan));
                 self.modal = Some(Modal::FtpProgress);
-                return Task::perform(
-                    async move {
-                        match tokio::task::spawn_blocking(move || crate::foxyupload::upload_batch(plan)).await {
-                            Ok(report) => report,
-                            Err(e) => crate::foxyupload::Report {
-                                failures: vec![crate::foxyupload::FailedFile { file: PathBuf::from("FTP"), error: format!("{}: {e}", crate::t!("msg_0336")) }],
-                                ..Default::default()
-                            }
-                        }
-                    }, Message::FtpFinished
-                );
             }
-            Message::FtpFinished(report) => {
-                self.status = if report.failures.is_empty() {
+            Message::FtpProgressTick => {
+                let Some(job) = &self.ftp_job else { return Task::none(); };
+                let Some(report) = job.take_report() else { return Task::none(); };
+                let snapshot = job.snapshot();
+                self.ftp_job = None;
+                self.status = if report.cancelled {
+                    crate::tf!("ftp_cancelled_status", uploaded = report.uploaded)
+                } else if report.failures.is_empty() {
                     crate::tf!("msg_0372", uploaded = report.uploaded)
                 } else {
                     crate::tf!("msg_0373", uploaded = report.uploaded, errors = report.failures.len())
                 };
-                self.modal = Some(Modal::FtpResult(report));
+                if matches!(&self.modal, Some(Modal::FtpProgress)) {
+                    self.modal = Some(Modal::FtpResult(report, snapshot));
+                }
+            }
+            Message::FtpCancel => {
+                if let Some(job) = &self.ftp_job { job.cancel(); }
+            }
+            Message::FtpCopyLog => {
+                let lines = if let Some(job) = &self.ftp_job { job.snapshot().log }
+                    else if let Some(Modal::FtpResult(_, snapshot)) = &self.modal { snapshot.log.clone() }
+                    else { return Task::none(); };
+                return iced::clipboard::write(lines.into_iter().rev().collect::<Vec<_>>().join("\n"));
             }
             Message::FtpClose => {
-                if !matches!(self.modal.as_ref(), Some(Modal::FtpProgress)) { self.modal = None; }
+                if let Some(job) = &self.ftp_job { job.cancel(); }
+                else if matches!(&self.modal, Some(Modal::FtpConfirm { .. } | Modal::FtpProgress | Modal::FtpResult(..))) {
+                    self.modal = None;
+                }
             }
             _ => {}
         }
@@ -505,11 +550,11 @@ impl App {
 
     fn area_edit_is_blocked(&self, message: &Message) -> bool {
         match message {
-            Message::OpenTrackList(id) | Message::InspectTrack(id)
+            Message::OpenTrackList(id) | Message::InspectTrack(id) | Message::EditTrack(id)
             | Message::SplitTrackAt(id, _, _) => self.is_area(*id),
             Message::SimplifyTracks | Message::MergeTracks | Message::SplitTrackBySegments
-            | Message::DeleteSelectedPoints { .. } | Message::BreakSelectedPointLinks => self.has_area_selection(),
-            Message::DeleteSelectedTrackPoints { .. } | Message::BreakSelectedTrackPointLinks
+            | Message::DeleteSelectedPoints { .. } | Message::BreakSelectedPointLinks | Message::JoinSelectedPointLinks => self.has_area_selection(),
+            Message::DeleteSelectedTrackPoints { .. } | Message::BreakSelectedTrackPointLinks | Message::JoinSelectedTrackPointLinks
             | Message::SplitTrackAtPoint(_, _)
             | Message::StitchSegments => matches!(&self.modal,
                 Some(Modal::TrackList(state)) if self.is_area(state.track_id)),
@@ -549,6 +594,13 @@ impl App {
             || self.selection.points.iter().any(|(id, _, _)| self.readonly_track(*id))
     }
 
+    fn is_synced_output_path(&self, path: &Path) -> bool {
+        self.tracks.iter().any(|t| matches!(&t.source,
+            domain::FileSource::Synced { path: p } if p.as_path() == path))
+        || self.waypoints.iter().any(|w| matches!(&w.source,
+            domain::FileSource::Synced { path: p } if p.as_path() == path))
+    }
+
     /// Check at the message dispatcher, including keyboard shortcuts and
     /// context-menu actions (not merely disabled toolbar buttons).
     fn sync_edit_is_blocked(&self, message: &Message) -> bool {
@@ -556,21 +608,17 @@ impl App {
         // and overwriting the synchronized source file remain forbidden.
         if is_session_removal_message(message) { return false; }
         match message {
-            Message::SplitTrackAt(id, _, _) => self.readonly_track(*id),
+            Message::SplitTrackAt(id, _, _) | Message::EditTrack(id) => self.readonly_track(*id),
             Message::InspectTrack(id) => self.readonly_track(*id),
             Message::SimplifyTracks | Message::MergeTracks
             | Message::SplitTrackBySegments
-            | Message::DeleteSelectedPoints { .. } | Message::BreakSelectedPointLinks => self.has_readonly_track_selection(),
+            | Message::DeleteSelectedPoints { .. } | Message::BreakSelectedPointLinks | Message::JoinSelectedPointLinks => self.has_readonly_track_selection(),
             Message::SaveTracksPltPicked(Some(path)) | Message::SaveTracksGpxPicked(Some(path))
             | Message::SaveTracksMsPicked(Some(path)) | Message::SaveTracksKmlPicked(Some(path))
             | Message::SaveTracksFitPicked(Some(path)) | Message::SaveWaypointsWptNewPicked(Some(path))
-            | Message::SaveWaypointsWptAppendPicked(Some(path)) => {
-                self.tracks.iter().any(|t| matches!(&t.source,
-                    domain::FileSource::Synced { path: p } if p == path))
-                || self.waypoints.iter().any(|w| matches!(&w.source,
-                    domain::FileSource::Synced { path: p } if p == path))
-            },
-            Message::DeleteSelectedTrackPoints { .. } | Message::BreakSelectedTrackPointLinks
+            | Message::SaveWaypointsWptAppendPicked(Some(path)) => self.is_synced_output_path(path),
+            Message::SaveTrackPropsPicked(Some(path)) if self.is_synced_output_path(path) => true,
+            Message::DeleteSelectedTrackPoints { .. } | Message::BreakSelectedTrackPointLinks | Message::JoinSelectedTrackPointLinks
             | Message::SplitTrackAtPoint(_, _)
             | Message::StitchSegments => match &self.modal {
                 Some(Modal::TrackList(state)) => self.readonly_track(state.track_id),
@@ -847,7 +895,7 @@ impl App {
             // --- FTP: separate workflow; repeat ONLY the network transfer, never WPT+. ---
             Message::FtpTracks | Message::FtpWaypointNew | Message::FtpNewDialog
             | Message::FtpAppendDialog | Message::FtpNewPicked(_) | Message::FtpAppendPicked(_)
-            | Message::FtpFolderChanged(_) | Message::FtpStart | Message::FtpFinished(_)
+            | Message::FtpFolderChanged(_) | Message::FtpStart | Message::FtpProgressTick | Message::FtpCancel | Message::FtpCopyLog
             | Message::FtpClose => { return self.update_ftp(m); }
 
             // --- Треки ---
@@ -855,9 +903,9 @@ impl App {
             | Message::ToggleAllTracksVisible | Message::DeleteSelectedTracks
             | Message::OpenTrackProps(_) | Message::ApplyTrackProps | Message::CloseTrackProps
             | Message::ToggleTrackSaveMenu | Message::SimplifyTracks |  Message::FitTrackToScreen | Message::MergeTracks
-            | Message::DeleteSelectedPoints { .. } | Message::BreakSelectedPointLinks | Message::FreehandReleased
+            | Message::DeleteSelectedPoints { .. } | Message::BreakSelectedPointLinks | Message::JoinSelectedPointLinks | Message::FreehandReleased
             | Message::DeleteTrackById(_) | Message::CopyTrackById(_) | Message::FitTrackById(_)
-            | Message::EditArea(_) | Message::ConvertAreaToTrack(_) | Message::SplitTrackBySegments |  Message::SplitTrackAt(_, _, _)  => {
+            | Message::EditTrack(_) | Message::EditArea(_) | Message::ConvertAreaToTrack(_) | Message::SplitTrackBySegments |  Message::SplitTrackAt(_, _, _)  => {
                 self.update_tracks(m);
             }
 
@@ -919,7 +967,7 @@ impl App {
             
             // --- Tracklist ----
             Message::OpenTrackList(_) | Message::CloseTrackList | Message::SelectTrackPoint(_, _)
-            | Message::DeleteSelectedTrackPoints { .. } | Message::BreakSelectedTrackPointLinks
+            | Message::DeleteSelectedTrackPoints { .. } | Message::BreakSelectedTrackPointLinks | Message::JoinSelectedTrackPointLinks
             | Message::CenterOnTrackPoint(_, _) | Message::CenterOnSelectedTrackPoints
             | Message::SplitTrackAtPoint(_, _) | Message::TrackListUp | Message::TrackListDown
             | Message::SelectPointsOutsideGrid | Message::StitchSegments
@@ -1849,6 +1897,25 @@ impl App {
         }
     }
 
+    fn begin_track_edit(&mut self, id: u64) {
+        if self.readonly_track(id) || !self.tracks.iter().any(|t| t.id == id && t.area.is_none()) {
+            return;
+        }
+        // Finish any previous area/drawing edit using the usual tool transition.
+        // Do this before replacing the selection so an area draft is committed
+        // to its original object, not the newly selected track.
+        let _ = self.update_ui(Message::SelectTool(crate::Tool::SelectObjects));
+        let Some(track) = self.tracks.iter_mut().find(|t| t.id == id) else { return; };
+        if !track.visible { Arc::make_mut(track).visible = true; }
+        self.selection = Selection::default();
+        self.reset_selection_anchors();
+        self.last_track_click = None;
+        self.selection.tracks.insert(id);
+        self.pending_track_scroll = Some(id);
+        self.active_tool = crate::Tool::SelectPoints;
+        self.tracks_cache.clear();
+    }
+
     fn begin_area_edit(&mut self, id: u64) {
         if self.readonly_track(id) || !self.is_area(id) { return; }
         // Reopening the same editor must not reset its uncommitted changes.
@@ -2458,6 +2525,7 @@ impl App {
         if self.sync_coordinator_lock { return Task::none(); }
         self.sync_coordinator_lock = true;
         self.ftp_enabled = false;
+        if let Some(job) = &self.ftp_job { job.cancel(); }
         self.show_wp_ftp_menu = false;
         self.drop_restart_after_stop = false;
         // A pending start is stopped in FoxyDropStarted as soon as it completes.
@@ -2649,8 +2717,8 @@ impl App {
                             Some(Modal::FoxyDrop)                    => Message::CloseFoxyDrop,
                             Some(Modal::FoxySync)                    => Message::CloseFoxySync,
                             Some(Modal::KitDownload { .. })           => Message::CloseKitDownload,
-                            Some(Modal::FtpConfirm { .. }) | Some(Modal::FtpResult(_)) => Message::FtpClose,
-                            Some(Modal::FtpProgress)                   => return Task::none(),
+                            Some(Modal::FtpConfirm { .. }) | Some(Modal::FtpResult(..)) => Message::FtpClose,
+                            Some(Modal::FtpProgress)                   => Message::FtpCancel,
                             None                                      => return Task::none(),
                         };
                         return self.update(close_msg);
@@ -2670,14 +2738,14 @@ impl App {
                 if modifiers.alt() && matches!(&key,
                     iced::keyboard::Key::Named(iced::keyboard::key::Named::Delete)
                     | iced::keyboard::Key::Named(iced::keyboard::key::Named::Backspace)) {
-                    if !ctrl_or_command && !modifiers.shift() && matches!(&key,
-                        iced::keyboard::Key::Named(iced::keyboard::key::Named::Delete)) {
+                    if !ctrl_or_command && !modifiers.shift() {
+                        let join = matches!(&key, iced::keyboard::Key::Named(iced::keyboard::key::Named::Backspace));
                         if matches!(&self.modal, Some(Modal::TrackList(_))) {
-                            return self.update_track_list(Message::BreakSelectedTrackPointLinks);
+                            return self.update_track_list(if join { Message::JoinSelectedTrackPointLinks } else { Message::BreakSelectedTrackPointLinks });
                         }
                         if !map_shortcuts_blocked && self.area_edit.is_none()
                             && self.active_tool == crate::Tool::SelectPoints {
-                            self.update_tracks(Message::BreakSelectedPointLinks);
+                            self.update_tracks(if join { Message::JoinSelectedPointLinks } else { Message::BreakSelectedPointLinks });
                         }
                     }
                     return Task::none();
@@ -3072,18 +3140,14 @@ impl App {
                 }
             }
             Message::SaveSessionAs => {
-                let dialog = rfd::AsyncFileDialog::new()
-                    .set_file_name("session.foxy")
-                    .add_filter(crate::t!("msg_0423"), &["foxy"]);
+                let dialog = self.session_save_dialog();
                 return Task::perform(
                     async move { dialog.save_file().await.map(|h| h.path().to_path_buf()) },
                     Message::SaveSessionAsPicked,
                 );
             }
             Message::SaveSessionAsPicked(Some(path)) => {
-                let sess = crate::build_session(self);
-                session::write_session_to(&sess, &path);
-                self.status = format!("{} {}", t!("msg_0227"), path.display());
+                self.save_named_session(path);
             }
             Message::SaveSessionAsPicked(None) => {}
 
@@ -3108,21 +3172,17 @@ impl App {
             }
             Message::SaveAndLoadSession => {
                 // Сначала сохраняем текущее состояние, потом загружаем бэкап
+                let dialog = self.session_save_dialog();
                 return Task::perform(
-                    async {
-                        rfd::AsyncFileDialog::new()
-                            .set_file_name("session.foxy")
-                            .add_filter(crate::t!("msg_0423"), &["foxy"])
-                            .save_file().await
-                            .map(|h| h.path().to_path_buf())
-                    },
+                    async move { dialog.save_file().await.map(|h| h.path().to_path_buf()) },
                     Message::SaveAndLoadSessionSaved,
                 );
             }
             Message::SaveAndLoadSessionSaved(Some(save_path)) => {
-                let sess = crate::build_session(self);
-                session::write_session_to(&sess, &save_path);
                 self.modal = None;
+                if !self.save_named_session(save_path) {
+                    return Task::none();
+                }
                 // После сохранения сразу открываем диалог загрузки
                 return Task::perform(
                     async {
@@ -3139,6 +3199,7 @@ impl App {
             Message::LoadSessionPicked(Some(path)) => {
                 if let Some(sess) = session::load_session_from(&path) {
                     self.apply_session(sess);
+                    self.last_session_file = Some(path);
                     // In a session without local maps the OSM base map becomes
                     // active; request its tiles for the newly restored view.
                     return self.request_osm_tiles();
@@ -3173,6 +3234,7 @@ impl App {
                 self.selection = Selection::default();
                 self.next_id = 0;
                 self.last_kit = None;
+                self.last_session_file = None;
                 self.ftp_remote_folder.clear();
                 self.drop_service.set_directory(PathBuf::new());
                 self.undo_stack.clear();
@@ -3926,7 +3988,7 @@ impl App {
 
         match m {
             Message::Layer(i) => {
-                if i <= self.layers.len() + 2 {
+                if i < self.layers.len() + crate::BasemapSource::MENU.len() {
                     self.tile_fail_count.clear();
                     self.active = i;
                     if let Some(src) = self.online_basemap() {
@@ -4032,6 +4094,7 @@ impl App {
                 self.tracks_cache.clear();
                 if dismissed { save_session(self); }
             }
+            Message::EditTrack(id) => { self.begin_track_edit(id); }
             Message::EditArea(id) => { self.begin_area_edit(id); }
             Message::ConvertAreaToTrack(id) => { self.convert_area_to_track(id); }
             Message::OpenTrackProps(id) => {
@@ -4200,8 +4263,9 @@ impl App {
                 self.tracks_cache.clear();
                 self.status = format!("{} {} {}", t!("msg_0233"), n_segments, t!("msg_0234"));
             }
-            action @ (Message::DeleteSelectedPoints { .. } | Message::BreakSelectedPointLinks) => {
+            action @ (Message::DeleteSelectedPoints { .. } | Message::BreakSelectedPointLinks | Message::JoinSelectedPointLinks) => {
                 let break_only = matches!(&action, Message::BreakSelectedPointLinks);
+                let join_only = matches!(&action, Message::JoinSelectedPointLinks);
                 let leave_gap = matches!(&action, Message::DeleteSelectedPoints { leave_gap: true });
                 if self.modal.is_some() || self.active_tool != crate::Tool::SelectPoints {
                     return;
@@ -4218,7 +4282,10 @@ impl App {
                 // No-op selections must not create an Undo entry.
                 let has_points = by_track.iter().any(|(id, points)| {
                     self.tracks.iter().find(|t| t.id == *id).is_some_and(|track| {
-                        if break_only {
+                        if join_only {
+                            track.props.poly_type == domain::PolyType::Line
+                                && !domain::selected_segment_joins(&track.segments, points).is_empty()
+                        } else if break_only {
                             track.props.poly_type == domain::PolyType::Line
                                 && domain::selected_track_link_count(&track.segments, points) > 0
                         } else {
@@ -4229,13 +4296,17 @@ impl App {
                 });
                 if !has_points { return; }
 
-                self.push_undo(if break_only { t!("break_track_links_undo") }
+                self.push_undo(if join_only { t!("join_track_links_undo") } else if break_only { t!("break_track_links_undo") }
                     else if leave_gap { t!("msg_0485") } else { t!("msg_0049") });
                 let mut broken = 0;
                 for (track_id, selected) in by_track {
                     if let Some(t) = self.tracks.iter_mut().find(|t| t.id == track_id) {
                         let track = Arc::make_mut(t);
-                        if break_only {
+                        if join_only {
+                            if track.props.poly_type != domain::PolyType::Line { continue; }
+                            let links = domain::selected_segment_joins(&track.segments, &selected);
+                            broken += domain::join_segment_links(&mut track.segments, &links);
+                        } else if break_only {
                             if track.props.poly_type != domain::PolyType::Line { continue; }
                             broken += domain::break_selected_track_links(&mut track.segments, &selected);
                         } else {
@@ -4247,7 +4318,8 @@ impl App {
                 self.selection.points.clear();
                 self.last_point_clicked = None;
                 self.tracks_cache.clear();
-                self.status = if break_only { crate::tf!("break_track_links_status", count = broken) }
+                self.status = if join_only { crate::tf!("join_track_links_status", count = broken) }
+                    else if break_only { crate::tf!("break_track_links_status", count = broken) }
                     else { (if leave_gap { t!("msg_0486") } else { t!("msg_0050") }).into() };
             }
             Message::FitTrackToScreen => {
@@ -5250,7 +5322,11 @@ impl App {
                     let default_name = format!("{}.plt", draft.description);
                     let mut dialog = rfd::AsyncFileDialog::new()
                         .set_file_name(&default_name)
-                        .add_filter(crate::t!("msg_0421"), &["plt"]);
+                        .add_filter(crate::t!("msg_0421"), &["plt"])
+                        .add_filter("GPX", &["gpx"])
+                        .add_filter("Guru Maps (MS)", &["ms"])
+                        .add_filter("KML", &["kml"])
+                        .add_filter("Garmin FIT", &["fit"]);
 
                     if let Some(kit) = &self.last_kit {
                         let tracks_dir = kit.join("10-Tracks");
@@ -5277,7 +5353,7 @@ impl App {
                 };
 
                 let save_result = if let Some(t) = self.tracks.iter().find(|t| t.id == track_id) {
-                    io::save_plt(t, &path)
+                    io::save_track_from_properties(t, &path)
                 } else {
                     Err(t!("msg_0064").to_string())
                 };
@@ -5355,7 +5431,7 @@ impl App {
                     }
                 } else if path.extension().and_then(|ext| ext.to_str())
                     .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(),
-                        "gpx" | "plt" | "wpt" | "ms" | "kml" | "klm" | "fit")) {
+                        "gpx" | "plt" | "wpt" | "ms" | "kml" | "klm" | "fit" | "trk")) {
                     return self.update_system(Message::TracksPicked(Some(vec![path])));
                 } else {
                     self.status = crate::tf!("msg_0402", path = path.display());
@@ -5370,7 +5446,9 @@ impl App {
                 }
             }
             Message::CloseKitDownload => {
-                if matches!(&self.modal, Some(Modal::KitDownload { stage: crate::kit_download::Stage::Input, .. })) {
+                if let Some(Modal::KitDownload { stage: crate::kit_download::Stage::Downloading, progress, .. }) = &self.modal {
+                    progress.cancel();
+                } else if matches!(&self.modal, Some(Modal::KitDownload { stage: crate::kit_download::Stage::Input, .. })) {
                     self.modal = None;
                 }
             }
@@ -5487,7 +5565,7 @@ impl App {
                 return Task::perform(
                     async move {
                         let mut dialog = rfd::AsyncFileDialog::new()
-                            .add_filter("Track/Points", &["gpx", "plt", "ms", "wpt", "kml", "klm", "fit"]);
+                            .add_filter("Track/Points", &["gpx", "plt", "ms", "wpt", "kml", "klm", "fit", "trk"]);
                         if let Some(d) = dir {
                             dialog = dialog.set_directory(&d);
                         }
@@ -5550,6 +5628,7 @@ impl App {
             }
 
             Message::WindowCloseRequested => {
+                if let Some(job) = &self.ftp_job { job.cancel(); }
                 save_session(self);
                 return iced::exit();
             }
@@ -5658,8 +5737,14 @@ impl App {
                     Err(e) => {
                         // A temporary network failure never poisons memory
                         // with a permanent missing-tile marker.
-                        let retry = crate::osm::TileRetry::after_failure(
-                            self.tile_fail_count.get(&id), Instant::now());
+                        let now = Instant::now();
+                        let mut retry = crate::osm::TileRetry::after_failure(
+                            self.tile_fail_count.get(&id), now);
+                        if source == crate::BasemapSource::OpenTopoMap {
+                            if let Some(deadline) = self.osm_cache.otm_pause.deadline(now) {
+                                retry.defer_until(deadline);
+                            }
+                        }
                         if retry.attempts() <= 3 {
                             eprintln!("tile {:?} failed (try {}): {}", id, retry.attempts(), e);
                         }
@@ -5816,6 +5901,7 @@ impl App {
                         viewport_height,
                         selected_points,
                         selected_links: 0,
+                        selected_joins: 0,
                         last_clicked: first_selected.map(|(_, point)| point),
                     };
                     state.refresh_selected_links();
@@ -5897,8 +5983,9 @@ impl App {
                 }
                 self.finish_tracklist_selection();
             }
-            action @ (Message::DeleteSelectedTrackPoints { .. } | Message::BreakSelectedTrackPointLinks) => {
+            action @ (Message::DeleteSelectedTrackPoints { .. } | Message::BreakSelectedTrackPointLinks | Message::JoinSelectedTrackPointLinks) => {
                 let break_only = matches!(&action, Message::BreakSelectedTrackPointLinks);
+                let join_only = matches!(&action, Message::JoinSelectedTrackPointLinks);
                 let leave_gap = matches!(&action, Message::DeleteSelectedTrackPoints { leave_gap: true });
                 if let Some(Modal::TrackList(state)) = &self.modal {
                     let id = state.track_id;
@@ -5909,7 +5996,10 @@ impl App {
                         .collect();
                     if selected.is_empty() { return Task::none(); }
                     let valid = self.tracks.iter().find(|t| t.id == id).is_some_and(|t| {
-                        if break_only {
+                        if join_only {
+                            t.props.poly_type == domain::PolyType::Line
+                                && !domain::selected_segment_joins(&t.segments, &selected).is_empty()
+                        } else if break_only {
                             t.props.poly_type == domain::PolyType::Line
                                 && domain::selected_track_link_count(&t.segments, &selected) > 0
                         } else {
@@ -5919,12 +6009,15 @@ impl App {
                     });
                     if !valid { return Task::none(); }
 
-                    self.push_undo(if break_only { t!("break_track_links_undo") }
+                    self.push_undo(if join_only { t!("join_track_links_undo") } else if break_only { t!("break_track_links_undo") }
                         else if leave_gap { t!("msg_0485") } else { t!("msg_0066") });
                     let mut broken = 0;
                     if let Some(t_mut) = self.tracks.iter_mut().find(|t| t.id == id) {
                         let track = Arc::make_mut(t_mut);
-                        if break_only {
+                        if join_only {
+                            let links = domain::selected_segment_joins(&track.segments, &selected);
+                            broken = domain::join_segment_links(&mut track.segments, &links);
+                        } else if break_only {
                             broken = domain::break_selected_track_links(&mut track.segments, &selected);
                         } else {
                             domain::remove_selected_track_points(&mut track.segments, &selected, leave_gap);
@@ -5935,7 +6028,9 @@ impl App {
                     self.clear_track_point_selection(id);
                     let scroll_task = self.update_track_list(Message::OpenTrackList(id));
                     self.tracks_cache.clear();
-                    if break_only {
+                    if join_only {
+                        self.status = crate::tf!("join_track_links_status", count = broken);
+                    } else if break_only {
                         self.status = crate::tf!("break_track_links_status", count = broken);
                     } else if leave_gap { self.status = t!("msg_0486").into(); }
                     return scroll_task;

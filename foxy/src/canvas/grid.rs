@@ -26,7 +26,7 @@ pub(crate) fn is_satellite_basemap(
 ) -> bool {
     use crate::BasemapSource;
     match online {
-        Some(BasemapSource::Osm) => false,
+        Some(BasemapSource::Osm | BasemapSource::OpenTopoMap) => false,
         Some(BasemapSource::Sentinel2 | BasemapSource::Esri) => true,
         None => local_name.is_some_and(|name| {
             name.split(|c: char| !c.is_ascii_alphanumeric())
@@ -44,6 +44,7 @@ mod grid_color_tests {
     fn automatic_colors_follow_online_source() {
         let chosen = [12, 34, 56];
         assert_eq!(effective_grid_color(false, chosen, Some(BasemapSource::Osm), None), [255, 0, 0]);
+        assert_eq!(effective_grid_color(false, chosen, Some(BasemapSource::OpenTopoMap), None), [255, 0, 0]);
         for source in [BasemapSource::Sentinel2, BasemapSource::Esri] {
             assert_eq!(effective_grid_color(false, chosen, Some(source), None), [255, 255, 255]);
         }
@@ -63,7 +64,7 @@ mod grid_color_tests {
     #[test]
     fn manual_color_overrides_every_map_and_survives_auto_mode() {
         let chosen = [12, 34, 56];
-        for source in [None, Some(BasemapSource::Osm), Some(BasemapSource::Sentinel2), Some(BasemapSource::Esri)] {
+        for source in [None, Some(BasemapSource::Osm), Some(BasemapSource::OpenTopoMap), Some(BasemapSource::Sentinel2), Some(BasemapSource::Esri)] {
             assert_eq!(effective_grid_color(true, chosen, source, Some("Satell")), chosen);
         }
         assert_eq!(effective_grid_color(false, chosen, None, Some("Satell")), [255, 255, 255]);

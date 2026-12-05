@@ -93,6 +93,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn track_context_menu_edit_actions_match_object_kind() {
+        use crate::{ContextMenuItem, Message};
+        let mut track = Track {
+            id: 42, name: "Track".into(), color: [0, 0, 255], visible: true,
+            segments: Vec::new(), source: crate::domain::FileSource::New,
+            props: crate::domain::TrackProps::default(), area: None,
+            cached_points: 0, cached_distance_m: 0.0,
+        };
+        let base = || vec![ContextMenuItem::Label("Track".into()),
+            ContextMenuItem::Action("List".into(), Message::OpenTrackList(42)),
+            ContextMenuItem::Separator,
+            ContextMenuItem::Action("Delete".into(), Message::DeleteTrackById(42))];
+        let mut items = base();
+        context_items(&mut items, &track);
+        assert!(matches!(&items[2], ContextMenuItem::Action(_, Message::EditTrack(42))));
+        assert!(matches!(&items[3], ContextMenuItem::Separator));
+
+        track.source = crate::domain::FileSource::Synced { path: "test.gpx".into() };
+        let mut items = base();
+        context_items(&mut items, &track);
+        assert_eq!(items.len(), 4);
+        assert!(matches!(&items[2], ContextMenuItem::Separator));
+
+        track.source = crate::domain::FileSource::New;
+        track.area = Some(AreaKind::Polygon);
+        let mut items = base();
+        context_items(&mut items, &track);
+        assert!(matches!(&items[1], ContextMenuItem::Action(_, Message::EditArea(42))));
+        assert!(matches!(&items[2], ContextMenuItem::Action(_, Message::ConvertAreaToTrack(42))));
+        assert!(!items.iter().any(|item| matches!(item,
+            ContextMenuItem::Action(_, Message::EditTrack(_) | Message::OpenTrackList(_)))));
+    }
+
+    #[test]
     fn closure_and_minimum_vertices() {
         let a = (10.0, 47.0); let b = (10.01, 47.0); let c = (10.01, 47.01);
         assert_eq!(polygon_ring(&[a, b]), None);
@@ -127,9 +161,18 @@ mod tests {
 }
 
 /// Shared by the map and sidebar context menus. Areas retain the ordinary
-/// property, copy, fit, export and deletion actions, but not vertex tools.
-pub(crate) fn context_items(items: &mut Vec<crate::ContextMenuItem>, id: u64) {
+/// property, copy, fit, export and deletion actions, but not track vertex tools.
+pub(crate) fn context_items(items: &mut Vec<crate::ContextMenuItem>, track: &Track) {
     use crate::{ContextMenuItem, Message};
+    let id = track.id;
+    if track.area.is_none() {
+        if !matches!(&track.source, crate::domain::FileSource::Synced { .. }) {
+            let index = items.iter().position(|item| matches!(item, ContextMenuItem::Separator))
+                .unwrap_or(items.len());
+            items.insert(index, ContextMenuItem::Action(crate::t!("track_edit").into(), Message::EditTrack(id)));
+        }
+        return;
+    }
     items.retain(|item| !matches!(item, ContextMenuItem::Action(_, Message::OpenTrackList(_)
         | Message::InspectTrack(_) | Message::SplitTrackAt(_, _, _))));
     let index = items.iter().position(|item| matches!(item, ContextMenuItem::Separator))

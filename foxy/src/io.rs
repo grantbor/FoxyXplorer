@@ -117,6 +117,7 @@ pub fn load_user_file(path: &Path, next_id: &mut u64) -> Result<LoadedContent, S
         "ms" => (false, geoio::ms::read(&bytes), false),
         "wpt" => (false, geoio::wpt::read(&bytes), false),
         "kml" | "klm" => (false, geoio::kml::read(&bytes), false),
+        "trk" => (true, geoio::trk::read(&bytes), false),
         "fit" => {
             let (data, kind) = geoio::fit::read_with_kind(&bytes)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -171,7 +172,9 @@ pub fn load_user_file(path: &Path, next_id: &mut u64) -> Result<LoadedContent, S
         
         let fill_color = ozi_to_rgb(t.style.fill_color);
         
-        let name = if t.name.is_empty() {
+        let name = if t.name.is_empty() && ext == "trk" {
+            path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+        } else if t.name.is_empty() {
             format!("{}: trk#{}", path.file_stem().unwrap_or_default().to_string_lossy(), i + 1)
         } else {
             t.name
@@ -829,6 +832,18 @@ pub fn save_fit(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Resu
     std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The properties dialog proposes the description as the file name and commits
+/// it as the track name after a successful save. Use that same name in every
+/// exporter, without changing the live object before the write succeeds.
+pub(crate) fn save_track_from_properties(track: &Track, path: &Path) -> Result<(), String> {
+    if track.name == track.props.description {
+        return save_any(&[track], &[], path);
+    }
+    let mut named = track.clone();
+    named.name = named.props.description.clone();
+    save_any(&[&named], &[], path)
+}
+
 pub fn save_any(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Result<(), String> {
     let ext = path.extension().and_then(|s| s.to_str()).map(|s| s.to_lowercase()).unwrap_or_default();
     match ext.as_str() {
@@ -846,5 +861,67 @@ pub fn save_any(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Resu
         "kml" => save_kml(tracks, waypoints, path),
         "fit" => save_fit(tracks, waypoints, path),
         _ => Err(crate::tf!("msg_0406", format = ext)),
+    }
+}
+
+#[cfg(test)]
+mod track_properties_save_tests {
+    use super::*;
+
+    fn sample_track() -> Track {
+        Track {
+            id: 1,
+            name: "Old name".into(),
+            color: [255, 0, 0],
+            visible: true,
+            segments: vec![TrackSegment { points: vec![
+                TrackPoint { lat: 55.0, lon: 83.0, ele: Some(100.0),
+                    time: Some(1_782_400_000.0), hdop: Some(2.0), speed_m_s: Some(1.0) },
+                TrackPoint { lat: 55.0001, lon: 83.0001, ele: Some(101.0),
+                    time: Some(1_782_400_015.0), hdop: Some(3.0), speed_m_s: Some(1.0) },
+            ] }],
+            source: FileSource::New,
+            props: TrackProps { description: "New name".into(), ..Default::default() },
+            area: None,
+            cached_points: 2,
+            cached_distance_m: 0.0,
+        }
+    }
+
+    #[test]
+    fn properties_export_uses_the_actual_extension_and_existing_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = sample_track();
+        for extension in ["plt", "GPX", "ms", "kml", "fit"] {
+            let path = dir.path().join(format!("New name.{extension}"));
+            save_track_from_properties(&track, &path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let data = match extension {
+                "plt" => geoio::plt::read(&bytes),
+                "GPX" => geoio::gpx::read(&bytes),
+                "ms" => geoio::ms::read(&bytes),
+                "kml" => geoio::kml::read(&bytes),
+                "fit" => geoio::fit::read(&bytes),
+                _ => unreachable!(),
+            }.unwrap();
+            assert_eq!(data.tracks.len(), 1, "{extension}");
+            assert_eq!(data.tracks[0].name, "New name", "{extension}");
+            assert_eq!(data.tracks[0].segments.iter().map(Vec::len).sum::<usize>(), 2, "{extension}");
+            assert!(data.waypoints.is_empty(), "{extension}");
+        }
+        assert_eq!(track.name, "Old name");
+        assert!(matches!(track.source, FileSource::New));
+    }
+
+    #[test]
+    fn properties_export_rejects_unsupported_or_missing_extensions_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = sample_track();
+        for name in ["track.txt", "track.wpt", "track"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"existing data").unwrap();
+            assert!(save_track_from_properties(&track, &path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing data");
+        }
     }
 }

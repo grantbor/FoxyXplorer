@@ -229,7 +229,7 @@ impl App {
             .unwrap_or("");
         
         let header = row![
-            text(format!("{} ({})", t!("msg_0180"), self.layers.len() + 3)).size(14),
+            text(format!("{} ({})", t!("msg_0180"), self.layers.len() + crate::BasemapSource::MENU.len())).size(14),
             Space::new().width(Length::Fill),
             if !kit_name.is_empty() {
                 text(kit_name).size(11).color(Color::from_rgb(0.6, 0.6, 0.6))
@@ -248,23 +248,13 @@ impl App {
             );
         }
         
-        // OSM (было)
-        let osm_idx = self.layers.len();
-        list = list.push(
-            self.list_item(lucide_iced::bytes::GLOBE, "Openstreetmap (HOT)", self.osm_active() && self.active == osm_idx, Message::Layer(osm_idx))
-        );
-        
-        // Sentinel-2 (новое)
-        let s2_idx = self.layers.len() + 1;
-        list = list.push(
-            self.list_item(lucide_iced::bytes::GLOBE, "Sentinel-2 cloudless", self.active == s2_idx, Message::Layer(s2_idx))
-        );
-        
-        let esri_idx = self.layers.len() + 2;
-        list = list.push(
-            self.list_item(lucide_iced::bytes::GLOBE, "ESRI World Imagery", self.active == esri_idx, Message::Layer(esri_idx))
-        );
-        
+        for source in crate::BasemapSource::MENU {
+            let index = self.layers.len() + source.index();
+            list = list.push(self.list_item(
+                lucide_iced::bytes::GLOBE, source.menu_name(), self.active == index, Message::Layer(index),
+            ));
+        }
+
         column![
             header,
             container(scrollable(list).height(Length::Fixed(150.0))).padding(2),
@@ -366,7 +356,7 @@ impl App {
                         ContextMenuItem::Separator,
                         ContextMenuItem::Action(t!("msg_0075").to_string(), Message::DeleteTrackById(track_id)),
                     ];
-            if t.area.is_some() { crate::area::context_items(&mut context_items, track_id); }
+            crate::area::context_items(&mut context_items, t);
             let name_area = mouse_area(sidebar_name_label(&t.name, selected))
                 .on_right_press(Message::ShowContextMenu(self.global_cursor, context_items));
             let name_area = if floating {

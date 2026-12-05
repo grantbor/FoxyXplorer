@@ -313,7 +313,7 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
                                 Message::DeleteTrackById(id),
                             ),
                         ];
-                        if t.area.is_some() { crate::area::context_items(&mut items, id); }
+                        crate::area::context_items(&mut items, t);
                         return Some(iced::widget::Action::publish(
                             Message::ShowContextMenu(self.app.global_cursor, items),
                         ));
@@ -391,7 +391,7 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
         let started = Instant::now();
         app.last_bounds.set(bounds.size());
 
-        let geom = if app.osm_active() {
+        let geom = if let Some(source) = app.online_basemap() {
             app.osm_canvas_cache
                 .draw(renderer, bounds.size(), |frame| {
                     frame.fill_rectangle(
@@ -401,15 +401,10 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
                     );
 
                     let sz = bounds.size();
-                    let max_z = match app.online_basemap() {
-                        Some(crate::BasemapSource::Sentinel2) => Some(14u8),
-                        Some(BasemapSource::Esri) => Some(19),
-                        _ => None,
-                    };
                     let (_z, tiles) = osm::visible_tiles(
                         app.cx, app.cy, app.scale,
                         sz.width as f64, sz.height as f64,
-                        max_z,
+                        source.zoom_bounds(),
                     );
                     
 
@@ -680,6 +675,10 @@ fn attribution_rows(source: Option<BasemapSource>, dem_visible: bool) -> Vec<(&'
             AEX, Getmapping, Aerogrid, IGN, IGP, swisstopo, and the GIS User Community",
             900.0,
         )),
+        Some(BasemapSource::OpenTopoMap) => rows.push((
+            "Map data: © OpenStreetMap contributors, SRTM | Map style: © OpenTopoMap, OpenTopoMap.cz (CC-BY-SA)",
+            610.0,
+        )),
         Some(BasemapSource::Osm) => rows.push((
             "© OpenStreetMap contributors, Tiles courtesy of Humanitarian OpenStreetMap Team",
             470.0,
@@ -752,7 +751,7 @@ mod attribution_tests {
 
     #[test]
     fn map_attribution_combines_basemap_and_dem_without_replacement() {
-        for source in [BasemapSource::Osm, BasemapSource::Esri, BasemapSource::Sentinel2] {
+        for source in BasemapSource::MENU {
             let rows = attribution_rows(Some(source), true);
             assert_eq!(rows.len(), 2);
             assert_ne!(rows[0].0, DEM_ATTRIBUTION);

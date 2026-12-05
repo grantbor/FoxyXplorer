@@ -85,7 +85,7 @@ mod readme_legal_tests {
     fn embedded_readme_has_program_license_and_all_map_sources() {
         let (license, sources) = readme_legal_sections().expect("README legal section markers");
         assert!(license.contains("GNU General Public License"));
-        for source in ["OpenStreetMap", "Sentinel-2", "ESRI", "Copernicus DEM", "Wikimapia"] {
+        for source in ["OpenStreetMap", "OpenTopoMap.cz", "Sentinel-2", "ESRI", "Copernicus DEM", "Wikimapia"] {
             assert!(sources.contains(source), "missing {source} in embedded notices");
         }
         assert!(sources.contains("produced using Copernicus WorldDEM-30"));
@@ -112,6 +112,27 @@ mod readme_legal_tests {
             "500 МиБ",
         ] {
             assert!(text.contains(notice), "missing Wikimapia notice: {notice}");
+        }
+    }
+
+    #[test]
+    fn opentopomap_legal_and_technical_notice_is_visible_in_embedded_readme() {
+        let (_, sources) = readme_legal_sections().expect("README legal section markers");
+        let (_, otm) = sources.split_once("### OpenTopoMap.cz").expect("OpenTopoMap heading");
+        let (otm, _) = otm.split_once("### Sentinel-2 cloudless").expect("next source heading");
+        let text = readme_paragraphs(otm).into_iter().map(|(_, s)| s).collect::<Vec<_>>().join("\n");
+        for notice in [
+            "https://opentopomap.cz/",
+            "https://www.openstreetmap.org/copyright",
+            "ODbL 1.0", "CC BY-SA", "ShareAlike",
+            "https://community.openstreetmap.org/t/opentopomap-cz-opentopomap/88880",
+            "Map data: © OpenStreetMap contributors, SRTM | Map style: © OpenTopoMap, OpenTopoMap.cz (CC-BY-SA)",
+            "https://tile-{s}.opentopomap.cz/{z}/{x}/{y}.png",
+            "EPSG:3857", "z1–z18", "~/.cache/foxy/otm/",
+            "Retry-After", "If-None-Match", "no-store", "HTTP 304",
+            "5 минут", "15 минут", "Дисклеймер по OpenTopoMap.cz",
+        ] {
+            assert!(text.contains(notice), "missing OpenTopoMap notice: {notice}");
         }
     }
 
@@ -422,7 +443,7 @@ impl App {
         state: &'a crate::TrackListState,
     ) -> Element<'a, Message> {
         let track_name = self.tracks.iter().find(|t| t.id == state.track_id).map(|t| t.name.as_str()).unwrap_or(crate::t!("msg_0420"));
-        let modal_width = (self.window_size.width - 32.0).min(1100.0).max(1.0);
+        let modal_width = (self.window_size.width - 32.0).min(1240.0).max(1.0);
         // Header and body share exact column widths, including when the body
         // has a vertical scrollbar. Narrow windows scroll both horizontally.
         let available_width = (modal_width - 40.0).max(1.0);
@@ -433,11 +454,12 @@ impl App {
         let column_space = table_width - 72.0;
         let weight_sum: f32 = weights.iter().sum();
         let col_width = |i: usize| Length::Fixed(column_space * weights[i] / weight_sum);
-        let can_break = self.tracks.iter().find(|t| t.id == state.track_id).is_some_and(|t| {
+        let editable_line = self.tracks.iter().find(|t| t.id == state.track_id).is_some_and(|t| {
             t.area.is_none() && t.props.poly_type == crate::domain::PolyType::Line
                 && !matches!(&t.source, crate::domain::FileSource::Synced { .. })
-                && state.selected_links > 0
         });
+        let can_break = editable_line && state.selected_links > 0;
+        let can_join = editable_line && state.selected_joins > 0;
         
         let header = container(
             row![
@@ -617,12 +639,15 @@ impl App {
                     self.btn_secondary(t!("break_track_links_button")).on_press_maybe(
                         can_break.then_some(Message::BreakSelectedTrackPointLinks)
                     ),
+                    self.btn_secondary(t!("join_track_links_button")).on_press_maybe(
+                        can_join.then_some(Message::JoinSelectedTrackPointLinks)
+                    ),
                     Space::new().width(Length::Fill),
                     self.btn_secondary(t!("msg_0133")).on_press(Message::CloseTrackList),
                 ]
                 .spacing(8)
                 .padding([10, 0])
-                .width(Length::Fixed((modal_width - 40.0).max(920.0)))
+                .width(Length::Fixed((modal_width - 40.0).max(1060.0)))
             )
             .horizontal()
             .width(Length::Fill)

@@ -263,7 +263,7 @@ mod tracklist_virtual_tests {
         let mut state = TrackListState {
             track_id: 1, source_track: source, rows, segment_offsets: vec![0, 3, 3, 5],
             scroll_y: 0.0, viewport_height: TRACK_LIST_VIEW_HEIGHT,
-            selected_points: HashSet::new(), selected_links: 0, last_clicked: None,
+            selected_points: HashSet::new(), selected_links: 0, selected_joins: 0, last_clicked: None,
         };
         for (point, selected, expected) in [
             ((1, 0), true, 0), ((1, 2), true, 0), ((3, 0), true, 0),
@@ -281,6 +281,45 @@ mod tracklist_virtual_tests {
         state.clear_selected_points();
         assert_eq!(state.selected_links, 0);
         assert!(state.selected_points.is_empty());
+    }
+
+    #[test]
+    fn tracklist_join_count_matches_domain_after_toggles() {
+        let source = Arc::new(domain::Track {
+            id: 1, name: "join-test".into(), color: [0; 3], visible: true,
+            segments: [2, 1, 2, 0, 1].into_iter().map(|n| domain::TrackSegment {
+                points: (0..n).map(|i| domain::TrackPoint {
+                    lat: 55.0, lon: 37.0 + i as f64 * 0.0001, ele: None,
+                    time: None, hdop: None, speed_m_s: None,
+                }).collect(),
+            }).collect(), source: domain::FileSource::New,
+            props: domain::TrackProps::default(), area: None,
+            cached_points: 6, cached_distance_m: 0.0,
+        });
+        let rows = source.segments.iter().enumerate().flat_map(|(seg, segment)|
+            segment.points.iter().enumerate().map(move |(point, p)| TrackRowData {
+                pid: 0, sect: seg + 1, pt_idx: point, lat: p.lat, lon: p.lon,
+                ele: None, time: None, dist_m: 0.0, kph: 0.0, speed_m_s: None, hdop: None,
+            })).collect();
+        let mut state = TrackListState {
+            track_id: 1, source_track: source, rows, segment_offsets: vec![0, 2, 3, 5, 5, 6],
+            scroll_y: 0.0, viewport_height: TRACK_LIST_VIEW_HEIGHT,
+            selected_points: HashSet::new(), selected_links: 0, selected_joins: 0, last_clicked: None,
+        };
+        for (point, selected, expected) in [
+            ((1, 1), true, 0), ((2, 0), true, 1), ((3, 0), true, 2),
+            ((3, 1), true, 2), ((5, 0), true, 2), ((2, 0), false, 0),
+            ((2, 0), false, 0), ((2, 0), true, 2), ((2, 0), true, 2),
+        ] {
+            state.set_point_selected(point, selected);
+            let domain_selection = state.selected_points.iter().map(|&(s, p)| (s - 1, p)).collect();
+            assert_eq!(state.selected_joins, expected);
+            assert_eq!(domain::selected_segment_joins(&state.source_track.segments, &domain_selection).len(), expected);
+            state.refresh_selected_links();
+            assert_eq!(state.selected_joins, expected);
+        }
+        state.clear_selected_points();
+        assert_eq!(state.selected_joins, 0);
     }
 
     #[test]
@@ -312,6 +351,7 @@ pub(crate) struct TrackListState {
     pub viewport_height: f32,
     pub selected_points: HashSet<(usize, usize)>, // (sect, pt_idx)
     pub selected_links: usize,
+    pub selected_joins: usize,
     pub last_clicked: Option<(usize, usize)>,
 }
 
@@ -327,6 +367,7 @@ impl TrackListState {
     fn clear_selected_points(&mut self) {
         self.selected_points.clear();
         self.selected_links = 0;
+        self.selected_joins = 0;
     }
 
     fn refresh_selected_links(&mut self) {
@@ -334,6 +375,20 @@ impl TrackListState {
             point.checked_add(1).is_some_and(|next| self.row_index(sect, next).is_some()
                 && self.selected_points.contains(&(sect, next)))
         }).count();
+        self.selected_joins = self.selected_points.iter().filter(|&&(sect, point)| {
+            self.join_neighbors((sect, point)).1.is_some_and(|p| self.selected_points.contains(&p))
+        }).count();
+    }
+
+    fn join_neighbors(&self, (sect, point): (usize, usize)) -> (Option<(usize, usize)>, Option<(usize, usize)>) {
+        if self.row_index(sect, point).is_none() { return (None, None); }
+        let left = if point == 0 && sect > 1 {
+            let len = self.segment_offsets[sect - 1] - self.segment_offsets[sect - 2];
+            len.checked_sub(1).map(|last| (sect - 1, last))
+        } else { None };
+        let right = if self.row_index(sect, point + 1).is_none()
+            && self.row_index(sect + 1, 0).is_some() { Some((sect + 1, 0)) } else { None };
+        (left, right)
     }
 
     // Count adjacent selected pairs incrementally so the Break button does
@@ -344,10 +399,13 @@ impl TrackListState {
         let neighbors = [index.checked_sub(1), index.checked_add(1)].into_iter().flatten()
             .filter(|&next| self.row_index(sect, next).is_some()
                 && self.selected_points.contains(&(sect, next))).count();
+        let (left, right) = self.join_neighbors(point);
+        let joins = [left, right].into_iter().flatten().filter(|p| self.selected_points.contains(p)).count();
         if selected {
-            if self.selected_points.insert(point) { self.selected_links += neighbors; }
+            if self.selected_points.insert(point) { self.selected_links += neighbors; self.selected_joins += joins; }
         } else if self.selected_points.remove(&point) {
             self.selected_links -= neighbors;
+            self.selected_joins -= joins;
         }
     }
 }
@@ -663,7 +721,7 @@ pub(crate) enum Message {
     DraftWpTextColorChanged([u8; 3]), DraftWpBgColorChanged([u8; 3]), DraftWpCoordsChanged(String),
     DraftWpCategoryChanged(String), DraftWpAzimuthChanged(String),
     AddNewWaypoint, ToggleTrackSaveMenu, ToggleWpSaveMenu, RefreshSystemTheme, SimplifyTracks, SplitTrackBySegments, MergeTracks,
-    EditArea(u64), ConvertAreaToTrack(u64),
+    EditTrack(u64), EditArea(u64), ConvertAreaToTrack(u64),
     OpenTrackList(u64),
     CloseTrackList,
     TrackListScrolled { track_id: u64, y: f32, height: f32 },
@@ -671,6 +729,7 @@ pub(crate) enum Message {
     SelectTrackPoint(usize, usize), // (sect, pt_idx)
     DeleteSelectedTrackPoints { leave_gap: bool }, // false: stitch, true: split around deleted points
     BreakSelectedTrackPointLinks,
+    JoinSelectedTrackPointLinks,
     CenterOnTrackPoint(usize, usize),
     CenterOnSelectedTrackPoints,
     SplitTrackAtPoint(usize, usize),
@@ -682,6 +741,7 @@ pub(crate) enum Message {
     MapPressed(Point), MapReleased(Point),
     MapMiddlePressed(Point), MapMiddleReleased,
     DeleteSelectedPoints { leave_gap: bool }, // Shift+Delete leaves gaps
+    JoinSelectedPointLinks, // Alt+Backspace
     BreakSelectedPointLinks, // Alt+Delete: retain both ends
     InspectTrack(u64),
     InspectionClose,
@@ -784,7 +844,7 @@ pub(crate) enum Message {
     FoxySyncFileParsed(u64, foxysync::FileStamp, Option<PathBuf>, Result<Option<io::LoadedContent>, String>),
     FtpTracks, FtpWaypointNew, FtpNewDialog, FtpAppendDialog,
     FtpNewPicked(Option<PathBuf>), FtpAppendPicked(Option<PathBuf>),
-    FtpFolderChanged(String), FtpStart, FtpFinished(foxyupload::Report), FtpClose,
+    FtpFolderChanged(String), FtpStart, FtpProgressTick, FtpCancel, FtpCopyLog, FtpClose,
     SettingsFtpHostChanged(String), SettingsFtpPortChanged(String),
     SettingsFtpUserChanged(String), SettingsFtpPasswordChanged(String),
     SettingsFtpEnabledChanged(bool),
@@ -820,6 +880,55 @@ pub(crate) enum BasemapSource {
     Osm,
     Sentinel2,
     Esri,
+    OpenTopoMap,
+}
+
+impl BasemapSource {
+    // Preserve existing numeric layer IDs; menu ordering is independent.
+    pub(crate) const MENU: [Self; 4] = [Self::Osm, Self::OpenTopoMap, Self::Sentinel2, Self::Esri];
+
+    pub(crate) const fn index(self) -> usize {
+        match self { Self::Osm => 0, Self::Sentinel2 => 1, Self::Esri => 2, Self::OpenTopoMap => 3 }
+    }
+
+    pub(crate) fn from_index(index: usize) -> Option<Self> {
+        Self::MENU.into_iter().find(|source| source.index() == index)
+    }
+
+    pub(crate) const fn menu_name(self) -> &'static str {
+        match self {
+            Self::Osm => "Openstreetmap (HOT)",
+            Self::OpenTopoMap => "OpenTopoMap.cz",
+            Self::Sentinel2 => "Sentinel-2 cloudless",
+            Self::Esri => "ESRI World Imagery",
+        }
+    }
+
+    pub(crate) const fn zoom_bounds(self) -> (u8, u8) {
+        match self {
+            Self::Osm | Self::Esri => (0, 19),
+            Self::Sentinel2 => (0, 14),
+            Self::OpenTopoMap => (1, 18),
+        }
+    }
+
+    pub(crate) const fn request_limit(self) -> usize {
+        match self { Self::OpenTopoMap => 2, _ => osm::MAX_IN_FLIGHT }
+    }
+
+    fn tile_url(self, id: osm::TileId) -> String {
+        let (z, x, y) = id;
+        match self {
+            Self::Osm => format!("https://tile-a.openstreetmap.fr/hot/{z}/{x}/{y}.png"),
+            Self::OpenTopoMap => {
+                // Leaflet's default a/b/c sharding; a single shared request budget.
+                let subdomain = ['a', 'b', 'c'][((u64::from(x) + u64::from(y)) % 3) as usize];
+                format!("https://tile-{subdomain}.opentopomap.cz/{z}/{x}/{y}.png")
+            }
+            Self::Sentinel2 => format!("https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/{z}/{y}/{x}.jpg"),
+            Self::Esri => format!("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}.jpg"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -858,6 +967,7 @@ pub(crate) fn build_session(app: &App) -> session::Session {
     session::Session {
         version: 1,
         last_kit: app.last_kit.clone(),
+        last_session_file: app.last_session_file.clone(),
         last_open_dir: app.last_open_dir.clone(),
         last_save_dir: app.last_save_dir.clone(),
         ftp_remote_folder: app.ftp_remote_folder.clone(),
@@ -1013,7 +1123,9 @@ pub(crate) struct App {
     pub(crate) search_waypoints: String,
     pub(crate) ftp_enabled: bool,
     pub(crate) ftp_remote_folder: String,
+    pub(crate) ftp_job: Option<foxyupload::Job>,
     pub(crate) last_kit: Option<PathBuf>, 
+    pub(crate) last_session_file: Option<PathBuf>,
     pub(crate) last_open_dir: Option<PathBuf>,
     pub(crate) last_save_dir: Option<PathBuf>,
     pub(crate) palette: Vec<[u8; 3]>,
@@ -1107,7 +1219,7 @@ pub(crate) enum Modal {
     KitDownload { input: String, stage: kit_download::Stage, error: Option<String>, progress: kit_download::Progress },
     FtpConfirm { kind: FtpKind, folder: String, has_grid: bool },
     FtpProgress,
-    FtpResult(foxyupload::Report),
+    FtpResult(foxyupload::Report, foxyupload::Snapshot),
 }
 
 // A tinted modal backdrop must also capture pointer events: a plain
@@ -1240,15 +1352,7 @@ pub(crate) fn theme_for(selected: &iced::Theme, mode: AppTheme) -> iced::Theme {
 
 impl App {
     pub(crate) fn online_basemap(&self) -> Option<BasemapSource> {
-        if self.active == self.layers.len() {
-            Some(BasemapSource::Osm)
-        } else if self.active == self.layers.len() + 1 {
-            Some(BasemapSource::Sentinel2)
-        } else if self.active == self.layers.len() + 2 {
-            Some(BasemapSource::Esri)
-        } else {
-            None
-        }
+        self.active.checked_sub(self.layers.len()).and_then(BasemapSource::from_index)
     }
 
     pub(crate) fn effective_grid_color(&self) -> [u8; 3] {
@@ -1262,23 +1366,6 @@ impl App {
         self.online_basemap().is_some()
     }
     
-    fn tile_url(&self, id: osm::TileId) -> String {
-        match self.online_basemap() {
-            Some(BasemapSource::Osm) => format!(
-                "https://tile-a.openstreetmap.fr/hot/{}/{}/{}.png",
-                id.0, id.1, id.2
-            ),
-            Some(BasemapSource::Sentinel2) => format!(
-                "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/{}/{}/{}.jpg",
-                id.0, id.2, id.1   // ← ВАЖНО: {z}/{y}/{x}, не {z}/{x}/{y}
-            ),
-            Some(BasemapSource::Esri) => format!(
-                "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{}/{}/{}.jpg",
-                id.0, id.2, id.1   // порядок {z}/{y}/{x}, как у Sentinel-2
-            ),
-            None => String::new(),
-        }
-    }
     fn new(initial_theme_kind: AppTheme) -> (App, Task<Message>) {
         let args: Vec<String> = std::env::args().collect();
         // --- Читаем пользовательский конфиг ---
@@ -1340,7 +1427,7 @@ impl App {
                     tracks: session.tracks.into_iter().map(Arc::new).collect(), 
                     waypoints: session.waypoints.into_iter().map(Arc::new).collect(), 
                     next_id: session.next_id, selection: Selection::default(),
-                    ftp_enabled: cfg.ftp_enabled, ftp_remote_folder: session.ftp_remote_folder.clone(), last_kit: session.last_kit.clone(), modifiers: iced::keyboard::Modifiers::default(),
+                    ftp_enabled: cfg.ftp_enabled, ftp_job: None, ftp_remote_folder: session.ftp_remote_folder.clone(), last_kit: session.last_kit.clone(), last_session_file: session.last_session_file.clone(), modifiers: iced::keyboard::Modifiers::default(),
                     last_track_clicked: None, last_waypoint_clicked: None,
                     sidebar_drag: None, search_tracks: String::new(), search_waypoints: String::new(), search_focused: false,
                     palette: load_palette(), modal: None, update_check: update_check::Status::NotChecked, track_inspection: None, cleanup_diagnostics, track_backup: None, last_track_click: None,
@@ -1428,7 +1515,7 @@ impl App {
             osm_cache: osm::OsmCache::new(&cache_cfg), osm_client: osm::client(), osm_z: 0,
             tracks: Vec::new(), waypoints: Vec::new(), next_id: 0,
             selection: Selection::default(),
-            ftp_enabled: cfg.ftp_enabled, ftp_remote_folder: String::new(), last_kit: None, modifiers: iced::keyboard::Modifiers::default(),
+            ftp_enabled: cfg.ftp_enabled, ftp_job: None, ftp_remote_folder: String::new(), last_kit: None, last_session_file: None, modifiers: iced::keyboard::Modifiers::default(),
             last_track_clicked: None, last_waypoint_clicked: None,
             sidebar_drag: None, search_tracks: String::new(), search_waypoints: String::new(), search_focused: false,
             palette: load_palette(), modal: None, update_check: update_check::Status::NotChecked, track_inspection: None, cleanup_diagnostics, track_backup: None, last_track_click: None, show_color_picker: None,
@@ -1631,6 +1718,13 @@ impl App {
             iced::system::theme_changes().map(|_| Message::RefreshSystemTheme),
         ];
 
+        // The FTP worker never blocks the GUI executor. Poll its bounded log
+        // and completion state only while a transfer is active.
+        if self.ftp_job.is_some() {
+            subs.push(iced::time::every(std::time::Duration::from_millis(150))
+                .map(|_| Message::FtpProgressTick));
+        }
+
         // Refresh the download dialog only during an active transfer.
         if matches!(&self.modal, Some(Modal::KitDownload { stage: kit_download::Stage::Downloading, .. })) {
             subs.push(iced::time::every(std::time::Duration::from_millis(150))
@@ -1738,13 +1832,8 @@ impl App {
         if self.tile_fail_count.is_empty() { return false; }
         let Some(source) = self.online_basemap() else { return false; };
         let sz = self.last_bounds.get();
-        let max_z = match source {
-            BasemapSource::Sentinel2 => Some(14),
-            BasemapSource::Esri => Some(19),
-            BasemapSource::Osm => None,
-        };
         let (_, tiles) = osm::visible_tiles(self.cx, self.cy, self.scale,
-            sz.width as f64, sz.height as f64, max_z);
+            sz.width as f64, sz.height as f64, source.zoom_bounds());
         tiles.iter().any(|id| self.tile_fail_count.contains_key(id))
     }
 
@@ -1755,15 +1844,10 @@ impl App {
         };
 
         let sz = self.last_bounds.get();
-        let max_z = match source {
-            BasemapSource::Sentinel2 => Some(14u8),
-            BasemapSource::Esri => Some(19u8),
-            BasemapSource::Osm => None,
-        };
         let (z, mut tiles) = osm::visible_tiles(
             self.cx, self.cy, self.scale,
             sz.width as f64, sz.height as f64,
-            max_z,
+            source.zoom_bounds(),
         );
         self.osm_z = z;
         osm::prioritize_visible_tiles(&mut tiles);
@@ -1772,7 +1856,7 @@ impl App {
         // old online tile handles before scheduling the next requests.
         self.osm_cache.prune_for_view(&tiles);
 
-        // Four requests in flight *total*: each completion fills the free slot.
+        // One shared in-flight budget per source, not per host or batch.
         // Failed tiles become eligible again only after their retry deadline.
         let ids = osm::plan_tile_requests(
             &tiles,
@@ -1780,20 +1864,26 @@ impl App {
             &self.osm_cache.pending.borrow(),
             &self.tile_fail_count,
             std::time::Instant::now(),
+            source.request_limit(),
         );
         let mut tasks: Vec<Task<Message>> = Vec::new();
         for id in ids {
             let token = self.osm_cache.next_request_token();
             let client = self.osm_client.clone();
             let disk = self.osm_cache.disk_path(id);
-            let url = self.tile_url(id);
+            let url = source.tile_url(id);
+            let otm_pause = self.osm_cache.otm_pause.clone();
 
             let (task, handle) = Task::perform(
                 async move {
                     let format = osm::format_for_source(source);
-                    osm::load_validated_tile(&disk, format, || async move {
-                        osm::download_tile(&client, &url).await
-                    }).await
+                    if source == BasemapSource::OpenTopoMap {
+                        osm::load_otm_tile(&disk, &client, &url, &otm_pause).await
+                    } else {
+                        osm::load_validated_tile(&disk, format, || async move {
+                            osm::download_tile(&client, &url).await
+                        }).await
+                    }
                 },
                 move |result| Message::OsmTileLoaded(source, id, token, result),
             ).abortable();
@@ -1815,6 +1905,7 @@ impl App {
                 let cached = self.osm_cache.mem.borrow().len();
                 let label = match src {
                     BasemapSource::Osm => "OSM",
+                    BasemapSource::OpenTopoMap => "OpenTopoMap.cz",
                     BasemapSource::Sentinel2 => "Sentinel-2",
                     BasemapSource::Esri => "ESRI",
                 };
@@ -2077,7 +2168,7 @@ impl App {
                 container(modal_ui).center_x(Length::Fill).center_y(Length::Fill)
                     .padding(modal_drag_padding(self.modal_drag_offset))
             ].into()
-        } else if matches!(self.modal.as_ref(), Some(Modal::FtpConfirm { .. } | Modal::FtpProgress | Modal::FtpResult(_))) {
+        } else if matches!(self.modal.as_ref(), Some(Modal::FtpConfirm { .. } | Modal::FtpProgress | Modal::FtpResult(..))) {
             let modal_ui = self.view_ftp_modal();
             stack![
                 base_ui,

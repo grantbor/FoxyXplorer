@@ -7,8 +7,8 @@ const INDEX_TEMPLATE: &str = r#"<!doctype html>
 main{text-align:center;background:white;padding:38px 24px;border-radius:16px;box-shadow:0 5px 28px #0001;width:min(92vw,400px)}
 h1{font-size:28px;margin:0 0 26px}button{background:#ff6600;color:white;border:0;border-radius:8px;padding:14px 30px;font:600 17px system-ui;cursor:pointer}button:disabled{opacity:.55;cursor:wait}
 #status{min-height:28px;margin-top:20px;font-size:15px}small{color:#667085;display:block;margin-top:14px}
-</style></head><body><main><h1>FoxyDrop</h1><input type="file" id="file" accept=".gpx,.ms,.plt,.kml,.wpt,.fit" hidden>
-<button id="pick">{{pick}}</button><div id="status" role="status" aria-live="polite"></div><small>GPX · MS · PLT · KML · WPT · FIT</small></main>
+</style></head><body><main><h1>FoxyDrop</h1><input type="file" id="file" accept=".gpx,.ms,.plt,.kml,.wpt,.fit,.trk" hidden>
+<button id="pick">{{pick}}</button><div id="status" role="status" aria-live="polite"></div><small>GPX · MS · PLT · KML · WPT · FIT · TRK</small></main>
 <script>
 const file=document.getElementById('file'), button=document.getElementById('pick'), status=document.getElementById('status');
 let clearTimer;
@@ -39,8 +39,8 @@ pub fn render() -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn picker_accepts_and_displays_fit() {
-        assert!(super::INDEX_TEMPLATE.contains("accept=\".gpx,.ms,.plt,.kml,.wpt,.fit\""));
-        assert!(super::INDEX_TEMPLATE.contains("WPT · FIT"));
+    fn picker_accepts_and_displays_fit_and_trk() {
+        assert!(super::INDEX_TEMPLATE.contains("accept=\".gpx,.ms,.plt,.kml,.wpt,.fit,.trk\""));
+        assert!(super::INDEX_TEMPLATE.contains("WPT · FIT · TRK"));
     }
 }
