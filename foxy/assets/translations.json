@@ -2814,5 +2814,89 @@
   "ftp_copy_log": {
     "ru": "Копировать журнал",
     "en": "Copy log"
+  },
+  "perf_title": {
+    "ru": "Диагностика производительности",
+    "en": "Performance diagnostics"
+  },
+  "perf_map_calls": {
+    "ru": "Вызовы отрисовки карты",
+    "en": "Map draw calls"
+  },
+  "perf_objects": {
+    "ru": "Треки / вершины / путевые точки",
+    "en": "Tracks / vertices / waypoints"
+  },
+  "perf_line_points": {
+    "ru": "Вершин в последнем построении обычных линий",
+    "en": "Vertices in last normal line build"
+  },
+  "perf_misses": {
+    "ru": "промахов за интервал",
+    "en": "misses in interval"
+  },
+  "perf_ozf_evictions": {
+    "ru": "вытеснений за интервал",
+    "en": "evictions in interval"
+  },
+  "perf_online": {
+    "ru": "Онлайн-кэш",
+    "en": "Online cache"
+  },
+  "perf_disk": {
+    "ru": "Диск",
+    "en": "Disk"
+  },
+  "perf_timing_legend": {
+    "ru": "Время на стороне CPU, мс: вызовы / среднее / максимум за интервал / пик с момента сброса",
+    "en": "CPU-side elapsed time, ms: calls / mean / interval max / peak since reset"
+  },
+  "perf_update": {
+    "ru": "События",
+    "en": "Update"
+  },
+  "perf_view": {
+    "ru": "Интерфейс",
+    "en": "View"
+  },
+  "perf_map_build": {
+    "ru": "Построение подложки",
+    "en": "Basemap build"
+  },
+  "perf_track_draw": {
+    "ru": "Отрисовка треков и объектов",
+    "en": "Track/object draw"
+  },
+  "perf_track_lines": {
+    "ru": "Построение линий",
+    "en": "Line build"
+  },
+  "perf_session_save": {
+    "ru": "Сохранение сессии",
+    "en": "Session save"
+  },
+  "perf_waiting": {
+    "ru": "Сбор показателей…",
+    "en": "Collecting measurements…"
+  },
+  "perf_copy": {
+    "ru": "Копировать отчёт",
+    "en": "Copy report"
+  },
+  "perf_reset": {
+    "ru": "Сбросить",
+    "en": "Reset"
+  },
+  "perf_session_read": {
+    "ru": "Чтение сессии",
+    "en": "Session read"
+  },
+  "perf_viewport": {
+    "ru": "Область карты, лог. пикс.",
+    "en": "Map viewport, logical px"
+  },
+  "perf_scale": {
+    "ru": "Масштаб (м/лог. пикс.)",
+    "en": "Scale (m/logical px)"
   }
 }

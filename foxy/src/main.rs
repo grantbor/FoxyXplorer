@@ -14,6 +14,8 @@ mod domain;
 mod io;
 mod wpt_import;
 mod osm;
+mod ozf_cache;
+mod perf;
 mod wiki;
 mod wikimapia;
 mod update_check;
@@ -670,6 +672,7 @@ fn copy_kit_grid_if_missing(root: &Path, source: &Path) -> Result<(), String> {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
+    PerfTick, PerfCopy, PerfReset,
     // OS file / directory drop and sidebar reordering.
     ExternalPathDropped(PathBuf),
     SidebarDragStart(SidebarKind, u64),
@@ -1003,8 +1006,12 @@ pub(crate) fn build_session(app: &App) -> session::Session {
 }
 
 pub(crate) fn save_session(app: &App) {
+    let started = app.perf.as_ref().map(|_| std::time::Instant::now());
     let sess = build_session(app);
     session::write_session(&sess);
+    if let (Some(perf), Some(started)) = (&app.perf, started) {
+        perf.session_save.record(started.elapsed());
+    }
 }
 
 /// Transient review state: never serialized. All selections are suggestions,
@@ -1102,7 +1109,7 @@ pub(crate) struct App {
     pub(crate) osm_canvas_cache: Cache,
     pub(crate) tracks_cache: canvas::tracks::TrackRenderCache,
     pub(crate) track_display_mode: track_display::Mode,
-    pub(crate) tile_handles: RefCell<HashMap<(usize, usize, u32, u32), Option<ImageHandle>>>,
+    pub(crate) tile_handles: RefCell<ozf_cache::TileCache<ImageHandle>>,
     pub(crate) dragging: bool,
     pub(crate) middle_panning: bool,
     pub(crate) cursor: Option<Point>,
@@ -1111,6 +1118,7 @@ pub(crate) struct App {
     pub(crate) cursor_status: String,
     pub(crate) status_notice: Option<(String, std::time::Instant)>,
     pub(crate) last_geom_ms: Cell<f64>,
+    pub(crate) perf: Option<perf::Perf>,
     pub(crate) last_bounds: Cell<Size>,
     pub(crate) osm_cache: osm::OsmCache,
     pub(crate) osm_client: reqwest::Client,
@@ -1372,7 +1380,7 @@ impl App {
         self.online_basemap().is_some()
     }
     
-    fn new(initial_theme_kind: AppTheme) -> (App, Task<Message>) {
+    fn new(initial_theme_kind: AppTheme, first_session_read: Option<std::time::Duration>) -> (App, Task<Message>) {
         let args: Vec<String> = std::env::args().collect();
         // --- Читаем пользовательский конфиг ---
         let cfg = crate::config::load();
@@ -1384,6 +1392,10 @@ impl App {
         // One-click cleanup is the default; --cleanup restores the complete
         // diagnostic panel for field tests without persisting any preference.
         let cleanup_diagnostics = cleanup_diagnostics_requested(&args);
+        let perf = perf::requested(&args).then(perf::Perf::default);
+        if let (Some(perf), Some(elapsed)) = (&perf, first_session_read) {
+            perf.session_read.record(elapsed);
+        }
         let dir_arg = args.iter().skip(1).find(|a| !a.starts_with("--")).cloned();
 
         let cache_cfg = osm::OsmCacheConfig {
@@ -1393,7 +1405,12 @@ impl App {
         };
 
         if !force_osm {
-            if let Some(session) = session::load_session() {
+            let started = perf.as_ref().map(|_| std::time::Instant::now());
+            let restored = session::load_session();
+            if let (Some(perf), Some(started)) = (&perf, started) {
+                perf.session_read.record(started.elapsed());
+            }
+            if let Some(session) = restored {
                 let mut app = App {
                     layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
                     show_grid: true, show_utm_grid: false, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
@@ -1427,8 +1444,8 @@ impl App {
                     cx: 0.0, cy: 0.0, scale: 1.0,
                     canvas_cache: Cache::default(), grid_cache: Cache::default(), wiki_cache: Cache::default(), osm_canvas_cache: Cache::default(),
                     tracks_cache: canvas::tracks::TrackRenderCache::default(), track_display_mode: track_display::Mode::default(),
-                    tile_handles: RefCell::new(HashMap::new()), dragging: false, middle_panning: false, cursor: None, map_cursor_inside: false,
-                    status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
+                    tile_handles: RefCell::new(ozf_cache::TileCache::new()), dragging: false, middle_panning: false, cursor: None, map_cursor_inside: false,
+                    status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), perf, last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
                     osm_cache: osm::OsmCache::new(&cache_cfg), osm_client: osm::client(), osm_z: 0,
                     tracks: session.tracks.into_iter().map(Arc::new).collect(), 
                     waypoints: session.waypoints.into_iter().map(Arc::new).collect(), 
@@ -1516,8 +1533,8 @@ impl App {
                     sync_waypoint_slots: HashMap::new(),
             cx: 0.0, cy: 0.0, scale: 1.0,
             canvas_cache: Cache::default(), grid_cache: Cache::default(), wiki_cache: Cache::default(), osm_canvas_cache: Cache::default(), tracks_cache: canvas::tracks::TrackRenderCache::default(), track_display_mode: track_display::Mode::default(),
-            tile_handles: RefCell::new(HashMap::new()), dragging: false, middle_panning: false, cursor: None, map_cursor_inside: false,
-            status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
+            tile_handles: RefCell::new(ozf_cache::TileCache::new()), dragging: false, middle_panning: false, cursor: None, map_cursor_inside: false,
+            status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), perf, last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
             osm_cache: osm::OsmCache::new(&cache_cfg), osm_client: osm::client(), osm_z: 0,
             tracks: Vec::new(), waypoints: Vec::new(), next_id: 0,
             selection: Selection::default(),
@@ -1724,6 +1741,11 @@ impl App {
             iced::system::theme_changes().map(|_| Message::RefreshSystemTheme),
         ];
 
+        if self.perf.is_some() {
+            subs.push(iced::time::every(std::time::Duration::from_secs(1))
+                .map(|_| Message::PerfTick));
+        }
+
         // The FTP worker never blocks the GUI executor. Poll its bounded log
         // and completion state only while a transfer is active.
         if self.ftp_job.is_some() {
@@ -1906,6 +1928,15 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        let started = self.perf.as_ref().map(|_| std::time::Instant::now());
+        let element = self.view_inner();
+        if let (Some(perf), Some(started)) = (&self.perf, started) {
+            perf.view.record(started.elapsed());
+        }
+        element
+    }
+
+    fn view_inner(&self) -> Element<'_, Message> {
         let name = match self.online_basemap() {
             Some(src) => {
                 let pending = self.osm_cache.pending.borrow().len();
@@ -2055,6 +2086,9 @@ impl App {
                     right_info,
                 ].align_y(Alignment::Center)
             );
+            if let Some(perf) = &self.perf {
+                layout = layout.push(perf.panel());
+            }
             let base: Element<'_, Message> = layout.into();
             if self.compact_view {
                 stack![base, self.view_fullscreen_lists_overlay()].into()
@@ -2370,7 +2404,10 @@ fn main() -> iced::Result {
     };
 
     // 2. Читаем сессию (как было)
+    let perf_enabled = std::env::args().skip(1).any(|arg| arg == "--perf");
+    let started = perf_enabled.then(std::time::Instant::now);
     let session = session::load_session();
+    let first_session_read = started.map(|instant| instant.elapsed());
     
     #[cfg(target_os = "linux")]
     let platform_specific = PlatformSpecific {
@@ -2401,7 +2438,7 @@ fn main() -> iced::Result {
     }
     i18n::set_lang("ru");   // default    
     iced::application(
-        move || App::new(initial_mode),
+        move || App::new(initial_mode, first_session_read),
         App::update,
         App::view,
     )

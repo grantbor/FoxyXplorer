@@ -390,10 +390,12 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
         let app = self.app;
         let started = Instant::now();
         app.last_bounds.set(bounds.size());
+        let mut rebuilt = false;
 
         let geom = if let Some(source) = app.online_basemap() {
             app.osm_canvas_cache
                 .draw(renderer, bounds.size(), |frame| {
+                    rebuilt = true;
                     frame.fill_rectangle(
                         Point::ORIGIN,
                         bounds.size(),
@@ -449,12 +451,15 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
         } else {
             app.canvas_cache
                 .draw(renderer, bounds.size(), |frame| {
+                    rebuilt = true;
                     frame.fill_rectangle(
                         Point::ORIGIN,
                         bounds.size(),
                         Color::from_rgba8(38, 38, 42, 1.0),
                     );
 
+                    let mut tile_cache = app.tile_handles.borrow_mut();
+                    tile_cache.begin_view();
                     if let Some(layer) = app.layers.get(app.active) {
                         let g = &layer.georef;
                         let a = affine(g, app.cx, app.cy);
@@ -545,14 +550,13 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
                                                 }
 
                                                 let key = (app.active, lidx, tx, ty);
-                                                let cached = app
-                                                    .tile_handles
-                                                    .borrow()
-                                                    .get(&key)
-                                                    .cloned();
+                                                let cached = tile_cache.get(key);
                                                 let handle_opt = match cached {
                                                     Some(h) => h,
                                                     None => {
+                                                        if let Some(perf) = &app.perf {
+                                                            perf.ozf_misses.set(perf.ozf_misses.get().saturating_add(1));
+                                                        }
                                                         let rgba = layer
                                                             .ozf
                                                             .borrow_mut()
@@ -565,9 +569,7 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
                                                                 r,
                                                             )
                                                         });
-                                                        app.tile_handles
-                                                            .borrow_mut()
-                                                            .insert(key, h.clone());
+                                                        tile_cache.insert(key, h.clone());
                                                         h
                                                     }
                                                 };
@@ -585,11 +587,19 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
                             }
                         }
                     }
+                    let evicted = tile_cache.finish_view();
+                    if let Some(perf) = &app.perf {
+                        perf.ozf_evictions.set(perf.ozf_evictions.get().saturating_add(evicted));
+                    }
                 })
         };
 
         app.last_geom_ms
             .set(started.elapsed().as_secs_f64() * 1000.0);
+        if let Some(perf) = &app.perf {
+            perf.map_calls.set(perf.map_calls.get().saturating_add(1));
+            if rebuilt { perf.map_build.record(started.elapsed()); }
+        }
         vec![geom]
     }
 }

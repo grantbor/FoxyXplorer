@@ -308,11 +308,16 @@ impl App {
     }
 
     fn save_named_session(&mut self, path: PathBuf) -> bool {
+        let started = self.perf.as_ref().map(|_| Instant::now());
         let mut sess = crate::build_session(self);
         // The name is local UI state, not the identity of a portable file.
         // Loading a moved/copied .foxy must remember the actual opened path.
         sess.last_session_file = None;
-        match session::write_session_to(&sess, &path) {
+        let result = session::write_session_to(&sess, &path);
+        if let (Some(perf), Some(started)) = (&self.perf, started) {
+            perf.session_save.record(started.elapsed());
+        }
+        match result {
             Ok(()) => {
                 self.status = format!("{} {}", t!("msg_0227"), path.display());
                 self.last_session_file = Some(path);
@@ -745,6 +750,30 @@ impl App {
     }
 
     pub(crate) fn update(&mut self, m: Message) -> Task<Message> {
+        // Diagnostic messages must not trigger the ordinary map/DEM scheduler.
+        match &m {
+            Message::PerfTick => {
+                if let Some(perf) = &self.perf { perf.sample(self); }
+                return Task::none();
+            }
+            Message::PerfCopy => {
+                return self.perf.as_ref().map_or_else(Task::none, |p| iced::clipboard::write(p.report()));
+            }
+            Message::PerfReset => {
+                if let Some(perf) = &self.perf { perf.reset(); }
+                return Task::none();
+            }
+            _ => {}
+        }
+        let started = self.perf.as_ref().map(|_| Instant::now());
+        let task = self.update_inner(m);
+        if let (Some(perf), Some(started)) = (&self.perf, started) {
+            perf.update.record(started.elapsed());
+        }
+        task
+    }
+
+    fn update_inner(&mut self, m: Message) -> Task<Message> {
         let before = self.status.clone();
         if self.area_edit_is_blocked(&m) {
             self.status = t!("area_blocked").into();
@@ -820,6 +849,7 @@ impl App {
 
     fn dispatch_message(&mut self, m: Message) -> Task<Message> {
         match m {
+            Message::PerfTick | Message::PerfCopy | Message::PerfReset => return Task::none(),
             // --- View & Canvas ---
             Message::MapPressed(_) | Message::MapReleased(_)
             | Message::MapMiddlePressed(_) | Message::MapMiddleReleased | Message::CircleDragReleased | Message::Moved(_) | Message::MapCursorExited | Message::Scrolled(_)
@@ -3199,7 +3229,12 @@ impl App {
             Message::SaveAndLoadSessionSaved(None) => { self.modal = None; }
 
             Message::LoadSessionPicked(Some(path)) => {
-                if let Some(sess) = session::load_session_from(&path) {
+                let started = self.perf.as_ref().map(|_| Instant::now());
+                let session = session::load_session_from(&path);
+                if let (Some(perf), Some(started)) = (&self.perf, started) {
+                    perf.session_read.record(started.elapsed());
+                }
+                if let Some(sess) = session {
                     self.apply_session(sess);
                     self.last_session_file = Some(path);
                     // In a session without local maps the OSM base map becomes

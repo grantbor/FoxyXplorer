@@ -205,6 +205,11 @@ fn history_ram_bytes(
     total
 }
 
+pub(crate) fn memory_stats(app: &crate::App) -> (usize, u64) {
+    (history_ram_bytes(&app.undo_stack, &app.redo_stack, &app.tracks, &app.waypoints),
+     disk_bytes(&app.undo_stack, &app.redo_stack))
+}
+
 fn ram_entries(stack: &[HistoryEntry]) -> usize {
     stack.iter().filter(|entry| matches!(entry, HistoryEntry::Memory(_))).count()
 }

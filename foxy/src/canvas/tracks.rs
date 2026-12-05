@@ -455,6 +455,7 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
         _cursor: iced::mouse::Cursor,
     ) -> Vec<Geometry> {
         let app = self.app;
+        let started = app.perf.as_ref().map(|_| std::time::Instant::now());
         let cache = &app.tracks_cache;
         let display_colors = cache.colors(app);
         let display_color = |t: &crate::domain::Track| {
@@ -480,7 +481,11 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                 table.is_some_and(|state| state.track_id == t.id))
         };
 
+        let lines_started = app.perf.as_ref().map(|_| std::time::Instant::now());
+        let mut lines_rebuilt = false;
+        let mut line_points = 0usize;
         let lines = cache.lines.draw(renderer, bounds.size(), |frame| {
+            lines_rebuilt = true;
             // ==========================================
             // ПРОХОД 1: Рисуем линии треков
             // ==========================================
@@ -499,6 +504,7 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
 
                 for seg in &t.segments {
                     if seg.points.len() < 2 { continue; }
+                    if app.perf.is_some() { line_points = line_points.saturating_add(seg.points.len()); }
 
                     let screen_pts: Vec<Point> = seg.points.iter().map(|pt| {
                         let (mx, my) = merc_of(pt.lon, pt.lat);
@@ -669,6 +675,12 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
 
         // The white marker layer is independent of point selection. In
         // particular a click in a 30k-row TrackList does not project 30k fixes.
+        if let (Some(perf), Some(started)) = (&app.perf, lines_started) {
+            if lines_rebuilt {
+                perf.track_lines.record(started.elapsed());
+                perf.line_points.set(Some(line_points));
+            }
+        }
         let markers = cache.markers.draw(renderer, bounds.size(), |frame| {
             for t in &app.tracks {
                 if !draw_markers_for(t) { continue; }
@@ -1175,6 +1187,9 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                 }
             }
         });
+        if let (Some(perf), Some(started)) = (&app.perf, started) {
+            perf.track_draw.record(started.elapsed());
+        }
         vec![lines, markers, selected, decorations, table_crosshair]
     }
 }

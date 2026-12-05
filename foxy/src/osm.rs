@@ -588,6 +588,14 @@ impl OsmCache {
     // Protect all currently visible tiles, even if an unusually large window
     // requires more than the nominal budget. Never cause a visible tile to be
     // evicted and immediately re-requested by the next scheduler pass.
+    pub(crate) fn memory_stats(&self) -> (usize, usize) {
+        let tiles = self.mem.borrow();
+        let usage = self.memory_use.borrow();
+        let bytes = tiles.keys().fold(0usize, |total, id|
+            total.saturating_add(usage.get(id).map_or(0, |u| u.estimated_bytes)));
+        (tiles.len(), bytes)
+    }
+
     pub fn prune_for_view(&self, visible: &[TileId]) {
         self.prune_with_limits(visible, MAX_MEMORY_TILES, MAX_MEMORY_ESTIMATED_BYTES);
     }
