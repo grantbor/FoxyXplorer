@@ -1,15 +1,15 @@
-//! RAM-bounded undo history. Arc shares unchanged tracks; older states are
-//! serialized to private temporary files and read only when reached by Undo.
+//! RAM-bounded undo history. Track versions share unchanged geometry; older
+//! states are serialized to private MessagePack files and read on demand.
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{self, Track, TrackPoint, TrackSegment, Waypoint};
+use crate::domain::{self, Track, Waypoint};
 use crate::UndoState;
 
 const MAX_RAM_STEPS: usize = 6;
@@ -99,18 +99,18 @@ impl UndoStorage {
 
     fn spill(&mut self, state: &UndoState) -> io::Result<DiskSlot> {
         let sequence = self.sequence;
-        let path = self.directory()?.join(format!("{:016x}.json", sequence));
+        let path = self.directory()?.join(format!("{:016x}.mpk", sequence));
         self.sequence = self.sequence.wrapping_add(1);
         let file = OpenOptions::new().write(true).create_new(true).open(&path)?;
         let result = (|| -> io::Result<()> {
-            let mut writer = BufWriter::new(file);
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
             let snapshot = SnapshotRef {
                 tracks: state.tracks.iter().map(Arc::as_ref).collect(),
                 waypoints: state.waypoints.iter().map(Arc::as_ref).collect(),
                 next_id: state.next_id,
                 label: &state.label,
             };
-            serde_json::to_writer(&mut writer, &snapshot).map_err(io::Error::other)?;
+            rmp_serde::encode::write(&mut writer, &snapshot).map_err(io::Error::other)?;
             writer.flush()
         })();
         if let Err(err) = result {
@@ -142,8 +142,12 @@ pub(crate) fn pop(stack: &mut Vec<HistoryEntry>) -> io::Result<Option<UndoState>
         }
         Some(HistoryEntry::Disk(slot)) => {
             let input = File::open(&slot.path)?;
-            let snapshot: SnapshotOwned = serde_json::from_reader(BufReader::new(input))
+            let mut reader = BufReader::with_capacity(64 * 1024, input);
+            let snapshot: SnapshotOwned = rmp_serde::decode::from_read(&mut reader)
                 .map_err(io::Error::other)?;
+            if !reader.fill_buf()?.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "trailing undo snapshot data"));
+            }
             let tracks = snapshot.tracks.into_iter().map(|mut track| {
                 // Cached values are excluded from serialization by Track.
                 domain::recompute_track_stats(&mut track);
@@ -161,17 +165,21 @@ pub(crate) fn pop(stack: &mut Vec<HistoryEntry>) -> io::Result<Option<UndoState>
     }
 }
 
-// Count each Arc allocation once, excluding objects already owned by the live
-// session. The estimate is intentionally approximate; Vec capacity is included.
+// Count each Track and geometry allocation independently, excluding any
+// allocation already owned by the live session. The estimate is approximate;
+// Vec capacity is included, but allocator and derived-cache overhead is not.
 fn history_ram_bytes(
     undo: &[HistoryEntry], redo: &[HistoryEntry],
     live_tracks: &[Arc<Track>], live_waypoints: &[Arc<Waypoint>],
 ) -> usize {
     let live_t: HashSet<usize> = live_tracks.iter()
         .map(|v| Arc::as_ptr(v) as usize).collect();
+    let live_g: HashSet<usize> = live_tracks.iter()
+        .map(|v| v.segments.identity() as usize).collect();
     let live_w: HashSet<usize> = live_waypoints.iter()
         .map(|v| Arc::as_ptr(v) as usize).collect();
     let mut seen_t = HashSet::new();
+    let mut seen_g = HashSet::new();
     let mut seen_w = HashSet::new();
     let mut total = 0usize;
     for entry in undo.iter().chain(redo.iter()) {
@@ -179,17 +187,15 @@ fn history_ram_bytes(
         for track in &state.tracks {
             let ptr = Arc::as_ptr(track) as usize;
             if live_t.contains(&ptr) || !seen_t.insert(ptr) { continue; }
-            let mut size = std::mem::size_of::<Track>()
+            let size = std::mem::size_of::<Track>()
                 + track.name.capacity() + track.props.description.capacity()
                 + track.props.date_str.capacity() + track.props.callsign.capacity()
-                + track.props.suffix.capacity()
-                + track.segments.capacity() * std::mem::size_of::<TrackSegment>();
-            for segment in &track.segments {
-                size = size.saturating_add(
-                    segment.points.capacity() * std::mem::size_of::<TrackPoint>()
-                );
-            }
+                + track.props.suffix.capacity();
             total = total.saturating_add(size);
+            let geometry = track.segments.identity() as usize;
+            if !live_g.contains(&geometry) && seen_g.insert(geometry) {
+                total = total.saturating_add(track.segments.allocated_bytes());
+            }
         }
         for point in &state.waypoints {
             let ptr = Arc::as_ptr(point) as usize;
@@ -281,7 +287,7 @@ pub(crate) fn rebalance(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{FileSource, TrackProps};
+    use crate::domain::{FileSource, TrackProps, TrackPoint, TrackSegment};
 
     fn state(id: u64) -> UndoState {
         let mut track = Track {
@@ -289,7 +295,7 @@ mod tests {
             segments: vec![TrackSegment { points: vec![TrackPoint {
                 lon: 10.0 + id as f64, lat: 40.0, ele: Some(132.2),
                 time: None, hdop: None, speed_m_s: None,
-            }] }], source: FileSource::New, props: TrackProps::default(),
+            }] }].into(), source: FileSource::New, props: TrackProps::default(),
             area: None, cached_points: 1, cached_distance_m: 0.0,
         };
         domain::recompute_track_stats(&mut track);
@@ -344,6 +350,65 @@ mod tests {
             next_id: 6, label: "Still live".to_owned(),
         });
         assert_eq!(history_ram_bytes(&[with_live], &[], &[shared], &[]), 0);
+    }
+
+    #[test]
+    fn metadata_edits_share_geometry_until_a_point_is_changed() {
+        let mut before = state(5);
+        let original = Arc::make_mut(&mut before.tracks[0]);
+        let point = original.segments[0].points[0].clone();
+        original.segments[0].points = vec![point; 4096];
+        domain::recompute_track_stats(original);
+        let geometry = original.segments.identity();
+        let mut live = before.tracks[0].clone();
+        Arc::make_mut(&mut live).props.line_color = [1, 2, 3];
+        Arc::make_mut(&mut live).name = "Renamed".into();
+        assert_eq!(live.segments.identity(), geometry);
+        assert_eq!(before.tracks[0].name, "Track 5");
+        assert_ne!(before.tracks[0].props.line_color, live.props.line_color);
+        let mut undo = vec![HistoryEntry::Memory(before)];
+        let small = history_ram_bytes(&undo, &[], std::slice::from_ref(&live), &[]);
+        assert!(small > 0 && small < 4096);
+        Arc::make_mut(&mut live).segments[0].points[0].lon += 1.0;
+        assert_ne!(live.segments.identity(), geometry);
+        assert!(history_ram_bytes(&undo, &[], std::slice::from_ref(&live), &[]) >=
+            4096 * std::mem::size_of::<TrackPoint>());
+        let restored = pop(&mut undo).unwrap().unwrap();
+        assert_eq!(restored.tracks[0].segments[0].points[0].lon, 15.0);
+        assert_eq!(restored.tracks[0].segments.identity(), geometry);
+        assert_eq!(live.segments[0].points[0].lon, 16.0);
+    }
+
+    #[test]
+    fn different_track_versions_count_shared_geometry_once() {
+        let first = state(7);
+        let geometry_bytes = first.tracks[0].segments.allocated_bytes();
+        let mut modified = first.tracks[0].as_ref().clone();
+        modified.visible = false;
+        let second = UndoState {
+            tracks: vec![Arc::new(modified)], waypoints: Vec::new(),
+            next_id: 8, label: "Hide".into(),
+        };
+        // A separate track allocation, such as a duplicate with a new ID,
+        // may still share the same geometry with both historic versions.
+        let mut live_copy = second.tracks[0].as_ref().clone();
+        live_copy.id = 99;
+        let entries = [HistoryEntry::Memory(first), HistoryEntry::Memory(second)];
+        let without_live = history_ram_bytes(&entries, &[], &[], &[]);
+        let with_live = history_ram_bytes(&entries, &[], &[Arc::new(live_copy)], &[]);
+        assert_eq!(without_live - with_live, geometry_bytes);
+    }
+
+    #[test]
+    fn trailing_binary_data_does_not_consume_step() {
+        let mut storage = UndoStorage::default();
+        let slot = storage.spill(&state(0)).unwrap();
+        let mut output = OpenOptions::new().append(true).open(&slot.path).unwrap();
+        output.write_all(&[0xc0]).unwrap();
+        drop(output);
+        let mut stack = vec![HistoryEntry::Disk(slot)];
+        assert!(pop(&mut stack).is_err());
+        assert_eq!(stack.len(), 1);
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::cell::{OnceCell, Ref, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Weak};
-use crate::domain::Track;
+use crate::domain::{Track, TrackSegment};
 use iced::{Color, Point, Rectangle, Renderer, Theme};
 use crate::util::geo::merc_of;
 use crate::{App, Message};
@@ -232,11 +232,11 @@ impl SegmentCull {
     }
 }
 
-// Derived geometry only. A weak reference identifies the exact Track version
-// without retaining its data or causing Arc::make_mut to clone its vertices.
-// A weak reference also prevents address reuse while an entry is cached.
+// Derived geometry only. A weak reference identifies the exact geometry
+// version without retaining it. Metadata-only edits keep this identity;
+// SharedSegments' copy-on-write detaches it before any mutable access.
 struct ProjectedTrack {
-    source: Weak<Track>,
+    source: Weak<Vec<TrackSegment>>,
     segments: Vec<Vec<(f64, f64)>>,
     culling: Vec<SegmentCull>,
     vertices: usize,
@@ -251,7 +251,7 @@ impl ProjectionCache {
     fn retain_current(&mut self, tracks: &[Arc<Track>], inspected: Option<u64>) {
         let current: HashSet<_> = tracks.iter()
             .filter(|t| t.visible || inspected == Some(t.id))
-            .map(|t| (t.id, Arc::as_ptr(t)))
+            .map(|t| (t.id, t.segments.identity()))
             .collect();
         self.tracks.retain(|id, entry| current.contains(&(*id, entry.source.as_ptr())));
     }
@@ -263,13 +263,13 @@ impl ProjectionCache {
         let entry = self.tracks.entry(track.id).or_insert_with(|| ProjectedTrack {
             source: Weak::new(), segments: Vec::new(), culling: Vec::new(), vertices: 0,
         });
-        if entry.source.as_ptr() != Arc::as_ptr(track) {
+        if entry.source.as_ptr() != track.segments.identity() {
             let segments: Vec<Vec<_>> = track.segments.iter().map(|segment| {
                 segment.points.iter().map(|p| merc_of(p.lon, p.lat)).collect()
             }).collect();
             rebuilt = segments.iter().map(Vec::len).sum();
             let culling = segments.iter().map(|seg| SegmentCull::new(seg)).collect();
-            *entry = ProjectedTrack { source: Arc::downgrade(track), segments, culling, vertices: rebuilt };
+            *entry = ProjectedTrack { source: track.segments.downgrade(), segments, culling, vertices: rebuilt };
         }
         (&entry.segments, rebuilt, &entry.culling)
     }
@@ -1670,7 +1670,7 @@ mod projection_cache_tests {
         Arc::new(Track {
             id, name: String::new(), color: [0; 3], visible: true,
             segments: vec![TrackSegment { points: vec![point(37.1, 55.2), point(37.2, 55.3)] },
-                TrackSegment { points: vec![] }, TrackSegment { points: vec![point(-179.0, -70.0)] }],
+                TrackSegment { points: vec![] }, TrackSegment { points: vec![point(-179.0, -70.0)] }].into(),
             source: FileSource::New, props: Default::default(), area: None,
             cached_points: 3, cached_distance_m: 0.0,
         })
@@ -1693,6 +1693,23 @@ mod projection_cache_tests {
         assert_eq!(cache.get(&t).1, 0);
         assert_eq!(cache.stats(), (1, 3, 48));
         assert_eq!(Arc::strong_count(&t), 1);
+    }
+
+    #[test]
+    fn metadata_edit_preserves_projection_and_spatial_index() {
+        let original = track(1);
+        let mut edited = original.clone();
+        let mut cache = ProjectionCache::default();
+        assert_eq!(cache.get(&original).1, 3);
+        Arc::make_mut(&mut edited).props.line_color = [3, 5, 7];
+        Arc::make_mut(&mut edited).name = "Renamed".into();
+        cache.retain_current(std::slice::from_ref(&edited), None);
+        assert_eq!(cache.stats(), (1, 3, 48));
+        assert_eq!(cache.get(&edited).1, 0);
+        assert_eq!(cache.get(&original).1, 0);
+        Arc::make_mut(&mut edited).segments[0].points[0].lon += 0.01;
+        assert_eq!(cache.get(&edited).1, 3);
+        assert_eq!(cache.get(&original).1, 3);
     }
 
     #[test]

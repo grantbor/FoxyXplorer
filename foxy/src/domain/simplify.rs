@@ -270,7 +270,7 @@ mod tests {
                           48.0 + (i % 3) as f64 * 0.000_01, i)
                 }).collect() },
                 TrackSegment { points: vec![point(16.1, 48.1, 0), point(16.2, 48.2, 1)] },
-            ],
+            ].into(),
             source: FileSource::New,
             props: TrackProps::default(),
             area: None, cached_points: 0,

@@ -432,7 +432,7 @@ mod binary_session_tests {
                     lon: 83.1, lat: 55.1, ele: None, time: None,
                     hdop: None, speed_m_s: None,
                 }] },
-            ],
+            ].into(),
             source: FileSource::File { path: "test.trk".into(), read_only: true },
             props: TrackProps::default(), area: None,
             cached_points: 2, cached_distance_m: 123.0,

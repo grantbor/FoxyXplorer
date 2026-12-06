@@ -482,7 +482,7 @@ impl App {
                     }
                     if let Some(track) = self.tracks.iter_mut().find(|t| t.id == id) {
                         let track = Arc::make_mut(track);
-                        track.segments = ordered;
+                        track.segments = ordered.into();
                         domain::recompute_track_stats(track);
                     }
                     self.selection.points.clear(); // indices changed by sorting
@@ -1013,7 +1013,7 @@ mod inspection_selection_tests {
     fn uav_recognition_uses_callsign_not_vehicle_speed() {
         let mut track = domain::Track {
             id: 1, name: "BPLA: trk#1".into(), color: [0; 3], visible: true,
-            segments: Vec::new(), source: FileSource::New,
+            segments: Default::default(), source: FileSource::New,
             props: domain::TrackProps::default(), area: None,
             cached_points: 0, cached_distance_m: 0.0,
         };
@@ -1039,7 +1039,7 @@ mod inspection_selection_tests {
         }).collect();
         let track = domain::Track {
             id: 55, name: "edge".into(), color: [0,0,0], visible: true,
-            segments: vec![TrackSegment { points }], source: FileSource::New,
+            segments: vec![TrackSegment { points }].into(), source: FileSource::New,
             props: TrackProps::default(), area: None, cached_points: 0, cached_distance_m: 0.0,
         };
         let mut report = recovery::analyze_with_mode(&track, recovery::MovementMode::Vehicle);
@@ -1074,7 +1074,7 @@ mod inspection_selection_tests {
         }).collect();
         let track=domain::Track {
             id: 12, name: "selection".into(), color: [0,0,0], visible:true,
-            segments: vec![TrackSegment { points }], source: FileSource::New,
+            segments: vec![TrackSegment { points }].into(), source: FileSource::New,
             props: TrackProps::default(), area: None, cached_points: 0, cached_distance_m:0.0,
         };
         let report=recovery::analyze_with_mode(&track,recovery::MovementMode::Foot);
@@ -1097,7 +1097,7 @@ mod inspection_selection_tests {
             ele: None, time: Some(i as f64), hdop: None, speed_m_s: None,
         }).collect();
         domain::Track { id: 77, name: "two-pass".into(), visible: true,
-            color: [0,0,0], segments: vec![TrackSegment { points }],
+            color: [0,0,0], segments: vec![TrackSegment { points }].into(),
             source: FileSource::New, props: TrackProps::default(),
             area: None, cached_points: 0, cached_distance_m: 0.0 }
     }
@@ -1216,7 +1216,7 @@ mod one_click_cleanup_tests {
         }).collect();
         domain::Track {
             id: 12, name: "one-click".into(), color: [0, 0, 0], visible: true,
-            segments: vec![TrackSegment { points }], source: FileSource::New,
+            segments: vec![TrackSegment { points }].into(), source: FileSource::New,
             props: TrackProps::default(), area: None, cached_points: 0, cached_distance_m: 0.0,
         }
     }

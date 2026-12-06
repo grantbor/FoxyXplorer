@@ -57,7 +57,7 @@ pub fn clean_track(track: &mut Track) -> CleanReport {
 
     let after: usize = new_segments.iter().map(|s| s.points.len()).sum();
     let segments_after = new_segments.len();
-    track.segments = new_segments;
+    track.segments = new_segments.into();
     recompute_track_stats(track);
 
     CleanReport { removed: before.saturating_sub(after), segments_after }

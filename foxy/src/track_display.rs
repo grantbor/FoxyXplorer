@@ -142,7 +142,7 @@ mod tests {
     fn track(id: u64, name: &str) -> Arc<Track> {
         Arc::new(Track {
             id, name: name.into(), color: [15, 20, 25], visible: true,
-            segments: Vec::new(), source: FileSource::New,
+            segments: Default::default(), source: FileSource::New,
             props: TrackProps { description: name.into(), line_color: [15, 20, 25], ..Default::default() },
             area: None, cached_points: 0, cached_distance_m: 0.0,
         })

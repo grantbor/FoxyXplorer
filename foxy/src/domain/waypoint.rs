@@ -8,7 +8,7 @@ pub enum FileSource {
     New,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Waypoint {
     pub id: u64,
     pub name: String,

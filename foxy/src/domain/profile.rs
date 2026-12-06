@@ -157,7 +157,7 @@ mod tests {
             speed_m_s: Some(speed_m_s),
         }).collect();
         Track { id: 1, name: "profile".into(), color: [0,0,0], visible: true,
-            segments: vec![TrackSegment { points: pts }], source: FileSource::New,
+            segments: vec![TrackSegment { points: pts }].into(), source: FileSource::New,
             props: TrackProps::default(), area: None, cached_points: 0, cached_distance_m: 0.0 }
     }
 

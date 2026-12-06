@@ -46,7 +46,7 @@ pub(crate) fn install_geometry(track: &mut Track, kind: AreaKind, ring: Vec<(f64
     track.props.poly_type = crate::domain::PolyType::Polygon;
     track.segments = vec![TrackSegment { points: ring.into_iter().map(|(lon, lat)| TrackPoint {
         lon, lat, ele: None, time: None, hdop: None, speed_m_s: None,
-    }).collect() }];
+    }).collect() }].into();
     crate::domain::recompute_track_stats(track);
 }
 
@@ -97,7 +97,7 @@ mod tests {
         use crate::{ContextMenuItem, Message};
         let mut track = Track {
             id: 42, name: "Track".into(), color: [0, 0, 255], visible: true,
-            segments: Vec::new(), source: crate::domain::FileSource::New,
+            segments: Default::default(), source: crate::domain::FileSource::New,
             props: crate::domain::TrackProps::default(), area: None,
             cached_points: 0, cached_distance_m: 0.0,
         };
@@ -215,7 +215,7 @@ mod persistence_tests {
     fn polygon() -> Track {
         let mut track = Track {
             id: 1, name: "Area".into(), color: [255, 140, 0], visible: true,
-            segments: Vec::new(), source: FileSource::New,
+            segments: Default::default(), source: FileSource::New,
             props: TrackProps { description: "Area".into(), ..Default::default() },
             area: None, cached_points: 0, cached_distance_m: 0.0,
         };

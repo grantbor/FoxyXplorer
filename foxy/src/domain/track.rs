@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Weak};
 use super::FileSource;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,6 +21,69 @@ pub struct TrackPoint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackSegment {
     pub points: Vec<TrackPoint>,
+}
+
+/// Geometry shared by track versions, copies, session snapshots and Undo.
+/// Mutating through this wrapper always detaches shared data first. The
+/// transparent representation preserves the existing JSON and MessagePack
+/// sequence of segments, including empty segments and exact point values.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SharedSegments(Arc<Vec<TrackSegment>>);
+
+impl From<Vec<TrackSegment>> for SharedSegments {
+    fn from(segments: Vec<TrackSegment>) -> Self {
+        Self(Arc::new(segments))
+    }
+}
+
+impl FromIterator<TrackSegment> for SharedSegments {
+    fn from_iter<I: IntoIterator<Item = TrackSegment>>(iter: I) -> Self {
+        Self::from(iter.into_iter().collect::<Vec<_>>())
+    }
+}
+
+impl Deref for SharedSegments {
+    type Target = Vec<TrackSegment>;
+
+    fn deref(&self) -> &Self::Target { self.0.as_ref() }
+}
+
+impl DerefMut for SharedSegments {
+    fn deref_mut(&mut self) -> &mut Self::Target { Arc::make_mut(&mut self.0) }
+}
+
+impl<'a> IntoIterator for &'a SharedSegments {
+    type Item = &'a TrackSegment;
+    type IntoIter = std::slice::Iter<'a, TrackSegment>;
+
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
+
+impl<'a> IntoIterator for &'a mut SharedSegments {
+    type Item = &'a mut TrackSegment;
+    type IntoIter = std::slice::IterMut<'a, TrackSegment>;
+
+    fn into_iter(self) -> Self::IntoIter { self.iter_mut() }
+}
+
+impl SharedSegments {
+    /// Identity of the allocation, not the first vertex (also for empty tracks).
+    pub(crate) fn identity(&self) -> *const Vec<TrackSegment> { Arc::as_ptr(&self.0) }
+
+    /// A weak identity lets derived caches detect edits without retaining the
+    /// geometry or forcing a deep copy when there are no other strong owners.
+    pub(crate) fn downgrade(&self) -> Weak<Vec<TrackSegment>> { Arc::downgrade(&self.0) }
+
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Vec<TrackSegment>>()
+            .saturating_add(self.capacity().saturating_mul(std::mem::size_of::<TrackSegment>()));
+        for segment in self {
+            bytes = bytes.saturating_add(segment.points.capacity()
+                .saturating_mul(std::mem::size_of::<TrackPoint>()));
+        }
+        bytes
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -52,7 +117,7 @@ impl std::fmt::Display for FillType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{:?}", self) }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TrackProps {
     pub description: String,
     pub line_color: [u8; 3],
@@ -103,7 +168,7 @@ pub struct Track {
     pub name: String,
     pub color: [u8; 3],
     pub visible: bool,
-    pub segments: Vec<TrackSegment>,
+    pub segments: SharedSegments,
     pub source: FileSource,
     pub props: TrackProps,
     // Compact MessagePack encodes struct fields in order; an absent area
@@ -498,7 +563,7 @@ mod removal_tests {
                     ele: None, time: Some(time), hdop: None, speed_m_s: None });
             }
             Track { id: 1, name: "BPLA".into(), color: [0; 3], visible: true,
-                segments: vec![seg], source: FileSource::New, props: TrackProps::default(),
+                segments: vec![seg].into(), source: FileSource::New, props: TrackProps::default(),
                 area: None, cached_points: 0, cached_distance_m: 0.0 }
         };
         assert_eq!(potential_uav_transfer_links(&make(100.0, 300.0, true)), vec![(0, 6)]);
@@ -523,7 +588,7 @@ mod removal_tests {
                     ele: None, time: Some(time), hdop: None, speed_m_s: None });
             }
             Track { id: 1, name: "BPLA".into(), color: [0; 3], visible: true,
-                segments: vec![seg], source: FileSource::New, props: TrackProps::default(),
+                segments: vec![seg].into(), source: FileSource::New, props: TrackProps::default(),
                 area: None, cached_points: 0, cached_distance_m: 0.0 }
         };
         assert_eq!(potential_uav_transfer_links(&make(200.0, 400.0, 6.0)), vec![(0, 16)]);
@@ -613,4 +678,35 @@ pub fn recompute_track_stats(track: &mut Track) {
     }
     track.cached_points = points;
     track.cached_distance_m = dist;
+}
+
+#[cfg(test)]
+mod shared_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn shared_segments_have_the_same_wire_format_as_a_plain_vec() {
+        let original = vec![TrackSegment { points: vec![TrackPoint {
+            lon: f64::from_bits(0x4054_c123_4567_89ab), lat: 55.0,
+            ele: Some(12.5), time: Some(1_700_000_000.123),
+            hdop: Some(0.7), speed_m_s: None,
+        }] }, TrackSegment { points: vec![] }];
+        let shared = SharedSegments::from(original.clone());
+        let json = serde_json::to_vec(&original).unwrap();
+        assert_eq!(serde_json::to_vec(&shared).unwrap(), json);
+        let json_restored: SharedSegments = serde_json::from_slice(&json).unwrap();
+        let plain_json: Vec<TrackSegment> = serde_json::from_slice(&json).unwrap();
+        assert_eq!(serde_json::to_vec(&json_restored).unwrap(), serde_json::to_vec(&plain_json).unwrap());
+        let mut binary = Vec::new();
+        rmp_serde::encode::write(&mut binary, &original).unwrap();
+        let mut shared_binary = Vec::new();
+        rmp_serde::encode::write(&mut shared_binary, &shared).unwrap();
+        assert_eq!(shared_binary, binary);
+        let restored: SharedSegments = rmp_serde::decode::from_read(binary.as_slice()).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert!(restored[1].points.is_empty());
+        assert_eq!(restored[0].points[0].lon.to_bits(), original[0].points[0].lon.to_bits());
+        let legacy: Vec<TrackSegment> = rmp_serde::decode::from_read(shared_binary.as_slice()).unwrap();
+        assert_eq!(legacy[0].points[0].lon.to_bits(), original[0].points[0].lon.to_bits());
+    }
 }

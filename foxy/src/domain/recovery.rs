@@ -175,7 +175,7 @@ fn length_and_max(segments: &[TrackSegment]) -> (f64, f64) {
 /// Stable, per-segment sort. Never merges segments or invents timestamps.
 #[cfg(test)]
 pub fn chronological_segments(track: &Track) -> Option<Vec<TrackSegment>> {
-    let mut segments = track.segments.clone();
+    let mut segments = track.segments.to_vec();
     for segment in &mut segments {
         if segment.points.iter().any(|p| p.time.map_or(true, |t| !t.is_finite())) {
             return None;
@@ -761,7 +761,7 @@ pub fn exclude_ranges(track: &Track, ranges: &[SuspectRange]) -> Vec<TrackSegmen
 /// Name and metadata are set by the caller. This function does not modify `source`.
 pub fn with_segments(original: &Track, segments: Vec<TrackSegment>) -> Track {
     let mut copy = original.clone();
-    copy.segments = segments;
+    copy.segments = segments.into();
     recompute_track_stats(&mut copy);
     copy
 }
@@ -777,7 +777,7 @@ mod tests {
     fn example(points: Vec<TrackPoint>) -> Track {
         Track {
             id: 7, name: "test".into(), visible: true, color: [255, 0, 0],
-            segments: vec![TrackSegment { points }],
+            segments: vec![TrackSegment { points }].into(),
             source: FileSource::New, props: TrackProps::default(),
             area: None, cached_points: 0, cached_distance_m: 0.0,
         }

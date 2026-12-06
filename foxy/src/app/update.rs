@@ -52,6 +52,38 @@ fn independent_track_copy(source: &domain::Track, id: u64, name: String) -> doma
     track
 }
 
+// Property dialogs update the live object for preview. Build the Undo state
+// at commit time, substituting only the original object. This keeps changes
+// to other objects (e.g. background imports) and avoids empty/cancelled steps.
+fn track_properties_before(tracks: &[Arc<domain::Track>], backup: domain::Track)
+    -> Option<Vec<Arc<domain::Track>>>
+{
+    let index = tracks.iter().position(|t| t.id == backup.id)?;
+    let live = &tracks[index];
+    if matches!(&live.source, domain::FileSource::Synced { .. })
+        || (live.props == backup.props && live.name == backup.name
+            && live.color == backup.color && live.source == backup.source)
+    {
+        return None;
+    }
+    let mut before = tracks.to_vec();
+    before[index] = Arc::new(backup);
+    Some(before)
+}
+
+fn waypoint_properties_before(waypoints: &[Arc<domain::Waypoint>], backup: domain::Waypoint)
+    -> Option<Vec<Arc<domain::Waypoint>>>
+{
+    let index = waypoints.iter().position(|w| w.id == backup.id)?;
+    let live = &waypoints[index];
+    if matches!(&live.source, domain::FileSource::Synced { .. }) || live.as_ref() == &backup {
+        return None;
+    }
+    let mut before = waypoints.to_vec();
+    before[index] = Arc::new(backup);
+    Some(before)
+}
+
 fn is_session_removal_message(message: &Message) -> bool {
     matches!(message,
         Message::DeleteTrackById(_) | Message::DeleteSelectedTracks
@@ -1215,17 +1247,46 @@ impl App {
     }
 
     pub(crate) fn push_undo(&mut self, label: &str) {
-        if self.undo_stack.len() >= 50 {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(HistoryEntry::Memory(UndoState {
+        self.push_undo_state(UndoState {
             tracks: self.tracks.clone(),
             waypoints: self.waypoints.clone(),
             next_id: self.next_id,
             label: label.to_string(),
-        }));
+        });
+    }
+
+    fn push_undo_state(&mut self, state: UndoState) {
+        if self.undo_stack.len() >= 50 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(HistoryEntry::Memory(state));
         self.redo_stack.clear();
         self.undo_dirty = true;
+    }
+
+    fn commit_track_properties_undo(&mut self, label: &str) {
+        let Some(Modal::TrackProps { track_id, .. }) = &self.modal else { return; };
+        let Some(backup) = self.track_backup.take() else { return; };
+        if backup.id != *track_id { return; }
+        if let Some(tracks) = track_properties_before(&self.tracks, backup) {
+            self.push_undo_state(UndoState {
+                tracks, waypoints: self.waypoints.clone(), next_id: self.next_id,
+                label: label.to_string(),
+            });
+        }
+    }
+
+    fn commit_waypoint_properties_undo(&mut self) {
+        let Some(Modal::WaypointProps { waypoint_id, is_new, .. }) = &self.modal else { return; };
+        let Some(backup) = self.waypoint_backup.take() else { return; };
+        // New waypoints already have a creation snapshot, including properties.
+        if *is_new || backup.id != *waypoint_id { return; }
+        if let Some(waypoints) = waypoint_properties_before(&self.waypoints, backup) {
+            self.push_undo_state(UndoState {
+                tracks: self.tracks.clone(), waypoints, next_id: self.next_id,
+                label: t!("msg_0057").to_string(),
+            });
+        }
     }
     fn apply_session(&mut self, sess: session::Session) {
         self.track_display_mode = crate::track_display::Mode::Properties;
@@ -1797,7 +1858,7 @@ impl App {
                 name: new_name.clone(),
                 color: [0x2a, 0x7f, 0xff],
                 visible: true,
-                segments: vec![domain::TrackSegment { points: simplified }],
+                segments: vec![domain::TrackSegment { points: simplified }].into(),
                 source: domain::FileSource::New,
                 props: domain::TrackProps {
                     description: new_name,
@@ -1867,7 +1928,7 @@ impl App {
         self.push_undo(undo_label);
         let mut track = domain::Track {
             id: self.next_id,
-            name: name.clone(), color, visible: true, segments: Vec::new(),
+            name: name.clone(), color, visible: true, segments: Default::default(),
             source: domain::FileSource::New,
             props: domain::TrackProps { description: name, line_color: color,
                 poly_type: domain::PolyType::Polygon,
@@ -2148,7 +2209,7 @@ impl App {
                 name: new_name.clone(),
                 color: [0x2a, 0x7f, 0xff],
                 visible: true,
-                segments: vec![domain::TrackSegment { points: new_pts }],
+                segments: vec![domain::TrackSegment { points: new_pts }].into(),
                 source: domain::FileSource::New,
                 props: domain::TrackProps {
                     description: new_name,
@@ -4070,12 +4131,8 @@ impl App {
                 });
 
                 if is_double_click {
-                    self.modal_drag_offset = Point::ORIGIN;
                     self.last_track_click = None;
-                    if let Some(t) = self.tracks.iter().find(|t| t.id == id) {
-                        self.track_backup = if self.readonly_track(id) { None } else { Some(t.as_ref().clone()) };
-                        self.modal = Some(Modal::TrackProps { track_id: id, draft: t.props.clone() });
-                    }
+                    self.update_tracks(Message::OpenTrackProps(id));
                 } else {
                     self.last_track_click = Some((id, now));
                     let ctrl = self.modifiers.control() || self.modifiers.command();
@@ -4172,14 +4229,14 @@ impl App {
                         draft.suffix = named.suffix;
                     }
                     
-                    // 2. Ссылка `t` больше не используется, теперь можно менять self
-                    if !self.readonly_track(id) { self.push_undo(t!("msg_0045")); }
+                    // The preview is committed to history only when accepted.
                     self.track_backup = if self.readonly_track(id) { None } else { Some(backup) };
                     self.modal = Some(Modal::TrackProps { track_id: id, draft });
                 }
             }
             Message::ApplyTrackProps => {
                 self.modal_drag_offset = Point::ORIGIN;
+                self.commit_track_properties_undo(t!("msg_0045"));
                 self.track_backup = None;
                 self.modal = None;
             }
@@ -4284,7 +4341,7 @@ impl App {
                 let color = track.color;
                 let visible = track.visible;
                 let base_props = track.props.clone();
-                let segments: Vec<_> = track.segments.clone();
+                let segments: Vec<_> = track.segments.to_vec();
                 let pos = self.tracks.iter().position(|t| t.id == id).unwrap();
 
                 let mut new_tracks: Vec<Arc<domain::Track>> = Vec::new();
@@ -4301,7 +4358,7 @@ impl App {
                         name: new_name,
                         color,
                         visible,
-                        segments: vec![seg],
+                        segments: vec![seg].into(),
                         source: domain::FileSource::New,
                         props: new_props,
                         area: None, cached_points: 0,
@@ -4500,7 +4557,7 @@ impl App {
 
                 if let Some(t_mut) = self.tracks.iter_mut().find(|t| t.id == id) {
                     let t = Arc::make_mut(t_mut);
-                    t.segments = vec![domain::TrackSegment { points: part1 }];
+                    t.segments = vec![domain::TrackSegment { points: part1 }].into();
                     domain::recompute_track_stats(t);
                 }
 
@@ -4509,7 +4566,7 @@ impl App {
                     name: new_name,
                     color: new_color,
                     visible: true,
-                    segments: vec![domain::TrackSegment { points: part2 }],
+                    segments: vec![domain::TrackSegment { points: part2 }].into(),
                     source: domain::FileSource::New,
                     props: new_props,
                     area: None, cached_points: 0,
@@ -4680,17 +4737,8 @@ impl App {
                 });
 
                 if is_double_click {
-                    self.modal_drag_offset = Point::ORIGIN;
                     self.last_waypoint_click = None;
-                    if let Some(w) = self.waypoints.iter().find(|w| w.id == id) {
-                        self.waypoint_backup = if self.readonly_waypoint(id) { None } else { Some(w.as_ref().clone()) };
-                        self.modal = Some(Modal::WaypointProps { 
-                            waypoint_id: id, 
-                            draft: w.as_ref().clone(),
-                            coord_input: format!("{:.6} {:.6}", w.lat, w.lon),
-                            is_new: false,
-                        });
-                    }
+                    return self.update_waypoints(Message::OpenWaypointProps(id));
                 } else {
                     self.last_waypoint_click = Some((id, now));
                     let ctrl = self.modifiers.control() || self.modifiers.command();
@@ -4775,8 +4823,7 @@ impl App {
                     let backup = w.as_ref().clone();
                     let coord_input = format!("{:.6} {:.6}", backup.lat, backup.lon);
                     
-                    // 2. Теперь можно менять self
-                    if !self.readonly_waypoint(id) { self.push_undo(t!("msg_0057")); }
+                    // The preview is committed to history only when accepted.
                     self.waypoint_backup = if self.readonly_waypoint(id) { None } else { Some(backup.clone()) };
                     self.modal = Some(Modal::WaypointProps { 
                         waypoint_id: id, 
@@ -4818,6 +4865,7 @@ impl App {
             }
             Message::ApplyWaypointProps => {
                 self.modal_drag_offset = Point::ORIGIN;
+                self.commit_waypoint_properties_undo();
                 self.waypoint_backup = None;
                 self.modal = None;
                 self.waypoint_crosshair = None;
@@ -5422,7 +5470,6 @@ impl App {
                         self.status = crate::tf!("msg_0388", error = e);
                     }
                     Ok(_) => {
-                        self.push_undo(t!("msg_0065"));
                         self.status = crate::tf!("msg_0390", path = path.display());
                         // remember_save_dir НЕ вызывать
                         if let Some(t_mut) = self.tracks.iter_mut().find(|t| t.id == track_id) {
@@ -5435,6 +5482,7 @@ impl App {
                             }
                             t_m.name = t_m.props.description.clone();
                         }
+                        self.commit_track_properties_undo(t!("msg_0065"));
                         self.modal = None;
                         self.track_backup = None;
                     }
@@ -6784,7 +6832,7 @@ mod select_all_objects_tests {
     fn track(id: u64, visible: bool, area: Option<domain::AreaKind>) -> Arc<domain::Track> {
         Arc::new(domain::Track {
             id, name: format!("Track {id}"), color: [0, 0, 255], visible,
-            segments: Vec::new(), source: domain::FileSource::New,
+            segments: Default::default(), source: domain::FileSource::New,
             props: domain::TrackProps::default(), area,
             cached_points: 0, cached_distance_m: 0.0,
         })
@@ -6965,16 +7013,20 @@ mod foxysync_copy_track_tests {
             id: 8, name: "Route".into(), color: [12, 34, 56], visible: true,
             segments: vec![domain::TrackSegment { points: vec![domain::TrackPoint {
                 lon: 82.3, lat: 55.1, ele: None, time: None, hdop: None, speed_m_s: None,
-            }] }],
+            }] }].into(),
             source: FileSource::Synced { path: PathBuf::from("/tmp/Route.plt") },
             props: domain::TrackProps::default(), area: None, cached_points: 0, cached_distance_m: 0.0,
         };
-        let copy = independent_track_copy(&source, 42, "Route (копия)".into());
+        let mut copy = independent_track_copy(&source, 42, "Route (копия)".into());
         assert_eq!(copy.id, 42);
         assert_eq!(copy.name, "Route (копия)");
         assert_eq!(copy.props.description, "Route (копия)");
         assert!(matches!(copy.source, FileSource::New));
         assert_eq!(copy.segments[0].points[0].lon, source.segments[0].points[0].lon);
+        assert_eq!(copy.segments.identity(), source.segments.identity());
+        copy.segments[0].points[0].lon += 1.0;
+        assert_ne!(copy.segments.identity(), source.segments.identity());
+        assert_eq!(source.segments[0].points[0].lon, 82.3);
         assert!(matches!(source.source, FileSource::Synced { .. }));
     }
 
@@ -6987,5 +7039,93 @@ mod foxysync_copy_track_tests {
         let third = unique_track_copy_name("Route", ["Route", &first, &second]);
         assert_ne!(third, first);
         assert_ne!(third, second);
+    }
+}
+
+#[cfg(test)]
+mod property_history_tests {
+    use super::*;
+
+    fn track(id: u64) -> Arc<domain::Track> {
+        Arc::new(domain::Track {
+            id, name: format!("Track {id}"), color: [255, 0, 0], visible: true,
+            segments: vec![domain::TrackSegment { points: vec![domain::TrackPoint {
+                lon: 37.0, lat: 55.0, ele: None, time: None, hdop: None, speed_m_s: None,
+            }] }].into(),
+            source: domain::FileSource::New, props: domain::TrackProps::default(),
+            area: None, cached_points: 1, cached_distance_m: 0.0,
+        })
+    }
+
+    #[test]
+    fn confirmed_track_properties_restore_original_color_type_and_name() {
+        let original = track(1);
+        let backup = original.as_ref().clone();
+        let mut edited = original.clone();
+        let t = Arc::make_mut(&mut edited);
+        t.color = [0, 0, 255];
+        t.props.line_color = t.color;
+        t.props.poly_type = domain::PolyType::Polygon;
+        t.props.line_style = domain::LineStyle::Dash;
+        t.props.line_width = 4.0;
+        t.name = "Renamed".into();
+        t.props.description = t.name.clone();
+        let other = track(2);
+        let live = vec![other.clone(), edited.clone()];
+        let before = track_properties_before(&live, backup).unwrap();
+        assert!(Arc::ptr_eq(&before[0], &other));
+        assert_eq!(before[1].segments.identity(), live[1].segments.identity());
+        let mut undo = vec![HistoryEntry::Memory(UndoState {
+            tracks: before, waypoints: Vec::new(), next_id: 3, label: "properties".into(),
+        })];
+        let restored = undo::pop(&mut undo).unwrap().unwrap();
+        assert_eq!(restored.tracks[1].props, original.props);
+        assert_eq!(restored.tracks[1].color, original.color);
+        assert_eq!(restored.tracks[1].name, original.name);
+        // The inverse snapshot still has the edited properties and shares geometry.
+        let mut redo = vec![HistoryEntry::Memory(UndoState {
+            tracks: live, waypoints: Vec::new(), next_id: 3, label: "properties".into(),
+        })];
+        let reapplied = undo::pop(&mut redo).unwrap().unwrap();
+        assert_eq!(reapplied.tracks[1].props, edited.props);
+        assert_eq!(reapplied.tracks[1].color, [0, 0, 255]);
+        assert_eq!(reapplied.tracks[1].props.poly_type, domain::PolyType::Polygon);
+    }
+
+    #[test]
+    fn unchanged_missing_and_synced_tracks_do_not_create_property_history() {
+        let original = track(1);
+        assert!(track_properties_before(&[original.clone()], original.as_ref().clone()).is_none());
+        assert!(track_properties_before(&[track(2)], original.as_ref().clone()).is_none());
+        let mut synced = original.clone();
+        Arc::make_mut(&mut synced).source = domain::FileSource::Synced { path: PathBuf::from("track.plt") };
+        assert!(track_properties_before(&[synced], original.as_ref().clone()).is_none());
+    }
+
+    #[test]
+    fn save_property_snapshot_preserves_original_file_source() {
+        let original = track(1);
+        let mut saved = original.clone();
+        Arc::make_mut(&mut saved).source = domain::FileSource::File {
+            path: PathBuf::from("new.plt"), read_only: false,
+        };
+        let before = track_properties_before(&[saved], original.as_ref().clone()).unwrap();
+        assert_eq!(before[0].source, domain::FileSource::New);
+    }
+
+    #[test]
+    fn waypoint_properties_record_original_and_keep_other_objects() {
+        let original = Arc::new(new_user_waypoint(1, "Original".into(), 37.0, 55.0));
+        assert!(waypoint_properties_before(&[original.clone()], original.as_ref().clone()).is_none());
+        let mut edited = original.clone();
+        let w = Arc::make_mut(&mut edited);
+        w.name = "Edited".into();
+        w.lon += 0.01;
+        w.text_color = [255, 0, 0];
+        let other = Arc::new(new_user_waypoint(2, "Other".into(), 38.0, 55.0));
+        let before = waypoint_properties_before(&[edited.clone(), other.clone()], original.as_ref().clone()).unwrap();
+        assert_eq!(before[0].as_ref(), original.as_ref());
+        assert!(Arc::ptr_eq(&before[1], &other));
+        assert_ne!(before[0].as_ref(), edited.as_ref());
     }
 }

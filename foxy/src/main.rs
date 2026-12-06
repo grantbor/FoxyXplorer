@@ -252,7 +252,7 @@ mod tracklist_virtual_tests {
                 domain::TrackSegment { points: (0..2).map(|i| domain::TrackPoint {
                     lat: 55.0, lon: 38.0 + i as f64 * 0.0001, ele: None, time: None,
                     hdop: None, speed_m_s: None,
-                }).collect() }],
+                }).collect() }].into(),
             source: domain::FileSource::New, props: domain::TrackProps::default(),
             area: None, cached_points: 5, cached_distance_m: 0.0,
         });
