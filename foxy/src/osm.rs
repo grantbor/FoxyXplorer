@@ -1,6 +1,5 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::io::{self, Cursor, Write};
 use std::fs::{self, OpenOptions};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +36,8 @@ pub(crate) fn format_for_source(source: BasemapSource) -> ImageFormat {
 pub(crate) struct DecodedTile {
     pub(crate) handle: Handle,
     pub(crate) estimated_bytes: usize,
+    // None is only used by the low-level decoder; HTTP loads always set a deadline.
+    reusable_until: Option<u64>,
 }
 
 /// Check the real file type AND decode the full image before trusting bytes
@@ -74,7 +75,7 @@ fn decode_tile(bytes: &[u8], format: ImageFormat) -> Result<DecodedTile, String>
     // Account for the retained RGBA handle and conservatively reserve another
     // RGBA-sized buffer for the renderer. This is not a measurement of RSS.
     let estimated_bytes = pixels.len().saturating_mul(2);
-    Ok(DecodedTile { handle: Handle::from_rgba(width, height, pixels), estimated_bytes })
+    Ok(DecodedTile { handle: Handle::from_rgba(width, height, pixels), estimated_bytes, reusable_until: None })
 }
 
 /// Write to an adjacent, uniquely named .part file, then rename on the same
@@ -110,44 +111,7 @@ fn read_cached_tile(disk: &Path, format: ImageFormat) -> Option<DecodedTile> {
     decode_tile(&bytes, format).ok()
 }
 
-/// The fetch callback makes cache recovery testable without a live tile server.
-/// A bad cached tile is removed; a bad HTTP body is never saved or displayed.
-pub(crate) async fn load_validated_tile<F, Fut>(
-    disk: &Path,
-    format: ImageFormat,
-    fetch: F,
-) -> Result<DecodedTile, String>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<Vec<u8>, String>>,
-{
-    if let Some(tile) = read_cached_tile(disk, format) {
-        return Ok(tile);
-    }
-    // Best effort: if removal is forbidden, a valid network tile can still
-    // be displayed; persistence will report its own error.
-    if disk.exists() {
-        let _ = fs::remove_file(disk);
-    }
-
-    let bytes = fetch().await?;
-    let tile = decode_tile(&bytes, format)?;
-    if let Err(e) = write_tile_atomically(disk, &bytes) {
-        eprintln!("cannot cache tile {}: {e}", disk.display());
-    }
-    Ok(tile)
-}
-
 /// Bound network memory even if the provider omits Content-Length.
-pub(crate) async fn download_tile(client: &Client, url: &str) -> Result<Vec<u8>, String> {
-    let response = client.get(url).send().await.map_err(|e| e.to_string())?;
-    if !response.status().is_success() {
-        // The caller treats 404/410 specially, as before.
-        return Err(format!("HTTP {}", response.status().as_u16()));
-    }
-    read_tile_body(response).await
-}
-
 async fn read_tile_body(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
     if response.content_length().is_some_and(|len| len > MAX_TILE_BYTES as u64) {
         return Err("map tile response is too large".into());
@@ -209,11 +173,13 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-// Keep the ordinary PNG tile layout. A small sidecar records the HTTP
-// validators for this source only. Disk hits are validated just like OSM.
+// Keep the ordinary image layout and store HTTP validators in a sidecar.
+// Existing OpenTopoMap metadata remains readable.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-struct OtmMetadata {
+struct HttpMetadata {
     etag: Option<String>,
+    #[serde(default)]
+    last_modified: Option<String>,
     max_age: u64,
     fresh_until: u64,
     must_revalidate: bool,
@@ -224,36 +190,43 @@ fn header_text<'a>(headers: &'a reqwest::header::HeaderMap, name: reqwest::heade
     headers.get(name)?.to_str().ok()
 }
 
-fn otm_metadata(headers: &reqwest::header::HeaderMap, previous: Option<&OtmMetadata>, now: u64)
-    -> (OtmMetadata, bool)
+fn http_metadata(headers: &reqwest::header::HeaderMap, previous: Option<&HttpMetadata>, now: u64, default_max_age: u64)
+    -> (HttpMetadata, bool)
 {
-    use reqwest::header::{AGE, CACHE_CONTROL, DATE, ETAG, EXPIRES};
-    let mut meta = previous.cloned().unwrap_or_default();
+    use reqwest::header::{AGE, CACHE_CONTROL, DATE, ETAG, EXPIRES, LAST_MODIFIED, VARY};
+    let mut meta = previous.cloned().unwrap_or(HttpMetadata { max_age: default_max_age, ..Default::default() });
     if let Some(etag) = header_text(headers, ETAG) {
         meta.etag = Some(etag.to_owned());
     }
-    let mut no_store = false;
+    if let Some(value) = header_text(headers, LAST_MODIFIED) {
+        meta.last_modified = Some(value.to_owned());
+    }
+    let mut no_store = headers.get_all(VARY).iter().filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(',')).any(|v| v.trim() == "*");
     let mut max_age = None;
-    if let Some(control) = header_text(headers, CACHE_CONTROL) {
+    if headers.contains_key(CACHE_CONTROL) {
         meta.no_cache = false;
         meta.must_revalidate = false;
-        for directive in control.split(',').map(str::trim) {
+        for directive in headers.get_all(CACHE_CONTROL).iter().filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(',')).map(str::trim) {
             let (name, value) = directive.split_once('=').unwrap_or((directive, ""));
+            let name = name.trim();
             if name.eq_ignore_ascii_case("no-store") { no_store = true; }
             if name.eq_ignore_ascii_case("no-cache") { meta.no_cache = true; }
             if name.eq_ignore_ascii_case("must-revalidate") { meta.must_revalidate = true; }
             if name.eq_ignore_ascii_case("max-age") {
-                max_age = value.trim().trim_matches('"').parse::<u64>().ok();
+                let value = value.trim().trim_matches('"').parse::<u64>().unwrap_or(0);
+                max_age = Some(max_age.map_or(value, |old: u64| old.min(value)));
             }
         }
         // A new Cache-Control field replaces the old one (also for 304).
-        meta.max_age = 0;
+        meta.max_age = default_max_age;
     }
     let date_seconds = |name| header_text(headers, name)
         .and_then(|value| chrono::DateTime::parse_from_rfc2822(value).ok())
         .map(|date| date.timestamp().max(0) as u64);
     let date = date_seconds(DATE).unwrap_or(now);
-    if let Some(max_age) = max_age.or_else(|| date_seconds(EXPIRES).map(|expires| expires.saturating_sub(date))) {
+    if let Some(max_age) = max_age.or_else(|| headers.contains_key(EXPIRES).then(|| date_seconds(EXPIRES).map_or(0, |expires| expires.saturating_sub(date)))) {
         meta.max_age = max_age;
     }
     let age = header_text(headers, AGE).and_then(|value| value.parse::<u64>().ok()).unwrap_or(0)
@@ -262,89 +235,124 @@ fn otm_metadata(headers: &reqwest::header::HeaderMap, previous: Option<&OtmMetad
     (meta, no_store)
 }
 
-fn read_otm_metadata(path: &Path) -> Option<OtmMetadata> {
+fn read_http_metadata(path: &Path) -> Option<HttpMetadata> {
     if fs::metadata(path).ok()?.len() > 16 * 1024 { return None; }
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-fn save_otm_metadata(path: &Path, meta: &OtmMetadata) {
-    if let Ok(bytes) = serde_json::to_vec(meta) {
-        if let Err(e) = write_tile_atomically(path, &bytes) {
-            eprintln!("cannot cache tile metadata {}: {e}", path.display());
-        }
+fn save_http_metadata(path: &Path, meta: &HttpMetadata) -> bool {
+    let Ok(bytes) = serde_json::to_vec(meta) else { return false; };
+    if let Err(e) = write_tile_atomically(path, &bytes) {
+        eprintln!("cannot cache tile metadata {}: {e}", path.display());
+        return false;
+    }
+    true
+}
+
+fn metadata_path(disk: &Path, source: BasemapSource) -> PathBuf {
+    disk.with_extension(if source == BasemapSource::OpenTopoMap { "otm-meta" } else { "http-meta" })
+}
+
+fn default_freshness(source: BasemapSource) -> u64 {
+    // Local fallback only when the server does not supply an explicit lifetime.
+    // Keep the existing conservative OpenTopoMap policy; ESRI likewise has no
+    // invented freshness period. HOT and the year-specific mosaic can use a
+    // modest fallback to avoid repeated downloads of responses without a TTL.
+    match source {
+        BasemapSource::Osm | BasemapSource::Sentinel2 => 7 * 24 * 3600,
+        BasemapSource::OpenTopoMap | BasemapSource::Esri => 0,
     }
 }
 
-async fn fetch_otm_tile(client: &Client, url: &str, pause: &OtmPause, etag: Option<&str>)
-    -> Result<reqwest::Response, String>
+fn remove_cached_pair(disk: &Path, sidecar: &Path) {
+    let _ = fs::remove_file(disk);
+    let _ = fs::remove_file(sidecar);
+}
+
+impl DecodedTile {
+    fn with_http_policy(mut self, meta: Option<&HttpMetadata>, no_store: bool) -> Self {
+        self.reusable_until = Some(if no_store { 0 } else {
+            meta.filter(|m| !m.no_cache).map_or(0, |m| m.fresh_until)
+        });
+        self
+    }
+}
+
+async fn fetch_http_tile(client: &Client, url: &str, pause: Option<&OtmPause>,
+    etag: Option<&str>, last_modified: Option<&str>) -> Result<reqwest::Response, String>
 {
-    if pause.deadline(Instant::now()).is_some() {
+    if pause.is_some_and(|p| p.deadline(Instant::now()).is_some()) {
         return Err("OpenTopoMap.cz: provider cooldown".into());
     }
     let mut request = client.get(url);
     if let Some(etag) = etag {
         request = request.header(reqwest::header::IF_NONE_MATCH, etag);
     }
+    if let Some(value) = last_modified {
+        request = request.header(reqwest::header::IF_MODIFIED_SINCE, value);
+    }
     let response = request.send().await.map_err(|e| e.to_string())?;
-    pause.record(response.status().as_u16(), header_text(response.headers(), reqwest::header::RETRY_AFTER), Instant::now(), unix_now());
+    if let Some(pause) = pause {
+        pause.record(response.status().as_u16(), header_text(response.headers(), reqwest::header::RETRY_AFTER), Instant::now(), unix_now());
+    }
     Ok(response)
 }
 
-pub(crate) async fn load_otm_tile(disk: &Path, client: &Client, url: &str, pause: &OtmPause)
-    -> Result<DecodedTile, String>
+pub(crate) async fn load_http_tile(disk: &Path, client: &Client, url: &str,
+    source: BasemapSource, pause: Option<&OtmPause>) -> Result<DecodedTile, String>
 {
-    let metadata_path = disk.with_extension("otm-meta");
-    let cached = read_cached_tile(disk, ImageFormat::Png);
-    let meta = if cached.is_some() { read_otm_metadata(&metadata_path) } else {
-        let _ = fs::remove_file(disk);
-        let _ = fs::remove_file(&metadata_path);
+    let metadata_path = metadata_path(disk, source);
+    let format = format_for_source(source);
+    let cached = read_cached_tile(disk, format);
+    let meta = if cached.is_some() { read_http_metadata(&metadata_path) } else {
+        remove_cached_pair(disk, &metadata_path);
         None
     };
     if meta.as_ref().is_some_and(|meta| unix_now() < meta.fresh_until && !meta.no_cache) {
-        if let Some(tile) = cached.as_ref() { return Ok(tile.clone()); }
+        if let Some(tile) = cached.as_ref() { return Ok(tile.clone().with_http_policy(meta.as_ref(), false)); }
     }
-    let etag = meta.as_ref().and_then(|meta| meta.etag.as_deref())
-        .filter(|etag| reqwest::header::HeaderValue::from_str(etag).is_ok());
+    let valid_header = |value: &str| reqwest::header::HeaderValue::from_str(value).is_ok();
+    let etag = meta.as_ref().and_then(|meta| meta.etag.as_deref()).filter(|v| valid_header(v));
+    let last_modified = meta.as_ref().and_then(|meta| meta.last_modified.as_deref()).filter(|v| valid_header(v));
     let allow_stale = meta.as_ref().is_none_or(|m| !m.must_revalidate && !m.no_cache);
     let result = async {
-        // Also bound the network itself during rapid source changes, until
-        // an aborted request has actually dropped its future/body.
-        let _slot = pause.slots.acquire().await.map_err(|e| e.to_string())?;
-        let response = fetch_otm_tile(client, url, pause, etag).await?;
+        // The extra provider-wide semaphore/cooldown is specific to OTM.
+        let _slot = match pause {
+            Some(p) => Some(p.slots.acquire().await.map_err(|e| e.to_string())?),
+            None => None,
+        };
+        let response = fetch_http_tile(client, url, pause, etag, last_modified).await?;
         let status = response.status();
-        if status == reqwest::StatusCode::NOT_MODIFIED && etag.is_some() {
+        if status == reqwest::StatusCode::NOT_MODIFIED && (etag.is_some() || last_modified.is_some()) {
             let tile = cached.as_ref().ok_or_else(|| "304 without a cached tile".to_owned())?;
-            let (new_meta, no_store) = otm_metadata(response.headers(), meta.as_ref(), unix_now());
-            if no_store {
-                let _ = fs::remove_file(disk);
-                let _ = fs::remove_file(&metadata_path);
-            } else {
-                save_otm_metadata(&metadata_path, &new_meta);
+            let (new_meta, no_store) = http_metadata(response.headers(), meta.as_ref(), unix_now(), default_freshness(source));
+            if no_store || !save_http_metadata(&metadata_path, &new_meta) {
+                remove_cached_pair(disk, &metadata_path);
             }
-            return Ok(tile.clone());
+            return Ok(tile.clone().with_http_policy(Some(&new_meta), no_store));
         }
         if !status.is_success() { return Err(format!("HTTP {}", status.as_u16())); }
-        let (new_meta, no_store) = otm_metadata(response.headers(), None, unix_now());
+        let (new_meta, no_store) = http_metadata(response.headers(), None, unix_now(), default_freshness(source));
         let bytes = read_tile_body(response).await?;
-        let tile = decode_tile(&bytes, ImageFormat::Png)?;
-        // Never keep a validator for an older image if the metadata write fails.
+        let tile = decode_tile(&bytes, format)?;
+        // Never keep a validator for an older image if either write fails.
         let _ = fs::remove_file(&metadata_path);
         if no_store {
-            let _ = fs::remove_file(disk);
+            remove_cached_pair(disk, &metadata_path);
         } else if let Err(e) = write_tile_atomically(disk, &bytes) {
             eprintln!("cannot cache tile {}: {e}", disk.display());
-        } else {
-            save_otm_metadata(&metadata_path, &new_meta);
+            remove_cached_pair(disk, &metadata_path);
+        } else if !save_http_metadata(&metadata_path, &new_meta) {
+            remove_cached_pair(disk, &metadata_path);
         }
-        Ok(tile)
+        Ok(tile.with_http_policy(Some(&new_meta), no_store))
     }.await;
     match result {
         Err(error) if is_permanently_missing_tile_error(&error) => {
-            let _ = fs::remove_file(disk);
-            let _ = fs::remove_file(&metadata_path);
+            remove_cached_pair(disk, &metadata_path);
             Err(error)
         }
-        Err(_) if allow_stale && cached.is_some() => Ok(cached.unwrap()),
+        Err(_) if allow_stale && cached.is_some() => Ok(cached.unwrap().with_http_policy(meta.as_ref(), false)),
         other => other,
     }
 }
@@ -362,6 +370,7 @@ const MAX_MEMORY_ESTIMATED_BYTES: usize = 128 * 1024 * 1024;
 struct MemoryUse {
     last_access: u64,
     estimated_bytes: usize,
+    reusable_until: Option<u64>,
 }
 
 
@@ -470,6 +479,7 @@ pub struct OsmCache {
     pub source: BasemapSource,
     memory_use: RefCell<HashMap<TileId, MemoryUse>>,
     memory_clock: Cell<u64>,
+    previous_view: RefCell<HashSet<TileId>>,
     in_flight: HashMap<TileId, InFlightTile>,
     next_request_token: u64,
     pub(crate) otm_pause: OtmPause,
@@ -489,6 +499,7 @@ impl OsmCache {
             source: BasemapSource::Osm,
             memory_use: RefCell::new(HashMap::new()),
             memory_clock: Cell::new(0),
+            previous_view: RefCell::new(HashSet::new()),
             in_flight: HashMap::new(),
             next_request_token: 0,
             otm_pause: OtmPause::default(),
@@ -503,6 +514,7 @@ impl OsmCache {
             self.pending.borrow_mut().clear();
             self.memory_use.borrow_mut().clear();
             self.memory_clock.set(0);
+            self.previous_view.borrow_mut().clear();
         }
     }
 
@@ -573,6 +585,7 @@ impl OsmCache {
         let entry = usage.entry(id).or_insert(MemoryUse {
             last_access: tick,
             estimated_bytes: cost.unwrap_or(0),
+            reusable_until: None,
         });
         entry.last_access = tick;
         if let Some(cost) = cost {
@@ -591,6 +604,16 @@ impl OsmCache {
     pub fn insert(&self, id: TileId, h: Option<Handle>, estimated_bytes: usize) {
         self.mem.borrow_mut().insert(id, h);
         self.touch(id, Some(estimated_bytes));
+        if let Some(entry) = self.memory_use.borrow_mut().get_mut(&id) {
+            entry.reusable_until = None;
+        }
+    }
+
+    pub(crate) fn insert_decoded(&self, id: TileId, tile: DecodedTile) {
+        self.insert(id, Some(tile.handle), tile.estimated_bytes);
+        if let Some(entry) = self.memory_use.borrow_mut().get_mut(&id) {
+            entry.reusable_until = tile.reusable_until;
+        }
     }
 
     // Protect all currently visible tiles, even if an unusually large window
@@ -604,8 +627,30 @@ impl OsmCache {
         (tiles.len(), bytes)
     }
 
-    pub fn prune_for_view(&self, visible: &[TileId]) {
+    pub fn prune_for_view(&self, visible: &[TileId]) -> bool {
+        let current: HashSet<_> = visible.iter().copied().collect();
+        let mut previous = self.previous_view.borrow_mut();
+        let now = unix_now();
+        let mut changed_visible = false;
+        // Active display is not a new HTTP cache lookup. Expired and no-store
+        // images can finish their continuous display, but cannot be reused on
+        // a later visit. This avoids an immediate re-request loop for max-age=0.
+        {
+            let mut tiles = self.mem.borrow_mut();
+            let mut usage = self.memory_use.borrow_mut();
+            usage.retain(|id, entry| {
+                let keep = entry.reusable_until.is_none_or(|end| now < end)
+                    || (current.contains(id) && previous.contains(id));
+                if !keep {
+                    tiles.remove(id);
+                    changed_visible |= current.contains(id);
+                }
+                keep
+            });
+        }
+        *previous = current;
         self.prune_with_limits(visible, MAX_MEMORY_TILES, MAX_MEMORY_ESTIMATED_BYTES);
+        changed_visible
     }
 
     fn prune_with_limits(&self, visible: &[TileId], max_tiles: usize, max_bytes: usize) {
@@ -639,31 +684,47 @@ impl OsmCache {
 
 struct CacheFile {
     path: PathBuf,
+    sidecar: PathBuf,
     mtime: SystemTime,
     size: u64,
 }
 
-fn collect_files(dir: &Path, out: &mut Vec<CacheFile>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+fn collect_files(dir: &Path, source: BasemapSource, out: &mut Vec<CacheFile>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            collect_files(&path, out);
-        } else {
-            let ext = path.extension().and_then(|s| s.to_str());
-            if matches!(ext, Some("png") | Some("jpg") | Some("otm-meta")) {
-                if ext == Some("otm-meta") && !path.with_extension("png").is_file() {
-                    let _ = fs::remove_file(&path);
-                    continue;
-                }
-                if let Ok(meta) = entry.metadata() {
-                    if let (Ok(mtime), size) = (meta.modified(), meta.len()) {
-                        out.push(CacheFile { path, mtime, size });
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            collect_files(&path, source, out);
+        } else if kind.is_file() {
+            let ext = if format_for_source(source) == ImageFormat::Png { "png" } else { "jpg" };
+            let sidecar = metadata_path(&path, source);
+            if path.extension().and_then(|s| s.to_str()) == sidecar.extension().and_then(|s| s.to_str()) {
+                if !path.with_extension(ext).is_file() { let _ = fs::remove_file(&path); }
+                continue;
+            }
+            if path.extension().and_then(|s| s.to_str()) != Some(ext) { continue; }
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(mut mtime) = meta.modified() {
+                    let mut size = meta.len();
+                    if let Ok(extra) = fs::metadata(&sidecar) {
+                        size = size.saturating_add(extra.len());
+                        // A successful HTTP 304 renews the sidecar, not the image.
+                        if let Ok(updated) = extra.modified() { mtime = mtime.max(updated); }
                     }
+                    out.push(CacheFile { path, sidecar, mtime, size });
                 }
             }
         }
     }
+}
+
+fn remove_cache_file(file: &CacheFile) -> bool {
+    // If the image cannot be removed, preserve its validators and restrictions.
+    if fs::remove_file(&file.path).is_ok() {
+        let _ = fs::remove_file(&file.sidecar);
+        true
+    } else { false }
 }
 
 // Interrupted atomic writes can leave .part files. Sweep only online-map
@@ -678,7 +739,7 @@ fn cleanup_abandoned_tile_parts(root: &Path) {
             } else {
                 let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
                 if !(name.starts_with('.') && name.ends_with(".part")
-                    && (name.contains(".png.") || name.contains(".jpg.") || name.contains(".otm-meta."))) {
+                    && (name.contains(".png.") || name.contains(".jpg.") || name.contains(".otm-meta.") || name.contains(".http-meta."))) {
                     continue;
                 }
                 let expired = entry.metadata().ok()
@@ -716,7 +777,9 @@ fn cleanup_cache(dir: &Path, cfg: &OsmCacheConfig) {
     let max_age = Duration::from_secs(cfg.max_age_days * 24 * 3600);
 
     let mut files: Vec<CacheFile> = Vec::new();
-    collect_files(dir, &mut files);
+    let sources = [("osm", BasemapSource::Osm), ("otm", BasemapSource::OpenTopoMap),
+        ("s2", BasemapSource::Sentinel2), ("esri", BasemapSource::Esri)];
+    for (name, source) in sources { collect_files(&dir.join(name), source, &mut files); }
     let mut total_size: u64 = files.iter().map(|f| f.size).sum();
 
     // Проход 1: удалить всё старше max_age_days.
@@ -726,10 +789,10 @@ fn cleanup_cache(dir: &Path, cfg: &OsmCacheConfig) {
             .map(|age| age > max_age)
             .unwrap_or(false)
         {
-            if std::fs::remove_file(&f.path).is_ok() {
+            if remove_cache_file(f) {
                 total_size = total_size.saturating_sub(f.size);
+                return false;
             }
-            return false;
         }
         true
     });
@@ -741,21 +804,17 @@ fn cleanup_cache(dir: &Path, cfg: &OsmCacheConfig) {
             if total_size <= cfg.max_total_size {
                 break;
             }
-            if std::fs::remove_file(&f.path).is_ok() {
+            if remove_cache_file(f) {
                 total_size = total_size.saturating_sub(f.size);
             }
         }
     }
 
-    // Drop sidecars orphaned by tile eviction in this same cleanup pass.
-    let mut remaining = Vec::new();
-    collect_files(&dir.join("otm"), &mut remaining);
-
     // Sweep abandoned online tile writes without touching DEM cache.
     cleanup_abandoned_tile_parts(dir);
 
     // Проход 3: убрать пустые подкаталоги.
-    remove_empty_dirs(dir);
+    for (name, _) in sources { remove_empty_dirs(&dir.join(name)); }
 }
 
 fn cleanup_if_needed(dir: &Path, cfg: &OsmCacheConfig) {
@@ -967,23 +1026,23 @@ mod tests {
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=1074"));
         headers.insert(AGE, HeaderValue::from_static("74"));
         headers.insert(ETAG, HeaderValue::from_static("\"tile-1\""));
-        let (meta, no_store) = otm_metadata(&headers, None, 1000);
+        let (meta, no_store) = http_metadata(&headers, None, 1000, 0);
         assert_eq!(meta.fresh_until, 2000);
         assert_eq!(meta.etag.as_deref(), Some("\"tile-1\""));
         assert!(!no_store);
         // A 304 without a new cache policy retains the old max-age and ETag.
-        let (updated, _) = otm_metadata(&HeaderMap::new(), Some(&meta), 2000);
+        let (updated, _) = http_metadata(&HeaderMap::new(), Some(&meta), 2000, 0);
         assert_eq!(updated.fresh_until, 3074);
         assert_eq!(updated.etag, meta.etag);
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store, no-cache, must-revalidate, max-age=100"));
-        let (uncached, no_store) = otm_metadata(&headers, None, 1000);
+        let (uncached, no_store) = http_metadata(&headers, None, 1000, 0);
         assert!(no_store && uncached.no_cache && uncached.must_revalidate);
         assert_eq!(uncached.fresh_until, 1000);
         let mut expires_headers = HeaderMap::new();
         expires_headers.insert(DATE, HeaderValue::from_static("Sat, 05 Dec 2026 08:26:48 GMT"));
         expires_headers.insert(EXPIRES, HeaderValue::from_static("Sat, 05 Dec 2026 08:44:42 GMT"));
         let now = chrono::DateTime::parse_from_rfc2822("Sat, 05 Dec 2026 08:26:48 GMT").unwrap().timestamp() as u64;
-        let (expires, _) = otm_metadata(&expires_headers, None, now);
+        let (expires, _) = http_metadata(&expires_headers, None, now, 0);
         assert_eq!(expires.fresh_until, now + 1074);
     }
 
@@ -997,17 +1056,17 @@ mod tests {
         let pause = OtmPause::default();
         pause.record(403, None, Instant::now(), unix_now());
         let client = Client::new();
-        let mut meta = OtmMetadata { fresh_until: unix_now() + 600, must_revalidate: true, ..Default::default() };
-        save_otm_metadata(&sidecar, &meta);
+        let mut meta = HttpMetadata { fresh_until: unix_now() + 600, must_revalidate: true, ..Default::default() };
+        save_http_metadata(&sidecar, &meta);
         // With must-revalidate, only a fresh disk hit can succeed during a cooldown.
-        assert_decoded_tile(load_otm_tile(&disk, &client, "invalid-url", &pause).await.unwrap(), &bytes, ImageFormat::Png);
+        assert_decoded_tile(load_http_tile(&disk, &client, "invalid-url", BasemapSource::OpenTopoMap, Some(&pause)).await.unwrap(), &bytes, ImageFormat::Png);
         meta.fresh_until = 0;
-        save_otm_metadata(&sidecar, &meta);
-        assert!(load_otm_tile(&disk, &client, "invalid-url", &pause).await.is_err());
+        save_http_metadata(&sidecar, &meta);
+        assert!(load_http_tile(&disk, &client, "invalid-url", BasemapSource::OpenTopoMap, Some(&pause)).await.is_err());
         meta.must_revalidate = false;
-        save_otm_metadata(&sidecar, &meta);
-        assert_decoded_tile(load_otm_tile(&disk, &client, "invalid-url", &pause).await.unwrap(), &bytes, ImageFormat::Png);
-        assert!(load_otm_tile(&dir.join("missing.png"), &client, "invalid-url", &pause).await.is_err());
+        save_http_metadata(&sidecar, &meta);
+        assert_decoded_tile(load_http_tile(&disk, &client, "invalid-url", BasemapSource::OpenTopoMap, Some(&pause)).await.unwrap(), &bytes, ImageFormat::Png);
+        assert!(load_http_tile(&dir.join("missing.png"), &client, "invalid-url", BasemapSource::OpenTopoMap, Some(&pause)).await.is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1019,7 +1078,7 @@ mod tests {
         let sidecar = disk.with_extension("otm-meta");
         let bytes = test_tile(ImageFormat::Png);
         fs::write(&disk, &bytes).unwrap();
-        save_otm_metadata(&sidecar, &OtmMetadata {
+        save_http_metadata(&sidecar, &HttpMetadata {
             etag: Some("\"tile-1\"".into()), max_age: 60, fresh_until: 0, ..Default::default()
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1038,11 +1097,11 @@ mod tests {
         };
         let client = Client::builder().no_proxy().build().unwrap();
         let pause = OtmPause::default();
-        let load = load_otm_tile(&disk, &client, &url, &pause);
+        let load = load_http_tile(&disk, &client, &url, BasemapSource::OpenTopoMap, Some(&pause));
         let (_, loaded) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, load) }).await.unwrap();
         assert_decoded_tile(loaded.unwrap(), &bytes, ImageFormat::Png);
         assert_eq!(fs::read(&disk).unwrap(), bytes);
-        assert!(read_otm_metadata(&sidecar).unwrap().fresh_until > unix_now());
+        assert!(read_http_metadata(&sidecar).unwrap().fresh_until > unix_now());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1054,6 +1113,7 @@ mod tests {
             source: BasemapSource::Osm,
             memory_use: RefCell::new(HashMap::new()),
             memory_clock: Cell::new(0),
+            previous_view: RefCell::new(HashSet::new()),
             in_flight: HashMap::new(),
             next_request_token: 0,
             otm_pause: OtmPause::default(),
@@ -1202,9 +1262,10 @@ mod tests {
         cache.insert(visible, Some(fake_handle()), 100);
         cache.prune_with_limits(&[visible], 1, 100);
         assert!(cache.get(old).is_none());
-        let loaded = load_validated_tile(&disk, ImageFormat::Png, || async {
-            panic!("a memory eviction must not cause an HTTP request")
-        }).await.unwrap();
+        assert!(save_http_metadata(&metadata_path(&disk, BasemapSource::Osm), &HttpMetadata {
+            fresh_until: unix_now() + 600, must_revalidate: true, ..Default::default()
+        }));
+        let loaded = load_http_tile(&disk, &Client::new(), "invalid-url", BasemapSource::Osm, None).await.unwrap();
         assert_decoded_tile(loaded, &bytes, ImageFormat::Png);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1328,15 +1389,46 @@ mod tests {
         dir
     }
 
+    // Exercise the real HTTP/cache path with a single local response. No
+    // external provider requests are necessary, including for JPEG sources.
+    async fn serve_tile(disk: &Path, source: BasemapSource, status: &str,
+        headers: &str, body: &[u8], expected_request: Option<&str>) -> Result<DecodedTile, String>
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/tile", listener.local_addr().unwrap());
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let size = socket.read(&mut buffer).await.unwrap();
+                assert!(size > 0 && request.len() < 16 * 1024);
+                request.extend_from_slice(&buffer[..size]);
+            }
+            if let Some(expected) = expected_request {
+                assert!(String::from_utf8_lossy(&request).to_ascii_lowercase().contains(expected));
+            }
+            let response = format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        };
+        let client = Client::builder().no_proxy().build().unwrap();
+        let load = load_http_tile(disk, &client, &url, source, None);
+        let (_, loaded) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, load) }).await.unwrap();
+        loaded
+    }
+
     #[tokio::test]
     async fn valid_disk_tile_is_reused_without_network() {
         let dir = test_dir("reuse");
         let disk = dir.join("tile.png");
         let valid = test_tile(ImageFormat::Png);
         fs::write(&disk, &valid).unwrap();
-        let result = load_validated_tile(&disk, ImageFormat::Png, || async {
-            panic!("valid cached tile must not be downloaded")
-        }).await.unwrap();
+        assert!(save_http_metadata(&metadata_path(&disk, BasemapSource::Osm), &HttpMetadata {
+            fresh_until: unix_now() + 600, must_revalidate: true, ..Default::default()
+        }));
+        let result = load_http_tile(&disk, &Client::new(), "invalid-url", BasemapSource::Osm, None).await.unwrap();
         assert_decoded_tile(result, &valid, ImageFormat::Png);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1347,15 +1439,10 @@ mod tests {
         let disk = dir.join("10.png");
         let valid = test_tile(ImageFormat::Png);
         fs::write(&disk, &valid[..valid.len() / 2]).unwrap();
-        let received = load_validated_tile(&disk, ImageFormat::Png, || {
-            let valid = valid.clone();
-            async move { Ok(valid) }
-        }).await.unwrap();
+        let received = serve_tile(&disk, BasemapSource::Osm, "200 OK", "Cache-Control: max-age=600\r\n", &valid, None).await.unwrap();
         assert_decoded_tile(received, &valid, ImageFormat::Png);
         assert_eq!(fs::read(&disk).unwrap(), valid);
-        let result = load_validated_tile(&disk, ImageFormat::Png, || async {
-            panic!("repaired tile must work offline")
-        }).await.unwrap();
+        let result = load_http_tile(&disk, &Client::new(), "invalid-url", BasemapSource::Osm, None).await.unwrap();
         assert_decoded_tile(result, &valid, ImageFormat::Png);
         assert!(fs::read_dir(&dir).unwrap().all(|e| {
             !e.unwrap().file_name().to_string_lossy().ends_with(".part")
@@ -1367,16 +1454,10 @@ mod tests {
     async fn malformed_download_cannot_poison_cache() {
         let dir = test_dir("bad-response");
         let disk = dir.join("11.png");
-        let bad = b"<html>upstream error</html>".to_vec();
-        assert!(load_validated_tile(&disk, ImageFormat::Png, || async move {
-            Ok(bad)
-        }).await.is_err());
+        assert!(serve_tile(&disk, BasemapSource::Osm, "200 OK", "", b"<html>upstream error</html>", None).await.is_err());
         assert!(!disk.exists());
         let valid = test_tile(ImageFormat::Png);
-        assert_decoded_tile(load_validated_tile(&disk, ImageFormat::Png, || {
-            let valid = valid.clone();
-            async move { Ok(valid) }
-        }).await.unwrap(), &valid, ImageFormat::Png);
+        assert_decoded_tile(serve_tile(&disk, BasemapSource::Osm, "200 OK", "", &valid, None).await.unwrap(), &valid, ImageFormat::Png);
         assert_eq!(fs::read(&disk).unwrap(), valid);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1390,16 +1471,95 @@ mod tests {
         assert!(decode_tile(&png, ImageFormat::Jpeg).is_err());
         assert!(decode_tile(&jpeg, ImageFormat::Jpeg).is_ok());
         assert!(decode_tile(&jpeg[..jpeg.len() / 2], ImageFormat::Jpeg).is_err());
-        assert!(load_validated_tile(&disk, ImageFormat::Jpeg, || async move {
-            Ok(png)
-        }).await.is_err());
+        assert!(serve_tile(&disk, BasemapSource::Esri, "200 OK", "", &png, None).await.is_err());
         assert!(!disk.exists());
-        assert_decoded_tile(load_validated_tile(&disk, ImageFormat::Jpeg, || {
-            let jpeg = jpeg.clone();
-            async move { Ok(jpeg) }
-        }).await.unwrap(), &jpeg, ImageFormat::Jpeg);
+        assert_decoded_tile(serve_tile(&disk, BasemapSource::Esri, "200 OK", "", &jpeg, None).await.unwrap(), &jpeg, ImageFormat::Jpeg);
         assert_eq!(fs::read(&disk).unwrap(), jpeg);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn jpeg_revalidation_uses_last_modified_and_304() {
+        let dir = test_dir("last-modified");
+        let disk = dir.join("7.jpg");
+        let source = BasemapSource::Sentinel2;
+        let jpeg = test_tile(ImageFormat::Jpeg);
+        let headers = "Cache-Control: max-age=0\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n";
+        serve_tile(&disk, source, "200 OK", headers, &jpeg, None).await.unwrap();
+        let loaded = serve_tile(&disk, source, "304 Not Modified", "Cache-Control: max-age=600\r\n", b"",
+            Some("if-modified-since: wed, 21 oct 2015 07:28:00 gmt")).await.unwrap();
+        assert_decoded_tile(loaded, &jpeg, ImageFormat::Jpeg);
+        assert_eq!(fs::read(&disk).unwrap(), jpeg);
+        assert!(read_http_metadata(&metadata_path(&disk, source)).unwrap().fresh_until > unix_now());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_store_removes_existing_tile_and_sidecar() {
+        let dir = test_dir("no-store");
+        let disk = dir.join("8.png");
+        let source = BasemapSource::Osm;
+        let png = test_tile(ImageFormat::Png);
+        serve_tile(&disk, source, "200 OK", "Cache-Control: max-age=0\r\nETag: \"old\"\r\n", &png, None).await.unwrap();
+        let loaded = serve_tile(&disk, source, "200 OK", "Cache-Control: max-age=3600\r\nCache-Control: no-store\r\n", &png, Some("if-none-match: \"old\"")).await.unwrap();
+        assert_eq!(loaded.reusable_until, Some(0));
+        assert!(!disk.exists());
+        assert!(!metadata_path(&disk, source).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn expired_memory_tile_is_kept_for_continuous_display_but_not_next_visit() {
+        let cache = memory_cache_for_test();
+        let a = (10, 5, 5);
+        let b = (10, 6, 5);
+        cache.prune_for_view(&[a]);
+        let tile = decode_tile(&test_tile(ImageFormat::Png), ImageFormat::Png).unwrap().with_http_policy(None, true);
+        cache.insert_decoded(a, tile);
+        cache.prune_for_view(&[a]);
+        assert!(cache.get(a).is_some());
+        cache.prune_for_view(&[b]);
+        assert!(cache.get(a).is_none());
+        cache.prune_for_view(&[a]);
+        assert!(cache.get(a).is_none());
+    }
+
+    #[test]
+    fn cleanup_groups_image_and_metadata_and_uses_revalidation_time() {
+        let dir = test_dir("paired-cleanup");
+        let disk = dir.join("s2/10/4/2.jpg");
+        let unrelated = dir.join("dem/2.jpg");
+        let orphan = dir.join("s2/10/4/3.http-meta");
+        fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        fs::write(&disk, b"tile").unwrap();
+        fs::write(&unrelated, b"other").unwrap();
+        fs::write(&orphan, b"metadata").unwrap();
+        let sidecar = metadata_path(&disk, BasemapSource::Sentinel2);
+        assert!(save_http_metadata(&sidecar, &HttpMetadata::default()));
+        OpenOptions::new().write(true).open(&disk).unwrap().set_times(fs::FileTimes::new().set_modified(
+            SystemTime::now() - Duration::from_secs(100 * 24 * 3600))).unwrap();
+        cleanup_cache(&dir, &OsmCacheConfig::default());
+        assert!(disk.exists() && sidecar.exists());
+        assert!(!orphan.exists());
+        cleanup_cache(&dir, &OsmCacheConfig { max_total_size: 0, ..Default::default() });
+        assert!(!disk.exists() && !sidecar.exists());
+        assert!(unrelated.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn provider_fallback_never_overrides_explicit_expiry() {
+        use reqwest::header::{HeaderMap, HeaderValue, CACHE_CONTROL, EXPIRES};
+        let mut headers = HeaderMap::new();
+        let fallback = default_freshness(BasemapSource::Osm);
+        assert_eq!(http_metadata(&headers, None, 1000, fallback).0.fresh_until, 1000 + fallback);
+        assert_eq!(http_metadata(&headers, None, 1000, default_freshness(BasemapSource::OpenTopoMap)).0.fresh_until, 1000);
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=0"));
+        assert_eq!(http_metadata(&headers, None, 1000, fallback).0.fresh_until, 1000);
+        headers.insert(EXPIRES, HeaderValue::from_static("0"));
+        headers.remove(CACHE_CONTROL);
+        assert_eq!(http_metadata(&headers, None, 1000, fallback).0.fresh_until, 1000);
     }
 
     #[test]

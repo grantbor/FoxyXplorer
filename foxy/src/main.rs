@@ -1884,6 +1884,7 @@ impl App {
     pub(crate) fn request_osm_tiles(&mut self) -> Task<Message> {
         let Some(source) = self.online_basemap() else {
             self.osm_cache.abort_all_requests();
+            self.osm_cache.prune_for_view(&[]);
             return Task::none();
         };
 
@@ -1898,7 +1899,9 @@ impl App {
         self.osm_cache.abort_offscreen_requests(&tiles);
         // Retain the visible set and recently used neighbours, but release
         // old online tile handles before scheduling the next requests.
-        self.osm_cache.prune_for_view(&tiles);
+        if self.osm_cache.prune_for_view(&tiles) {
+            self.osm_canvas_cache.clear();
+        }
 
         // One shared in-flight budget per source, not per host or batch.
         // Failed tiles become eligible again only after their retry deadline.
@@ -1920,14 +1923,8 @@ impl App {
 
             let (task, handle) = Task::perform(
                 async move {
-                    let format = osm::format_for_source(source);
-                    if source == BasemapSource::OpenTopoMap {
-                        osm::load_otm_tile(&disk, &client, &url, &otm_pause).await
-                    } else {
-                        osm::load_validated_tile(&disk, format, || async move {
-                            osm::download_tile(&client, &url).await
-                        }).await
-                    }
+                    let pause = (source == BasemapSource::OpenTopoMap).then_some(&otm_pause);
+                    osm::load_http_tile(&disk, &client, &url, source, pause).await
                 },
                 move |result| Message::OsmTileLoaded(source, id, token, result),
             ).abortable();

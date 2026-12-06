@@ -6013,7 +6013,7 @@ impl App {
                 match result {
                     Ok(tile) => {
                         self.tile_fail_count.remove(&id);
-                        self.osm_cache.insert(id, Some(tile.handle), tile.estimated_bytes);
+                        self.osm_cache.insert_decoded(id, tile);
                     }
                     Err(e) if crate::osm::is_permanently_missing_tile_error(&e) => {
                         // HTTP 404/410: the tile genuinely does not exist.
