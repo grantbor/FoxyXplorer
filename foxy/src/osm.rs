@@ -331,7 +331,7 @@ pub(crate) async fn load_http_tile(disk: &Path, client: &Client, url: &str,
             }
             return Ok(tile.clone().with_http_policy(Some(&new_meta), no_store));
         }
-        if !status.is_success() { return Err(format!("HTTP {}", status.as_u16())); }
+        if status != reqwest::StatusCode::OK { return Err(format!("HTTP {}", status.as_u16())); }
         let (new_meta, no_store) = http_metadata(response.headers(), None, unix_now(), default_freshness(source));
         let bytes = read_tile_body(response).await?;
         let tile = decode_tile(&bytes, format)?;
@@ -689,7 +689,13 @@ struct CacheFile {
     size: u64,
 }
 
+// Only traverse real cache directories, never symlinks to other trees.
+fn is_real_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
 fn collect_files(dir: &Path, source: BasemapSource, out: &mut Vec<CacheFile>) {
+    if !is_real_directory(dir) { return; }
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -731,12 +737,14 @@ fn remove_cache_file(file: &CacheFile) -> bool {
 // subtrees; never delete DEM .part files from the shared foxy cache root.
 fn cleanup_abandoned_tile_parts(root: &Path) {
     fn visit(dir: &Path, now: SystemTime) {
+        if !is_real_directory(dir) { return; }
         let Ok(entries) = fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
                 visit(&path, now);
-            } else {
+            } else if kind.is_file() {
                 let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
                 if !(name.starts_with('.') && name.ends_with(".part")
                     && (name.contains(".png.") || name.contains(".jpg.") || name.contains(".otm-meta.") || name.contains(".http-meta."))) {
@@ -757,10 +765,11 @@ fn cleanup_abandoned_tile_parts(root: &Path) {
 }
 
 fn remove_empty_dirs(dir: &Path) {
+    if !is_real_directory(dir) { return; }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             remove_empty_dirs(&path);
             if std::fs::read_dir(&path)
                 .map(|mut d| d.next().is_none())
@@ -1463,6 +1472,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsolicited_partial_tile_cannot_poison_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("tile.png");
+        let png = test_tile(ImageFormat::Png);
+        assert!(serve_tile(&disk, BasemapSource::Osm, "206 Partial Content", "", &png, None).await.is_err());
+        assert!(!disk.exists());
+        assert!(!metadata_path(&disk, BasemapSource::Osm).exists());
+    }
+
+    #[tokio::test]
     async fn jpeg_sources_reject_png_and_truncated_files() {
         let dir = test_dir("formats");
         let disk = dir.join("12.jpg");
@@ -1560,6 +1579,28 @@ mod tests {
         headers.insert(EXPIRES, HeaderValue::from_static("0"));
         headers.remove(CACHE_CONTROL);
         assert_eq!(http_metadata(&headers, None, 1000, fallback).0.fresh_until, 1000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_does_not_follow_symlinked_source_or_subdirectory() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let tile = external.path().join("tile.png");
+        let part = external.path().join(".tile.png.123.0.part");
+        let empty = external.path().join("empty");
+        fs::write(&tile, b"external file").unwrap();
+        fs::write(&part, b"external part").unwrap();
+        fs::create_dir(&empty).unwrap();
+        OpenOptions::new().write(true).open(&part).unwrap().set_times(
+            fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(48 * 3600))
+        ).unwrap();
+        symlink(external.path(), root.path().join("osm")).unwrap();
+        fs::create_dir(root.path().join("otm")).unwrap();
+        symlink(external.path(), root.path().join("otm/linked")).unwrap();
+        cleanup_cache(root.path(), &OsmCacheConfig { max_total_size: 0, ..Default::default() });
+        assert!(tile.is_file() && part.is_file() && empty.is_dir());
     }
 
     #[test]

@@ -351,20 +351,17 @@ async fn read_fresh_cache(path: &std::path::Path, max_bytes: u64) -> Option<Vec<
     Some(bytes)
 }
 
-async fn get_tile(client: &reqwest::Client, lat: i32, lon: i32) -> Result<Vec<u8>, String> {
+async fn download_full_tile(client: &reqwest::Client, lat: i32, lon: i32) -> Result<Vec<u8>, String> {
     let name = tile_name(lat, lon);
-    let path = cache_dir().join(format!("{name}.tif"));
-    if let Some(bytes) = read_fresh_cache(&path, MAX_FILE_BYTES).await {
-        return Ok(bytes);
-    }
     let url = format!("{BASE_URL}/{name}/{name}.tif");
     let response = client.get(url).timeout(Duration::from_secs(90)).send().await
         .map_err(|e| format!("Copernicus {name}: {e}"))?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(format!("Copernicus {name}: no public GLO-30 data"));
     }
-    let response = response.error_for_status()
-        .map_err(|e| format!("Copernicus {name}: {e}"))?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(format!("Copernicus {name}: unexpected HTTP {}", response.status()));
+    }
     if response.content_length().is_some_and(|size| size > MAX_FILE_BYTES) {
         return Err(format!("Copernicus {name}: tile exceeds pilot download limit"));
     }
@@ -377,22 +374,6 @@ async fn get_tile(client: &reqwest::Client, lat: i32, lon: i32) -> Result<Vec<u8
         data.extend_from_slice(&chunk);
     }
     if data.len() < 8 { return Err(format!("Copernicus {name}: empty GeoTIFF")); }
-    if let Some(parent) = path.parent() {
-        if tokio::fs::create_dir_all(parent).await.is_ok() {
-            // Each request has its own temporary file. A failing or cancelled
-            // download cannot leave a truncated final cache entry.
-            let nonce = PART_ID.fetch_add(1, Ordering::Relaxed);
-            let part = parent.join(format!("{name}-{}-{nonce}.part", std::process::id()));
-            if tokio::fs::write(&part, &data).await.is_ok() {
-                if tokio::fs::rename(&part, &path).await.is_ok() {
-                    let parent = parent.to_path_buf();
-                    let _ = tokio::task::spawn_blocking(move || prune_disk_cache(&parent)).await;
-                } else {
-                    let _ = tokio::fs::remove_file(&part).await;
-                }
-            }
-        }
-    }
     Ok(data)
 }
 
@@ -439,9 +420,7 @@ async fn get_range(client: &reqwest::Client, name: &str, start: u64, len: u64)
         .and_then(|h| h.to_str().ok())
         .and_then(parse_content_range)
         .ok_or_else(|| format!("Copernicus {name}: invalid Content-Range"))?;
-    if content_range.0 != start || content_range.1 > end
-        || content_range.2 > MAX_FILE_BYTES
-        || (start != 0 && content_range.1 != end) {
+    if !matches_requested_range(content_range, start, end) {
         return Err(format!("Copernicus {name}: incorrect COG range response"));
     }
     let expected = content_range.1 - content_range.0 + 1;
@@ -457,6 +436,11 @@ async fn get_range(client: &reqwest::Client, name: &str, start: u64, len: u64)
         return Err(format!("Copernicus {name}: truncated COG range response"));
     }
     Ok(Some(data))
+}
+
+fn matches_requested_range(range: (u64, u64, u64), start: u64, end: u64) -> bool {
+    range.0 == start && range.1 <= end && range.2 <= MAX_FILE_BYTES
+        && (range.1 == end || (start == 0 && range.1.checked_add(1) == Some(range.2)))
 }
 
 fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
@@ -663,12 +647,35 @@ fn viewport_blocks(view: View, index: &CogIndex, south: i32, west: i32) -> Vec<u
     ids
 }
 
+// Decode before publication; a corrupt download must never become a cache hit.
+async fn decode_and_cache_full(path: &std::path::Path, bytes: Vec<u8>) -> Result<Tile, String> {
+    let (decoded, bytes) = tokio::task::spawn_blocking(move || {
+        (decode_tile(&bytes), bytes)
+    }).await.map_err(|e| format!("DEM decode worker: {e}"))?;
+    let tile = decoded?;
+    store_cache(path, &bytes).await;
+    Ok(tile)
+}
+
+// Discard invalid legacy/full downloads, then allow the range path to run.
+async fn read_full_cached_tile(path: &std::path::Path) -> Result<Option<Tile>, String> {
+    let Some(bytes) = read_fresh_cache(path, MAX_FILE_BYTES).await else { return Ok(None); };
+    match tokio::task::spawn_blocking(move || decode_tile(&bytes))
+        .await.map_err(|e| format!("DEM decode worker: {e}"))? {
+        Ok(tile) => Ok(Some(tile)),
+        Err(_) => {
+            let _ = tokio::fs::remove_file(path).await;
+            Ok(None)
+        }
+    }
+}
+
 async fn decode_full_fallback(client: &reqwest::Client, lat: i32, lon: i32)
     -> Result<Tile, String>
 {
-    let bytes = get_tile(client, lat, lon).await?;
-    tokio::task::spawn_blocking(move || decode_tile(bytes))
-        .await.map_err(|e| format!("DEM decode worker: {e}"))?
+    let path = cache_dir().join(format!("{}.tif", tile_name(lat, lon)));
+    let bytes = download_full_tile(client, lat, lon).await?;
+    decode_and_cache_full(&path, bytes).await
 }
 
 async fn get_window_tile(client: Option<&reqwest::Client>, lat: i32, lon: i32, view: View)
@@ -678,32 +685,35 @@ async fn get_window_tile(client: Option<&reqwest::Client>, lat: i32, lon: i32, v
     let dir = cache_dir();
     let full_path = dir.join(format!("{name}.tif"));
     // Pre-existing pilot cache remains valid, offline, and requires no migration.
-    if let Some(bytes) = read_fresh_cache(&full_path, MAX_FILE_BYTES).await {
-        return tokio::task::spawn_blocking(move || decode_tile(bytes))
-            .await.map_err(|e| format!("DEM decode worker: {e}"))?.map(Some);
+    if let Some(tile) = read_full_cached_tile(&full_path).await? {
+        return Ok(Some(tile));
     }
     let header_path = dir.join(format!("{name}.hdr"));
-    let header = match read_fresh_cache(&header_path, COG_HEADER_BYTES).await {
-        Some(bytes) => bytes,
-        None => {
-            let Some(client) = client else { return Ok(None); };
-            match get_range(client, &name, 0, COG_HEADER_BYTES).await? {
-                Some(bytes) => bytes,
-                None => return decode_full_fallback(client, lat, lon).await.map(Some),
+    let cached_index = match read_fresh_cache(&header_path, COG_HEADER_BYTES).await {
+        Some(bytes) => match parse_cog_index(&bytes) {
+            Some(index) => Some(index),
+            None => {
+                let _ = tokio::fs::remove_file(&header_path).await;
+                None
             }
         },
+        None => None,
     };
-    let Some(index) = parse_cog_index(&header) else {
-        // BigTIFF, non-tiled or another compression: unchanged bounded pilot.
-        return match client {
-            Some(client) => decode_full_fallback(client, lat, lon).await.map(Some),
-            None => Ok(None),
-        };
+    let index = match cached_index {
+        Some(index) => index,
+        None => {
+            let Some(client) = client else { return Ok(None); };
+            let Some(header) = get_range(client, &name, 0, COG_HEADER_BYTES).await? else {
+                return decode_full_fallback(client, lat, lon).await.map(Some);
+            };
+            let Some(index) = parse_cog_index(&header) else {
+                // BigTIFF, non-tiled or another compression: bounded pilot.
+                return decode_full_fallback(client, lat, lon).await.map(Some);
+            };
+            store_cache(&header_path, &header).await;
+            index
+        }
     };
-    // Store only a verified COG header, not malformed network metadata.
-    if read_fresh_cache(&header_path, COG_HEADER_BYTES).await.is_none() {
-        store_cache(&header_path, &header).await;
-    }
     let block_ids = viewport_blocks(view, &index, lat, lon);
     // Avoid decoding several multi-megabyte blocks only to discover that a
     // later block is absent. Check coverage before cache-only rendering.
@@ -758,7 +768,7 @@ struct Tile {
     heights: Vec<f32>,
 }
 
-fn decode_tile(bytes: Vec<u8>) -> Result<Tile, String> {
+fn decode_tile(bytes: &[u8]) -> Result<Tile, String> {
     let mut decoder = Decoder::new(Cursor::new(bytes)).map_err(|e| format!("DEM GeoTIFF: {e}"))?;
     let (width, height) = decoder.dimensions().map_err(|e| e.to_string())?;
     if width == 0 || height == 0 || (width as u64) * (height as u64) > 30_000_000 {
@@ -767,7 +777,7 @@ fn decode_tile(bytes: Vec<u8>) -> Result<Tile, String> {
     let heights = match decoder.read_image().map_err(|e| format!("DEM GeoTIFF: {e}"))? {
         DecodingResult::F32(values) => values,
         DecodingResult::F64(values) => values.into_iter().map(|v| v as f32).collect(),
-        other => return Err(format!("Unsupported DEM sample format: {other:?}")),
+        _ => return Err("Unsupported DEM sample format".into()),
     };
     if heights.len() != (width as usize) * (height as usize) {
         return Err("Unsupported multiband DEM GeoTIFF".into());
@@ -969,6 +979,26 @@ mod tests {
         assert_eq!(parse_content_range("bytes 10-9/100"), None);
         assert_eq!(parse_content_range("bytes 90-100/100"), None);
         assert_eq!(parse_content_range("bytes */100"), None);
+    }
+
+    #[test]
+    fn short_header_range_is_only_valid_at_end_of_file() {
+        assert!(matches_requested_range((0, 99, 100), 0, 1023));
+        assert!(matches_requested_range((0, 1023, 4096), 0, 1023));
+        assert!(!matches_requested_range((0, 99, 4096), 0, 1023));
+        assert!(!matches_requested_range((10, 99, 100), 10, 1023));
+    }
+
+    #[tokio::test]
+    async fn malformed_full_dem_is_neither_published_nor_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tile.tif");
+        let invalid = b"not a GeoTIFF".to_vec();
+        assert!(decode_and_cache_full(&path, invalid.clone()).await.is_err());
+        assert!(!path.exists());
+        tokio::fs::write(&path, &invalid).await.unwrap();
+        assert!(read_full_cached_tile(&path).await.unwrap().is_none());
+        assert!(!path.exists());
     }
 
     #[test]

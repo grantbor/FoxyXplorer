@@ -177,11 +177,11 @@ fn has_required(entries: &[Entry]) -> bool {
 }
 
 async fn read_listing(client: &Client, url: &Url, root: &Url) -> Result<Vec<Entry>, Error> {
-    let mut response = client.get(url.clone()).send().await.map_err(fail)?;
+    let mut response = client.get(url.clone()).timeout(Duration::from_secs(60)).send().await.map_err(fail)?;
     if response.status() == reqwest::StatusCode::NOT_FOUND || response.status() == reqwest::StatusCode::GONE {
         return Err(Error::NotFound);
     }
-    if !response.status().is_success() { return Err(fail(response.status())); }
+    if response.status() != reqwest::StatusCode::OK { return Err(fail(response.status())); }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(fail)? {
         if bytes.len().saturating_add(chunk.len()) > MAX_LISTING { return Err(fail("Directory listing too large")); }
@@ -205,8 +205,11 @@ async fn download_file(client: &Client, url: &Url, destination: &Path, total: &m
         _ = progress.cancelled() => return Err(Error::Cancelled),
         result = client.get(url.clone()).send() => result.map_err(fail)?,
     };
-    if !response.status().is_success() { return Err(fail(format!("{}: {}", url, response.status()))); }
+    if response.status() != reqwest::StatusCode::OK { return Err(fail(format!("{}: {}", url, response.status()))); }
     let expected = response.content_length();
+    if expected.is_some_and(|size| size > MAX_BYTES.saturating_sub(*total)) {
+        return Err(fail("Download size limit exceeded"));
+    }
     let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(destination).await.map_err(fail)?;
     let mut received = 0u64;
     loop {
@@ -659,6 +662,32 @@ mod tests {
         assert!(snapshot.percent() < 100.0);
         snapshot.pending_directories = 0;
         assert_eq!(snapshot.percent(), 100.0);
+    }
+
+    #[tokio::test]
+    async fn incomplete_http_response_and_oversized_file_are_rejected_before_creation() {
+        use axum::{Router, routing::get, http::StatusCode};
+        let router = Router::new()
+            .route("/partial", get(|| async { (StatusCode::PARTIAL_CONTENT, "abc") }))
+            .route("/full", get(|| async { "abc" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.txt");
+        let partial = Url::parse(&format!("http://{address}/partial")).unwrap();
+        let full = Url::parse(&format!("http://{address}/full")).unwrap();
+        let client = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let progress = Progress::default();
+        let mut total = 0;
+        assert!(read_listing(&client, &partial, &partial).await.is_err());
+        assert!(download_file(&client, &partial, &path, &mut total, &progress).await.is_err());
+        assert!(!path.exists());
+        total = MAX_BYTES - 1;
+        assert!(download_file(&client, &full, &path, &mut total, &progress).await.is_err());
+        assert!(!path.exists());
+        assert_eq!(total, MAX_BYTES - 1);
+        server.abort();
     }
 
     #[tokio::test]
