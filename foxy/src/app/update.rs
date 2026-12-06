@@ -1197,18 +1197,18 @@ impl App {
         Some(sidebar_scroll_to(crate::WAYPOINTS_SIDEBAR_SCROLL_ID, self.sidebar_waypoints_y))
     }
 
-    /// Undo may remove imported objects. Keep selections only for objects and
-    /// track vertices that still exist, avoiding stale IDs on a later import.
+    /// Undo may remove imported objects or change the vertex indices. Keep
+    /// object selections only when the objects still exist.
     fn prune_selection_after_history_restore(&mut self) {
         let track_ids: HashSet<u64> = self.tracks.iter().map(|track| track.id).collect();
         let waypoint_ids: HashSet<u64> = self.waypoints.iter().map(|waypoint| waypoint.id).collect();
         self.selection.tracks.retain(|id| track_ids.contains(id));
         self.selection.waypoints.retain(|id| waypoint_ids.contains(id));
-        self.selection.points.retain(|(id, segment, point)| {
-            self.tracks.iter().find(|track| track.id == *id && track.area.is_none())
-                .and_then(|track| track.segments.get(*segment))
-                .is_some_and(|seg| *point < seg.points.len())
-        });
+        // An in-range vertex index can now designate a different vertex.
+        self.selection.points.clear();
+        self.reset_selection_anchors();
+        self.last_track_click = None;
+        self.last_waypoint_click = None;
     }
 
     fn rebalance_undo_memory(&mut self) {
@@ -1266,7 +1266,8 @@ impl App {
             matches!(&w.source, domain::FileSource::Synced { .. })).cloned().collect();
         self.tracks = prev.tracks;
         self.waypoints = prev.waypoints;
-        self.next_id = prev.next_id;
+        // Do not recycle IDs while asynchronous consumers may still refer to them.
+        self.next_id = self.next_id.max(prev.next_id);
         self.restore_protected_sync_objects(protected_tracks, protected_wps);
         self.prune_selection_after_history_restore();
         self.tracks_cache.clear();
@@ -1297,7 +1298,7 @@ impl App {
             matches!(&w.source, domain::FileSource::Synced { .. })).cloned().collect();
         self.tracks = next.tracks;
         self.waypoints = next.waypoints;
-        self.next_id = next.next_id;
+        self.next_id = self.next_id.max(next.next_id);
         self.restore_protected_sync_objects(protected_tracks, protected_wps);
         self.prune_selection_after_history_restore();
         self.tracks_cache.clear();
@@ -1337,13 +1338,19 @@ impl App {
 
     fn commit_waypoint_properties_undo(&mut self) {
         let Some(Modal::WaypointProps { waypoint_id, is_new, .. }) = &self.modal else { return; };
+        let id = *waypoint_id;
+        let is_new = *is_new;
         let Some(backup) = self.waypoint_backup.take() else { return; };
-        // New waypoints already have a creation snapshot, including properties.
-        if *is_new || backup.id != *waypoint_id { return; }
-        if let Some(waypoints) = waypoint_properties_before(&self.waypoints, backup) {
+        if backup.id != id { return; }
+        let (before, label) = if is_new {
+            (crate::waypoints_before_creation(&self.waypoints, id), t!("msg_0058"))
+        } else {
+            (waypoint_properties_before(&self.waypoints, backup), t!("msg_0057"))
+        };
+        if let Some(waypoints) = before {
             self.push_undo_state(UndoState {
                 tracks: self.tracks.clone(), waypoints, next_id: self.next_id,
-                label: t!("msg_0057").to_string(),
+                label: label.to_string(),
             });
         }
     }
@@ -1360,6 +1367,34 @@ impl App {
         self.cancel_area_draft();
         self.track_inspection = None;
         self.sidebar_drag = None;
+        // IDs and transient tools belong to the previous session, even when
+        // the newly opened session happens to contain the same numeric IDs.
+        self.selection = Selection::default();
+        self.reset_selection_anchors();
+        self.last_track_click = None;
+        self.last_waypoint_click = None;
+        self.drawing_track = None;
+        self.freehand_is_drawing = false;
+        self.moving_points = false;
+        self.move_start_cursor = None;
+        self.point_press_start = None;
+        self.point_pressed_key = None;
+        self.point_is_dragging = false;
+        self.rubber_band_start = None;
+        self.rubber_band_end = None;
+        self.rubber_band_subtract = false;
+        self.dragging = false;
+        self.middle_panning = false;
+        self.space_pan_active = false;
+        self.active_tool = crate::Tool::Pan;
+        self.waypoint_crosshair = None;
+        self.context_menu = None;
+        self.modal = None;
+        self.track_backup = None;
+        self.waypoint_backup = None;
+        self.show_color_picker = None;
+        self.show_track_save_menu = false;
+        self.show_wp_save_menu = false;
         // A session replaces the entire map kit, including the case where
         // last_kit is None. Otherwise layers from the previous session linger
         // in the map list (and the grid may still be drawn).
@@ -1516,7 +1551,6 @@ impl App {
         };
         
         self.next_id += 1;
-        self.push_undo(t!("msg_0015"));
         self.waypoints.push(Arc::new(new_wp.clone()));
         
         self.waypoint_backup = Some(new_wp.clone());
@@ -4907,7 +4941,6 @@ impl App {
             }
             Message::AddNewWaypoint => {
                 self.modal_drag_offset = Point::ORIGIN;
-                self.push_undo(t!("msg_0058"));
                 let (lon, lat) = lonlat_of(self.cx, self.cy);
                 let new_wp = domain::Waypoint {
                     id: self.next_id,
@@ -5044,7 +5077,6 @@ impl App {
                     self.next_id, crate::tf!("msg_0376", id = self.next_id), lon, lat,
                 );
                 self.next_id += 1;
-                self.push_undo(t!("msg_0058"));
                 self.waypoints.push(Arc::new(new_wp.clone()));
                 self.waypoint_backup = Some(new_wp.clone());
                 self.modal = Some(Modal::WaypointProps {
@@ -7266,5 +7298,65 @@ mod property_history_tests {
         assert_eq!(before[0].as_ref(), original.as_ref());
         assert!(Arc::ptr_eq(&before[1], &other));
         assert_ne!(before[0].as_ref(), edited.as_ref());
+    }
+    #[test]
+    fn new_waypoint_snapshot_removes_only_uncommitted_object() {
+        let draft = Arc::new(new_user_waypoint(1, "Draft".into(), 37.0, 55.0));
+        let other = Arc::new(new_user_waypoint(2, "Concurrent import".into(), 38.0, 55.0));
+        let live = vec![draft.clone(), other.clone()];
+        let before = crate::waypoints_before_creation(&live, 1).unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(Arc::ptr_eq(&before[0], &other));
+        assert!(crate::waypoints_before_creation(&live, 3).is_none());
+        let mut protected = draft.clone();
+        Arc::make_mut(&mut protected).source = domain::FileSource::Synced { path: "remote.gpx".into() };
+        assert!(crate::waypoints_before_creation(&[protected], 1).is_none());
+    }
+
+    #[test]
+    fn session_snapshot_excludes_new_waypoint_until_confirmed() {
+        let draft = Arc::new(new_user_waypoint(1, "Draft".into(), 37.0, 55.0));
+        let other = Arc::new(new_user_waypoint(2, "Other".into(), 38.0, 55.0));
+        let live = vec![draft.clone(), other.clone()];
+        let modal = Modal::WaypointProps { waypoint_id: 1, draft: draft.as_ref().clone(),
+            coord_input: String::new(), is_new: true };
+        let saved = crate::committed_waypoints(&live, Some(&modal), Some(draft.as_ref()));
+        assert_eq!(saved.len(), 1);
+        assert!(Arc::ptr_eq(&saved[0], &other));
+        let saved = crate::committed_waypoints(&live, None, None);
+        assert_eq!(saved.len(), 2);
+        assert!(Arc::ptr_eq(&saved[0], &draft));
+    }
+
+    #[test]
+    fn session_snapshot_saves_original_waypoint_during_preview() {
+        let original = new_user_waypoint(1, "Original".into(), 37.0, 55.0);
+        let mut draft = original.clone();
+        draft.name = "Preview".into();
+        let modal = Modal::WaypointProps { waypoint_id: 1, draft: draft.clone(),
+            coord_input: String::new(), is_new: false };
+        let live = vec![Arc::new(draft), Arc::new(new_user_waypoint(2, "Other".into(), 38.0, 55.0))];
+        let saved = crate::committed_waypoints(&live, Some(&modal), Some(&original));
+        assert_eq!(saved[0].as_ref(), &original);
+        assert!(Arc::ptr_eq(&saved[1], &live[1]));
+        assert_eq!(live[0].name, "Preview");
+    }
+
+    #[test]
+    fn session_snapshot_saves_original_track_and_keeps_shared_geometry() {
+        let original = track(1);
+        let mut edited = original.clone();
+        Arc::make_mut(&mut edited).name = "Preview".into();
+        let modal = Modal::TrackProps { track_id: 1, draft: edited.props.clone() };
+        let live = vec![edited, track(2)];
+        let saved = crate::committed_tracks(&live, Some(&modal), Some(original.as_ref()));
+        assert_eq!(saved[0].name, original.name);
+        assert_eq!(saved[0].segments.identity(), live[0].segments.identity());
+        assert!(Arc::ptr_eq(&saved[1], &live[1]));
+        assert_eq!(live[0].name, "Preview");
+        let mut synced = live[0].clone();
+        Arc::make_mut(&mut synced).source = domain::FileSource::Synced { path: "remote.gpx".into() };
+        let saved = crate::committed_tracks(&[synced.clone()], Some(&modal), Some(original.as_ref()));
+        assert!(Arc::ptr_eq(&saved[0], &synced));
     }
 }

@@ -968,7 +968,54 @@ pub(crate) struct DrawingTrack {
     pub target_track_id: Option<u64>,
 }
 
-// В src/main.rs
+// A newly created waypoint is only committed when its properties are accepted.
+pub(crate) fn waypoints_before_creation(waypoints: &[Arc<domain::Waypoint>], id: u64)
+    -> Option<Vec<Arc<domain::Waypoint>>>
+{
+    let index = waypoints.iter().position(|w| w.id == id
+        && matches!(&w.source, domain::FileSource::New))?;
+    let mut before = waypoints.to_vec();
+    before.remove(index);
+    Some(before)
+}
+
+// Property previews are displayed on the map, but are not committed edits.
+// Save the original object without rolling back other concurrent changes.
+fn committed_tracks(tracks: &[Arc<domain::Track>], modal: Option<&Modal>,
+    backup: Option<&domain::Track>) -> Vec<Arc<domain::Track>>
+{
+    let mut saved = tracks.to_vec();
+    if let (Some(Modal::TrackProps { track_id, .. }), Some(backup)) = (modal, backup) {
+        if *track_id == backup.id {
+            if let Some(track) = saved.iter_mut().find(|t| t.id == *track_id
+                && !matches!(&t.source, domain::FileSource::Synced { .. })) {
+                *track = Arc::new(backup.clone());
+            }
+        }
+    }
+    saved
+}
+
+fn committed_waypoints(waypoints: &[Arc<domain::Waypoint>], modal: Option<&Modal>,
+    backup: Option<&domain::Waypoint>) -> Vec<Arc<domain::Waypoint>>
+{
+    if let Some(Modal::WaypointProps { waypoint_id, is_new, .. }) = modal {
+        if *is_new {
+            if let Some(before) = waypoints_before_creation(waypoints, *waypoint_id) {
+                return before;
+            }
+        } else if let Some(backup) = backup.filter(|b| b.id == *waypoint_id) {
+            let mut saved = waypoints.to_vec();
+            if let Some(wp) = saved.iter_mut().find(|w| w.id == *waypoint_id
+                && !matches!(&w.source, domain::FileSource::Synced { .. })) {
+                *wp = Arc::new(backup.clone());
+            }
+            return saved;
+        }
+    }
+    waypoints.to_vec()
+}
+
 pub(crate) fn build_session(app: &App) -> session::Session {
     // The display format is always decimal, including for saved sessions.
     let format_str = "Decimal".to_string();
@@ -1002,8 +1049,8 @@ pub(crate) fn build_session(app: &App) -> session::Session {
             AppTheme::Light => "light".to_string(),
             AppTheme::Dark  => "dark".to_string(),
         }),
-        tracks: app.tracks.clone(),
-        waypoints: app.waypoints.clone(),
+        tracks: committed_tracks(&app.tracks, app.modal.as_ref(), app.track_backup.as_ref()),
+        waypoints: committed_waypoints(&app.waypoints, app.modal.as_ref(), app.waypoint_backup.as_ref()),
         next_id: app.next_id,
         sync_dismissed: app.sync_dismissed.clone(),
         sync_track_slots: app.sync_track_slots.clone(),
