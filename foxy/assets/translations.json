@@ -2831,6 +2831,10 @@
     "ru": "Вершин в последнем построении обычных линий",
     "en": "Vertices in last normal line build"
   },
+  "perf_before_lod": {
+    "ru": "до LOD",
+    "en": "before LOD"
+  },
   "perf_projection_cache": {
     "ru": "Кэш Меркатора (треки / вершины)",
     "en": "Mercator cache (tracks / vertices)"

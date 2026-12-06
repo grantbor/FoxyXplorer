@@ -59,6 +59,7 @@ pub(crate) struct Perf {
     pub(crate) session_save: Timer,
     pub(crate) session_read: Timer,
     pub(crate) line_points: Cell<Option<usize>>,
+    pub(crate) line_points_before_lod: Cell<Option<usize>>,
     projection_points: Cell<usize>,
     pub(crate) ozf_misses: Cell<usize>,
     pub(crate) ozf_evictions: Cell<usize>,
@@ -72,7 +73,7 @@ impl Default for Perf {
         Self {
             update: Timer::default(), view: Timer::default(), map_build: Timer::default(),
             track_draw: Timer::default(), track_lines: Timer::default(), session_save: Timer::default(), session_read: Timer::default(),
-            line_points: Cell::new(None), projection_points: Cell::new(0), ozf_misses: Cell::new(0), ozf_evictions: Cell::new(0), map_calls: Cell::new(0),
+            line_points: Cell::new(None), line_points_before_lod: Cell::new(None), projection_points: Cell::new(0), ozf_misses: Cell::new(0), ozf_evictions: Cell::new(0), map_calls: Cell::new(0),
             last_sample: Cell::new(Instant::now()), report: RefCell::new(String::new()),
         }
     }
@@ -109,6 +110,7 @@ impl Perf {
         for timer in [&self.update, &self.view, &self.map_build, &self.track_draw,
             &self.track_lines, &self.session_save, &self.session_read] { timer.reset(); }
         self.line_points.set(None);
+        self.line_points_before_lod.set(None);
         self.projection_points.set(0);
         self.ozf_misses.set(0);
         self.ozf_evictions.set(0);
@@ -133,14 +135,16 @@ impl Perf {
             .unwrap_or_else(|| "—".into());
         let bounds = app.last_bounds.get();
         let line_points = self.line_points.get().map(|n| n.to_string()).unwrap_or_else(|| "—".into());
+        let before_lod = self.line_points_before_lod.get().map(|n| n.to_string()).unwrap_or_else(|| "—".into());
         let (projected_tracks, projected_vertices, projected_bytes) = app.tracks_cache.projection_stats();
         let lines = [
             format!("FoxyXplorer {} | {:.1} s | {}: {:.1}/s | RSS: {rss}",
                 env!("CARGO_PKG_VERSION"), elapsed, t!("perf_map_calls"), rate),
             format!("{}: {:.0} × {:.0} | {}: {:.2}", t!("perf_viewport"), bounds.width, bounds.height,
                 t!("perf_scale"), app.scale),
-            format!("{}: {} / {} / {} | {}: {}", t!("perf_objects"), app.tracks.len(),
-                points, app.waypoints.len(), t!("perf_line_points"), line_points),
+            format!("{}: {} / {} / {} | {}: {} ({}: {})", t!("perf_objects"), app.tracks.len(),
+                points, app.waypoints.len(), t!("perf_line_points"), line_points,
+                t!("perf_before_lod"), before_lod),
             format!("{}: {projected_tracks} / {projected_vertices}, {:.2} MiB | {}: {}",
                 t!("perf_projection_cache"), mib(projected_bytes as u64),
                 t!("perf_projection_rebuilt"), self.projection_points.replace(0)),

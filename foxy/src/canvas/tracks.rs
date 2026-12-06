@@ -1,5 +1,5 @@
 use iced::widget::canvas::{self, Cache, Geometry, Path as CanvasPath};
-use std::cell::{Ref, RefCell};
+use std::cell::{OnceCell, Ref, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Weak};
@@ -65,14 +65,98 @@ impl CullView {
     }
 }
 
+// Only ordinary, unselected solid lines use LOD. The tolerance is in
+// logical screen pixels; the uniform Mercator transform converts it to metres.
+const LOD_ERROR_PX: f64 = 0.25;
+
+fn lod_tolerance_squared(scale: f64) -> Option<f64> {
+    let error = scale * LOD_ERROR_PX;
+    let squared = error * error;
+    (scale > 0.0 && squared.is_finite() && squared > 0.0).then_some(squared)
+}
+
+// Maximum squared distance to the finite chord, not its infinite supporting
+// line. Do not collapse a closed excursion to a zero-length chord. Fail open
+// on non-finite arithmetic (even if the original coordinates were finite).
+fn chord_error_squared(points: &[(f64, f64)]) -> f64 {
+    let (ax, ay) = points[0];
+    let (bx, by) = points[points.len() - 1];
+    let (dx, dy) = (bx - ax, by - ay);
+    let length2 = dx * dx + dy * dy;
+    if !length2.is_finite() || length2 <= 0.0 { return f64::INFINITY; }
+    let mut error: f64 = 0.0;
+    for &(x, y) in &points[1..points.len() - 1] {
+        let (vx, vy) = (x - ax, y - ay);
+        let t = (vx * dx + vy * dy) / length2;
+        if !t.is_finite() { return f64::INFINITY; }
+        let t = t.clamp(0.0, 1.0);
+        let (ex, ey) = (vx - t * dx, vy - t * dy);
+        let d2 = ex * ex + ey * ey;
+        if !d2.is_finite() { return f64::INFINITY; }
+        error = error.max(d2);
+    }
+    error
+}
+
+// A balanced, scale-independent subdivision of one culling block. Each
+// interior node stores the maximum deviation of ALL original vertices from
+// its chord. A midpoint identifies the node without extra pointers. Build
+// lazily on the first ordinary draw of the block, then skip entire subtrees
+// at suitable scales. Build O(n log n), depth <= log2(128); storage O(n).
+struct LodTree {
+    errors: Vec<f64>,
+}
+
+impl LodTree {
+    fn new(points: &[(f64, f64)]) -> Self {
+        let mut errors = vec![0.0; points.len()];
+        fn build(points: &[(f64, f64)], errors: &mut [f64], start: usize, end: usize) {
+            if end - start <= 1 { return; }
+            let mid = start + (end - start) / 2;
+            let error = chord_error_squared(&points[start..=end]);
+            errors[mid] = error;
+            // Exactly straight chords are acceptable at every positive tolerance.
+            if error == 0.0 { return; }
+            build(points, errors, start, mid);
+            build(points, errors, mid, end);
+        }
+        if points.len() >= 2 { build(points, &mut errors, 0, points.len() - 1); }
+        Self { errors }
+    }
+
+    // Emit only the tail, so adjacent blocks share their endpoint exactly
+    // once in the same path. A rejected chord descends to original edges.
+    fn visit_tail(&self, offset: usize, tolerance2: f64, emit: &mut impl FnMut(usize)) {
+        fn visit(errors: &[f64], start: usize, end: usize, offset: usize,
+            tolerance2: f64, emit: &mut impl FnMut(usize)) {
+            if end - start <= 1 {
+                emit(offset + end);
+                return;
+            }
+            let mid = start + (end - start) / 2;
+            if errors[mid] <= tolerance2 {
+                emit(offset + end);
+            } else {
+                visit(errors, start, mid, offset, tolerance2, emit);
+                visit(errors, mid, end, offset, tolerance2, emit);
+            }
+        }
+        if self.errors.len() >= 2 {
+            visit(&self.errors, 0, self.errors.len() - 1, offset, tolerance2, emit);
+        }
+    }
+}
+
 struct CullBlock {
     range: Range<usize>,
     bounds: ProjectedBounds,
+    lod: OnceCell<LodTree>,
 }
 
 struct SegmentCull {
     bounds: Option<ProjectedBounds>,
     blocks: Vec<CullBlock>,
+    lod: OnceCell<LodTree>, // short segments have no separate culling blocks
 }
 
 impl SegmentCull {
@@ -84,10 +168,10 @@ impl SegmentCull {
                 let end = (start + CULL_BLOCK_EDGES + 1).min(points.len());
                 // The complete segment has already been checked for finiteness.
                 let bounds = ProjectedBounds::of(&points[start..end]).unwrap();
-                blocks.push(CullBlock { range: start..end, bounds });
+                blocks.push(CullBlock { range: start..end, bounds, lod: OnceCell::new() });
             }
         }
-        Self { bounds, blocks }
+        Self { bounds, blocks, lod: OnceCell::new() }
     }
 
     fn visible_ranges(&self, len: usize, view: CullView, whole_path: bool) -> Vec<Range<usize>> {
@@ -108,6 +192,43 @@ impl SegmentCull {
             runs.push(block.range.clone());
         }
         runs
+    }
+
+    fn visit_indices(&self, points: &[(f64, f64)], run: Range<usize>,
+        tolerance2: Option<f64>, mut emit: impl FnMut(usize)) {
+        if run.len() < 2 { return; }
+        let Some(tolerance2) = tolerance2.filter(|v| v.is_finite() && *v > 0.0) else {
+            run.for_each(emit);
+            return;
+        };
+        if self.bounds.is_none() {
+            run.for_each(emit);
+            return;
+        }
+        if self.blocks.is_empty() {
+            // A short segment has one cached tree, for its complete range.
+            if run.start != 0 || run.end != points.len() {
+                run.for_each(emit);
+                return;
+            }
+            emit(0);
+            self.lod.get_or_init(|| LodTree::new(points)).visit_tail(0, tolerance2, &mut emit);
+            return;
+        }
+        // visible_ranges returns runs aligned to original culling blocks.
+        // Do not approximate arbitrary partial ranges using a whole block.
+        if run.start % CULL_BLOCK_EDGES != 0 ||
+            (run.end != points.len() && (run.end - 1) % CULL_BLOCK_EDGES != 0) {
+            run.for_each(emit);
+            return;
+        }
+        let first = run.start / CULL_BLOCK_EDGES;
+        let last = (run.end - 2) / CULL_BLOCK_EDGES;
+        emit(run.start);
+        for block in &self.blocks[first..=last] {
+            let tree = block.lod.get_or_init(|| LodTree::new(&points[block.range.clone()]));
+            tree.visit_tail(block.range.start, tolerance2, &mut emit);
+        }
     }
 }
 
@@ -643,6 +764,7 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
         let lines_started = app.perf.as_ref().map(|_| std::time::Instant::now());
         let mut lines_rebuilt = false;
         let mut line_points = 0usize;
+        let mut line_points_before_lod = 0usize;
         let lines = cache.lines.draw(renderer, bounds.size(), |frame| {
             lines_rebuilt = true;
             let mut projections = cache.projections.borrow_mut();
@@ -662,6 +784,13 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                 let width = t.props.line_width.max(1.0);
                 let is_polygon = t.props.poly_type == crate::domain::PolyType::Polygon;
                 let line_pattern = line_style_pattern(&t.props.line_style);
+                let selected_track = app.selection.tracks.contains(&t.id);
+                // Point markers and inspection refer to exact source vertices;
+                // keep those paths (and all selected tracks/areas) full detail.
+                let tolerance2 = if !is_polygon && line_pattern.is_empty()
+                    && !selected_track && !inspected && !draw_markers_for(t) && t.area.is_none() {
+                    lod_tolerance_squared(app.scale)
+                } else { None };
 
                 let (segments, rebuilt, culling) = projections.get(t);
                 if let Some(perf) = &app.perf { perf.record_projection(rebuilt); }
@@ -672,19 +801,27 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                 for (seg, cull) in segments.iter().zip(culling) {
                     let runs = cull.visible_ranges(seg.len(), cull_view, is_polygon || !line_pattern.is_empty());
                     if runs.is_empty() { continue; }
+                    let before_lod: usize = runs.iter().map(|run| run.len()).sum();
                     if app.perf.is_some() {
-                        for run in &runs { line_points = line_points.saturating_add(run.len()); }
+                        line_points_before_lod = line_points_before_lod.saturating_add(before_lod);
                     }
                     if !is_polygon && line_pattern.is_empty() {
-                        // A single stroke preserves the original draw order and
-                        // selection outline; each disjoint run starts a new path.
+                        // A single stroke preserves draw order and selection
+                        // outline. Each disjoint run starts its own subpath.
+                        let mut emitted = 0usize;
                         let path = CanvasPath::new(|p| {
                             for run in &runs {
-                                let mut pts = seg[run.clone()].iter();
-                                if let Some(&(mx, my)) = pts.next() { p.move_to(to_screen(mx, my)); }
-                                for &(mx, my) in pts { p.line_to(to_screen(mx, my)); }
+                                let mut first = true;
+                                cull.visit_indices(seg, run.clone(), tolerance2, |index| {
+                                    let (mx, my) = seg[index];
+                                    let point = to_screen(mx, my);
+                                    if first { p.move_to(point); first = false; }
+                                    else { p.line_to(point); }
+                                    emitted += 1;
+                                });
                             }
                         });
+                        if app.perf.is_some() { line_points = line_points.saturating_add(emitted); }
                         if app.selection.tracks.contains(&t.id) {
                             frame.stroke(&path, canvas::Stroke::default().with_color(Color::WHITE).with_width(width + 2.0));
                         }
@@ -692,6 +829,7 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                         continue;
                     }
 
+                    if app.perf.is_some() { line_points = line_points.saturating_add(before_lod); }
                     let screen_pts: Vec<Point> = seg.iter().map(|&(mx, my)| to_screen(mx, my)).collect();
 
                     // Заливка для полигона
@@ -862,6 +1000,7 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
             if lines_rebuilt {
                 perf.track_lines.record(started.elapsed());
                 perf.line_points.set(Some(line_points));
+                perf.line_points_before_lod.set(Some(line_points_before_lod));
             }
         }
         let markers = cache.markers.draw(renderer, bounds.size(), |frame| {
@@ -1555,5 +1694,92 @@ mod spatial_culling_tests {
         assert_eq!(SegmentCull::new(&outside).visible_ranges(2, CullView { scale: 0.0, ..view() }, false), vec![0..2]);
         assert!(SegmentCull::new(&[]).visible_ranges(0, view(), false).is_empty());
         assert!(SegmentCull::new(&outside[..1]).visible_ranges(1, view(), false).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod render_lod_tests {
+    use super::*;
+
+    fn indices(cull: &SegmentCull, points: &[(f64, f64)], run: Range<usize>,
+        scale: f64) -> Vec<usize> {
+        let mut out = Vec::new();
+        cull.visit_indices(points, run, lod_tolerance_squared(scale), |i| out.push(i));
+        out
+    }
+
+    #[test]
+    fn lod_reduces_straight_blocks_and_keeps_shared_endpoints_once() {
+        let n = 3 * CULL_BLOCK_EDGES + 17;
+        let points: Vec<_> = (0..n).map(|i| (i as f64, i as f64)).collect();
+        let cull = SegmentCull::new(&points);
+        let got = indices(&cull, &points, 0..n, 10.0);
+        assert_eq!(got, vec![0, 128, 256, 384, n - 1]);
+        assert!(cull.blocks.iter().all(|block| block.lod.get().is_some()));
+        assert_eq!(indices(&cull, &points, 128..257, 10.0), vec![128, 256]);
+    }
+
+    #[test]
+    fn lod_respects_error_bound_and_increases_detail_when_zooming_in() {
+        let points: Vec<_> = (0..1000).map(|i| {
+            let x = i as f64;
+            (x, 15.0 * (x / 20.0).sin() + 0.7 * x.sin())
+        }).collect();
+        let cull = SegmentCull::new(&points);
+        let coarse = indices(&cull, &points, 0..points.len(), 100.0);
+        let fine = indices(&cull, &points, 0..points.len(), 0.1);
+        assert!(coarse.len() < fine.len());
+        assert!(coarse.len() < points.len() / 4);
+        for (scale, retained) in [(100.0, coarse), (0.1, fine)] {
+            assert_eq!(retained.first(), Some(&0));
+            assert_eq!(retained.last(), Some(&(points.len() - 1)));
+            for edge in retained.windows(2) {
+                assert!(edge[0] < edge[1]);
+                if edge[1] > edge[0] + 1 {
+                    assert!(chord_error_squared(&points[edge[0]..=edge[1]])
+                        <= lod_tolerance_squared(scale).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lod_preserves_excursions_beyond_finite_chord_and_closed_loops() {
+        let backtracking = [(0.0, 0.0), (10.0, 0.0), (1.0, 0.0)];
+        assert_eq!(indices(&SegmentCull::new(&backtracking), &backtracking, 0..3, 1.0), vec![0, 1, 2]);
+        let closed = [(0.0, 0.0), (0.01, 0.01), (0.0, 0.0)];
+        assert_eq!(indices(&SegmentCull::new(&closed), &closed, 0..3, 100.0), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn lod_disabled_invalid_and_partial_ranges_keep_original_indices() {
+        let points = [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)];
+        let cull = SegmentCull::new(&points);
+        assert_eq!(indices(&cull, &points, 0..3, 0.0), vec![0, 1, 2]);
+        assert_eq!(indices(&cull, &points, 0..3, f64::NAN), vec![0, 1, 2]);
+        assert!(cull.lod.get().is_none());
+        let invalid = [(0.0, 0.0), (f64::NAN, 1.0), (2.0, 0.0)];
+        assert_eq!(indices(&SegmentCull::new(&invalid), &invalid, 0..3, 100.0), vec![0, 1, 2]);
+        let long: Vec<_> = (0..300).map(|i| (i as f64, 0.0)).collect();
+        assert_eq!(indices(&SegmentCull::new(&long), &long, 1..5, 100.0), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn lod_keeps_disjoint_culling_runs_separate_and_builds_only_used_blocks() {
+        let n = 6 * CULL_BLOCK_EDGES + 1;
+        let mut points = vec![(100.0, 100.0); n];
+        points[1] = (0.0, 0.0);
+        points[n - 2] = (0.0, 0.0);
+        let view = CullView { cx: 0.0, cy: 0.0, scale: 1.0, hw: 10.0, hh: 10.0, margin: 0.0 };
+        let cull = SegmentCull::new(&points);
+        let runs = cull.visible_ranges(n, view, false);
+        assert_eq!(runs, vec![0..129, 640..n]);
+        let retained: Vec<_> = runs.into_iter().map(|run| indices(&cull, &points, run, 1.0)).collect();
+        assert_eq!(retained[0].first(), Some(&0));
+        assert_eq!(retained[0].last(), Some(&128));
+        assert_eq!(retained[1].first(), Some(&640));
+        assert_eq!(retained[1].last(), Some(&(n - 1)));
+        assert!(retained[0].contains(&1) && retained[1].contains(&(n - 2)));
+        assert!(cull.blocks[1..5].iter().all(|block| block.lod.get().is_none()));
     }
 }
