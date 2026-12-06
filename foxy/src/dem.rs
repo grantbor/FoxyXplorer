@@ -14,11 +14,15 @@ use iced::widget::image::Handle;
 // Copernicus COGs use floating-point TIFF predictor 3 (not decoded by the
 // `tiff` crate); rusty_tiff supports DEFLATE + predictor 3.
 use rusty_tiff::{Decoder, DecodingResult};
+use tokio::sync::watch;
 
 use crate::util::geo::lonlat_of;
 
 const BASE_URL: &str = "https://copernicus-dem-30m.s3.eu-central-1.amazonaws.com";
 const MAX_TILES: usize = 4;
+// An obsolete viewport may still be decoding. Allow a new viewport to
+// start in a second slot, but never accumulate unlimited workers.
+const MAX_ACTIVE_LOADS: usize = 2;
 const COG_HEADER_BYTES: u64 = 128 * 1024;
 const MAX_COG_BLOCK_BYTES: u64 = 12 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
@@ -94,6 +98,29 @@ pub(crate) enum LoadMode {
     Network,
 }
 
+struct ActiveLoad {
+    generation: u64,
+    mode: LoadMode,
+    cancel: watch::Sender<bool>,
+}
+
+// Cancel HTTP futures, not blocking decoders or cache writes. The latter must
+// finish before the worker releases its slot, otherwise work could accumulate.
+fn check_cancelled(cancel: &watch::Receiver<bool>) -> Result<(), String> {
+    if *cancel.borrow() { Err("DEM load cancelled".into()) } else { Ok(()) }
+}
+
+async fn cancellable_http<T>(cancel: &watch::Receiver<bool>,
+    request: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let mut cancel = cancel.clone();
+    tokio::select! {
+        biased;
+        _ = cancel.wait_for(|cancelled| *cancelled) => Err("DEM load cancelled".into()),
+        result = request => result,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) enabled: bool,
@@ -102,18 +129,27 @@ pub(crate) struct State {
     network_deadline: Option<Instant>,
     cache_attempted: bool,
     generation: u64,
-    loading: Option<(u64, LoadMode)>,
+    loading: Vec<ActiveLoad>,
     displayed: Option<Overlay>,
 }
 
 impl State {
+    fn cancel_loads(&self) {
+        for load in &self.loading { load.cancel.send_replace(true); }
+    }
+
+    pub(crate) fn cancellation(&self, generation: u64) -> Option<watch::Receiver<bool>> {
+        self.loading.iter().find(|load| load.generation == generation)
+            .map(|load| load.cancel.subscribe())
+    }
+
     pub(crate) fn set_enabled(&mut self, enabled: bool) {
+        self.cancel_loads();
         self.enabled = enabled;
         self.observed = None;
         self.deadline = None;
         self.network_deadline = None;
         self.cache_attempted = false;
-        self.loading = None;
         self.displayed = None;
         self.generation = self.generation.wrapping_add(1);
     }
@@ -122,12 +158,12 @@ impl State {
     pub(crate) fn sync(&mut self, current: View) {
         if !self.enabled { return; }
         if self.observed != Some(current) {
+            self.cancel_loads();
             self.observed = Some(current);
             let now = Instant::now();
             self.deadline = Some(now + CACHE_DEBOUNCE);
             self.network_deadline = Some(now + NETWORK_DEBOUNCE);
             self.cache_attempted = false;
-            self.loading = None;
             self.displayed = None;
             self.generation = self.generation.wrapping_add(1);
         }
@@ -137,40 +173,42 @@ impl State {
     // frame. Start the timer now and let its next tick read the updated bounds.
     pub(crate) fn force_refresh(&mut self) {
         if self.enabled {
+            self.cancel_loads();
             self.observed = None;
             let now = Instant::now();
             self.deadline = Some(now + CACHE_DEBOUNCE);
             self.network_deadline = Some(now + NETWORK_DEBOUNCE);
             self.cache_attempted = false;
-            self.loading = None;
             self.displayed = None;
             self.generation = self.generation.wrapping_add(1);
         }
     }
 
     pub(crate) fn wants_tick(&self) -> bool {
-        self.enabled && self.deadline.is_some()
+        self.enabled && self.deadline.is_some() && self.loading.len() < MAX_ACTIVE_LOADS
     }
 
     pub(crate) fn begin_if_ready(&mut self, now: Instant) -> Option<(u64, View, LoadMode)> {
-        if !self.enabled || self.loading.is_some() || self.deadline.is_none_or(|at| now < at) {
+        if !self.enabled || self.loading.len() >= MAX_ACTIVE_LOADS
+            || self.loading.iter().any(|load| load.generation == self.generation)
+            || self.deadline.is_none_or(|at| now < at) {
             return None;
         }
         let view = self.observed?;
         let mode = if self.cache_attempted { LoadMode::Network } else { LoadMode::CacheOnly };
         self.cache_attempted = true;
         self.deadline = None;
-        self.loading = Some((self.generation, mode));
+        let (cancel, _) = watch::channel(false);
+        self.loading.push(ActiveLoad { generation: self.generation, mode, cancel });
         Some((self.generation, view, mode))
     }
 
     pub(crate) fn complete(&mut self, generation: u64, result: Result<Option<Arc<Rendered>>, String>) -> Option<String> {
-        if !self.enabled || generation != self.generation {
-            return None;
-        }
-        let Some((active, mode)) = self.loading else { return None; };
-        if active != generation { return None; }
-        self.loading = None;
+        // Release the slot even when the result belongs to an old viewport
+        // or the layer has been disabled. Never publish an obsolete result.
+        let index = self.loading.iter().position(|load| load.generation == generation)?;
+        let mode = self.loading.swap_remove(index).mode;
+        if !self.enabled || generation != self.generation { return None; }
         match result {
             Ok(Some(result)) if self.observed == Some(result.view) => {
                 self.deadline = None;
@@ -200,7 +238,7 @@ impl State {
     }
 
     pub(crate) fn is_loading(&self) -> bool {
-        self.enabled && self.loading.is_some_and(|(generation, _)| generation == self.generation)
+        self.enabled && self.loading.iter().any(|load| load.generation == self.generation)
     }
 
     pub(crate) fn visible(&self, current: View) -> Option<&Overlay> {
@@ -670,17 +708,21 @@ async fn read_full_cached_tile(path: &std::path::Path) -> Result<Option<Tile>, S
     }
 }
 
-async fn decode_full_fallback(client: &reqwest::Client, lat: i32, lon: i32)
+async fn decode_full_fallback(client: &reqwest::Client, lat: i32, lon: i32,
+    cancel: &watch::Receiver<bool>)
     -> Result<Tile, String>
 {
     let path = cache_dir().join(format!("{}.tif", tile_name(lat, lon)));
-    let bytes = download_full_tile(client, lat, lon).await?;
+    let bytes = cancellable_http(cancel, download_full_tile(client, lat, lon)).await?;
+    check_cancelled(cancel)?;
     decode_and_cache_full(&path, bytes).await
 }
 
-async fn get_window_tile(client: Option<&reqwest::Client>, lat: i32, lon: i32, view: View)
+async fn get_window_tile(client: Option<&reqwest::Client>, lat: i32, lon: i32, view: View,
+    cancel: &watch::Receiver<bool>)
     -> Result<Option<Tile>, String>
 {
+    check_cancelled(cancel)?;
     let name = tile_name(lat, lon);
     let dir = cache_dir();
     let full_path = dir.join(format!("{name}.tif"));
@@ -688,6 +730,7 @@ async fn get_window_tile(client: Option<&reqwest::Client>, lat: i32, lon: i32, v
     if let Some(tile) = read_full_cached_tile(&full_path).await? {
         return Ok(Some(tile));
     }
+    check_cancelled(cancel)?;
     let header_path = dir.join(format!("{name}.hdr"));
     let cached_index = match read_fresh_cache(&header_path, COG_HEADER_BYTES).await {
         Some(bytes) => match parse_cog_index(&bytes) {
@@ -703,22 +746,24 @@ async fn get_window_tile(client: Option<&reqwest::Client>, lat: i32, lon: i32, v
         Some(index) => index,
         None => {
             let Some(client) = client else { return Ok(None); };
-            let Some(header) = get_range(client, &name, 0, COG_HEADER_BYTES).await? else {
-                return decode_full_fallback(client, lat, lon).await.map(Some);
+            let Some(header) = cancellable_http(cancel, get_range(client, &name, 0, COG_HEADER_BYTES)).await? else {
+                return decode_full_fallback(client, lat, lon, cancel).await.map(Some);
             };
             let Some(index) = parse_cog_index(&header) else {
                 // BigTIFF, non-tiled or another compression: bounded pilot.
-                return decode_full_fallback(client, lat, lon).await.map(Some);
+                return decode_full_fallback(client, lat, lon, cancel).await.map(Some);
             };
             store_cache(&header_path, &header).await;
             index
         }
     };
+    check_cancelled(cancel)?;
     let block_ids = viewport_blocks(view, &index, lat, lon);
     // Avoid decoding several multi-megabyte blocks only to discover that a
     // later block is absent. Check coverage before cache-only rendering.
     if client.is_none() {
         for &id in &block_ids {
+            check_cancelled(cancel)?;
             let path = dir.join(format!("{name}_{id}.blk"));
             let Ok(meta) = tokio::fs::metadata(&path).await else { return Ok(None); };
             if !meta.is_file() || meta.len() != index.sizes[id] as u64
@@ -729,24 +774,28 @@ async fn get_window_tile(client: Option<&reqwest::Client>, lat: i32, lon: i32, v
             }
         }
     }
+    check_cancelled(cancel)?;
     let mut heights = vec![f32::NAN; index.width as usize * index.height as usize];
     let stride = index.width.div_ceil(index.block_width) as usize;
     for id in block_ids {
+        check_cancelled(cancel)?;
         let path = dir.join(format!("{name}_{id}.blk"));
         let Some(block) = load_cog_block(
             &path, &index, id,
             async {
                 match client {
-                    Some(client) => get_range(client, &name, index.offsets[id] as u64, index.sizes[id] as u64).await,
+                    Some(client) => cancellable_http(cancel,
+                        get_range(client, &name, index.offsets[id] as u64, index.sizes[id] as u64)).await,
                     None => Ok(None),
                 }
             },
         ).await? else {
             return match client {
-                Some(client) => decode_full_fallback(client, lat, lon).await.map(Some),
+                Some(client) => decode_full_fallback(client, lat, lon, cancel).await.map(Some),
                 None => Ok(None),
             };
         };
+        check_cancelled(cancel)?;
         let width = index.block_width as usize;
         let height = index.block_height as usize;
         let row = id / stride;
@@ -857,18 +906,21 @@ fn render_tiles(view: View, tiles: HashMap<(i32, i32), Tile>) -> Result<Rendered
     Ok(Rendered { view, width, height, rgba, samples: sampled.into(), lower, upper })
 }
 
-async fn load_and_render_mode(view: View, client: Option<&reqwest::Client>)
+async fn load_and_render_mode(view: View, client: Option<&reqwest::Client>,
+    cancel: &watch::Receiver<bool>)
     -> Result<Option<Arc<Rendered>>, String>
 {
+    check_cancelled(cancel)?;
     let needed = required_tiles(view)?;
     start_initial_cache_prune();
     let mut tiles = HashMap::with_capacity(needed.len());
     for (lat, lon) in needed {
-        let Some(tile) = get_window_tile(client, lat, lon, view).await? else {
+        let Some(tile) = get_window_tile(client, lat, lon, view, cancel).await? else {
             return Ok(None);
         };
         tiles.insert((lat, lon), tile);
     }
+    check_cancelled(cancel)?;
     let image = tokio::task::spawn_blocking(move || render_tiles(view, tiles).map(Arc::new))
         .await.map_err(|e| format!("DEM render worker: {e}"))??;
     Ok(Some(image))
@@ -876,12 +928,12 @@ async fn load_and_render_mode(view: View, client: Option<&reqwest::Client>)
 
 // Cache-only means cache-only: this function cannot issue any HTTP request.
 // A miss is reported to State, which waits for the original 1 s deadline.
-pub(crate) async fn load_and_render_cached(view: View) -> Result<Option<Arc<Rendered>>, String> {
-    load_and_render_mode(view, None).await
+pub(crate) async fn load_and_render_cached(view: View, cancel: watch::Receiver<bool>) -> Result<Option<Arc<Rendered>>, String> {
+    load_and_render_mode(view, None, &cancel).await
 }
 
-pub(crate) async fn load_and_render(view: View, client: reqwest::Client) -> Result<Arc<Rendered>, String> {
-    load_and_render_mode(view, Some(&client)).await?
+pub(crate) async fn load_and_render(view: View, client: reqwest::Client, cancel: watch::Receiver<bool>) -> Result<Arc<Rendered>, String> {
+    load_and_render_mode(view, Some(&client), &cancel).await?
         .ok_or_else(|| "Copernicus DEM: unexpected online cache miss".into())
 }
 
@@ -1190,6 +1242,70 @@ mod tests {
         assert!(state.complete(old, Err("obsolete".into())).is_none());
         assert!(state.visible(a).is_none());
         assert!(state.wants_tick());
+    }
+
+    #[test]
+    fn obsolete_loads_remain_counted_until_they_finish() {
+        let mut state = State::default();
+        state.set_enabled(true);
+        let view = |x| View::new(x, 2000.0, 10.0, 600.0, 400.0);
+        state.sync(view(1000.0));
+        let (first, _, _) = state.begin_if_ready(state.deadline.unwrap()).unwrap();
+        let cancelled = state.cancellation(first).unwrap();
+        assert!(!*cancelled.borrow());
+        state.sync(view(1100.0));
+        assert!(*cancelled.borrow());
+        let (second, _, _) = state.begin_if_ready(state.deadline.unwrap()).unwrap();
+        state.sync(view(1200.0));
+        let deadline = state.deadline.unwrap();
+        assert!(!state.wants_tick());
+        assert!(state.begin_if_ready(deadline).is_none());
+        assert!(state.complete(first, Err("obsolete".into())).is_none());
+        assert!(state.wants_tick());
+        let (latest, latest_view, _) = state.begin_if_ready(deadline).unwrap();
+        assert_eq!(latest_view, view(1200.0));
+        assert!(state.complete(first, Ok(None)).is_none());
+        assert_eq!(state.loading.len(), MAX_ACTIVE_LOADS);
+        assert!(state.complete(second, Ok(None)).is_none());
+        assert!(state.is_loading());
+        assert!(state.complete(latest, Ok(None)).is_none());
+        assert!(state.loading.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_http_drops_pending_request_and_reports_completion() {
+        let (cancel, receiver) = watch::channel(false);
+        let request = cancellable_http(&receiver, std::future::pending::<Result<(), String>>());
+        let (result, _) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(request, async {
+                tokio::task::yield_now().await;
+                cancel.send_replace(true);
+            })
+        }).await.expect("cancelled HTTP must not keep waiting");
+        assert!(result.is_err());
+        assert!(check_cancelled(&receiver).is_err());
+    }
+
+    #[test]
+    fn toggling_dem_does_not_release_unfinished_worker_slots() {
+        let mut state = State::default();
+        let view = View::new(1000.0, 2000.0, 10.0, 600.0, 400.0);
+        state.set_enabled(true);
+        state.sync(view);
+        let (first, _, _) = state.begin_if_ready(state.deadline.unwrap()).unwrap();
+        state.set_enabled(false);
+        assert!(!state.is_loading());
+        state.set_enabled(true);
+        state.sync(view);
+        let (second, _, _) = state.begin_if_ready(state.deadline.unwrap()).unwrap();
+        state.force_refresh();
+        state.sync(view);
+        assert!(state.begin_if_ready(state.deadline.unwrap()).is_none());
+        state.set_enabled(false);
+        assert!(state.complete(first, Ok(None)).is_none());
+        assert!(state.complete(second, Err("obsolete".into())).is_none());
+        assert!(state.loading.is_empty());
+        assert!(!state.wants_tick());
     }
 
     #[test]

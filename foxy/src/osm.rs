@@ -409,6 +409,29 @@ impl TileRetry {
     }
 }
 
+// Keep retry history for the visible tiles and a bounded set of neighbours.
+// A long offline journey must not retain an entry for every failed tile.
+const MAX_OFFSCREEN_RETRIES: usize = 4096;
+const OFFSCREEN_RETRY_RETENTION: Duration = Duration::from_secs(300);
+
+pub(crate) fn prune_tile_retries(
+    retries: &mut HashMap<TileId, TileRetry>, visible: &[TileId], now: Instant,
+) {
+    if retries.is_empty() { return; }
+    let visible: HashSet<_> = visible.iter().copied().collect();
+    retries.retain(|id, retry| visible.contains(id)
+        || now.saturating_duration_since(retry.retry_at) < OFFSCREEN_RETRY_RETENTION);
+    // Evict the oldest offscreen deadlines first, never a visible retry.
+    if retries.len() <= MAX_OFFSCREEN_RETRIES { return; }
+    let mut offscreen: Vec<_> = retries.iter()
+        .filter(|(id, _)| !visible.contains(*id))
+        .map(|(id, retry)| (*id, retry.retry_at)).collect();
+    let excess = offscreen.len().saturating_sub(MAX_OFFSCREEN_RETRIES);
+    if excess == 0 { return; }
+    offscreen.sort_unstable_by_key(|&(id, deadline)| (deadline, id));
+    for (id, _) in offscreen.into_iter().take(excess) { retries.remove(&id); }
+}
+
 // Keep all scheduling decisions testable without an HTTP client or an Iced App.
 // A cached None represents a genuinely missing tile (HTTP 404/410).
 pub(crate) fn plan_tile_requests(
@@ -993,6 +1016,39 @@ mod tests {
         cache.set_source(source);
         assert_eq!(cache.disk_path(id), PathBuf::from("otm/14/9904/5121.png"));
         assert_eq!(format_for_source(source), ImageFormat::Png);
+    }
+
+    #[test]
+    fn retries_expire_offscreen_but_visible_and_deferred_retries_survive() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(400);
+        let old = TileRetry::after_failure(None, start);
+        let mut deferred = old;
+        deferred.defer_until(now + Duration::from_secs(600));
+        let visible = (14, 1, 1);
+        let expired = (14, 2, 1);
+        let paused = (14, 3, 1);
+        let mut retries = HashMap::from([(visible, old), (expired, old), (paused, deferred)]);
+        prune_tile_retries(&mut retries, &[visible], now);
+        assert!(retries.contains_key(&visible));
+        assert!(!retries.contains_key(&expired));
+        assert!(!retries[&paused].ready(now));
+        assert_eq!(retries.len(), 2);
+    }
+
+    #[test]
+    fn offline_retry_history_is_bounded_without_evicting_visible_tiles() {
+        let now = Instant::now();
+        let visible = (14, 0, 0);
+        let mut retries = HashMap::from([(visible, TileRetry::after_failure(None, now))]);
+        for x in 1..=(MAX_OFFSCREEN_RETRIES as u32 + 10) {
+            retries.insert((14, x, 0), TileRetry::after_failure(None, now));
+        }
+        prune_tile_retries(&mut retries, &[visible], now);
+        assert_eq!(retries.len(), MAX_OFFSCREEN_RETRIES + 1);
+        assert!(retries.contains_key(&visible));
+        assert!(!retries.contains_key(&(14, 1, 0)));
+        assert!(retries.contains_key(&(14, MAX_OFFSCREEN_RETRIES as u32 + 10, 0)));
     }
 
     #[test]

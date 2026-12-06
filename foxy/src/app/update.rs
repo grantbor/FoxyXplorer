@@ -6048,15 +6048,16 @@ impl App {
                 let current = self.current_dem_view();
                 self.dem.sync(current);
                 if let Some((generation, view, mode)) = self.dem.begin_if_ready(Instant::now()) {
+                    let cancel = self.dem.cancellation(generation).expect("new DEM load has a cancellation channel");
                     return match mode {
                         crate::dem::LoadMode::CacheOnly => Task::perform(
-                            async move { crate::dem::load_and_render_cached(view).await },
+                            async move { crate::dem::load_and_render_cached(view, cancel).await },
                             move |result| Message::DemRendered(generation, result),
                         ),
                         crate::dem::LoadMode::Network => {
                             let client = self.osm_client.clone();
                             Task::perform(
-                                async move { crate::dem::load_and_render(view, client).await.map(Some) },
+                                async move { crate::dem::load_and_render(view, client, cancel).await.map(Some) },
                                 move |result| Message::DemRendered(generation, result),
                             )
                         }

@@ -1946,6 +1946,7 @@ impl App {
         let Some(source) = self.online_basemap() else {
             self.osm_cache.abort_all_requests();
             self.osm_cache.prune_for_view(&[]);
+            self.tile_fail_count.clear();
             return Task::none();
         };
 
@@ -1958,6 +1959,8 @@ impl App {
         self.osm_z = z;
         osm::prioritize_visible_tiles(&mut tiles);
         self.osm_cache.abort_offscreen_requests(&tiles);
+        let now = std::time::Instant::now();
+        osm::prune_tile_retries(&mut self.tile_fail_count, &tiles, now);
         // Retain the visible set and recently used neighbours, but release
         // old online tile handles before scheduling the next requests.
         if self.osm_cache.prune_for_view(&tiles) {
@@ -1971,7 +1974,7 @@ impl App {
             &self.osm_cache.mem.borrow(),
             &self.osm_cache.pending.borrow(),
             &self.tile_fail_count,
-            std::time::Instant::now(),
+            now,
             source.request_limit(),
         );
         let mut tasks: Vec<Task<Message>> = Vec::new();

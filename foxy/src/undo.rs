@@ -166,8 +166,21 @@ pub(crate) fn pop(stack: &mut Vec<HistoryEntry>) -> io::Result<Option<UndoState>
 }
 
 // Count each Track and geometry allocation independently, excluding any
-// allocation already owned by the live session. The estimate is approximate;
-// Vec capacity is included, but allocator and derived-cache overhead is not.
+// allocation already owned by the live session. Each snapshot still owns its
+// own pointer arrays and label. Allocator and derived-cache overhead is excluded.
+fn snapshot_buffer_bytes(state: &UndoState) -> usize {
+    state.tracks.capacity().saturating_mul(std::mem::size_of::<Arc<Track>>())
+        .saturating_add(state.waypoints.capacity().saturating_mul(std::mem::size_of::<Arc<Waypoint>>()))
+        .saturating_add(state.label.capacity())
+}
+
+fn source_buffer_bytes(source: &domain::FileSource) -> usize {
+    match source {
+        domain::FileSource::File { path, .. } | domain::FileSource::Synced { path } => path.capacity(),
+        domain::FileSource::New => 0,
+    }
+}
+
 fn history_ram_bytes(
     undo: &[HistoryEntry], redo: &[HistoryEntry],
     live_tracks: &[Arc<Track>], live_waypoints: &[Arc<Waypoint>],
@@ -184,13 +197,14 @@ fn history_ram_bytes(
     let mut total = 0usize;
     for entry in undo.iter().chain(redo.iter()) {
         let HistoryEntry::Memory(state) = entry else { continue };
+        total = total.saturating_add(snapshot_buffer_bytes(state));
         for track in &state.tracks {
             let ptr = Arc::as_ptr(track) as usize;
             if live_t.contains(&ptr) || !seen_t.insert(ptr) { continue; }
             let size = std::mem::size_of::<Track>()
                 + track.name.capacity() + track.props.description.capacity()
                 + track.props.date_str.capacity() + track.props.callsign.capacity()
-                + track.props.suffix.capacity();
+                + track.props.suffix.capacity() + source_buffer_bytes(&track.source);
             total = total.saturating_add(size);
             let geometry = track.segments.identity() as usize;
             if !live_g.contains(&geometry) && seen_g.insert(geometry) {
@@ -204,7 +218,8 @@ fn history_ram_bytes(
                 + point.symbol.as_ref().map_or(0, String::capacity)
                 + point.description.as_ref().map_or(0, String::capacity)
                 + point.category_code.as_ref().map_or(0, String::capacity)
-                + point.timezone_id.as_ref().map_or(0, String::capacity);
+                + point.timezone_id.as_ref().map_or(0, String::capacity)
+                + source_buffer_bytes(&point.source);
             total = total.saturating_add(size);
         }
     }
@@ -333,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn ram_budget_counts_unique_arcs_not_snapshots() {
+    fn ram_budget_counts_unique_arcs_and_each_snapshot_buffer() {
         let snapshot = state(5);
         let shared = snapshot.tracks[0].clone();
         let earlier = HistoryEntry::Memory(snapshot);
@@ -341,15 +356,39 @@ mod tests {
             tracks: vec![shared.clone()], waypoints: Vec::new(),
             next_id: 6, label: "Another edit".to_owned(),
         });
+        let HistoryEntry::Memory(later_state) = &later else { unreachable!() };
+        let later_bytes = snapshot_buffer_bytes(later_state);
         let single = history_ram_bytes(std::slice::from_ref(&earlier), &[], &[], &[]);
         let repeated = history_ram_bytes(&[earlier, later], &[], &[], &[]);
         assert!(single > 0);
-        assert_eq!(repeated, single);
+        assert_eq!(repeated, single + later_bytes);
         let with_live = HistoryEntry::Memory(UndoState {
             tracks: vec![shared.clone()], waypoints: Vec::new(),
             next_id: 6, label: "Still live".to_owned(),
         });
-        assert_eq!(history_ram_bytes(&[with_live], &[], &[shared], &[]), 0);
+        let HistoryEntry::Memory(live_state) = &with_live else { unreachable!() };
+        let buffer_bytes = snapshot_buffer_bytes(live_state);
+        assert_eq!(history_ram_bytes(&[with_live], &[], &[shared], &[]), buffer_bytes);
+    }
+
+    #[test]
+    fn reserved_snapshot_buffers_and_file_paths_count_towards_ram_budget() {
+        let mut snapshot = state(1);
+        snapshot.tracks.reserve(8192);
+        snapshot.waypoints.reserve(4096);
+        let track = Arc::make_mut(&mut snapshot.tracks[0]);
+        let mut path = PathBuf::from("track.gpx");
+        path.reserve(8192);
+        let path_bytes = path.capacity();
+        track.source = FileSource::File { path, read_only: false };
+        let shared = snapshot.tracks[0].clone();
+        let buffers = snapshot_buffer_bytes(&snapshot);
+        assert!(buffers >= (8192 + 4096) * std::mem::size_of::<Arc<Track>>());
+        let entries = [HistoryEntry::Memory(snapshot)];
+        let total = history_ram_bytes(&entries, &[], &[], &[]);
+        assert!(total >= buffers + path_bytes);
+        let live = history_ram_bytes(&entries, &[], &[shared], &[]);
+        assert_eq!(live, buffers);
     }
 
     #[test]
