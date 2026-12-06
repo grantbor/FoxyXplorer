@@ -632,12 +632,21 @@ impl Client {
         if final_reply.code != 226 && final_reply.code != 250 {
             return Err(FtpError::temp(format!("{} STOR {}: {}", crate::t!("msg_0293"), name, final_reply.code)));
         }
+        verify_sent_length(name, sent, length)?;
         if let Some(remote_len) = self.remote_size(name)? {
             if length != remote_len { return Err(FtpError::temp(format!("{}: {} {} {} {}", name, crate::t!("msg_0294"), remote_len,
                         crate::t!("msg_0295"), length))); }
         }
         Ok(())
     }
+}
+
+// SIZE is optional on FTP servers. The local byte count must agree even if
+// the server cannot report the remote size (e.g. a local file was truncated).
+fn verify_sent_length(name: &str, sent: u64, expected: u64) -> FtpResult<()> {
+    if sent == expected { return Ok(()); }
+    Err(FtpError::temp(format!("STOR {}: {} {} {} {}", name, crate::t!("msg_0294"), sent,
+        crate::t!("msg_0295"), expected)))
 }
 
 // The kit browser deliberately uses only CWD, listing and RETR. It must not
@@ -925,6 +934,13 @@ fn upload_batch(plan: Plan, job: &Job) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ftp_checks_sent_count_even_without_remote_size() {
+        assert!(verify_sent_length("track.plt", 10, 10).is_ok());
+        assert!(verify_sent_length("track.plt", 9, 10).is_err());
+        assert!(verify_sent_length("track.plt", 11, 10).is_err());
+    }
+
     #[test]
     fn ftp_folder_rejects_traversal() {
         for bad in ["", "..", "foo/bar", "foo\\bar", "hello\nworld"] {

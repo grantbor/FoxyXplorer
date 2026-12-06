@@ -17,9 +17,9 @@ fn parse_point(line: &str) -> Option<(TrackPoint, bool)> {
         return None;
     }
     let alt: f64 = f[3].parse().ok()?;
-    let ele_m = if (alt - NO_ALT).abs() < 0.5 { None } else { Some(alt * FEET) };
+    let ele_m = (alt.is_finite() && (alt - NO_ALT).abs() >= 0.5).then_some(alt * FEET);
     let ole: f64 = f[4].parse().unwrap_or(0.0);
-    let time = if ole > 0.0 { Some(time::ole_to_unix(ole)) } else { None };
+    let time = if ole > 0.0 { time::checked_ole_to_unix(ole) } else { None };
     Some((TrackPoint { lat, lon, ele_m, time, hdop: None, speed_m_s: None }, f[2] == "1"))
 }
 

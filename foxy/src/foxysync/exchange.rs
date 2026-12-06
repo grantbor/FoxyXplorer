@@ -116,6 +116,7 @@ impl Store {
 
     fn receipt_valid(&self, receipt: &Receipt) -> bool {
         classify(&receipt.local) == Some(Channel::Exchange)
+            && super::existing_safe_parents(&self.tracks, &receipt.local)
             && file_stamp(&self.tracks.join(&receipt.local))
                 == Some((receipt.local_size, receipt.local_modified_ns))
     }
@@ -187,7 +188,8 @@ impl Store {
         }
         candidates.dedup();
         for candidate in candidates {
-            if classify(&candidate) != Some(Channel::Exchange) { continue; }
+            if classify(&candidate) != Some(Channel::Exchange)
+                || !super::existing_safe_parents(&self.tracks, &candidate) { continue; }
             let owned = self.ledger.records.get(&remote.path)
                 .is_some_and(|r| r.local == candidate && r.owned && self.receipt_valid(r));
             if digest_equal(&self.tracks.join(&candidate), remote.size, hash)? {
@@ -216,6 +218,9 @@ impl Store {
     }
 
     pub async fn start(&self, offer: &FileStamp) -> Result<Incoming, String> {
+        if !super::existing_safe_parents(&self.tracks, Path::new("2OK")) {
+            return Err("Недопустимый каталог 10-Tracks".into());
+        }
         if !self.may_offer(offer)? { return Err("Неподдерживаемый файл или превышен лимит 2OK".into()); }
         let root = self.tracks.join(INCOMING);
         match fs::symlink_metadata(&root) {
@@ -236,25 +241,36 @@ impl Store {
     fn save_receipt(&mut self, offer: &FileStamp, local: PathBuf, owned: bool) -> Result<(), String> {
         let (size, mtime) = file_stamp(&self.tracks.join(&local))
             .ok_or("Файл исчез при записи журнала 2OK")?;
-        self.ledger.records.insert(offer.path.clone(), Receipt {
+        let previous = self.ledger.records.insert(offer.path.clone(), Receipt {
             local, source_size: offer.size, source_modified_ns: offer.modified_ns,
             local_size: size, local_modified_ns: mtime, owned,
         });
-        let data = serde_json::to_vec_pretty(&self.ledger).map_err(|e| e.to_string())?;
-        let temp = self.tracks.join(format!(".foxysync-2ok-{}.tmp", hex_rand()?));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)] {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut writer = options.open(&temp).map_err(|e| e.to_string())?;
         let result = (|| {
-            writer.write_all(&data).map_err(|e| e.to_string())?;
-            writer.sync_all().map_err(|e| e.to_string())?;
-            fs::rename(&temp, self.tracks.join(LEDGER)).map_err(|e| e.to_string())
+            let data = serde_json::to_vec_pretty(&self.ledger).map_err(|e| e.to_string())?;
+            let temp = self.tracks.join(format!(".foxysync-2ok-{}.tmp", hex_rand()?));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)] {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut writer = options.open(&temp).map_err(|e| e.to_string())?;
+            let result = (|| {
+                writer.write_all(&data).map_err(|e| e.to_string())?;
+                writer.sync_all().map_err(|e| e.to_string())?;
+                drop(writer);
+                fs::rename(&temp, self.tracks.join(LEDGER)).map_err(|e| e.to_string())
+            })();
+            if result.is_err() { let _ = fs::remove_file(temp); }
+            result
         })();
-        if result.is_err() { let _ = fs::remove_file(temp); }
+        if result.is_err() {
+            if let Some(previous) = previous {
+                self.ledger.records.insert(offer.path.clone(), previous);
+            } else {
+                self.ledger.records.remove(&offer.path);
+            }
+        }
         result
     }
 }
@@ -295,6 +311,9 @@ impl Incoming {
             f.flush().await.map_err(|e| e.to_string())?;
             f.sync_all().await.map_err(|e| e.to_string())?;
         }
+        if !super::existing_safe_parents(&store.tracks, Path::new("2OK")) {
+            return Err("Недопустимый каталог 10-Tracks".into());
+        }
         if let Some((existing, owned)) = store.identical_local(&self.offer, remote_hash)? {
             store.save_receipt(&self.offer, existing, owned)?;
             return Ok(FinishResult::Identical);
@@ -307,7 +326,10 @@ impl Incoming {
             return Err("Нельзя заменять символическую ссылку".into());
         }
         let conflict = path != self.offer.path;
-        fs::rename(&self.temp, &target).map_err(|e| format!("Установка файла 2OK: {e}"))?;
+        let replace_owned = store.ledger.records.get(&self.offer.path)
+            .is_some_and(|r| r.owned && r.local == path && store.receipt_valid(r));
+        super::install_received(&self.temp, &target, replace_owned)
+            .map_err(|e| format!("Установка файла 2OK: {e}"))?;
         self.temp = PathBuf::new();
         store.save_receipt(&self.offer, path.clone(), true)?;
         Ok(FinishResult::Installed { path, conflict })
@@ -316,6 +338,7 @@ impl Incoming {
 
 impl Drop for Incoming {
     fn drop(&mut self) {
+        drop(self.file.take());
         if !self.temp.as_os_str().is_empty() { let _ = fs::remove_file(&self.temp); }
     }
 }
@@ -411,6 +434,43 @@ mod tests {
         assert!(matches!(receive(&mut store, stamp, b"task").await,
             FinishResult::Installed { .. }));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_exchange_receipt_does_not_mark_file_current_or_owned() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("2OK")).unwrap();
+        let mut store = Store::load(root.path().to_path_buf(), Role::Coordinator).unwrap();
+        fs::create_dir(root.path().join(LEDGER)).unwrap();
+        let stamp = offer("2OK/task.txt", b"task", 42);
+        let mut incoming = store.start(&stamp).await.unwrap();
+        incoming.chunk(b"task").await.unwrap();
+        let hash = digest::digest(&digest::SHA256, b"task");
+        assert!(incoming.finish(&mut store, hash.as_ref()).await.is_err());
+        assert!(!store.already_current(&stamp));
+        assert!(store.ledger.records.is_empty());
+        assert_eq!(fs::read(root.path().join("2OK/task.txt")).unwrap(), b"task");
+        assert_eq!(fs::read_dir(root.path().join(INCOMING)).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn identical_file_outside_exchange_tree_is_not_accepted() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("2OK")).unwrap();
+        fs::write(outside.path().join("task.txt"), b"same").unwrap();
+        symlink(outside.path(), root.path().join("2OK/link")).unwrap();
+        let mut store = Store::load(root.path().to_path_buf(), Role::Coordinator).unwrap();
+        let stamp = offer("2OK/link/task.txt", b"same", 42);
+        let mut incoming = store.start(&stamp).await.unwrap();
+        incoming.chunk(b"same").await.unwrap();
+        let hash = digest::digest(&digest::SHA256, b"same");
+        assert!(incoming.finish(&mut store, hash.as_ref()).await.is_err());
+        assert!(!store.already_current(&stamp));
+        assert!(store.ledger.records.is_empty());
+        assert_eq!(fs::read(outside.path().join("task.txt")).unwrap(), b"same");
     }
 
     #[tokio::test]

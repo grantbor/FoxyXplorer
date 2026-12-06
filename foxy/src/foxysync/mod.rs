@@ -77,6 +77,32 @@ pub fn safe_relative(path: &Path) -> bool {
         && path.components().all(|part| matches!(part, Component::Normal(_)))
 }
 
+// Check existing parent directories without creating them. A receipt must not
+// follow a symlink introduced into the exchange tree after it was recorded.
+fn existing_safe_parents(root: &Path, relative: &Path) -> bool {
+    if !safe_relative(relative) { return false; }
+    let is_dir = |path: &Path| fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    if !is_dir(root) { return false; }
+    let mut at = root.to_path_buf();
+    for component in relative.parent().into_iter().flat_map(|p| p.components()) {
+        at.push(component.as_os_str());
+        if !is_dir(&at) { return false; }
+    }
+    true
+}
+
+// A fresh receipt must never replace a file that appeared after choosing its
+// name. Existing, still-owned receipts retain their atomic replacement path.
+fn install_received(temp: &Path, target: &Path, replace_owned: bool) -> std::io::Result<()> {
+    if replace_owned {
+        fs::rename(temp, target)
+    } else {
+        tempfile::TempPath::try_from_path(temp)?
+            .persist_noclobber(target).map_err(|e| e.error)
+    }
+}
+
 pub fn is_geo_extension(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str())
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(),
@@ -273,6 +299,20 @@ pub fn is_grid_gpx(path: &Path, loaded_grid: Option<&grid::Grid>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fresh_receipt_cannot_overwrite_file_created_after_name_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("staged.part");
+        let target = dir.path().join("route.plt");
+        std::fs::write(&temp, b"remote").unwrap();
+        std::fs::write(&target, b"local").unwrap();
+        assert!(super::install_received(&temp, &target, false).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"local");
+        std::fs::write(&temp, b"remote").unwrap();
+        super::install_received(&temp, &target, true).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"remote");
+    }
+
     use super::*;
 
     #[test]

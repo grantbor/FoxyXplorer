@@ -61,12 +61,23 @@ fn parse_offset(s: &str) -> Option<i64> {
         '-' => -1,
         _ => return None,
     };
-    let digits: String = s[1..].chars().filter(|c| c.is_ascii_digit()).collect();
-    let (h, m) = match digits.len() {
-        2 => (digits.parse::<i64>().ok()?, 0),
-        4 => (digits[..2].parse::<i64>().ok()?, digits[2..].parse::<i64>().ok()?),
-        _ => return None,
+    let body = &s[1..];
+    let (hours, minutes) = if let Some((h, m)) = body.split_once(':') {
+        if h.len() != 2 || m.len() != 2 { return None; }
+        (h, m)
+    } else if body.len() == 2 && body.is_ascii() {
+        (body, "00")
+    } else if body.len() == 4 && body.is_ascii() {
+        (&body[..2], &body[2..])
+    } else {
+        return None;
     };
+    if !hours.bytes().chain(minutes.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let h = hours.parse::<i64>().ok()?;
+    let m = minutes.parse::<i64>().ok()?;
+    if h > 23 || m > 59 { return None; }
     Some(sign * (h * 60 + m))
 }
 
@@ -79,9 +90,17 @@ pub fn parse_iso(s: &str) -> Option<f64> {
     let y: i64 = dp.next()?.parse().ok()?;
     let m: i64 = dp.next()?.parse().ok()?;
     let d: i64 = dp.next()?.parse().ok()?;
-    if dp.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if dp.next().is_some() || !(0..=9999).contains(&y) || !(1..=12).contains(&m) {
         return None;
     }
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let max_day = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1..=max_day).contains(&d) { return None; }
     let (clock, offset_min) = if let Some(c) = rest.strip_suffix(|c: char| c == 'Z' || c == 'z') {
         (c, 0)
     } else if let Some(pos) = rest.rfind(|c: char| c == '+' || c == '-') {
@@ -124,6 +143,14 @@ pub fn unix_to_ole(unix: f64) -> f64 {
 /// чтобы не плодить артефакты вида «17.004 с».
 pub fn ole_to_unix(ole: f64) -> f64 {
     ((ole - 25_569.0) * 86_400.0 * 100.0).round() / 100.0
+}
+
+/// Check the result of converting an untrusted Ozi serial date.
+pub(crate) fn checked_ole_to_unix(ole: f64) -> Option<f64> {
+    let unix = ole_to_unix(ole);
+    let min = days_from_civil(0, 1, 1) as f64 * 86_400.0;
+    let max = days_from_civil(10000, 1, 1) as f64 * 86_400.0;
+    (min..max).contains(&unix).then_some(unix)
 }
 
 #[cfg(test)]

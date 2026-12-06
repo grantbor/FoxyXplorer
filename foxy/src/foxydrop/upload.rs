@@ -1,10 +1,10 @@
 use axum::{extract::{Multipart, State}, http::StatusCode, Json};
 use serde::Serialize;
-use std::{path::{Path, PathBuf}, sync::{Arc, RwLock}, sync::atomic::{AtomicU64, Ordering}, time::{SystemTime, UNIX_EPOCH}};
-use tokio::{fs::{self, OpenOptions}, io::AsyncWriteExt, sync::Semaphore};
+use std::{path::{Path, PathBuf}, sync::{Arc, RwLock}, time::Duration};
+use tokio::{fs, io::AsyncWriteExt, sync::Semaphore, time::timeout};
 
 pub const MAX_SIZE: u64 = 100 * 1024 * 1024;
-static UPLOAD_ID: AtomicU64 = AtomicU64::new(0);
+const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct UploadState {
     pub directory: Arc<RwLock<PathBuf>>,
@@ -19,10 +19,11 @@ fn reply(code: StatusCode, message: &'static str) -> Reply {
     (code, Json(UploadReply { message }))
 }
 
-/// Удаляет временный файл даже при отмене HTTP-задачи во время приёма данных.
-struct TempFile(PathBuf);
-impl Drop for TempFile {
-    fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+// Create the temporary file and its cleanup guard together, before awaiting
+// any operation. The open handle is dropped before its TempPath on cancellation.
+fn create_upload_temp(dir: &Path) -> std::io::Result<(std::fs::File, tempfile::TempPath)> {
+    Ok(tempfile::Builder::new().prefix(".foxydrop-").suffix(".part")
+        .tempfile_in(dir)?.into_parts())
 }
 
 fn safe_name(raw: &str) -> Option<(String, String)> {
@@ -70,9 +71,10 @@ pub async fn handle(State(state): State<Arc<UploadState>>, mut multipart: Multip
         Ok(p) => p,
         Err(_) => return reply(StatusCode::TOO_MANY_REQUESTS, crate::t!("msg_0415")),
     };
-    let mut field = match multipart.next_field().await {
-        Ok(Some(f)) => f,
-        _ => return reply(StatusCode::BAD_REQUEST, crate::t!("msg_0415")),
+    let mut field = match timeout(UPLOAD_IDLE_TIMEOUT, multipart.next_field()).await {
+        Ok(Ok(Some(f))) => f,
+        Ok(_) => return reply(StatusCode::BAD_REQUEST, crate::t!("msg_0415")),
+        Err(_) => return reply(StatusCode::REQUEST_TIMEOUT, crate::t!("msg_0415")),
     };
     let (stem, ext) = match field.file_name().and_then(safe_name) {
         Some(parts) => parts,
@@ -84,30 +86,31 @@ pub async fn handle(State(state): State<Arc<UploadState>>, mut multipart: Multip
     };
     if !dir.is_dir() { return reply(StatusCode::INTERNAL_SERVER_ERROR, crate::t!("msg_0415")); }
 
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let id = UPLOAD_ID.fetch_add(1, Ordering::Relaxed);
-    let temp_path = dir.join(format!(".foxydrop-{}-{nonce}-{id}.part", std::process::id()));
-    let mut out = match OpenOptions::new().write(true).create_new(true).open(&temp_path).await {
-        Ok(f) => f,
+    let (file, tempfile) = match create_upload_temp(&dir) {
+        Ok(parts) => parts,
         Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, crate::t!("msg_0415")),
     };
-    let tempfile = TempFile(temp_path);
+    let mut out = tokio::fs::File::from_std(file);
     let mut received: u64 = 0;
     loop {
-        match field.chunk().await {
-            Ok(Some(data)) => {
+        match timeout(UPLOAD_IDLE_TIMEOUT, field.chunk()).await {
+            Ok(Ok(Some(data))) => {
                 received = received.saturating_add(data.len() as u64);
-                if received > MAX_SIZE || out.write_all(&data).await.is_err() {
+                if received > MAX_SIZE {
                     return reply(StatusCode::PAYLOAD_TOO_LARGE, crate::t!("msg_0415"));
                 }
+                if out.write_all(&data).await.is_err() {
+                    return reply(StatusCode::INTERNAL_SERVER_ERROR, crate::t!("msg_0415"));
+                }
             }
-            Ok(None) => break,
-            Err(_) => return reply(StatusCode::BAD_REQUEST, crate::t!("msg_0415")),
+            Ok(Ok(None)) => break,
+            Ok(Err(_)) => return reply(StatusCode::BAD_REQUEST, crate::t!("msg_0415")),
+            Err(_) => return reply(StatusCode::REQUEST_TIMEOUT, crate::t!("msg_0415")),
         }
     }
-    if out.flush().await.is_err() { return reply(StatusCode::INTERNAL_SERVER_ERROR, crate::t!("msg_0415")); }
+    if out.flush().await.is_err() || out.sync_all().await.is_err() { return reply(StatusCode::INTERNAL_SERVER_ERROR, crate::t!("msg_0415")); }
     drop(out);
-    if persist_file(&tempfile.0, &dir, &stem, &ext).await.is_err() {
+    if persist_file(&tempfile, &dir, &stem, &ext).await.is_err() {
         return reply(StatusCode::INTERNAL_SERVER_ERROR, crate::t!("msg_0415"));
     }
     reply(StatusCode::OK, crate::t!("msg_0417"))
@@ -131,17 +134,29 @@ mod tests {
         assert_eq!(safe_name("con .plt"), Some(("_con".into(), "plt".into())));
     }
 
+    #[test]
+    fn interrupted_upload_cleans_staging_file() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let (file, path) = super::create_upload_temp(dir.path()).unwrap();
+        let mut out = file;
+        out.write_all(b"partial").unwrap();
+        let name = path.to_path_buf();
+        assert!(name.exists());
+        drop(out);
+        drop(path);
+        assert!(!name.exists());
+    }
+
     #[tokio::test]
     async fn file_names_do_not_overwrite() {
-        let dir = std::env::temp_dir().join(format!("foxydrop-test-{}-{}",
-            std::process::id(), super::UPLOAD_ID.fetch_add(1, super::Ordering::Relaxed)));
-        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path();
         let source = dir.join(".part");
         tokio::fs::write(&source, b"new data").await.unwrap();
         tokio::fs::write(dir.join("track.gpx"), b"existing").await.unwrap();
-        persist_file(&source, &dir, "track", "gpx").await.unwrap();
+        persist_file(&source, dir, "track", "gpx").await.unwrap();
         assert_eq!(tokio::fs::read(dir.join("track.gpx")).await.unwrap(), b"existing");
         assert_eq!(tokio::fs::read(dir.join("track (1).gpx")).await.unwrap(), b"new data");
-        tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 }

@@ -29,7 +29,7 @@ fn parse_line(line: &str) -> Option<Waypoint> {
         lat,
         lon,
         ele_m,
-        time: if ole > 1.0 { Some(time::ole_to_unix(ole)) } else { None },
+        time: if ole > 1.0 { time::checked_ole_to_unix(ole) } else { None },
         description: f.get(10).map(|s| (*s).to_string()).unwrap_or_default(),
         
         // Индекс 8 (9-е поле) — цвет текста (Foreground)
@@ -45,6 +45,12 @@ fn parse_line(line: &str) -> Option<Waypoint> {
 }
 
 pub fn read(bytes: &[u8]) -> Result<GeoData, GeoError> {
+    read_with_record_lines(bytes).map(|(data, _)| data)
+}
+
+/// Return accepted record indices (zero-based after the four header lines).
+/// Callers can attach extension fields to the exact record that was accepted.
+pub fn read_with_record_lines(bytes: &[u8]) -> Result<(GeoData, Vec<usize>), GeoError> {
     let text = text::decode(bytes);
     let mut lines = text.lines();
     let first = lines.next().unwrap_or("");
@@ -59,16 +65,20 @@ pub fn read(bytes: &[u8]) -> Result<GeoData, GeoError> {
     }
     lines.next(); // Reserved 2
     lines.next(); // garmin
+    let mut record_lines = Vec::new();
     for (n, line) in lines.enumerate() {
         if line.trim().is_empty() {
             continue;
         }
         match parse_line(line) {
-            Some(w) => data.waypoints.push(w),
+            Some(w) => {
+                data.waypoints.push(w);
+                record_lines.push(n);
+            }
             None => data.warnings.push(format!("строка {}: точка не разобрана", n + 5)),
         }
     }
-    Ok(data)
+    Ok((data, record_lines))
 }
 
 fn clean(s: &str) -> String {

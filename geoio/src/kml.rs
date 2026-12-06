@@ -30,7 +30,7 @@ fn parse_coord(s: &str) -> Option<(f64, f64, Option<f64>)> {
     let mut it = s.trim().split(',');
     let lon: f64 = it.next()?.trim().parse().ok()?;
     let lat: f64 = it.next()?.trim().parse().ok()?;
-    let alt: Option<f64> = it.next().and_then(|a| a.trim().parse().ok());
+    let alt: Option<f64> = it.next().and_then(|a| a.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
     if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
         Some((lat, lon, alt))
     } else {
@@ -90,35 +90,32 @@ fn read_line_string(n: &Node<'_, '_>, warnings: &mut Vec<String>) -> Vec<TrackPo
         .collect()
 }
 
-fn read_gx_track(n: &Node<'_, '_>, _warnings: &mut Vec<String>) -> Vec<TrackPoint> {
-    let mut whens: Vec<Option<f64>> = Vec::new();
-    let mut coords: Vec<(f64, f64, Option<f64>)> = Vec::new();
-    for child in n.children() {
-        if is(&child, "when") {
-            whens.push(child.text().and_then(time::parse_iso));
-        } else if is(&child, "coord") {
-            // gx:coord: "lon lat alt" через пробелы (не запятые!)
-            if let Some(t) = child.text() {
-                let parts: Vec<&str> = t.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    if let (Ok(lon), Ok(lat)) =
-                        (parts[0].parse::<f64>(), parts[1].parse::<f64>())
-                    {
-                        let alt = parts.get(2).and_then(|s| s.parse().ok());
-                        if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
-                            coords.push((lat, lon, alt));
-                        }
-                    }
-                }
+fn read_gx_track(n: &Node<'_, '_>, warnings: &mut Vec<String>) -> Vec<TrackPoint> {
+    let whens: Vec<Option<f64>> = n.children().filter(|c| is(c, "when"))
+        .map(|c| c.text().and_then(time::parse_iso)).collect();
+    let mut pts = Vec::new();
+    let mut coord_count = 0;
+    let mut skipped = 0;
+    for (i, child) in n.children().filter(|c| is(c, "coord")).enumerate() {
+        coord_count += 1;
+        let parsed = (|| {
+            let mut parts = child.text()?.split_whitespace();
+            let lon = parts.next()?.parse::<f64>().ok()?;
+            let lat = parts.next()?.parse::<f64>().ok()?;
+            let ele_m = parts.next().and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite());
+            if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                return None;
             }
-        }
+            Some(TrackPoint { lat, lon, ele_m, time: whens.get(i).copied().flatten(), hdop: None, speed_m_s: None })
+        })();
+        if let Some(point) = parsed { pts.push(point); } else { skipped += 1; }
     }
-    let n = coords.len().max(whens.len());
-    let mut pts = Vec::with_capacity(n);
-    for i in 0..n {
-        let (lat, lon, ele_m) = coords.get(i).copied().unwrap_or((0.0, 0.0, None));
-        let t = whens.get(i).copied().flatten();
-        pts.push(TrackPoint { lat, lon, ele_m, time: t, hdop: None, speed_m_s: None });
+    if skipped != 0 {
+        warnings.push(format!("gx:Track: пропущено координат: {skipped}"));
+    }
+    if coord_count != whens.len() {
+        warnings.push(format!("gx:Track: координат {coord_count}, времён {}", whens.len()));
     }
     pts
 }
@@ -141,7 +138,9 @@ fn read_placemark(n: &Node<'_, '_>, data: &mut GeoData) {
                 lat: pt.lat,
                 lon: pt.lon,
                 ele_m: pt.ele_m,
-                time: pt.time,
+                time: n.children().find(|c| is(c, "TimeStamp"))
+                    .and_then(|ts| ts.children().find(|c| is(c, "when")))
+                    .and_then(|w| w.text()).and_then(time::parse_iso).or(pt.time),
                 description,
                 bg_color: [0, 255, 255],
                 text_color: [0, 0, 0],

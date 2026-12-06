@@ -138,7 +138,8 @@ impl Store {
     fn record_still_valid(&self, source: &Path) -> bool {
         let Some(record) = self.ledger.records.get(source) else { return false; };
         if !safe_relative(&record.local) || classify(&record.local) != Some(Channel::Tracks) { return false; }
-        stamp(&self.tracks.join(&record.local)) == Some((record.local_size, record.local_modified_ns))
+        super::existing_safe_parents(&self.tracks, &record.local)
+            && stamp(&self.tracks.join(&record.local)) == Some((record.local_size, record.local_modified_ns))
     }
 
     fn owned_and_unchanged(&self, source: &Path) -> bool {
@@ -207,6 +208,7 @@ impl Store {
         candidates.dedup();
         for candidate in candidates {
             if !safe_relative(&candidate) || classify(&candidate) != Some(Channel::Tracks) { continue; }
+            if !super::existing_safe_parents(&self.tracks, &candidate) { continue; }
             let absolute = self.tracks.join(&candidate);
             let hash = checksum.to_vec();
             let size = offer.size;
@@ -225,6 +227,9 @@ impl Store {
         if offer.channel != Channel::Tracks || classify(&offer.path) != Some(Channel::Tracks)
             || offer.size > MAX_GEO_FILE {
             return Err("Отклонён недопустимый геофайл".into());
+        }
+        if !super::existing_safe_parents(&self.tracks, &offer.path) {
+            return Err("Недопустимый каталог 10-Tracks".into());
         }
         // The final destination is selected again AFTER verifying the checksum.
         // At that point an identical pre-existing file may make a copy unnecessary.
@@ -255,22 +260,33 @@ impl Store {
             local: destination, source_size: source.size, source_modified_ns: source.modified_ns,
             local_size: size, local_modified_ns: modified, sha256: hex(digest), owned,
         };
-        self.ledger.records.insert(source.path.clone(), receipt);
-        let data = serde_json::to_vec_pretty(&self.ledger).map_err(|e| e.to_string())?;
-        let temp = self.tracks.join(format!(".foxysync-ledger-{}.tmp", random_hex()?));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)] {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut writer = options.open(&temp).map_err(|e| e.to_string())?;
+        let previous = self.ledger.records.insert(source.path.clone(), receipt);
         let result = (|| {
-            writer.write_all(&data).map_err(|e| e.to_string())?;
-            writer.sync_all().map_err(|e| e.to_string())?;
-            fs::rename(&temp, self.tracks.join(LEDGER)).map_err(|e| e.to_string())
+            let data = serde_json::to_vec_pretty(&self.ledger).map_err(|e| e.to_string())?;
+            let temp = self.tracks.join(format!(".foxysync-ledger-{}.tmp", random_hex()?));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)] {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut writer = options.open(&temp).map_err(|e| e.to_string())?;
+            let result = (|| {
+                writer.write_all(&data).map_err(|e| e.to_string())?;
+                writer.sync_all().map_err(|e| e.to_string())?;
+                drop(writer);
+                fs::rename(&temp, self.tracks.join(LEDGER)).map_err(|e| e.to_string())
+            })();
+            if result.is_err() { let _ = fs::remove_file(temp); }
+            result
         })();
-        if result.is_err() { let _ = fs::remove_file(temp); }
+        if result.is_err() {
+            if let Some(previous) = previous {
+                self.ledger.records.insert(source.path.clone(), previous);
+            } else {
+                self.ledger.records.remove(&source.path);
+            }
+        }
         result
     }
 }
@@ -313,6 +329,9 @@ impl Incoming {
             file.flush().await.map_err(|e| e.to_string())?;
             file.sync_all().await.map_err(|e| e.to_string())?;
         }
+        if !super::existing_safe_parents(&store.tracks, &self.offer.path) {
+            return Err("Недопустимый каталог 10-Tracks".into());
+        }
         // Prefer reusing an existing identical file, including after a ledger
         // reset or reconnect. Do not silently adopt it as a sync-owned file.
         if let Some((existing, owned)) = store.identical_local(&self.offer, remote_hash).await? {
@@ -328,8 +347,10 @@ impl Incoming {
         if target.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
             return Err("Нельзя переписать символическую ссылку".into());
         }
-        fs::rename(&self.temp, &target).map_err(|e| format!("Установка принятого файла: {e}"))?;
-        // The moved file belongs to this receipt; Drop must not remove it.
+        let replace_owned = store.owned_and_unchanged(&self.offer.path)
+            && store.ledger.records.get(&self.offer.path).is_some_and(|r| r.local == destination);
+        super::install_received(&self.temp, &target, replace_owned)
+            .map_err(|e| format!("Установка принятого файла: {e}"))?;
         self.temp = PathBuf::new();
         store.record(&self.offer, destination.clone(), remote_hash, true)?;
         Ok(FinishResult::Installed(destination))
@@ -338,6 +359,7 @@ impl Incoming {
 
 impl Drop for Incoming {
     fn drop(&mut self) {
+        drop(self.file.take());
         if !self.temp.as_os_str().is_empty() { let _ = fs::remove_file(&self.temp); }
     }
 }
@@ -475,6 +497,24 @@ mod tests {
             r#"{"local":"route_fromOK.plt","source_size":1,"source_modified_ns":2,"local_size":1,"local_modified_ns":3,"sha256":"00"}"#
         ).unwrap();
         assert!(record.owned);
+    }
+
+    #[tokio::test]
+    async fn failed_receipt_write_is_not_reported_as_current() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::load(root.path().to_path_buf()).unwrap();
+        // Force the ledger rename to fail after the verified file is installed.
+        fs::create_dir(root.path().join(LEDGER)).unwrap();
+        let offer = FileStamp { path: PathBuf::from("route.plt"), channel: Channel::Tracks,
+            size: 3, modified_ns: 1 };
+        let mut incoming = store.start(&offer).await.unwrap();
+        incoming.chunk(b"abc").await.unwrap();
+        let hash = digest::digest(&digest::SHA256, b"abc");
+        assert!(incoming.finish(&mut store, hash.as_ref()).await.is_err());
+        assert!(!store.already_current(&offer));
+        assert!(store.ledger.records.is_empty());
+        assert_eq!(fs::read(root.path().join("route.plt")).unwrap(), b"abc");
+        assert_eq!(fs::read_dir(root.path().join(INCOMING)).unwrap().count(), 0);
     }
 
     #[test]

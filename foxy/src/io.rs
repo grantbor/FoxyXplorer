@@ -57,7 +57,7 @@ fn parse_gpx_color(s: &str) -> Option<[u8; 3]> {
         "black" => Some([0, 0, 0]),
         "white" => Some([255, 255, 255]),
         _ => {
-            if s.starts_with('#') && s.len() == 7 {
+            if s.starts_with('#') && s.len() == 7 && s.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit) {
                 let r = u8::from_str_radix(&s[1..3], 16).ok()?;
                 let g = u8::from_str_radix(&s[3..5], 16).ok()?;
                 let b = u8::from_str_radix(&s[5..7], 16).ok()?;
@@ -111,11 +111,17 @@ pub fn load_user_file(path: &Path, next_id: &mut u64) -> Result<LoadedContent, S
     let ext = path.extension().and_then(|s| s.to_str()).map(|s| s.to_lowercase()).unwrap_or_default();
 
     
+    let mut wpt_record_lines = Vec::new();
     let (is_read_only, data, is_fit_locations) = match ext.as_str() {
         "gpx" => (true, geoio::gpx::read(&bytes), false),
         "plt" => (false, geoio::plt::read(&bytes), false),
         "ms" => (false, geoio::ms::read(&bytes), false),
-        "wpt" => (false, geoio::wpt::read(&bytes), false),
+        "wpt" => {
+            let (data, lines) = geoio::wpt::read_with_record_lines(&bytes)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            wpt_record_lines = lines;
+            (false, Ok(data), false)
+        }
         "kml" | "klm" => (false, geoio::kml::read(&bytes), false),
         "trk" => (true, geoio::trk::read(&bytes), false),
         "fit" => {
@@ -223,8 +229,8 @@ pub fn load_user_file(path: &Path, next_id: &mut u64) -> Result<LoadedContent, S
     }
     
     // geoio читает стандартные WPT-поля. Специальные поля 22/23 (category/:azimuth)
-    // восстанавливаем отдельно из исходных байтов, не декодируя CP1251 как UTF-8.
-    let wpt_extras = if ext == "wpt" { read_wpt_extras(&bytes) } else { Vec::new() };
+    // восстанавливаем из тех же строк, которые принял основной парсер WPT.
+    let wpt_extras = if ext == "wpt" { read_wpt_extras_for_lines(&bytes, &wpt_record_lines) } else { Vec::new() };
     let mut waypoints = Vec::new();
     for (i, w) in gd.waypoints.into_iter().enumerate() {
         let name = if w.name.is_empty() {
@@ -432,27 +438,32 @@ pub fn save_kml(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Resu
 // Дополнительные поля WPT (индексы начинаются с нуля):
 // 22 — category code; 23 — :azimuth; 24 — UTC offset in minutes.
 // Field 24 is metadata for display and MUST NOT shift timestamp in field 4.
-fn read_wpt_extras(bytes: &[u8]) -> Vec<(Option<String>, Option<u16>, Option<i32>)> {
-    bytes.split(|b| *b == b'\n')
-        .skip(4) // стандартный заголовок OziExplorer
-        .filter_map(|line| {
-            let fields: Vec<&[u8]> = line.split(|b| *b == b',').collect();
-            let number = std::str::from_utf8(fields.first()?).ok()?.trim();
-            if number.parse::<usize>().is_err() { return None; }
-            let ascii = |index: usize| fields.get(index)
-                .and_then(|s| std::str::from_utf8(s).ok())
-                .map(str::trim);
-            let category = ascii(22).filter(|s| !s.is_empty()).map(str::to_string);
-            let azimuth = ascii(23)
+fn read_wpt_extras_for_lines(bytes: &[u8], record_lines: &[usize]) -> Vec<(Option<String>, Option<u16>, Option<i32>)> {
+    let text = geoio::text::decode(bytes);
+    let mut accepted = record_lines.iter().copied().peekable();
+    text.lines().skip(4).enumerate()
+        .filter_map(|(index, line)| {
+            if accepted.peek().copied() != Some(index) { return None; }
+            accepted.next();
+            let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+            let field = |index: usize| fields.get(index).copied();
+            let category = field(22).filter(|s| !s.is_empty()).map(str::to_string);
+            let azimuth = field(23)
                 .and_then(|s| s.strip_prefix(':'))
                 .and_then(|s| s.parse::<u16>().ok())
                 .filter(|v| *v <= 359);
-            let offset = ascii(24)
+            let offset = field(24)
                 .and_then(|s| s.parse::<i32>().ok())
                 .filter(|minutes| (-840..=840).contains(minutes));
             Some((category, azimuth, offset))
         })
         .collect()
+}
+
+#[cfg(test)]
+fn read_wpt_extras(bytes: &[u8]) -> Vec<(Option<String>, Option<u16>, Option<i32>)> {
+    let (_, lines) = geoio::wpt::read_with_record_lines(bytes).unwrap();
+    read_wpt_extras_for_lines(bytes, &lines)
 }
 
 /// Дополняем результат стандартного CP1251-экспорта geoio без перекодирования.
@@ -923,5 +934,88 @@ mod track_properties_save_tests {
             assert!(save_track_from_properties(&track, &path).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), b"existing data");
         }
+    }
+}
+
+#[cfg(test)]
+mod malformed_geodata_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_gpx_color_cannot_panic_on_unicode_boundaries() {
+        assert_eq!(parse_gpx_color("#\u{20ac}abc"), None);
+        assert_eq!(parse_gpx_color("#abcdef"), Some([0xab, 0xcd, 0xef]));
+        assert_eq!(parse_gpx_color("Red"), Some([255, 0, 0]));
+    }
+
+    #[test]
+    fn invalid_wpt_records_do_not_shift_metadata_to_other_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("points.wpt");
+        let raw = concat!(
+            "OziExplorer Waypoint File Version 1.1\r\nWGS 84\r\nReserved 2\r\ngarmin\r\n",
+            "1,Invalid,999,39,0,0,0,3,0,65535,,0,0,0,-777,6,0,17,0,10.0,2,,wrong,:12,60\r\n",
+            "\r\n",
+            "2,First,51,39,0,0,0,3,0,65535,,0,0,0,-777,6,0,17,0,10.0,2,,cellar,:35,300\r\n",
+            "-1,Second,52,40,0,0,0,3,0,65535,,0,0,0,-777,6,0,17,0,10.0,2,,other,:222,420\r\n",
+        );
+        std::fs::write(&path, raw).unwrap();
+        let mut next_id = 1;
+        let data = load_user_file(&path, &mut next_id).unwrap();
+        assert_eq!(data.waypoints.len(), 2);
+        assert!(!data.notes.is_empty());
+        for (wp, name, category, azimuth, offset) in [
+            (&data.waypoints[0], "First", "cellar", 35, 300),
+            (&data.waypoints[1], "Second", "other", 222, 420),
+        ] {
+            assert_eq!(wp.name, name);
+            assert_eq!(wp.category_code.as_deref(), Some(category));
+            assert_eq!(wp.azimuth, Some(azimuth));
+            assert_eq!(wp.utc_offset_minutes, Some(offset));
+        }
+    }
+
+    #[test]
+    fn kml_missing_coordinates_do_not_invent_points_or_shift_timestamps() {
+        let data = geoio::kml::read(br#"<kml xmlns:gx="http://www.google.com/kml/ext/2.2"><Placemark><gx:Track>
+          <when>2026-01-01T00:00:00Z</when><when>2026-01-01T00:00:01Z</when>
+          <when>2026-01-01T00:00:02Z</when><when>2026-01-01T00:00:03Z</when>
+          <gx:coord>39 51 10</gx:coord><gx:coord/><gx:coord>40 52 NaN</gx:coord>
+        </gx:Track></Placemark></kml>"#).unwrap();
+        let points = &data.tracks[0].segments[0];
+        assert_eq!(points.len(), 2);
+        assert_eq!((points[0].lon, points[0].lat), (39.0, 51.0));
+        assert_eq!((points[1].lon, points[1].lat), (40.0, 52.0));
+        assert_eq!(points[1].time.unwrap() - points[0].time.unwrap(), 2.0);
+        assert_eq!(points[1].ele_m, None);
+        assert!(!data.warnings.is_empty());
+    }
+
+    #[test]
+    fn kml_placemark_timestamp_survives_roundtrip() {
+        let data = geoio::kml::read(br#"<kml><Placemark><name>Test</name>
+          <TimeStamp><when>2026-01-01T00:00:00Z</when></TimeStamp>
+          <Point><coordinates>39,51,inf</coordinates></Point></Placemark></kml>"#).unwrap();
+        let wp = &data.waypoints[0];
+        assert_eq!(wp.time, geoio::time::parse_iso("2026-01-01T00:00:00Z"));
+        assert!(wp.time.is_some());
+        assert_eq!(wp.ele_m, None);
+        let roundtrip = geoio::kml::read(geoio::kml::write(&data).as_bytes()).unwrap();
+        assert_eq!(roundtrip.waypoints[0].time, wp.time);
+    }
+
+    #[test]
+    fn impossible_dates_and_nonfinite_ozi_values_are_not_imported() {
+        for invalid in ["9223372036854775807-01-01T00:00:00Z", "2025-02-29T00:00:00Z",
+            "2026-04-31T00:00:00Z", "2026-01-01T00:00:00+05:99", "2026-01-01T00:00:00+0x5"] {
+            assert_eq!(geoio::time::parse_iso(invalid), None, "{invalid}");
+        }
+        assert!(geoio::time::parse_iso("2024-02-29T6:00:00+0530").is_some());
+        let plt = geoio::plt::read(b"OziExplorer Track Point File Version 2.1\nWGS 84\nAltitude is in Feet\nReserved 3\n0,2,255,Test\n2\n51,39,1,NaN,inf\n52,40,0,inf,1e300\n").unwrap();
+        let points = &plt.tracks[0].segments[0];
+        assert_eq!(points.len(), 2);
+        assert!(points.iter().all(|p| p.ele_m.is_none() && p.time.is_none()));
+        let wpt = geoio::wpt::read(b"OziExplorer Waypoint File Version 1.1\nWGS 84\nReserved 2\ngarmin\n1,Test,51,39,inf\n").unwrap();
+        assert_eq!(wpt.waypoints[0].time, None);
     }
 }
