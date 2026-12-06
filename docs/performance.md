@@ -99,6 +99,51 @@ cargo run --release -- --perf
 Контекстное меню проверяется в обработчике Canvas, поэтому его поиск
 не входит полностью в показатель «События».
 
+## Sidebar virtualization
+
+The regular and compact track and waypoint lists construct widgets only for
+an offset-dependent row window when more than 128 rows match the filter.
+The window is deliberately conservative: one full window height in either
+direction plus eight rows of overscan. Spacers preserve the full native
+scrollable height, including the 2 px insertion gaps. Filtering retains
+original row indices; a map selection updates the virtual window before the
+native scroll operation. Searches and transitions between sidebar layouts
+reset the scroll position. Scroll-only notifications do not run the map
+scheduler. Filtering and special track color calculation still scan the
+full relevant collection.
+
+To compare, use a session with hundreds or thousands of tracks or waypoints.
+Scroll both lists, drag the scrollbar directly to the end, filter and clear
+the search, select a distant row by clicking its object on the map, and try
+reordering rows. Repeat in compact mode and after opening/closing track
+inspection. Compare the `view` timing in the performance report.
+
+## Фоновый импорт геоданных
+
+Чтение и разбор файлов, выбранных в диалоге импорта, и файлов, уже
+скачанных с FTP вместе с комплектом, выполняются через `spawn_blocking`.
+Прогресс считается по обработанным файлам, а не по байтам. Отмена
+проверяется между файлами: текущий разбор завершается, весь ещё не
+применённый пакет отбрасывается. На карте пакет появляется только после
+чтения и решения конфликтов WPT; сохраняется один шаг Undo. Идентификаторы
+назначаются при применении пакета, чтобы не пересекаться с параллельным
+импортом FoxySync. Файлы, скачанные с FTP, при отмене импорта остаются на
+диске. Перетаскивание из файлового менеджера пока использует прежний
+синхронный путь, чтобы не потерять следующие события многофайлового drop.
+
+Для проверки выберите большой набор GPX/PLT/WPT, дождитесь результата,
+затем повторите импорт с отменой и проверьте Undo/Redo. Время фонового
+чтения не входит в «События», но финальное применение пакета входит.
+После возврата системного диалога чтение начинается сразу, без паузы.
+Окно прогресса (в том числе затемнение под ним) показывается только если
+через 250 мс пакет ещё читается. До этого ввод в основной интерфейс
+блокируется прозрачной подложкой; Escape позволяет отменить импорт.
+Запоздавший таймер не влияет на завершённый или следующий импорт.
+Закрытием системного диалога управляет его системный backend, а не Foxy.
+В `--perf` отдельно измеряются фоновое чтение (включая ожидание рабочего
+потока, без времени выбора файлов) и проверка/применение
+пакета в UI. При запуске с `--perf` этапы также отмечаются в stderr.
+
 ## Базовый сценарий для сравнения
 
 Используйте релизную сборку, одинаковый комплект, сессию, источник карты,

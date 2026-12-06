@@ -92,6 +92,41 @@ fn sidebar_insertion_gap(visible: bool) -> Element<'static, Message> {
         .into()
 }
 
+// Use a conservative viewport bound (the whole window) rather than the
+// measured section height, which can change when a toolbar or panel changes.
+// A full window above the reported offset also covers the native scrollbar
+// clamping near the end of a shorter/reshaped list. Small lists stay intact.
+const SIDEBAR_OVERSCAN: usize = 8;
+const SIDEBAR_VIRTUAL_THRESHOLD: usize = 128;
+
+fn sidebar_row_step() -> f32 {
+    crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING
+}
+
+fn sidebar_visible_rows(count: usize, y: f32, window_height: f32) -> std::ops::Range<usize> {
+    if count <= SIDEBAR_VIRTUAL_THRESHOLD || !window_height.is_finite() || window_height <= 0.0 {
+        return 0..count;
+    }
+    let step = sidebar_row_step();
+    let content_height = count as f32 * step + crate::SIDEBAR_ROW_SPACING;
+    let y = if y.is_finite() { y.clamp(0.0, content_height) } else { 0.0 };
+    let first = ((y - window_height).max(0.0) / step).floor() as usize;
+    let end = ((y + window_height) / step).ceil() as usize;
+    first.saturating_sub(SIDEBAR_OVERSCAN).min(count)
+        ..end.saturating_add(SIDEBAR_OVERSCAN).min(count)
+}
+
+fn sidebar_space(rows: usize) -> Space {
+    Space::new().height(Length::Fixed(rows as f32 * sidebar_row_step()))
+}
+
+// Avoid allocating a list of indices for the common, unfiltered case.
+fn sidebar_filter_indices<'a>(names: impl Iterator<Item = &'a str>, query: &str) -> Option<Vec<usize>> {
+    if query.is_empty() { return None; }
+    Some(names.enumerate().filter_map(|(index, name)|
+        name.to_lowercase().contains(query).then_some(index)).collect())
+}
+
 impl App {
     fn search_input<'a>(
         &'a self,
@@ -308,8 +343,13 @@ impl App {
                 sidebar_drop_gap(from, to)
             });
 
-        for (row_index, t) in self.tracks.iter().enumerate() {
-            if !query.is_empty() && !t.name.to_lowercase().contains(&query) { continue; }
+        let filtered = sidebar_filter_indices(self.tracks.iter().map(|item| item.name.as_str()), &query);
+        let count = filtered.as_ref().map_or(self.tracks.len(), Vec::len);
+        let visible = sidebar_visible_rows(count, self.sidebar_tracks_y, self.window_size.height);
+        list = list.push(sidebar_space(visible.start));
+        for slot in visible.clone() {
+            let row_index = filtered.as_ref().map_or(slot, |rows| rows[slot]);
+            let t = &self.tracks[row_index];
 
             // Each gap is an actual 2 px widget, so a marker is drawn exactly
             // between adjacent entries, not across either entry.
@@ -386,6 +426,8 @@ impl App {
                 .interaction(drag_cursor));
         }
 
+        // Spacers replace every omitted row and its preceding 2 px gap.
+        list = list.push(sidebar_space(count - visible.end));
         // A drop after the last row also has a real 2 px insertion gap.
         let final_gap_index = self.tracks.len();
         let final_gap_hover_id = drag_source_index
@@ -403,6 +445,9 @@ impl App {
             return scrollable(list)
                 .width(Length::Fill)
                 .id(crate::TRACKS_SIDEBAR_SCROLL_ID)
+                .on_scroll(move |viewport| Message::SidebarScrolled {
+                    kind: SidebarKind::Tracks, floating, y: viewport.absolute_offset().y,
+                })
                 .height(Length::Fixed(crate::fullscreen_lists::body_height(self.window_size, self.tracks.len())))
                 .into();
         }
@@ -558,6 +603,9 @@ impl App {
             container(cols).padding(2),
             container(scrollable(list)
                 .id(crate::TRACKS_SIDEBAR_SCROLL_ID)
+                .on_scroll(move |viewport| Message::SidebarScrolled {
+                    kind: SidebarKind::Tracks, floating, y: viewport.absolute_offset().y,
+                })
                 .height(Length::FillPortion(1))).padding(2),
             container(bottom_bar).padding(2),
         ]
@@ -609,8 +657,13 @@ impl App {
                 sidebar_drop_gap(from, to)
             });
 
-        for (row_index, w) in self.waypoints.iter().enumerate() {
-            if !query.is_empty() && !w.name.to_lowercase().contains(&query) { continue; }
+        let filtered = sidebar_filter_indices(self.waypoints.iter().map(|item| item.name.as_str()), &query);
+        let count = filtered.as_ref().map_or(self.waypoints.len(), Vec::len);
+        let visible = sidebar_visible_rows(count, self.sidebar_waypoints_y, self.window_size.height);
+        list = list.push(sidebar_space(visible.start));
+        for slot in visible.clone() {
+            let row_index = filtered.as_ref().map_or(slot, |rows| rows[slot]);
+            let w = &self.waypoints[row_index];
 
             // Each gap is an actual 2 px widget, so a marker is drawn exactly
             // between adjacent entries, not across either entry.
@@ -699,6 +752,8 @@ impl App {
                 .interaction(drag_cursor));
         }
 
+        // Spacers replace every omitted row and its preceding 2 px gap.
+        list = list.push(sidebar_space(count - visible.end));
         // A drop after the last row also has a real 2 px insertion gap.
         let final_gap_index = self.waypoints.len();
         let final_gap_hover_id = drag_source_index
@@ -716,6 +771,9 @@ impl App {
             return scrollable(list)
                 .width(Length::Fill)
                 .id(crate::WAYPOINTS_SIDEBAR_SCROLL_ID)
+                .on_scroll(move |viewport| Message::SidebarScrolled {
+                    kind: SidebarKind::Waypoints, floating, y: viewport.absolute_offset().y,
+                })
                 .height(Length::Fixed(crate::fullscreen_lists::body_height(self.window_size, self.waypoints.len())))
                 .into();
         }
@@ -860,6 +918,9 @@ impl App {
             container(cols).padding(2),
             container(scrollable(list)
                 .id(crate::WAYPOINTS_SIDEBAR_SCROLL_ID)
+                .on_scroll(move |viewport| Message::SidebarScrolled {
+                    kind: SidebarKind::Waypoints, floating, y: viewport.absolute_offset().y,
+                })
                 .height(Length::FillPortion(1))).padding(2),
             container(bottom_bar).padding(2),
         ]
@@ -901,5 +962,57 @@ mod sidebar_insertion_tests {
         assert_eq!(sidebar_gap_target(1, 2, 4), None);
         assert_eq!(sidebar_gap_target(1, 4, 4), Some(3));
         assert_eq!(sidebar_gap_target(3, 0, 4), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod sidebar_virtual_tests {
+    use super::*;
+
+    #[test]
+    fn virtual_rows_cover_native_viewport_and_preserve_height() {
+        let step = sidebar_row_step();
+        for count in [0usize, 1, 128, 129, 10_000, 100_000] {
+            let content = count as f32 * step + crate::SIDEBAR_ROW_SPACING;
+            for window in [200.0_f32, 880.0, 1440.0] {
+                for height in [window / 4.0, window * 0.75, window] {
+                    for y in [0.0, 1.0, content / 2.0, content - 10.0, content, content * 2.0] {
+                        let native_y = y.clamp(0.0, (content - height).max(0.0));
+                        let visible = sidebar_visible_rows(count, y, window);
+                        assert!(visible.start <= visible.end && visible.end <= count);
+                        let start = visible.start as f32 * step;
+                        let end = visible.end as f32 * step;
+                        assert!(start <= native_y);
+                        assert!(end >= (native_y + height).min(count as f32 * step));
+                        assert_eq!(start + visible.len() as f32 * step
+                            + (count - visible.end) as f32 * step + crate::SIDEBAR_ROW_SPACING, content);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn distant_scroll_and_reveal_construct_only_a_bounded_window() {
+        let count = 100_000;
+        let step = sidebar_row_step();
+        for row in [0, 10, 50_000, count - 1] {
+            let visible = sidebar_visible_rows(count, row as f32 * step, 1126.0);
+            assert!(visible.contains(&row));
+            assert!(visible.len() <= 84);
+        }
+        // A stale offset after deleting/filtering most of a long list still
+        // includes the last page, where the native scrollbar clamps it.
+        let visible = sidebar_visible_rows(200, 99999.0 * step, 1126.0);
+        assert_eq!(visible.end, 200);
+        assert!(visible.start <= 200 - (1126.0 / step).ceil() as usize);
+    }
+
+    #[test]
+    fn filtered_rows_keep_original_indices_and_order() {
+        let names = ["Alpha", "Beta", "ALPHA-2", "Gamma", "alpha-3"];
+        assert_eq!(sidebar_filter_indices(names.into_iter(), ""), None);
+        assert_eq!(sidebar_filter_indices(names.into_iter(), "alpha"), Some(vec![0, 2, 4]));
+        assert_eq!(sidebar_filter_indices(names.into_iter(), "missing"), Some(vec![]));
     }
 }

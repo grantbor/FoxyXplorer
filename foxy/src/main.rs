@@ -13,6 +13,7 @@ mod kit_download;
 mod domain;
 mod io;
 mod wpt_import;
+mod geodata_import;
 mod osm;
 mod ozf_cache;
 mod perf;
@@ -680,6 +681,7 @@ pub(crate) enum Message {
     SidebarDragLeave(SidebarKind, u64),
     SidebarDragFinish,
     SidebarDragCancel,
+    SidebarScrolled { kind: SidebarKind, floating: bool, y: f32 },
     Layer(usize), ToggleGrid, ToggleUtmGrid, ToggleLabels, ToggleWiki, ToggleAreaLabels, ToggleDem, CycleTrackDisplay,
     DemTick, DemRendered(u64, Result<Option<Arc<dem::Rendered>>, String>),
     ToggleWikimapia, WikimapiaTick, WikimapiaPage(u64, Result<wikimapia::Page, &'static str>),
@@ -699,6 +701,9 @@ pub(crate) enum Message {
     OsmTileLoaded(BasemapSource, osm::TileId, u64, Result<Vec<u8>, String>),
     OsmRetryTick,
     PickTrack, TracksPicked(Option<Vec<PathBuf>>),
+    ImportProgressTick, CancelGeodataImport,
+    GeodataImportShowProgress(geodata_import::Job),
+    GeodataImportFinished(geodata_import::Job, Result<Option<Arc<geodata_import::Parsed>>, String>, std::time::Duration),
     ResolveWptImport(wpt_import::Resolution), CancelWptImport,
     ToggleTrackVisible(u64, bool), SelectTrack(u64), ToggleAllTracksVisible, DeleteSelectedTracks,
     SaveTracksPlt, SaveTracksPltPicked(Option<PathBuf>),
@@ -1131,6 +1136,8 @@ pub(crate) struct App {
     pub(crate) last_track_clicked: Option<u64>,
     pub(crate) last_waypoint_clicked: Option<u64>,
     pub(crate) sidebar_drag: Option<SidebarDrag>,
+    pub(crate) sidebar_tracks_y: f32,
+    pub(crate) sidebar_waypoints_y: f32,
     pub(crate) search_tracks: String,
     pub(crate) search_waypoints: String,
     pub(crate) ftp_enabled: bool,
@@ -1215,6 +1222,7 @@ pub(crate) enum Modal {
     TrackList(TrackListState),
     ConfirmClearAll,
     ConfirmLoadSession,
+    GeodataImport { job: geodata_import::Job, ftp_result: Option<Box<Modal>> },
     WptImportConflicts { batch: wpt_import::Batch, conflicts: wpt_import::Conflicts,
         ftp_result: Option<Box<Modal>> },
     WaypointProjection {
@@ -1241,12 +1249,17 @@ pub(crate) enum Modal {
 // A tinted modal backdrop must also capture pointer events: a plain
 // container is transparent to hit-testing and lets map tools click through.
 fn modal_backdrop<'a>() -> Element<'a, Message> {
+    modal_backdrop_with_alpha(0.15)
+}
+
+// A fast import stays modal for input safety without tinting the window.
+fn modal_backdrop_with_alpha<'a>(alpha: f32) -> Element<'a, Message> {
     mouse_area(
         container(Space::new())
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.15).into()),
+            .style(move |_| container::Style {
+                background: Some(Color::from_rgba(0.0, 0.0, 0.0, alpha).into()),
                 ..Default::default()
             }),
     )
@@ -1449,7 +1462,7 @@ impl App {
                     next_id: session.next_id, selection: Selection::default(),
                     ftp_enabled: cfg.ftp_enabled, ftp_job: None, ftp_remote_folder: session.ftp_remote_folder.clone(), last_kit: session.last_kit.clone(), last_session_file: session.last_session_file.clone(), modifiers: iced::keyboard::Modifiers::default(),
                     last_track_clicked: None, last_waypoint_clicked: None,
-                    sidebar_drag: None, search_tracks: String::new(), search_waypoints: String::new(), search_focused: false,
+                    sidebar_drag: None, sidebar_tracks_y: 0.0, sidebar_waypoints_y: 0.0, search_tracks: String::new(), search_waypoints: String::new(), search_focused: false,
                     palette: load_palette(), modal: None, update_check: update_check::Status::NotChecked, track_inspection: None, cleanup_diagnostics, track_backup: None, last_track_click: None,
                     show_color_picker: None,
                     window_size: session.view.window_size.map(|(w, h)| Size::new(w, h)).unwrap_or(Size::new(1130.0, 880.0)),
@@ -1537,7 +1550,7 @@ impl App {
             selection: Selection::default(),
             ftp_enabled: cfg.ftp_enabled, ftp_job: None, ftp_remote_folder: String::new(), last_kit: None, last_session_file: None, modifiers: iced::keyboard::Modifiers::default(),
             last_track_clicked: None, last_waypoint_clicked: None,
-            sidebar_drag: None, search_tracks: String::new(), search_waypoints: String::new(), search_focused: false,
+            sidebar_drag: None, sidebar_tracks_y: 0.0, sidebar_waypoints_y: 0.0, search_tracks: String::new(), search_waypoints: String::new(), search_focused: false,
             palette: load_palette(), modal: None, update_check: update_check::Status::NotChecked, track_inspection: None, cleanup_diagnostics, track_backup: None, last_track_click: None, show_color_picker: None,
             window_size: Size::new(1130.0, 880.0), window_pos: Point::new(100.0, 100.0),
             right_panel_width: 400.0, resizing_panel: false, waypoint_backup: None, last_waypoint_click: None,
@@ -1755,6 +1768,11 @@ impl App {
             stage: kit_download::Stage::Downloading | kit_download::Stage::FtpFetching, .. })) {
             subs.push(iced::time::every(std::time::Duration::from_millis(150))
                 .map(|_| Message::KitDownloadProgressTick));
+        }
+
+        if matches!(&self.modal, Some(Modal::GeodataImport { job, .. }) if job.progress_visible()) {
+            subs.push(iced::time::every(std::time::Duration::from_millis(150))
+                .map(|_| Message::ImportProgressTick));
         }
 
         // Keep transient messages visible for five seconds even if the cursor
@@ -2147,6 +2165,18 @@ impl App {
                 container(modal_ui).center_x(Length::Fill).center_y(Length::Fill)
                     .padding(modal_drag_padding(self.modal_drag_offset))
             ].into()
+        } else if let Some(Modal::GeodataImport { job, .. }) = &self.modal {
+            if job.progress_visible() {
+                stack![
+                    base_ui,
+                    modal_backdrop(),
+                    container(self.view_geodata_import_modal(job)).center_x(Length::Fill).center_y(Length::Fill)
+                ].into()
+            } else {
+                // Keep the underlying session protected while the short import
+                // runs, but do not flash either the dialog or the dark backdrop.
+                stack![base_ui, modal_backdrop_with_alpha(0.0)].into()
+            }
         } else if let Some(Modal::WptImportConflicts { conflicts, .. }) = &self.modal {
             let modal_ui = self.view_wpt_import_conflicts_modal(conflicts);
             stack![

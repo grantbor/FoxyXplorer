@@ -9,7 +9,7 @@ use crate::{App, Message, Modal, DrawingTrack, Selection, ContextMenuState, Cont
 };
 use crate::domain;
 use crate::io;
-use crate::wpt_import::{Batch, ImportedFile, Resolution};
+use crate::wpt_import::{Batch, Resolution};
 use crate::session;
 use crate::util::coords::{build_template, date_offset, parse_coords};
 use crate::util::geo::lonlat_of;
@@ -323,6 +323,12 @@ fn ftp_folder_name(kit: Option<&std::path::Path>, saved: &str) -> String {
     kit.and_then(|p| p.file_name()).and_then(|s| s.to_str())
         .filter(|s| crate::foxyupload::validate_folder(s).is_ok())
         .unwrap_or("").to_owned()
+}
+
+fn sidebar_scroll_to(id: &'static str, y: f32) -> Task<Message> {
+    iced::widget::operation::scroll_to(id, iced::widget::operation::AbsoluteOffset {
+        x: None, y: Some(y),
+    })
 }
 
 impl App {
@@ -803,6 +809,14 @@ impl App {
                 }
                 return Task::none();
             }
+            Message::ImportProgressTick => return Task::none(),
+            Message::GeodataImportShowProgress(requested) => {
+                // A timer from a completed/superseded job must not affect a new one.
+                if let Some(Modal::GeodataImport { job, .. }) = &self.modal {
+                    if job.same(requested) { job.show_progress(); }
+                }
+                return Task::none();
+            }
             Message::PerfTick => {
                 if let Some(perf) = &self.perf { perf.sample(self); }
                 return Task::none();
@@ -817,7 +831,20 @@ impl App {
             _ => {}
         }
         let started = self.perf.as_ref().map(|_| Instant::now());
-        let task = self.update_inner(m);
+        let task = if let Message::SidebarScrolled { kind, floating, y } = m {
+            // Scroll notifications are view-only; do not invalidate geometry,
+            // run the map scheduler or trigger a session write.
+            if floating == self.compact_view && (!floating || self.fullscreen_lists.open == Some(kind))
+                && self.track_inspection.is_none() && y.is_finite() {
+                match kind {
+                    crate::SidebarKind::Tracks => self.sidebar_tracks_y = y.max(0.0),
+                    crate::SidebarKind::Waypoints => self.sidebar_waypoints_y = y.max(0.0),
+                }
+            }
+            Task::none()
+        } else {
+            self.update_inner(m)
+        };
         if let (Some(perf), Some(started)) = (&self.perf, started) {
             perf.update.record(started.elapsed());
         }
@@ -834,8 +861,18 @@ impl App {
             self.status = "FoxySync: полученные от ОК объекты защищены. Для изменений создайте копию".into();
             return Task::none();
         }
+        let old_layout = (self.compact_view, self.fullscreen_lists.open, self.track_inspection.is_some());
         let mut lock_task = self.lock_if_coordinator_started();
         let task = self.dispatch_message(m);
+        let layout_changed = old_layout != (self.compact_view, self.fullscreen_lists.open, self.track_inspection.is_some());
+        let sidebar_task = if layout_changed {
+            self.sidebar_tracks_y = 0.0;
+            self.sidebar_waypoints_y = 0.0;
+            // The compact/recovery branches can recreate or reuse a scrollable.
+            // Reset its native offset together with the virtual row window.
+            Task::batch([sidebar_scroll_to(crate::TRACKS_SIDEBAR_SCROLL_ID, 0.0),
+                sidebar_scroll_to(crate::WAYPOINTS_SIDEBAR_SCROLL_ID, 0.0)])
+        } else { Task::none() };
         // Undo/Redo or a synchronized file replacement may change the track
         // while its table is open. Do not retain obsolete row indices.
         let stale_tracklist = match &self.modal {
@@ -895,13 +932,14 @@ impl App {
             self.status_notice = Some((self.status.clone(),
                 Instant::now() + Duration::from_secs(5)));
         }
-        Task::batch([lock_task, task, refresh_task])
+        Task::batch([lock_task, task, refresh_task, sidebar_task])
     }
 
     fn dispatch_message(&mut self, m: Message) -> Task<Message> {
         match m {
-            Message::PerfTick | Message::PerfCopy | Message::PerfReset
-            | Message::AutoSaveTick | Message::AutoSaveFinished(_) => return Task::none(),
+            Message::ImportProgressTick | Message::GeodataImportShowProgress(_) | Message::PerfTick | Message::PerfCopy | Message::PerfReset
+            | Message::AutoSaveTick | Message::AutoSaveFinished(_)
+            | Message::SidebarScrolled { .. } => return Task::none(),
             // --- View & Canvas ---
             Message::MapPressed(_) | Message::MapReleased(_)
             | Message::MapMiddlePressed(_) | Message::MapMiddleReleased | Message::CircleDragReleased | Message::Moved(_) | Message::MapCursorExited | Message::Scrolled(_)
@@ -1036,6 +1074,7 @@ impl App {
             // --- Система и прочее ---
             Message::ExternalPathDropped(_) | Message::PickKit | Message::KitPicked(_) | Message::PickTrack | Message::TracksPicked(_)
             | Message::ResolveWptImport(_) | Message::CancelWptImport
+            | Message::GeodataImportFinished(..) | Message::CancelGeodataImport
             | Message::OpenKitDownload | Message::CloseKitDownload | Message::KitDownloadInput(_)
             | Message::KitDownloadStart | Message::KitDownloadChecked(_)
             | Message::KitDownloadFolderPicked(..) | Message::KitDownloadFinished(_)
@@ -1082,13 +1121,8 @@ impl App {
         if self.compact_view {
             if self.fullscreen_lists.open != Some(crate::SidebarKind::Tracks) { return None; }
             let row = self.tracks.iter().position(|item| item.id == id)?;
-            return Some(iced::widget::operation::scroll_to(
-                crate::TRACKS_SIDEBAR_SCROLL_ID,
-                iced::widget::operation::AbsoluteOffset {
-                    x: None,
-                    y: Some(row as f32 * (crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING)),
-                },
-            ));
+            self.sidebar_tracks_y = row as f32 * (crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING);
+            return Some(sidebar_scroll_to(crate::TRACKS_SIDEBAR_SCROLL_ID, self.sidebar_tracks_y));
         }
         let track = self.tracks.iter().find(|t| t.id == id)?;
         let query = self.search_tracks.to_lowercase();
@@ -1099,26 +1133,16 @@ impl App {
         let row = self.tracks.iter()
             .filter(|t| t.name.to_lowercase().contains(&query))
             .position(|t| t.id == id)?;
-        Some(iced::widget::operation::scroll_to(
-            crate::TRACKS_SIDEBAR_SCROLL_ID,
-            iced::widget::operation::AbsoluteOffset {
-                x: None,
-                y: Some(row as f32 * (crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING)),
-            },
-        ))
+        self.sidebar_tracks_y = row as f32 * (crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING);
+        Some(sidebar_scroll_to(crate::TRACKS_SIDEBAR_SCROLL_ID, self.sidebar_tracks_y))
     }
 
     fn reveal_waypoint_in_sidebar(&mut self, id: u64) -> Option<Task<Message>> {
         if self.compact_view {
             if self.fullscreen_lists.open != Some(crate::SidebarKind::Waypoints) { return None; }
             let row = self.waypoints.iter().position(|item| item.id == id)?;
-            return Some(iced::widget::operation::scroll_to(
-                crate::WAYPOINTS_SIDEBAR_SCROLL_ID,
-                iced::widget::operation::AbsoluteOffset {
-                    x: None,
-                    y: Some(row as f32 * (crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING)),
-                },
-            ));
+            self.sidebar_waypoints_y = row as f32 * (crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING);
+            return Some(sidebar_scroll_to(crate::WAYPOINTS_SIDEBAR_SCROLL_ID, self.sidebar_waypoints_y));
         }
         let waypoint = self.waypoints.iter().find(|w| w.id == id)?;
         let query = self.search_waypoints.to_lowercase();
@@ -1129,13 +1153,8 @@ impl App {
         let row = self.waypoints.iter()
             .filter(|w| w.name.to_lowercase().contains(&query))
             .position(|w| w.id == id)?;
-        Some(iced::widget::operation::scroll_to(
-            crate::WAYPOINTS_SIDEBAR_SCROLL_ID,
-            iced::widget::operation::AbsoluteOffset {
-                x: None,
-                y: Some(row as f32 * (crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING)),
-            },
-        ))
+        self.sidebar_waypoints_y = row as f32 * (crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING);
+        Some(sidebar_scroll_to(crate::WAYPOINTS_SIDEBAR_SCROLL_ID, self.sidebar_waypoints_y))
     }
 
     /// Undo may remove imported objects. Keep selections only for objects and
@@ -2822,6 +2841,7 @@ impl App {
                             Some(Modal::TrackList(_))                 => Message::CloseTrackList,
                             Some(Modal::ConfirmClearAll)              => Message::CancelClearAll,
                             Some(Modal::ConfirmLoadSession)           => Message::CancelClearAll,
+                            Some(Modal::GeodataImport { .. })        => Message::CancelGeodataImport,
                             Some(Modal::WptImportConflicts { .. })    => Message::CancelWptImport,
                             Some(Modal::WaypointMeasure { .. })       => Message::CloseWaypointMeasure,
                             Some(Modal::WaypointProjection { .. })    => Message::CloseWaypointProjection,
@@ -2842,7 +2862,7 @@ impl App {
                 // Если открыто модальное окно — игнорируем всё, кроме Ctrl+Z/Ctrl+Y/Ctrl+A и стрелок
                 let is_modal_open = self.modal.is_some();
                 // The download dialog owns its input, including Tab and Enter.
-                if matches!(&self.modal, Some(Modal::KitDownload { .. })) {
+                if matches!(&self.modal, Some(Modal::KitDownload { .. } | Modal::GeodataImport { .. })) {
                     return Task::none();
                 }
                 // Ctrl+Delete (Cmd+Delete on macOS) removes selected tracks and
@@ -3208,13 +3228,17 @@ impl App {
             }
             Message::SearchTracksChanged(q) => {
                 self.search_tracks = q;
-                self.search_focused = true;      // ← добавить
+                self.search_focused = true;
                 self.tracks_cache.clear();
+                self.sidebar_tracks_y = 0.0;
+                return sidebar_scroll_to(crate::TRACKS_SIDEBAR_SCROLL_ID, 0.0);
             }
             Message::SearchWaypointsChanged(q) => {
                 self.search_waypoints = q;
-                self.search_focused = true;      // ← добавить
+                self.search_focused = true;
                 self.tracks_cache.clear();
+                self.sidebar_waypoints_y = 0.0;
+                return sidebar_scroll_to(crate::WAYPOINTS_SIDEBAR_SCROLL_ID, 0.0);
             }
             Message::ModalDragStart => {
                 if self.modal.is_some() {
@@ -3312,6 +3336,7 @@ impl App {
             Message::SaveAndLoadSessionSaved(None) => { self.modal = None; }
 
             Message::LoadSessionPicked(Some(path)) => {
+                if matches!(&self.modal, Some(Modal::GeodataImport { .. })) { return Task::none(); }
                 let started = self.perf.as_ref().map(|_| Instant::now());
                 let session = session::load_session_from(&path);
                 if let (Some(perf), Some(started)) = (&self.perf, started) {
@@ -3929,7 +3954,7 @@ impl App {
                         let snapshot = service.snapshot();
                         self.sync_phase = snapshot.phase;
                         self.sync_error = snapshot.message;
-                        if snapshot.peer_left && !matches!(&self.modal, Some(Modal::KitDownload { .. })) {
+                        if snapshot.peer_left && !matches!(&self.modal, Some(Modal::KitDownload { .. } | Modal::GeodataImport { .. } | Modal::WptImportConflicts { .. })) {
                             self.modal = Some(Modal::FoxySync);
                         }
                     }
@@ -3947,7 +3972,7 @@ impl App {
                     let before = self.sync_phase;
                     if before != snapshot.phase {
                         if ((before == crate::foxysync::Phase::Connected && snapshot.phase == crate::foxysync::Phase::Lost)
-                            || snapshot.peer_left) && !matches!(&self.modal, Some(Modal::KitDownload { .. })) {
+                            || snapshot.peer_left) && !matches!(&self.modal, Some(Modal::KitDownload { .. } | Modal::GeodataImport { .. } | Modal::WptImportConflicts { .. })) {
                             self.modal_drag_offset = Point::ORIGIN;
                             self.modal = Some(Modal::FoxySync);
                         }
@@ -5499,16 +5524,78 @@ impl App {
     // 8. Системные операции
     // =========================================================================
     /// Record only a real change; an all-duplicate WPT import with Skip has no Undo step.
-    fn apply_wpt_import_batch(&mut self, batch: Batch, resolution: Resolution) {
+    fn apply_wpt_import_batch(&mut self, mut batch: Batch, resolution: Resolution) {
         if !batch.would_change(&self.waypoints, resolution) {
             self.status = crate::tf!("msg_0646", added = 0, replaced = 0, skipped = batch.wpt_point_count());
             return;
         }
+        batch.assign_ids(self.next_id);
         self.push_undo(t!("msg_0637"));
         let stats = batch.apply(&mut self.tracks, &mut self.waypoints, &mut self.next_id, resolution);
         self.prune_selection_after_history_restore();
         self.tracks_cache.clear();
         self.status = crate::tf!("msg_0646", added = stats.added, replaced = stats.replaced, skipped = stats.skipped);
+    }
+
+    fn start_geodata_import(&mut self, paths: Vec<PathBuf>, ftp_result: Option<Box<Modal>>) -> Task<Message> {
+        if let Some(parent) = paths.first().and_then(|p| p.parent()) {
+            self.last_open_dir = Some(parent.to_path_buf());
+        }
+        if paths.is_empty() {
+            self.modal = ftp_result.map(|result| *result);
+            return Task::none();
+        }
+        let job = crate::geodata_import::Job::new(paths.len());
+        self.modal = Some(Modal::GeodataImport { job: job.clone(), ftp_result });
+        self.begin_geodata_import(job, paths)
+    }
+
+    fn begin_geodata_import(&mut self, job: crate::geodata_import::Job, paths: Vec<PathBuf>) -> Task<Message> {
+        if !matches!(&self.modal, Some(Modal::GeodataImport { job: active, .. }) if active.same(&job)) {
+            return Task::none();
+        }
+        if !job.start() {
+            if job.snapshot().cancelled {
+                return Task::done(Message::GeodataImportFinished(job, Ok(None), Duration::ZERO));
+            }
+            return Task::none();
+        }
+        let worker = job.clone();
+        let grid = self.grid.clone();
+        if self.perf.is_some() { eprintln!("[perf] geodata: starting background read ({} files)", paths.len()); }
+        let progress_job = job.clone();
+        let read = Task::perform(async move {
+            let started = Instant::now();
+            let result = tokio::task::spawn_blocking(move || {
+                crate::geodata_import::parse(paths, grid.as_ref(), &worker).map(Arc::new)
+            }).await.map_err(|error| error.to_string());
+            (result, started.elapsed())
+        }, move |(result, elapsed)| Message::GeodataImportFinished(job.clone(), result, elapsed));
+        // Start reading immediately. Only the progress display is delayed.
+        let show_progress = Task::perform(async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }, move |_| Message::GeodataImportShowProgress(progress_job.clone()));
+        Task::batch([read, show_progress])
+    }
+
+    fn finish_geodata_import(&mut self, parsed: crate::geodata_import::Parsed, ftp_result: Option<Box<Modal>>) {
+        if let Some(notice) = parsed.notice { self.status = notice; }
+        let batch = parsed.batch;
+        if batch.files.is_empty() {
+            self.modal = ftp_result.map(|result| *result);
+        } else {
+            let conflicts = batch.find_conflicts(&self.waypoints);
+            if conflicts.total > 0 {
+                self.modal = Some(Modal::WptImportConflicts { batch, conflicts, ftp_result });
+            } else {
+                self.apply_wpt_import_batch(batch, Resolution::LoadAll);
+                self.modal = ftp_result.map(|result| *result);
+            }
+        }
+        if let Some(error) = parsed.last_error {
+            self.status = format!("{} | {}", self.status,
+                crate::tf!("geodata_import_errors", count = parsed.failed, error = error));
+        }
     }
 
     fn update_system(&mut self, m: Message) -> Task<Message> {
@@ -5539,7 +5626,12 @@ impl App {
                 } else if path.extension().and_then(|ext| ext.to_str())
                     .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(),
                         "gpx" | "plt" | "wpt" | "ms" | "kml" | "klm" | "fit" | "trk")) {
-                    return self.update_system(Message::TracksPicked(Some(vec![path])));
+                    if let Some(parent) = path.parent() { self.last_open_dir = Some(parent.to_path_buf()); }
+                    let job = crate::geodata_import::Job::new(1);
+                    if let Some(parsed) = crate::geodata_import::parse(vec![path], self.grid.as_ref(), &job) {
+                        self.finish_geodata_import(parsed, None);
+                    }
+                    return Task::none();
                 } else {
                     self.status = crate::tf!("msg_0402", path = path.display());
                 }
@@ -5689,14 +5781,8 @@ impl App {
                         offer.message = crate::tf!("kit_ftp_saved", count = paths.len());
                         // Keep the FTP result available after the ordinary import,
                         // including its optional waypoint-conflict dialog.
-                        let ftp_result = self.modal.take();
-                        let task = self.update_system(Message::TracksPicked(Some(paths)));
-                        if let Some(Modal::WptImportConflicts { ftp_result: pending, .. }) = &mut self.modal {
-                            *pending = ftp_result.map(Box::new);
-                        } else if self.modal.is_none() {
-                            self.modal = ftp_result;
-                        }
-                        return task;
+                        let ftp_result = self.modal.take().map(Box::new);
+                        return self.start_geodata_import(paths, ftp_result);
                     }
                     result => {
                         offer.message = match result {
@@ -5718,6 +5804,7 @@ impl App {
                 );
             }
             Message::KitPicked(Some(path)) => {
+                if matches!(&self.modal, Some(Modal::GeodataImport { .. })) { return Task::none(); }
                 if self.apply_kit(load_kit(&path)) {
                     if self.last_kit.as_deref() != Some(path.as_path()) {
                         // A new kit gets a new default remote folder; the first
@@ -5762,47 +5849,59 @@ impl App {
                 );
             }
             Message::TracksPicked(Some(paths)) => {
-                if let Some(parent) = paths.first().and_then(|p| p.parent()) {
-                    self.last_open_dir = Some(parent.to_path_buf());
-                }
-                // Parse the complete file selection before touching the session.
-                // Both duplicate detection and Undo operate on the entire batch.
-                let mut parsed_next_id = self.next_id;
-                let mut files = Vec::new();
-                for path in paths {
-                    let mut file_next_id = parsed_next_id;
-                    match io::load_user_file(&path, &mut file_next_id) {
-                        Ok(mut content) => {
-                            content.strip_locations_grid_nodes(self.grid.as_ref());
-                            let mut notice = crate::tf!("msg_0393", file = path.file_name().unwrap_or_default().to_string_lossy());
-                            if !content.notes.is_empty() {
-                                notice += &crate::tf!("msg_0394", notes = content.notes.join("; "));
-                            }
-                            self.status = notice;
-                            if !content.tracks.is_empty() || !content.waypoints.is_empty() {
-                                parsed_next_id = file_next_id;
-                                files.push(ImportedFile { path, content });
-                            }
-                        }
-                        Err(e) => self.status = crate::tf!("msg_0392", error = e),
-                    }
-                }
-                if files.is_empty() { return Task::none(); }
-                let batch = Batch { files, next_id: parsed_next_id };
-                let conflicts = batch.find_conflicts(&self.waypoints);
-                if conflicts.total > 0 {
-                    self.modal = Some(Modal::WptImportConflicts { batch, conflicts, ftp_result: None });
-                } else {
-                    self.apply_wpt_import_batch(batch, Resolution::LoadAll);
+                if self.modal.is_none() {
+                    if self.perf.is_some() { eprintln!("[perf] geodata: native picker returned {} files", paths.len()); }
+                    return self.start_geodata_import(paths, None);
                 }
             }
             Message::TracksPicked(None) => {}
+            Message::CancelGeodataImport => {
+                if let Some(Modal::GeodataImport { job, .. }) = &self.modal { job.cancel(); }
+            }
+            Message::GeodataImportFinished(finished, result, elapsed) => {
+                // Ignore completions from a superseded modal/job.
+                if !matches!(&self.modal, Some(Modal::GeodataImport { job, .. }) if job.same(&finished)) {
+                    return Task::none();
+                }
+                let Some(Modal::GeodataImport { job, ftp_result }) = self.modal.take() else { return Task::none(); };
+                if let Some(perf) = &self.perf {
+                    if job.snapshot().started { perf.import_read.record(elapsed); }
+                    eprintln!("[perf] geodata: background read completed in {:.2} ms", elapsed.as_secs_f64() * 1000.0);
+                }
+                if job.snapshot().cancelled || matches!(&result, Ok(None)) {
+                    self.status = t!("geodata_import_cancelled").into();
+                    self.modal = ftp_result.map(|result| *result);
+                } else if ftp_result.is_some() && !self.ftp_enabled {
+                    self.status = t!("kit_ftp_import_skipped").into();
+                    self.modal = ftp_result.map(|result| *result);
+                } else {
+                    match result {
+                        Ok(Some(parsed)) => {
+                            let started = Instant::now();
+                            self.finish_geodata_import(
+                                Arc::try_unwrap(parsed).unwrap_or_else(|shared| (*shared).clone()), ftp_result);
+                            if let Some(perf) = &self.perf {
+                                let elapsed = started.elapsed();
+                                perf.import_apply.record(elapsed);
+                                eprintln!("[perf] geodata: batch checked/applied in {:.2} ms", elapsed.as_secs_f64() * 1000.0);
+                            }
+                        }
+                        Err(error) => {
+                            self.status = crate::tf!("msg_0392", error = error);
+                            self.modal = ftp_result.map(|result| *result);
+                        }
+                        Ok(None) => unreachable!("handled above"),
+                    }
+                }
+            }
             Message::ResolveWptImport(resolution) => {
                 if !matches!(self.modal.as_ref(), Some(Modal::WptImportConflicts { .. })) {
                     return Task::none();
                 }
                 if let Some(Modal::WptImportConflicts { batch, ftp_result, .. }) = self.modal.take() {
+                    let started = Instant::now();
                     self.apply_wpt_import_batch(batch, resolution);
+                    if let Some(perf) = &self.perf { perf.import_apply.record(started.elapsed()); }
                     self.modal = ftp_result.map(|result| *result);
                 }
             }
@@ -5816,6 +5915,7 @@ impl App {
             }
 
             Message::WindowCloseRequested => {
+                if let Some(Modal::GeodataImport { job, .. }) = &self.modal { job.cancel(); }
                 if let Some(Modal::KitDownload { progress, ftp_progress, .. }) = &self.modal { progress.cancel(); ftp_progress.cancel(); }
                 if let Some(job) = &self.ftp_job { job.cancel(); }
                 save_session(self);

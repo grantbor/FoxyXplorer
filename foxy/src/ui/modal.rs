@@ -1317,6 +1317,32 @@ impl App {
     // Подтверждение загрузки сессии
     // =========================================================
     /// One decision for all WPT coordinate collisions in a multi-file import.
+    pub(crate) fn view_geodata_import_modal(&self, job: &crate::geodata_import::Job) -> Element<'_, Message> {
+        let progress = job.snapshot();
+        let cancel = self.btn_secondary(t!("msg_0152"));
+        let cancel = if progress.cancelled { cancel } else { cancel.on_press(Message::CancelGeodataImport) };
+        let content = column![
+            text(t!("geodata_import_title")).size(20),
+            text(if progress.cancelled { t!("geodata_import_cancelling") }
+                else { t!("geodata_import_reading") }).size(14),
+            iced::widget::progress_bar(0.0..=progress.total.max(1) as f32, progress.completed as f32),
+            text(crate::tf!("geodata_import_progress", completed = progress.completed, total = progress.total)).size(14),
+            text(progress.current).size(12),
+            cancel.width(Length::Fill),
+        ].spacing(8).padding([14, 20]);
+        container(content)
+            .width(Length::Fixed((self.window_size.width - 32.0).min(520.0).max(1.0)))
+            .style(|theme: &Theme| {
+                let palette = theme.extended_palette();
+                container::Style {
+                    background: Some(palette.background.base.color.into()),
+                    border: iced::Border { color: palette.background.strong.color, width: 1.0,
+                        radius: crate::ui::styles::border_radius().into() },
+                    ..Default::default()
+                }
+            }).into()
+    }
+
     pub(crate) fn view_wpt_import_conflicts_modal<'a>(&'a self, conflicts: &Conflicts) -> Element<'a, Message> {
         let mut names = column![].spacing(3).width(Length::Fill);
         for (filename, count) in &conflicts.files {

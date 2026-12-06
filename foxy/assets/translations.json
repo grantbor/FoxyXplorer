@@ -2910,5 +2910,37 @@
   "perf_scale": {
     "ru": "Масштаб (м/лог. пикс.)",
     "en": "Scale (m/logical px)"
+  },
+  "geodata_import_title": {
+    "ru": "Импорт геоданных",
+    "en": "Import geodata"
+  },
+  "geodata_import_reading": {
+    "ru": "Чтение файлов…",
+    "en": "Reading files…"
+  },
+  "geodata_import_progress": {
+    "ru": "Обработано файлов: {completed} / {total}",
+    "en": "Files processed: {completed} / {total}"
+  },
+  "geodata_import_cancelling": {
+    "ru": "Отмена после завершения чтения текущего файла…",
+    "en": "Cancelling after the current file finishes…"
+  },
+  "geodata_import_cancelled": {
+    "ru": "Импорт отменён",
+    "en": "Import cancelled"
+  },
+  "geodata_import_errors": {
+    "ru": "Ошибок чтения: {count}. Последняя: {error}",
+    "en": "Read errors: {count}. Last: {error}"
+  },
+  "perf_import_read": {
+    "ru": "Фоновое чтение геоданных",
+    "en": "Background geodata read"
+  },
+  "perf_import_apply": {
+    "ru": "Проверка/применение пакета",
+    "en": "Batch check/apply"
   }
 }

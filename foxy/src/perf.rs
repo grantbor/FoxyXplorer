@@ -58,6 +58,8 @@ pub(crate) struct Perf {
     pub(crate) track_lines: Timer,
     pub(crate) session_save: Timer,
     pub(crate) session_read: Timer,
+    pub(crate) import_read: Timer,
+    pub(crate) import_apply: Timer,
     pub(crate) line_points: Cell<Option<usize>>,
     pub(crate) line_points_before_lod: Cell<Option<usize>>,
     projection_points: Cell<usize>,
@@ -73,6 +75,7 @@ impl Default for Perf {
         Self {
             update: Timer::default(), view: Timer::default(), map_build: Timer::default(),
             track_draw: Timer::default(), track_lines: Timer::default(), session_save: Timer::default(), session_read: Timer::default(),
+            import_read: Timer::default(), import_apply: Timer::default(),
             line_points: Cell::new(None), line_points_before_lod: Cell::new(None), projection_points: Cell::new(0), ozf_misses: Cell::new(0), ozf_evictions: Cell::new(0), map_calls: Cell::new(0),
             last_sample: Cell::new(Instant::now()), report: RefCell::new(String::new()),
         }
@@ -108,7 +111,7 @@ impl Perf {
 
     pub(crate) fn reset(&self) {
         for timer in [&self.update, &self.view, &self.map_build, &self.track_draw,
-            &self.track_lines, &self.session_save, &self.session_read] { timer.reset(); }
+            &self.track_lines, &self.session_save, &self.session_read, &self.import_read, &self.import_apply] { timer.reset(); }
         self.line_points.set(None);
         self.line_points_before_lod.set(None);
         self.projection_points.set(0);
@@ -159,6 +162,7 @@ impl Perf {
             format!("{} | {}", self.map_build.report(t!("perf_map_build")), self.track_draw.report(t!("perf_track_draw"))),
             self.track_lines.report(t!("perf_track_lines")),
             format!("{} | {}", self.session_save.report(t!("perf_session_save")), self.session_read.report(t!("perf_session_read"))),
+            format!("{} | {}", self.import_read.report(t!("perf_import_read")), self.import_apply.report(t!("perf_import_apply"))),
         ];
         *self.report.borrow_mut() = lines.join("\n");
     }

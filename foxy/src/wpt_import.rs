@@ -14,6 +14,7 @@ pub(crate) enum Resolution {
     LoadAll,
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct ImportedFile {
     pub(crate) path: PathBuf,
     pub(crate) content: LoadedContent,
@@ -26,6 +27,7 @@ impl ImportedFile {
     }
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct Batch {
     pub(crate) files: Vec<ImportedFile>,
     pub(crate) next_id: u64,
@@ -183,6 +185,22 @@ fn file_name(path: &Path) -> String {
 }
 
 impl Batch {
+    /// Assign live IDs immediately before commit, not before parsing or the
+    /// conflict dialog: background FoxySync imports may advance the counter.
+    pub(crate) fn assign_ids(&mut self, mut next: u64) {
+        for file in &mut self.files {
+            for track in &mut file.content.tracks {
+                track.id = next;
+                next += 1;
+            }
+            for wp in &mut file.content.waypoints {
+                wp.id = next;
+                next += 1;
+            }
+        }
+        self.next_id = next;
+    }
+
     pub(crate) fn wpt_point_count(&self) -> usize {
         self.files.iter().filter(|file| file.is_wpt())
             .map(|file| file.content.waypoints.len()).sum()
@@ -334,6 +352,19 @@ mod tests {
             ],
             next_id: 15,
         }
+    }
+
+    #[test]
+    fn batch_assigns_ids_after_background_session_changes() {
+        let mut pending = batch();
+        let mut tracks = Vec::new();
+        let mut waypoints = vec![Arc::new(wp(20, "sync", 10.0, 20.0))];
+        let mut next = 21;
+        pending.assign_ids(next);
+        let stats = pending.apply(&mut tracks, &mut waypoints, &mut next, Resolution::LoadAll);
+        assert_eq!(stats.added, 4);
+        assert_eq!(waypoints.iter().map(|wp| wp.id).collect::<Vec<_>>(), vec![20, 21, 22, 23, 24]);
+        assert_eq!(next, 25);
     }
 
     #[test]
