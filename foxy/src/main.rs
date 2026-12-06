@@ -698,7 +698,7 @@ pub(crate) enum Message {
     KitDownloadCheckFtp(bool), KitDownloadAcceptFtp, KitDownloadCopyFtpLog,
     KitDownloadFtpFinished(Result<Vec<PathBuf>, String>),
     KitDownloadProgressTick,
-    OsmTileLoaded(BasemapSource, osm::TileId, u64, Result<Vec<u8>, String>),
+    OsmTileLoaded(BasemapSource, osm::TileId, u64, Result<osm::DecodedTile, String>),
     OsmRetryTick,
     PickTrack, TracksPicked(Option<Vec<PathBuf>>),
     ImportProgressTick, CancelGeodataImport,

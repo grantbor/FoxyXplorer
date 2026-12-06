@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use iced::widget::image::Handle;
 use iced::task::Handle as TaskHandle;
 use reqwest::Client;
-use image::{ImageFormat, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use crate::BasemapSource;
 
 pub type TileId = (u8, u32, u32);
@@ -31,9 +31,18 @@ pub(crate) fn format_for_source(source: BasemapSource) -> ImageFormat {
     }
 }
 
+/// Keep the decoded image in a shareable Iced handle. Cloning the result
+/// (for example after an HTTP 304) shares the pixel buffer.
+#[derive(Debug, Clone)]
+pub(crate) struct DecodedTile {
+    pub(crate) handle: Handle,
+    pub(crate) estimated_bytes: usize,
+}
+
 /// Check the real file type AND decode the full image before trusting bytes
-/// from disk or HTTP. Checking only PNG/JPEG magic does not detect truncation.
-fn validate_tile(bytes: &[u8], format: ImageFormat) -> Result<(), String> {
+/// from disk or HTTP. Reuse those pixels for rendering instead of asking
+/// Iced to decode the same PNG/JPEG a second time.
+fn decode_tile(bytes: &[u8], format: ImageFormat) -> Result<DecodedTile, String> {
     if bytes.is_empty() || bytes.len() > MAX_TILE_BYTES {
         return Err("empty or oversized map tile".into());
     }
@@ -45,16 +54,27 @@ fn validate_tile(bytes: &[u8], format: ImageFormat) -> Result<(), String> {
     if format == ImageFormat::Jpeg && !bytes.windows(2).any(|b| b == [0xFF, 0xD9]) {
         return Err("truncated JPEG map tile".into());
     }
-    let dimensions = ImageReader::with_format(Cursor::new(bytes), format)
-        .into_dimensions().map_err(|e| format!("invalid tile header: {e}"))?;
+    let mut decoder = ImageReader::with_format(Cursor::new(bytes), format)
+        .into_decoder().map_err(|e| format!("invalid tile header: {e}"))?;
+    let dimensions = decoder.dimensions();
     if dimensions.0 == 0 || dimensions.1 == 0
         || dimensions.0 > MAX_TILE_DIMENSION || dimensions.1 > MAX_TILE_DIMENSION
     {
         return Err("map tile has invalid dimensions".into());
     }
-    ImageReader::with_format(Cursor::new(bytes), format)
-        .decode().map_err(|e| format!("invalid map tile: {e}"))?;
-    Ok(())
+    // Iced's encoded-image loader honours EXIF orientation. Preserve that
+    // behaviour when passing predecoded pixels; absent/bad metadata is ignored.
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut decoded = DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("invalid map tile: {e}"))?;
+    decoded.apply_orientation(orientation);
+    let rgba = decoded.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    let pixels = rgba.into_raw();
+    // Account for the retained RGBA handle and conservatively reserve another
+    // RGBA-sized buffer for the renderer. This is not a measurement of RSS.
+    let estimated_bytes = pixels.len().saturating_mul(2);
+    Ok(DecodedTile { handle: Handle::from_rgba(width, height, pixels), estimated_bytes })
 }
 
 /// Write to an adjacent, uniquely named .part file, then rename on the same
@@ -83,12 +103,11 @@ fn write_tile_atomically(disk: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-fn read_cached_tile(disk: &Path, format: ImageFormat) -> Option<Vec<u8>> {
+fn read_cached_tile(disk: &Path, format: ImageFormat) -> Option<DecodedTile> {
     let size = fs::metadata(disk).ok()?.len();
     if size == 0 || size > MAX_TILE_BYTES as u64 { return None; }
     let bytes = fs::read(disk).ok()?;
-    validate_tile(&bytes, format).ok()?;
-    Some(bytes)
+    decode_tile(&bytes, format).ok()
 }
 
 /// The fetch callback makes cache recovery testable without a live tile server.
@@ -97,13 +116,13 @@ pub(crate) async fn load_validated_tile<F, Fut>(
     disk: &Path,
     format: ImageFormat,
     fetch: F,
-) -> Result<Vec<u8>, String>
+) -> Result<DecodedTile, String>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<Vec<u8>, String>>,
 {
-    if let Some(bytes) = read_cached_tile(disk, format) {
-        return Ok(bytes);
+    if let Some(tile) = read_cached_tile(disk, format) {
+        return Ok(tile);
     }
     // Best effort: if removal is forbidden, a valid network tile can still
     // be displayed; persistence will report its own error.
@@ -112,11 +131,11 @@ where
     }
 
     let bytes = fetch().await?;
-    validate_tile(&bytes, format)?;
+    let tile = decode_tile(&bytes, format)?;
     if let Err(e) = write_tile_atomically(disk, &bytes) {
         eprintln!("cannot cache tile {}: {e}", disk.display());
     }
-    Ok(bytes)
+    Ok(tile)
 }
 
 /// Bound network memory even if the provider omits Content-Length.
@@ -272,7 +291,7 @@ async fn fetch_otm_tile(client: &Client, url: &str, pause: &OtmPause, etag: Opti
 }
 
 pub(crate) async fn load_otm_tile(disk: &Path, client: &Client, url: &str, pause: &OtmPause)
-    -> Result<Vec<u8>, String>
+    -> Result<DecodedTile, String>
 {
     let metadata_path = disk.with_extension("otm-meta");
     let cached = read_cached_tile(disk, ImageFormat::Png);
@@ -282,7 +301,7 @@ pub(crate) async fn load_otm_tile(disk: &Path, client: &Client, url: &str, pause
         None
     };
     if meta.as_ref().is_some_and(|meta| unix_now() < meta.fresh_until && !meta.no_cache) {
-        if let Some(bytes) = cached.as_ref() { return Ok(bytes.clone()); }
+        if let Some(tile) = cached.as_ref() { return Ok(tile.clone()); }
     }
     let etag = meta.as_ref().and_then(|meta| meta.etag.as_deref())
         .filter(|etag| reqwest::header::HeaderValue::from_str(etag).is_ok());
@@ -294,7 +313,7 @@ pub(crate) async fn load_otm_tile(disk: &Path, client: &Client, url: &str, pause
         let response = fetch_otm_tile(client, url, pause, etag).await?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_MODIFIED && etag.is_some() {
-            let bytes = cached.as_ref().ok_or_else(|| "304 without a cached tile".to_owned())?;
+            let tile = cached.as_ref().ok_or_else(|| "304 without a cached tile".to_owned())?;
             let (new_meta, no_store) = otm_metadata(response.headers(), meta.as_ref(), unix_now());
             if no_store {
                 let _ = fs::remove_file(disk);
@@ -302,12 +321,12 @@ pub(crate) async fn load_otm_tile(disk: &Path, client: &Client, url: &str, pause
             } else {
                 save_otm_metadata(&metadata_path, &new_meta);
             }
-            return Ok(bytes.clone());
+            return Ok(tile.clone());
         }
         if !status.is_success() { return Err(format!("HTTP {}", status.as_u16())); }
         let (new_meta, no_store) = otm_metadata(response.headers(), None, unix_now());
         let bytes = read_tile_body(response).await?;
-        validate_tile(&bytes, ImageFormat::Png)?;
+        let tile = decode_tile(&bytes, ImageFormat::Png)?;
         // Never keep a validator for an older image if the metadata write fails.
         let _ = fs::remove_file(&metadata_path);
         if no_store {
@@ -317,7 +336,7 @@ pub(crate) async fn load_otm_tile(disk: &Path, client: &Client, url: &str, pause
         } else {
             save_otm_metadata(&metadata_path, &new_meta);
         }
-        Ok(bytes)
+        Ok(tile)
     }.await;
     match result {
         Err(error) if is_permanently_missing_tile_error(&error) => {
@@ -334,21 +353,10 @@ pub(crate) async fn load_otm_tile(disk: &Path, client: &Client, url: &str, pause
 pub(crate) const MAX_IN_FLIGHT: usize = 4;
 
 // Retain a useful working set around the viewport, but do not accumulate
-// every online tile ever visited in memory. Approximate decoded RGBA memory
-// plus the compressed bytes kept by Iced image handles.
+// every online tile ever visited in memory. Account for the RGBA handle
+// and conservatively reserve an equally sized renderer buffer.
 const MAX_MEMORY_TILES: usize = 256;
 const MAX_MEMORY_ESTIMATED_BYTES: usize = 128 * 1024 * 1024;
-
-pub(crate) fn estimated_tile_memory(bytes: &[u8], format: ImageFormat) -> usize {
-    let decoded_bytes = ImageReader::with_format(Cursor::new(bytes), format)
-        .into_dimensions()
-        .ok()
-        .and_then(|(width, height)| {
-            (width as usize).checked_mul(height as usize)?.checked_mul(4)
-        })
-        .unwrap_or(MAX_TILE_BYTES);
-    decoded_bytes.saturating_add(bytes.len())
-}
 
 #[derive(Clone, Copy)]
 struct MemoryUse {
@@ -992,13 +1000,13 @@ mod tests {
         let mut meta = OtmMetadata { fresh_until: unix_now() + 600, must_revalidate: true, ..Default::default() };
         save_otm_metadata(&sidecar, &meta);
         // With must-revalidate, only a fresh disk hit can succeed during a cooldown.
-        assert_eq!(load_otm_tile(&disk, &client, "invalid-url", &pause).await.unwrap(), bytes);
+        assert_decoded_tile(load_otm_tile(&disk, &client, "invalid-url", &pause).await.unwrap(), &bytes, ImageFormat::Png);
         meta.fresh_until = 0;
         save_otm_metadata(&sidecar, &meta);
         assert!(load_otm_tile(&disk, &client, "invalid-url", &pause).await.is_err());
         meta.must_revalidate = false;
         save_otm_metadata(&sidecar, &meta);
-        assert_eq!(load_otm_tile(&disk, &client, "invalid-url", &pause).await.unwrap(), bytes);
+        assert_decoded_tile(load_otm_tile(&disk, &client, "invalid-url", &pause).await.unwrap(), &bytes, ImageFormat::Png);
         assert!(load_otm_tile(&dir.join("missing.png"), &client, "invalid-url", &pause).await.is_err());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1032,7 +1040,7 @@ mod tests {
         let pause = OtmPause::default();
         let load = load_otm_tile(&disk, &client, &url, &pause);
         let (_, loaded) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, load) }).await.unwrap();
-        assert_eq!(loaded.unwrap(), bytes);
+        assert_decoded_tile(loaded.unwrap(), &bytes, ImageFormat::Png);
         assert_eq!(fs::read(&disk).unwrap(), bytes);
         assert!(read_otm_metadata(&sidecar).unwrap().fresh_until > unix_now());
         fs::remove_dir_all(dir).unwrap();
@@ -1197,14 +1205,47 @@ mod tests {
         let loaded = load_validated_tile(&disk, ImageFormat::Png, || async {
             panic!("a memory eviction must not cause an HTTP request")
         }).await.unwrap();
-        assert_eq!(loaded, bytes);
+        assert_decoded_tile(loaded, &bytes, ImageFormat::Png);
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn memory_cache_estimate_includes_decoded_pixels_and_encoded_bytes() {
+    fn memory_cache_estimate_includes_handle_and_renderer_pixels() {
         let bytes = test_tile(ImageFormat::Png);
-        assert_eq!(estimated_tile_memory(&bytes, ImageFormat::Png), bytes.len() + 16);
+        let tile = decode_tile(&bytes, ImageFormat::Png).unwrap();
+        assert_eq!(tile.estimated_bytes, 2 * 2 * 4 * 2);
+    }
+
+    #[test]
+    fn decoded_png_preserves_color_and_alpha() {
+        let rgba = vec![255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0];
+        let image = image::RgbaImage::from_raw(3, 1, rgba.clone()).unwrap();
+        let mut encoded = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(image).write_to(&mut encoded, ImageFormat::Png).unwrap();
+        let tile = decode_tile(&encoded.into_inner(), ImageFormat::Png).unwrap();
+        assert_tile_pixels(tile.clone(), 3, 1, &rgba);
+        assert_eq!(tile.estimated_bytes, rgba.len() * 2);
+    }
+
+    #[test]
+    fn decoded_jpeg_preserves_exif_orientation() {
+        let mut encoded = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(image::RgbImage::from_fn(3, 2, |x, y| {
+            image::Rgb([(x * 80) as u8, (y * 100) as u8, 40])
+        })).write_to(&mut encoded, ImageFormat::Jpeg).unwrap();
+        let jpeg = encoded.into_inner();
+        // Insert an APP1 Exif block containing a little-endian TIFF IFD
+        // with orientation=6 (rotate 90 degrees clockwise).
+        let exif = b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        let mut oriented = jpeg[..2].to_vec();
+        oriented.extend_from_slice(&[0xff, 0xe1]);
+        oriented.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        oriented.extend_from_slice(exif);
+        oriented.extend_from_slice(&jpeg[2..]);
+        let expected = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg)
+            .unwrap().rotate90().into_rgba8();
+        assert_tile_pixels(decode_tile(&oriented, ImageFormat::Jpeg).unwrap(),
+            2, 3, expected.as_raw());
     }
 
     #[test]
@@ -1258,6 +1299,20 @@ mod tests {
             &HashMap::new(), Instant::now(), MAX_IN_FLIGHT).is_empty());
     }
 
+    fn assert_tile_pixels(tile: DecodedTile, w: u32, h: u32, expected: &[u8]) {
+        let Handle::Rgba { width, height, pixels, .. } = tile.handle else {
+            panic!("expected a predecoded RGBA handle");
+        };
+        assert_eq!((width, height), (w, h));
+        assert_eq!(&pixels[..], expected);
+        assert_eq!(tile.estimated_bytes, expected.len() * 2);
+    }
+
+    fn assert_decoded_tile(tile: DecodedTile, encoded: &[u8], format: ImageFormat) {
+        let expected = image::load_from_memory_with_format(encoded, format).unwrap().into_rgba8();
+        assert_tile_pixels(tile, expected.width(), expected.height(), expected.as_raw());
+    }
+
     fn test_tile(format: ImageFormat) -> Vec<u8> {
         let mut out = Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(2, 2)
@@ -1282,7 +1337,7 @@ mod tests {
         let result = load_validated_tile(&disk, ImageFormat::Png, || async {
             panic!("valid cached tile must not be downloaded")
         }).await.unwrap();
-        assert_eq!(result, valid);
+        assert_decoded_tile(result, &valid, ImageFormat::Png);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1296,12 +1351,12 @@ mod tests {
             let valid = valid.clone();
             async move { Ok(valid) }
         }).await.unwrap();
-        assert_eq!(received, valid);
+        assert_decoded_tile(received, &valid, ImageFormat::Png);
         assert_eq!(fs::read(&disk).unwrap(), valid);
         let result = load_validated_tile(&disk, ImageFormat::Png, || async {
             panic!("repaired tile must work offline")
         }).await.unwrap();
-        assert_eq!(result, valid);
+        assert_decoded_tile(result, &valid, ImageFormat::Png);
         assert!(fs::read_dir(&dir).unwrap().all(|e| {
             !e.unwrap().file_name().to_string_lossy().ends_with(".part")
         }));
@@ -1318,10 +1373,11 @@ mod tests {
         }).await.is_err());
         assert!(!disk.exists());
         let valid = test_tile(ImageFormat::Png);
-        assert_eq!(load_validated_tile(&disk, ImageFormat::Png, || {
+        assert_decoded_tile(load_validated_tile(&disk, ImageFormat::Png, || {
             let valid = valid.clone();
             async move { Ok(valid) }
-        }).await.unwrap(), valid);
+        }).await.unwrap(), &valid, ImageFormat::Png);
+        assert_eq!(fs::read(&disk).unwrap(), valid);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1331,17 +1387,18 @@ mod tests {
         let disk = dir.join("12.jpg");
         let png = test_tile(ImageFormat::Png);
         let jpeg = test_tile(ImageFormat::Jpeg);
-        assert!(validate_tile(&png, ImageFormat::Jpeg).is_err());
-        assert!(validate_tile(&jpeg, ImageFormat::Jpeg).is_ok());
-        assert!(validate_tile(&jpeg[..jpeg.len() / 2], ImageFormat::Jpeg).is_err());
+        assert!(decode_tile(&png, ImageFormat::Jpeg).is_err());
+        assert!(decode_tile(&jpeg, ImageFormat::Jpeg).is_ok());
+        assert!(decode_tile(&jpeg[..jpeg.len() / 2], ImageFormat::Jpeg).is_err());
         assert!(load_validated_tile(&disk, ImageFormat::Jpeg, || async move {
             Ok(png)
         }).await.is_err());
         assert!(!disk.exists());
-        assert_eq!(load_validated_tile(&disk, ImageFormat::Jpeg, || {
+        assert_decoded_tile(load_validated_tile(&disk, ImageFormat::Jpeg, || {
             let jpeg = jpeg.clone();
             async move { Ok(jpeg) }
-        }).await.unwrap(), jpeg);
+        }).await.unwrap(), &jpeg, ImageFormat::Jpeg);
+        assert_eq!(fs::read(&disk).unwrap(), jpeg);
         fs::remove_dir_all(dir).unwrap();
     }
 

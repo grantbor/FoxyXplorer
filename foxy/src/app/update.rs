@@ -6011,12 +6011,9 @@ impl App {
                     return Task::none();
                 }
                 match result {
-                    Ok(bytes) => {
+                    Ok(tile) => {
                         self.tile_fail_count.remove(&id);
-                        let estimated_bytes = crate::osm::estimated_tile_memory(
-                            &bytes, crate::osm::format_for_source(source));
-                        let handle = iced::widget::image::Handle::from_bytes(bytes);
-                        self.osm_cache.insert(id, Some(handle), estimated_bytes);
+                        self.osm_cache.insert(id, Some(tile.handle), tile.estimated_bytes);
                     }
                     Err(e) if crate::osm::is_permanently_missing_tile_error(&e) => {
                         // HTTP 404/410: the tile genuinely does not exist.
