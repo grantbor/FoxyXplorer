@@ -64,6 +64,10 @@ impl Bbox {
         self.west <= other.west && self.east >= other.east
             && self.south <= other.south && self.north >= other.north
     }
+    fn intersects(self, other: Self) -> bool {
+        self.west <= other.east && self.east >= other.west
+            && self.south <= other.north && self.north >= other.south
+    }
     fn expanded(self) -> Self {
         let dx = (self.east - self.west) * 0.15;
         let dy = (self.north - self.south) * 0.15;
@@ -411,21 +415,40 @@ struct Dataset {
     page: usize, found: usize, vertices: usize, done: bool, incomplete: bool,
     error: Option<&'static str>,
     cached: Option<Stored<Vec<Place>>>,
+    fallback: Option<Stored<Vec<Place>>>,
+    combined: Vec<Place>,
     retry_at: Option<Instant>,
 }
 impl Dataset {
-    fn new(region:Region,lang:&'static str,cached:Option<Stored<Vec<Place>>>) -> Self {
+    fn new(region:Region,lang:&'static str,cached:Option<Stored<Vec<Place>>>,fallback:Option<Stored<Vec<Place>>>) -> Self {
         let done=cached.as_ref().is_some_and(|c|c.fresh());
         let found=cached.as_ref().map_or(0,|c|c.value.len());
         Self { region,bbox:region.bbox(),lang,places:Vec::new(),ids:HashSet::new(),
-            page:1,found,vertices:0,done,incomplete:false,error:None,cached,retry_at:None }
+            page:1,found,vertices:0,done,incomplete:false,error:None,cached,fallback,combined:Vec::new(),retry_at:None }
     }
     fn restart(&mut self) {
-        self.places.clear(); self.ids.clear(); self.page=1; self.found=0;
+        self.places.clear(); self.combined.clear(); self.ids.clear(); self.page=1; self.found=0;
         self.vertices=0; self.done=false; self.incomplete=false; self.error=None; self.retry_at=None;
     }
     fn visible(&self) -> &[Place] {
-        self.cached.as_ref().filter(|c|!c.expired()).map_or(self.places.as_slice(),|c|c.value.as_slice())
+        if let Some(c)=self.cached.as_ref().filter(|c|!c.expired()) {return &c.value;}
+        if let Some(c)=self.fallback.as_ref().filter(|c|!c.expired()) {
+            return if self.places.is_empty() {&c.value} else {&self.combined};
+        }
+        &self.places
+    }
+    fn merge_fallback(&mut self) {
+        self.combined.clear();
+        let Some(c)=self.fallback.as_ref().filter(|c|!c.expired()) else {return;};
+        if self.places.is_empty() {return;}
+        self.combined.extend(self.places.iter().cloned());
+        let mut vertices=self.vertices;
+        for p in &c.value {
+            if self.ids.contains(&p.id) || self.combined.len()>=MAX_PAGES*PAGE_SIZE
+                || vertices+p.polygon.len()>MAX_VERTICES {continue;}
+            vertices+=p.polygon.len(); self.combined.push(p.clone());
+        }
+        self.combined.sort_by(|a,b| b.area.total_cmp(&a.area));
     }
 }
 #[derive(Default)]
@@ -446,8 +469,14 @@ pub struct State {
 impl State {
     pub fn disable(&mut self) {
         self.enabled = false; self.key.clear(); self.observed = None; self.changed = None;
+        self.preserve_partial();
         self.data = None; self.generation = self.generation.wrapping_add(1);
         // Do not reset the in-flight request or the rate limiter.
+    }
+    fn preserve_partial(&mut self) {
+        if let Some(d)=self.data.as_ref().filter(|d| d.cached.is_none() && !d.done) {
+            self.cache.save_partial(d.region,d.lang,&d.places);
+        }
     }
     pub fn enable(&mut self, key: String) { self.disable(); self.key = key; self.enabled = true; }
     pub fn change_key(&mut self, key: String) {
@@ -458,25 +487,40 @@ impl State {
         if self.observed != view { self.observed = view; self.changed = Some(now); }
     }
     pub fn begin(&mut self, now: Instant) -> Option<(u64,String,Bbox,usize,&'static str)> {
-        if !self.enabled || self.flight.is_some() || self.detail_flight.is_some() || self.changed.is_none_or(|t| now.duration_since(t) < DEBOUNCE) { return None; }
+        if !self.enabled || self.changed.is_none_or(|t| now.duration_since(t) < DEBOUNCE) { return None; }
         let (view,lang) = self.observed?;
         self.cache.maintain();
         let reusable = self.data.as_ref().is_some_and(|d| d.lang == lang && d.bbox.contains(view)
             && (!d.incomplete || d.cached.is_some() || view.area() >= d.bbox.area()/4.0
                 || Region::for_view(view)==d.region));
         if !reusable {
+            self.preserve_partial();
             self.generation = self.generation.wrapping_add(1);
             let (region,cached)=match self.cache.area(view,lang) {
                 Some((r,c)) => (r,Some(c)), None => (Region::for_view(view),None),
             };
-            self.data=Some(Dataset::new(region,lang,cached));
+            let fallback=if cached.is_none() {self.cache.overlapping(region.bbox(),lang)} else {None};
+            self.data=Some(Dataset::new(region,lang,cached,fallback));
         }
         let d = self.data.as_mut()?;
+        // Cache lookup is independent of request credentials and in-flight slots.
+        if self.flight.is_some() || self.detail_flight.is_some() {return None;}
         if d.cached.as_ref().is_some_and(|c|c.expired()) {
             d.cached=None; d.restart();
         }
+        if d.fallback.as_ref().is_some_and(|c|c.expired()) {
+            d.fallback=None; d.combined.clear();
+        }
         if d.done && (d.retry_at.is_some_and(|t|now>=t)
             || (d.retry_at.is_none() && d.cached.as_ref().is_some_and(|c|!c.fresh()))) {
+            if d.cached.is_none() {
+                // Preserve visible partial results across a retry, even if disk
+                // caching is unavailable. Do not extend the age of older data.
+                let saved=d.fallback.as_ref().map_or_else(cache::now,|c|c.saved);
+                let visible=d.visible().to_vec();
+                d.fallback=self.cache.overlapping(d.bbox,d.lang)
+                    .or_else(|| (!visible.is_empty()).then_some(Stored{saved,value:visible}));
+            }
             d.restart();
         }
         self.blocked_keys.retain(|_, until| now < *until);
@@ -516,9 +560,15 @@ impl State {
         if d.done && !d.incomplete && d.error.is_none() {
             let data=Stored::new(std::mem::take(&mut d.places));
             self.cache.save_area(d.region,d.lang,&data);
-            d.cached=Some(data);
-        } else if d.done && d.cached.is_some() && d.retry_at.is_none() {
-            d.retry_at=Some(now+Duration::from_secs(300));
+            d.cached=Some(data); d.fallback=None; d.combined.clear();
+        } else {
+            d.merge_fallback();
+            if d.done && d.cached.is_none() {
+                self.cache.save_partial(d.region,d.lang,&d.places);
+            }
+            if d.done && d.retry_at.is_none() {
+                d.retry_at=Some(now+Duration::from_secs(300));
+            }
         }
     }
     pub fn cached_details(&mut self,id:u64,lang:&str) -> DetailStatus {
@@ -568,7 +618,16 @@ impl State {
             let note=if let Some(e)=error {crate::i18n::translate(e)} else if d.done && d.incomplete {crate::t!("wm_partial")} else {crate::t!("wm_loading")};
             return format!("{}: {} | {}",age_label(c.days()),c.value.len(),note);
         }
-        if let Some(e)=error { return crate::i18n::translate(e).into(); }
+        if let Some(c)=d.fallback.as_ref().filter(|c|!c.expired()) {
+            let note=error.map(crate::i18n::translate).unwrap_or_else(|| crate::t!("wm_partial"));
+            return format!("{}: {} | {}",age_label(c.days()),d.visible().len(),note);
+        }
+        if let Some(e)=error {
+            if !d.places.is_empty() {
+                return format!("{}: {} | {}",crate::t!("wm_partial"),d.places.len(),crate::i18n::translate(e));
+            }
+            return crate::i18n::translate(e).into();
+        }
         let label=if !d.done { crate::t!("wm_loading") } else if d.incomplete { crate::t!("wm_partial") } else { crate::t!("wm_objects") };
         format!("{}: {}/{}",label,d.places.len(),d.found)
     }

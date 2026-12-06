@@ -1,7 +1,7 @@
 //! Bounded, language-specific cache of sanitized Wikimapia data.
 use super::{Bbox, Details, Place, MAX_VERTICES, MAX_PAGES, PAGE_SIZE};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{fs, io::{Read, Write}, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::HashSet, fs, io::{Read, Write}, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
 
 const DAY: u64 = 86_400;
 const FRESH: u64 = 14 * DAY;
@@ -62,7 +62,13 @@ impl Region {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Area { region: [i64;5], lang: String, data: Stored<Vec<Place>> }
+struct Area {
+    region: [i64;5], lang: String, data: Stored<Vec<Place>>,
+    // Existing v1 records were written only for complete responses.
+    #[serde(default = "complete_area")]
+    complete: bool,
+}
+fn complete_area() -> bool { true }
 #[derive(Serialize, Deserialize)]
 struct Info { id: u64, lang: String, data: Stored<Details> }
 
@@ -125,13 +131,14 @@ impl Cache {
             self.last_cleanup=Some(time);
         }
     }
-    fn store<T:Serialize>(&mut self,root:&Path,path:&Path,data:&T) {
+    fn store<T:Serialize>(&mut self,root:&Path,path:&Path,data:&T) -> bool {
         let old=fs::metadata(path).map_or(0,|m|m.len());
         if write(root,path,data).is_some() {
             self.total=self.total.saturating_sub(old).saturating_add(fs::metadata(path).map_or(0,|m|m.len()));
             if self.total>LIMIT { self.last_cleanup=None; }
             self.maintain();
-        }
+            true
+        } else {false}
     }
     pub fn area(&mut self, view: Bbox, lang: &str) -> Option<(Region,Stored<Vec<Place>>)> {
         let root=self.prepare()?; let lang=language(lang)?;
@@ -151,7 +158,7 @@ impl Cache {
             a.1.bbox().area().total_cmp(&b.1.bbox().area())}));
         for (_,region,path,_) in candidates {
             let Some(mut item)=read::<Area>(&path) else { continue; };
-            if item.region!=region_id(region) || item.lang!=lang || item.data.expired() || !valid_places(&mut item.data.value) { continue; }
+            if !item.complete || item.region!=region_id(region) || item.lang!=lang || item.data.expired() || !valid_places(&mut item.data.value) { continue; }
             item.data.value.sort_by(|a,b| b.area.total_cmp(&a.area));
             touch(&path); return Some((region,item.data));
         }
@@ -160,7 +167,80 @@ impl Cache {
     pub fn save_area(&mut self, region: Region, lang: &str, data: &Stored<Vec<Place>>) {
         let Some(root)=self.prepare() else { return; }; let Some(lang)=language(lang) else { return; };
         let path=root.join(region.name(lang));
-        self.store(&root,&path,&Area {region:region_id(region),lang:lang.into(),data:data.clone()});
+        if self.store(&root,&path,&Area {region:region_id(region),lang:lang.into(),data:data.clone(),complete:true}) {
+            let partial=root.join(format!("partial-{}",region.name(lang)));
+            let len=fs::metadata(&partial).map_or(0,|m|m.len());
+            if fs::remove_file(partial).is_ok() {self.total=self.total.saturating_sub(len);}
+        }
+    }
+    /// Best-effort union of cached regions intersecting the requested area.
+    /// This never certifies full coverage, even if several regions overlap.
+    pub fn overlapping(&mut self, view: Bbox, lang: &str) -> Option<Stored<Vec<Place>>> {
+        let root=self.prepare()?; let lang=language(lang)?;
+        let mut candidates=Vec::new(); let time=now();
+        for entry in fs::read_dir(&root).ok()?.flatten() {
+            let name=entry.file_name(); let name=name.to_string_lossy();
+            let Some(region)=Region::from_name(name.strip_prefix("partial-").unwrap_or(&name),lang) else {continue;};
+            if !region.bbox().intersects(view) || !entry.file_type().is_ok_and(|t|t.is_file()) {continue;}
+            let path=entry.path(); let Some(saved)=saved_at(&path) else {continue;};
+            if saved>time+300 || time.saturating_sub(saved)>=RETENTION {continue;}
+            candidates.push((saved,region,path));
+        }
+        // Newest representation of each object wins. Keep original polygons.
+        candidates.sort_by(|a,b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+        let (w,s)=crate::util::geo::merc_of(view.west,view.south);
+        let (e,n)=crate::util::geo::merc_of(view.east,view.north);
+        let mut places=Vec::new(); let mut ids=HashSet::new();
+        let mut saved=time; let mut vertices=0;
+        for (_,region,path) in candidates {
+            let Some(mut item)=read::<Area>(&path) else {continue;};
+            if item.region!=region_id(region) || item.lang!=lang || item.data.expired()
+                || !valid_places(&mut item.data.value) {continue;}
+            let mut used=false;
+            for place in item.data.value {
+                let (pw,ps,pe,pn)=place.bounds;
+                if pe<w || pw>e || pn<s || ps>n || ids.contains(&place.id) {continue;}
+                if places.len()>=MAX_PAGES*PAGE_SIZE || vertices+place.polygon.len()>MAX_VERTICES {continue;}
+                ids.insert(place.id); vertices+=place.polygon.len(); places.push(place); used=true;
+            }
+            if used { saved=saved.min(item.data.saved); touch(&path); }
+            if places.len()>=MAX_PAGES*PAGE_SIZE || vertices>=MAX_VERTICES {break;}
+        }
+        if places.is_empty() {return None;}
+        places.sort_by(|a,b| b.area.total_cmp(&a.area));
+        Some(Stored{saved,value:places})
+    }
+    /// Preserve useful pages of an incomplete request without replacing an
+    /// existing complete response or claiming that the whole area is cached.
+    pub fn save_partial(&mut self, region: Region, lang: &str, places: &[Place]) {
+        if places.is_empty() {return;}
+        let Some(root)=self.prepare() else {return;}; let Some(lang)=language(lang) else {return;};
+        let complete=root.join(region.name(lang));
+        if let Some(mut old)=read::<Area>(&complete) {
+            if old.complete && old.region==region_id(region) && old.lang==lang
+                && !old.data.expired() && valid_places(&mut old.data.value) {return;}
+        }
+        // Separate name: an older build must never treat a partial file as complete.
+        let path=root.join(format!("partial-{}",region.name(lang)));
+        let mut data=places.to_vec();
+        if !valid_places(&mut data) {return;}
+        let mut saved=now();
+        if let Some(mut old)=read::<Area>(&path) {
+            if old.region==region_id(region) && old.lang==lang && !old.data.expired()
+                && valid_places(&mut old.data.value) {
+                if old.complete {return;}
+                // Keep previously retrieved objects not present in the new
+                // partial response; never renew their original retention age.
+                let mut ids:HashSet<_>=data.iter().map(|p|p.id).collect();
+                let mut vertices:usize=data.iter().map(|p|p.polygon.len()).sum();
+                for p in old.data.value {
+                    if data.len()>=MAX_PAGES*PAGE_SIZE || vertices+p.polygon.len()>MAX_VERTICES
+                        || !ids.insert(p.id) {continue;}
+                    saved=saved.min(old.data.saved); vertices+=p.polygon.len(); data.push(p);
+                }
+            }
+        }
+        self.store(&root,&path,&Area {region:region_id(region),lang:lang.into(),data:Stored{saved,value:data},complete:false});
     }
     pub fn details(&mut self, id:u64, lang:&str) -> Option<Stored<Details>> {
         let root=self.prepare()?; let lang=language(lang)?;
@@ -196,7 +276,7 @@ fn cleanup(root:&Path, limit:u64, time:u64) -> u64 {
     let mut files=Vec::new(); let mut total=0_u64;
     for entry in entries.flatten() {
         let path=entry.path(); let name=entry.file_name(); let name=name.to_string_lossy();
-        if !(name.starts_with("area-") || name.starts_with("info-")) || !name.ends_with(".json") {continue;}
+        if !(name.starts_with("area-") || name.starts_with("partial-area-") || name.starts_with("info-")) || !name.ends_with(".json") {continue;}
         let Ok(meta)=fs::symlink_metadata(&path) else {continue;};
         if !meta.is_file() {continue;}
         let expired=saved_at(&path).is_none_or(|saved|saved>time+300 || time.saturating_sub(saved)>=RETENTION);
@@ -278,6 +358,94 @@ mod tests {
         s.complete(generation,Ok(page),t+DEBOUNCE);
         let saved=s.cache.area(b,"en").unwrap().1;
         assert!(saved.fresh()); assert_eq!(saved.value[0].name,"new");
+    }
+    fn test_place(id:u64, name:&str, lon:f64, lat:f64) -> Place {
+        let (w,s)=crate::util::geo::merc_of(lon,lat);
+        let (e,n)=crate::util::geo::merc_of(lon+0.001,lat+0.001);
+        Place{id,name:name.into(),polygon:vec![(w,s),(e,s),(w,n)],bounds:(w,s,e,n),area:(e-w)*(n-s)}
+    }
+    #[test] fn overlapping_regions_are_reused_without_duplicate_ids() {
+        let tmp=tempfile::tempdir().unwrap();
+        let mut c=Cache{root:Some(tmp.path().into()),last_cleanup:None,total:0};
+        let b=view(); let a=Region::for_view(b);
+        let b2=Bbox{west:b.west+0.02,east:b.east+0.02,..b}; let r=Region::for_view(b2);
+        assert_ne!(a,r);
+        let ab=a.bbox(); let rb=r.bbox();
+        let wide=Bbox{west:ab.west.min(rb.west),east:ab.east.max(rb.east),
+            south:ab.south.min(rb.south),north:ab.north.max(rb.north)};
+        let p=test_place(55,"old",82.91,54.96);
+        let q=test_place(55,"new",82.91,54.96);
+        let other=test_place(56,"other",82.93,54.96);
+        let mut old=Stored::new(vec![p]); old.saved=now()-15*DAY;
+        c.save_area(a,"en",&old); c.save_area(r,"en",&Stored::new(vec![q,other]));
+        assert!(c.area(wide,"en").is_none());
+        let data=c.overlapping(wide,"en").unwrap();
+        assert_eq!(data.value.len(),2);
+        assert_eq!(data.value.iter().find(|p|p.id==55).unwrap().name,"new");
+        assert!(c.overlapping(wide,"ru").is_none());
+    }
+    #[test] fn partial_records_never_certify_coverage_or_replace_complete_data() {
+        let tmp=tempfile::tempdir().unwrap();
+        let mut c=Cache{root:Some(tmp.path().into()),last_cleanup:None,total:0};
+        let b=view(); let r=Region::for_view(b);
+        let p=test_place(55,"partial",82.91,54.96);
+        c.save_partial(r,"en",&[p.clone()]);
+        assert!(c.area(b,"en").is_none());
+        assert_eq!(c.overlapping(b,"en").unwrap().value[0].name,"partial");
+        c.save_partial(r,"en",&[test_place(56,"second",82.915,54.96)]);
+        assert_eq!(c.overlapping(b,"en").unwrap().value.len(),2);
+        c.save_area(r,"en",&Stored::new(vec![test_place(55,"complete",82.91,54.96)]));
+        c.save_partial(r,"en",&[p]);
+        assert_eq!(c.area(b,"en").unwrap().1.value[0].name,"complete");
+        // A v1 record without the new flag must still be readable.
+        let path=tmp.path().join(r.name("en"));
+        let mut legacy:serde_json::Value=serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("complete");
+        fs::write(&path,serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(c.area(b,"en").unwrap().1.value[0].name,"complete");
+    }
+    #[test] fn rate_limit_preserves_partial_pages_across_key_switch_and_offline_restart() {
+        use super::super::{State,DEBOUNCE,INTERVAL,Page};
+        use std::time::Instant;
+        let tmp=tempfile::tempdir().unwrap(); let mut s=State::default();
+        s.cache=Cache{root:Some(tmp.path().into()),last_cleanup:None,total:0};
+        let b=view(); let t=Instant::now();
+        s.enable("app".into()); s.observe(Some(b),"en",t);
+        let sent=t+DEBOUNCE; let generation=s.begin(sent).unwrap().0;
+        s.complete(generation,Ok(Page{places:vec![test_place(55,"cached",82.91,54.96)],found:2,count:1,raw_count:1}),sent);
+        let generation=s.begin(sent+INTERVAL).unwrap().0;
+        s.complete(generation,Err("wm_rate_error"),sent+INTERVAL);
+        assert_eq!(s.data.as_ref().unwrap().visible().len(),1);
+        assert!(s.cache.area(b,"en").is_none());
+        s.change_key("personal".into()); s.observe(Some(b),"en",sent+INTERVAL);
+        let t=sent+INTERVAL*2; let generation=s.begin(t).unwrap().0;
+        assert_eq!(s.data.as_ref().unwrap().visible()[0].id,55);
+        s.complete(generation,Err("wm_network_error"),t);
+        assert_eq!(s.data.as_ref().unwrap().visible()[0].id,55);
+        s.change_key("app".into()); s.observe(Some(b),"en",t);
+        assert!(s.begin(t+INTERVAL).is_none());
+        assert_eq!(s.data.as_ref().unwrap().visible()[0].id,55);
+        let mut reopened=State::default();
+        reopened.cache=Cache{root:Some(tmp.path().into()),last_cleanup:None,total:0};
+        reopened.enable(String::new()); reopened.observe(Some(b),"en",t);
+        assert!(reopened.begin(t+DEBOUNCE).is_none());
+        assert_eq!(reopened.data.as_ref().unwrap().visible()[0].id,55);
+    }
+    #[test] fn cache_lookup_does_not_wait_for_an_unrelated_network_request() {
+        use super::super::{State,DEBOUNCE};
+        use std::time::Instant;
+        let tmp=tempfile::tempdir().unwrap(); let mut s=State::default();
+        s.cache=Cache{root:Some(tmp.path().into()),last_cleanup:None,total:0};
+        let b=view(); let r=Region::for_view(b);
+        s.cache.save_area(r,"en",&Stored::new(vec![test_place(55,"cached",82.91,54.96)]));
+        let other=Bbox{west:83.0,east:83.02,..b}; let t=Instant::now();
+        s.enable("test".into()); s.observe(Some(other),"en",t);
+        let generation=s.begin(t+DEBOUNCE).unwrap().0;
+        s.observe(Some(b),"en",t+DEBOUNCE);
+        assert!(s.begin(t+DEBOUNCE*2).is_none());
+        assert_eq!(s.data.as_ref().unwrap().visible()[0].id,55);
+        s.complete(generation,Err("wm_network_error"),t+DEBOUNCE*2);
+        assert_eq!(s.data.as_ref().unwrap().visible()[0].id,55);
     }
     #[test] fn cleanup_evicts_oldest_access_and_expired() {
         let tmp=tempfile::tempdir().unwrap(); let root=tmp.path();
