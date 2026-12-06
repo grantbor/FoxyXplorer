@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use std::path::Path;
 use crate::domain::{
     Track, TrackPoint, TrackSegment, Waypoint, FileSource, TrackProps,
@@ -277,49 +276,53 @@ pub fn load_user_file(path: &Path, next_id: &mut u64) -> Result<LoadedContent, S
     })
 }
 
-pub fn save_gpx(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Result<(), String> {
-    let mut gd = geoio::GeoData::default();
-    
-    for t in tracks {
-        let segments = t.segments.iter().map(|seg| {
-            seg.points.iter().map(|p| geoio::TrackPoint {
-                lat: p.lat,
-                lon: p.lon,
-                ele_m: p.ele,
-                time: p.time,
-                hdop: p.hdop,
-                speed_m_s: p.speed_m_s,
-            }).collect()
-        }).collect();
-        
-        let color_str = if t.color != [0,0,0] {
-            Some(format!("#{:02X}{:02X}{:02X}", t.color[0], t.color[1], t.color[2]))
-        } else { None };
-        
-        gd.tracks.push(geoio::Track {
+// Keep conversion of coordinates and optional measurements identical across
+// exporters. Format-specific names, colors and metadata stay in each writer.
+fn export_segments(track: &Track) -> Vec<Vec<geoio::TrackPoint>> {
+    track.segments.iter().map(|seg| seg.points.iter().map(|p| geoio::TrackPoint {
+        lat: p.lat,
+        lon: p.lon,
+        ele_m: p.ele,
+        time: p.time,
+        hdop: p.hdop,
+        speed_m_s: p.speed_m_s,
+    }).collect()).collect()
+}
+
+fn export_waypoint(w: &Waypoint) -> geoio::Waypoint {
+    geoio::Waypoint {
+        name: w.name.clone(),
+        lon: w.lon,
+        lat: w.lat,
+        ele_m: w.ele,
+        time: w.time,
+        description: w.description.clone().unwrap_or_default(),
+        text_color: w.text_color,
+        bg_color: w.bg_color,
+    }
+}
+
+fn export_geodata(tracks: &[&Track], waypoints: &[&Waypoint], include_color: bool) -> geoio::GeoData {
+    geoio::GeoData {
+        tracks: tracks.iter().map(|t| geoio::Track {
             name: t.name.clone(),
-            segments,
-            gpx_color: color_str,
+            segments: export_segments(t),
+            gpx_color: if include_color && t.color != [0, 0, 0] {
+                Some(format!("#{:02X}{:02X}{:02X}", t.color[0], t.color[1], t.color[2]))
+            } else { None },
             ..Default::default()
-        });
+        }).collect(),
+        waypoints: waypoints.iter().map(|w| export_waypoint(w)).collect(),
+        ..Default::default()
     }
-    
-    for w in waypoints {
-        gd.waypoints.push(geoio::Waypoint {
-            name: w.name.clone(),
-            lon: w.lon,
-            lat: w.lat,
-            ele_m: w.ele,
-            time: w.time,
-            description: w.description.clone().unwrap_or_default(),
-            text_color: w.text_color,
-            bg_color: w.bg_color,
-        });
-    }
-    
+}
+
+pub fn save_gpx(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Result<(), String> {
+    let gd = export_geodata(tracks, waypoints, true);
     let xml = geoio::gpx::write(&gd);
     crate::util::atomic_write::write(path, xml).map_err(|e| format!("{}: {e}", path.display()))
 }
+
 
 fn ozi_hack(s: &str) -> String {
     s.replace('С', "C").replace('с', "c")
@@ -335,20 +338,9 @@ pub(crate) fn wpt_stored_name(name: &str) -> String {
 }
 
 pub fn save_plt(track: &Track, path: &Path) -> Result<(), String> {
-    let segments = track.segments.iter().map(|seg| {
-        seg.points.iter().map(|p| geoio::TrackPoint {
-            lat: p.lat,
-            lon: p.lon,
-            ele_m: p.ele,
-            time: p.time,
-            hdop: p.hdop,
-            speed_m_s: p.speed_m_s,
-        }).collect()
-    }).collect();
-
     let mut geo_track = geoio::Track {
         name: ozi_hack(&track.props.description),
-        segments,
+        segments: export_segments(track),
         ..Default::default()
     };
 
@@ -389,47 +381,7 @@ pub fn save_plt(track: &Track, path: &Path) -> Result<(), String> {
 }
 
 pub fn save_kml(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Result<(), String> {
-    let mut gd = geoio::GeoData::default();
-
-    for t in tracks {
-        let segments = t.segments.iter().map(|seg| {
-            seg.points.iter().map(|p| geoio::TrackPoint {
-                lat: p.lat,
-                lon: p.lon,
-                ele_m: p.ele,
-                time: p.time,
-                hdop: p.hdop,
-                speed_m_s: p.speed_m_s,
-            }).collect()
-        }).collect();
-
-        let color_str = if t.color != [0, 0, 0] {
-            Some(format!("#{:02X}{:02X}{:02X}", t.color[0], t.color[1], t.color[2]))
-        } else {
-            None
-        };
-
-        gd.tracks.push(geoio::Track {
-            name: t.name.clone(),
-            segments,
-            gpx_color: color_str,
-            ..Default::default()
-        });
-    }
-
-    for w in waypoints {
-        gd.waypoints.push(geoio::Waypoint {
-            name: w.name.clone(),
-            lon: w.lon,
-            lat: w.lat,
-            ele_m: w.ele,
-            time: w.time,
-            description: w.description.clone().unwrap_or_default(),
-            text_color: w.text_color,
-            bg_color: w.bg_color,
-        });
-    }
-
+    let gd = export_geodata(tracks, waypoints, true);
     let xml = geoio::kml::write(&gd);
     crate::util::atomic_write::write(path, xml).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -771,40 +723,7 @@ pub fn save_wpt(waypoints: &[&Waypoint], path: &Path) -> Result<(), String> {
 }
 
 pub fn save_ms(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Result<(), String> {
-    let mut gd = geoio::GeoData::default();
-    
-    for t in tracks {
-        let segments = t.segments.iter().map(|seg| {
-            seg.points.iter().map(|p| geoio::TrackPoint {
-                lat: p.lat,
-                lon: p.lon,
-                ele_m: p.ele,
-                time: p.time,
-                hdop: p.hdop,
-                speed_m_s: p.speed_m_s,
-            }).collect()
-        }).collect();
-        
-        gd.tracks.push(geoio::Track {
-            name: t.name.clone(),
-            segments,
-            ..Default::default()
-        });
-    }
-    
-    for w in waypoints {
-        gd.waypoints.push(geoio::Waypoint {
-            name: w.name.clone(),
-            lon: w.lon,
-            lat: w.lat,
-            ele_m: w.ele,
-            time: w.time,
-            description: w.description.clone().unwrap_or_default(),
-            text_color: w.text_color,
-            bg_color: w.bg_color,
-        });
-    }
-    
+    let gd = export_geodata(tracks, waypoints, false);
     let map_name = path.file_stem().unwrap_or_default().to_string_lossy();
     let xml = geoio::ms::write(&gd, &map_name, &geoio::ms::MsStyle::default());
     crate::util::atomic_write::write(path, xml).map_err(|e| format!("{}: {e}", path.display()))
@@ -814,31 +733,7 @@ pub fn save_ms(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Resul
 /// The binary encoding and automatic type choice live in geoio::fit.
 pub fn save_fit(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Result<(), String> {
     if tracks.len() > 1 { return Err(crate::t!("msg_0628").to_owned()); }
-    let mut data = geoio::GeoData::default();
-    for t in tracks {
-        data.tracks.push(geoio::Track {
-            name: t.name.clone(),
-            segments: t.segments.iter().map(|seg| seg.points.iter().map(|p| geoio::TrackPoint {
-                lat: p.lat,
-                lon: p.lon,
-                ele_m: p.ele,
-                time: p.time,
-                hdop: p.hdop,
-                speed_m_s: p.speed_m_s,
-            }).collect()).collect(),
-            ..Default::default()
-        });
-    }
-    data.waypoints = waypoints.iter().map(|w| geoio::Waypoint {
-        name: w.name.clone(),
-        lon: w.lon,
-        lat: w.lat,
-        ele_m: w.ele,
-        time: w.time,
-        description: w.description.clone().unwrap_or_default(),
-        text_color: w.text_color,
-        bg_color: w.bg_color,
-    }).collect();
+    let data = export_geodata(tracks, waypoints, false);
     let bytes = geoio::fit::write_auto(&data).map_err(|e| e.to_string())?;
     crate::util::atomic_write::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -897,6 +792,40 @@ mod track_properties_save_tests {
             cached_points: 2,
             cached_distance_m: 0.0,
         }
+    }
+
+    #[test]
+    fn common_export_preserves_measurements_and_waypoint_fields() {
+        let mut track = sample_track();
+        track.segments.push(TrackSegment { points: vec![] });
+        let waypoint = Waypoint {
+            id: 2, name: "Point".into(), lat: 51.0, lon: 39.0,
+            ele: Some(42.0), time: Some(123.0), symbol: None,
+            description: Some("Description".into()), visible: true,
+            source: FileSource::New, text_color: [1, 2, 3], bg_color: [4, 5, 6],
+            category_code: None, azimuth: None, timezone_id: None, utc_offset_minutes: None,
+        };
+        let colored = export_geodata(&[&track], &[&waypoint], true);
+        let plain = export_geodata(&[&track], &[&waypoint], false);
+        let t = &colored.tracks[0];
+        assert_eq!(t.name, "Old name");
+        assert_eq!(t.gpx_color.as_deref(), Some("#FF0000"));
+        assert_eq!(t.segments.len(), 2);
+        assert!(t.segments[1].is_empty());
+        assert_eq!(t.segments[0][0], geoio::TrackPoint {
+            lat: 55.0, lon: 83.0, ele_m: Some(100.0), time: Some(1_782_400_000.0),
+            hdop: Some(2.0), speed_m_s: Some(1.0),
+        });
+        assert_eq!(colored.waypoints[0], geoio::Waypoint {
+            name: "Point".into(), lat: 51.0, lon: 39.0, ele_m: Some(42.0),
+            time: Some(123.0), description: "Description".into(),
+            text_color: [1, 2, 3], bg_color: [4, 5, 6],
+        });
+        assert_eq!(plain.tracks[0].segments, t.segments);
+        assert_eq!(plain.waypoints, colored.waypoints);
+        assert_eq!(plain.tracks[0].gpx_color, None);
+        track.color = [0, 0, 0];
+        assert_eq!(export_geodata(&[&track], &[], true).tracks[0].gpx_color, None);
     }
 
     #[test]

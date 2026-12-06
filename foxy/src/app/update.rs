@@ -3778,7 +3778,7 @@ impl App {
                                     self.drop_service.set_directory(PathBuf::from(&draft.drop_folder));
                                     self.grid_cache.clear();
                                     self.show_color_picker = None;
-                                    crate::i18n::set_lang(Box::leak(new_cfg.lang.clone().into_boxed_str()));
+                                    crate::i18n::set_lang(&new_cfg.lang);
                                     self.refresh_status();
                                     self.status = crate::t!("msg_0385").into();
                                     self.modal = None;

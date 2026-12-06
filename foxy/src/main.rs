@@ -1463,7 +1463,7 @@ impl App {
         let ui_theme = ui_theme_from_name(&cfg.ui_theme);
         let theme = theme_for(&ui_theme, initial_theme_kind);
         // Применяем язык сразу, до создания App
-        crate::i18n::set_lang(Box::leak(cfg.lang.clone().into_boxed_str()));
+        crate::i18n::set_lang(&cfg.lang);
         let force_osm = args.iter().any(|a| a == "--osm");
         // One-click cleanup is the default; --cleanup restores the complete
         // diagnostic panel for field tests without persisting any preference.

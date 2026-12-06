@@ -1,8 +1,6 @@
 //! Минимальная локализация на основе встроенного translations.json.
 //! Формат: { "msg_0001": { "ru": "...", "en": "..." }, ... }
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::sync::{LazyLock, RwLock};
 
@@ -11,34 +9,30 @@ use std::sync::{LazyLock, RwLock};
 static LANG: RwLock<&'static str> = RwLock::new("ru");
 
 /// Разобранные переводы: ключ → (язык → текст).
-static TRANSLATIONS: LazyLock<HashMap<&'static str, HashMap<&'static str, &'static str>>> =
+static TRANSLATIONS: LazyLock<HashMap<String, HashMap<String, String>>> =
     LazyLock::new(|| {
         let json = include_str!("../assets/translations.json");
-        // Box::leak превращает локальный Value в &'static Value
-        let parsed: &'static serde_json::Value = Box::leak(Box::new(
-            serde_json::from_str::<serde_json::Value>(json)
-                .expect("translations.json: некорректный JSON"),
-        ));
-        let mut map = HashMap::new();
-        for (key, val) in parsed.as_object().expect("translations.json: ожидался объект") {
-            let mut lang_map = HashMap::new();
-            for (lang, text) in val.as_object().expect("значение ключа — объект") {
-                let raw = text.as_str().expect("перевод — строка");
-                // Декодируем escape-последовательности и делаем &'static str
-                let decoded: &'static str = Box::leak(decode_escapes(raw).into_boxed_str());
-                lang_map.insert(lang.as_str(), decoded);
+        let mut map: HashMap<String, HashMap<String, String>> =
+            serde_json::from_str(json).expect("translations.json: invalid translations");
+        for languages in map.values_mut() {
+            for text in languages.values_mut() {
+                *text = decode_escapes(text);
             }
-            map.insert(key.as_str(), lang_map);
         }
         map
     });
 
-/// Установить текущий язык. Принимает `&'static str`.
-/// Если у вас есть динамический `String` (например, из `Config`), используйте
-/// `set_lang(Box::leak(s.into_boxed_str()))` — это однократная «утечка»,
-/// которая приемлема для редко меняющихся настроек.
-pub fn set_lang(lang: &'static str) {
-    *LANG.write().unwrap() = lang;
+// Only these two languages are supported. Static codes avoid leaking a new
+// String every time settings are saved. Invalid config values use the default.
+fn supported_lang(lang: &str) -> &'static str {
+    match lang {
+        "en" => "en",
+        _ => "ru",
+    }
+}
+
+pub fn set_lang(lang: &str) {
+    *LANG.write().unwrap() = supported_lang(lang);
 }
 
 /// Текущий язык.
@@ -52,7 +46,7 @@ pub fn translate(key: &'static str) -> &'static str {
     TRANSLATIONS
         .get(key)
         .and_then(|m| m.get(lang))
-        .copied()
+        .map(String::as_str)
         .unwrap_or(key)
 }
 
@@ -135,6 +129,14 @@ macro_rules! tf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supported_languages_use_static_codes_and_invalid_values_use_default() {
+        assert_eq!(supported_lang(&String::from("en")), "en");
+        assert_eq!(supported_lang(&String::from("ru")), "ru");
+        assert_eq!(supported_lang(""), "ru");
+        assert_eq!(supported_lang("unknown"), "ru");
+    }
 
     #[test]
     fn all_translation_keys_have_both_languages() {
