@@ -84,7 +84,7 @@ pub fn save(cfg: &Config) -> Result<(), String> {
     let dir = config_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
     let s = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(path(), s).map_err(|e| format!("write: {e}"))
+    crate::util::atomic_write::write(&path(), s).map_err(|e| format!("write: {e}"))
 }
 
 #[cfg(test)]

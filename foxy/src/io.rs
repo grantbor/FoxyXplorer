@@ -312,7 +312,7 @@ pub fn save_gpx(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Resu
     }
     
     let xml = geoio::gpx::write(&gd);
-    std::fs::write(path, xml).map_err(|e| format!("{}: {e}", path.display()))
+    crate::util::atomic_write::write(path, xml).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn ozi_hack(s: &str) -> String {
@@ -379,7 +379,7 @@ pub fn save_plt(track: &Track, path: &Path) -> Result<(), String> {
     geo_track.style.width = track.props.line_width as u32;
 
     let bytes = geoio::plt::write(&geo_track, geoio::text::Encoding::Cp1251);
-    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+    crate::util::atomic_write::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub fn save_kml(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Result<(), String> {
@@ -425,7 +425,7 @@ pub fn save_kml(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Resu
     }
 
     let xml = geoio::kml::write(&gd);
-    std::fs::write(path, xml).map_err(|e| format!("{}: {e}", path.display()))
+    crate::util::atomic_write::write(path, xml).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 
@@ -756,7 +756,7 @@ pub fn save_wpt(waypoints: &[&Waypoint], path: &Path) -> Result<(), String> {
     let bytes = geoio::wpt::write(&geo_wps, geoio::text::Encoding::Cp1251);
     // Сохраняем оригинальную CP1251-кодировку и остальные поля geoio без изменений.
     let bytes = add_wpt_extras(bytes, waypoints)?;
-    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+    crate::util::atomic_write::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub fn save_ms(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Result<(), String> {
@@ -796,7 +796,7 @@ pub fn save_ms(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Resul
     
     let map_name = path.file_stem().unwrap_or_default().to_string_lossy();
     let xml = geoio::ms::write(&gd, &map_name, &geoio::ms::MsStyle::default());
-    std::fs::write(path, xml).map_err(|e| format!("{}: {e}", path.display()))
+    crate::util::atomic_write::write(path, xml).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// FIT export: one selected track (Course) or standalone waypoints (Locations).
@@ -829,7 +829,7 @@ pub fn save_fit(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Resu
         bg_color: w.bg_color,
     }).collect();
     let bytes = geoio::fit::write_auto(&data).map_err(|e| e.to_string())?;
-    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+    crate::util::atomic_write::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The properties dialog proposes the description as the file name and commits
