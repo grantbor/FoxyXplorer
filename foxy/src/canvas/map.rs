@@ -143,27 +143,10 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
                 // --- Hit-test: треки (радиус 15 px до линии или до точки) ---
                 let mut hit_track = None;
                 if hit_wp.is_none() {
-                    let mut min_t = 15.0_f32;
-                    for t in &self.app.tracks {
-                        if !t.visible { continue; }
-                        for seg in &t.segments {
-                            // проверяем расстояния до сегментов линии
-                            for w in seg.points.windows(2) {
-                                let (m1, n1) = crate::util::geo::merc_of(w[0].lon, w[0].lat);
-                                let (m2, n2) = crate::util::geo::merc_of(w[1].lon, w[1].lat);
-                                let p1 = Point::new(
-                                    hw + ((m1 - self.app.cx) / self.app.scale) as f32,
-                                    hh - ((n1 - self.app.cy) / self.app.scale) as f32,
-                                );
-                                let p2 = Point::new(
-                                    hw + ((m2 - self.app.cx) / self.app.scale) as f32,
-                                    hh - ((n2 - self.app.cy) / self.app.scale) as f32,
-                                );
-                                let d = dist_to_segment(pos, p1, p2);
-                                if d < min_t { min_t = d; hit_track = Some(t.id); }
-                            }
-                        }
-                    }
+                    hit_track = self.app.tracks_cache.hit_track_line(self.app, pos, 15.0, |(mx, my)| {
+                        Point::new(hw + ((mx - self.app.cx) / self.app.scale) as f32,
+                            hh - ((my - self.app.cy) / self.app.scale) as f32)
+                    });
                     if hit_track.is_none() {
                         hit_track = self.app.tracks.iter().rev().find(|t|
                             t.visible && crate::area::hit_interior(t, pos, bounds.size(), self.app.cx, self.app.cy, self.app.scale))

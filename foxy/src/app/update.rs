@@ -23,7 +23,7 @@ use crate::{AppTheme, theme_for};
 use std::collections::HashSet; 
 use crate::{TrackRowData, TrackListState}; 
 use crate::util::geo::merc_of; 
-use crate::util::geo::dist_to_segment;
+use crate::canvas::tracks::QueryRect;
 use crate::t;
 use crate::SettingsDraft;
 
@@ -1324,6 +1324,7 @@ impl App {
         let (x_min, x_max) = (start.x.min(end.x), start.x.max(end.x));
         let (y_min, y_max) = (start.y.min(end.y), start.y.max(end.y));
         let sz = self.last_bounds.get();
+        let (cx, cy, scale) = (self.cx, self.cy, self.scale);
 
         // Если есть выделенные треки — ищем только в них.
         // Если нет — ищем во всех видимых треках.
@@ -1335,18 +1336,22 @@ impl App {
 
         for track_id in track_ids {
             if let Some(t) = self.tracks.iter().find(|t| t.id == track_id && t.area.is_none()) {
-                for (seg_idx, seg) in t.segments.iter().enumerate() {
-                    for (pt_idx, pt) in seg.points.iter().enumerate() {
-                        let (mx, my) = merc_of(pt.lon, pt.lat);
-                        let sx = (sz.width as f64 / 2.0 + (mx - self.cx) / self.scale) as f32;
-                        let sy = (sz.height as f64 / 2.0 - (my - self.cy) / self.scale) as f32;
-                        if point_in_marquee(sx, sy, x_min, x_max, y_min, y_max) {
-                            apply_marquee_selection(
-                                &mut self.selection.points, (track_id, seg_idx, pt_idx), subtract,
-                            );
+                let rect = QueryRect { min_x: x_min as f64, max_x: x_max as f64,
+                    min_y: y_min as f64, max_y: y_max as f64 };
+                let transform = |(mx, my): (f64, f64)| (
+                    (sz.width as f64 / 2.0 + (mx - cx) / scale) as f32 as f64,
+                    (sz.height as f64 / 2.0 - (my - cy) / scale) as f32 as f64,
+                );
+                let selected = &mut self.selection.points;
+                self.tracks_cache.visit_candidates(self.perf.as_ref(), t, rect, &transform, false, |si, start, points| {
+                    for (i, &q) in points.iter().enumerate() {
+                        let (x, y) = transform(q);
+                        if point_in_marquee(x as f32, y as f32, x_min, x_max, y_min, y_max) {
+                            apply_marquee_selection(selected, (track_id, si, start + i), subtract);
                         }
                     }
-                }
+                    false
+                });
             }
         }
     }
@@ -1421,18 +1426,19 @@ impl App {
 
         for track_id in &self.selection.tracks {
             if let Some(t) = self.tracks.iter().find(|t| t.id == *track_id && t.area.is_none()) {
-                for (seg_idx, seg) in t.segments.iter().enumerate() {
-                    for (pt_idx, pt) in seg.points.iter().enumerate() {
-                        let (pt_mx, pt_my) = merc_of(pt.lon, pt.lat);
-                        let dx = (pt_mx - mx) / self.scale;
-                        let dy = (pt_my - my) / self.scale;
+                let rect = QueryRect::around(Point::ORIGIN, 15.0);
+                let transform = |(x, y): (f64, f64)| ((x - mx) / self.scale, (y - my) / self.scale);
+                self.tracks_cache.visit_candidates(self.perf.as_ref(), t, rect, &transform, false, |si, start, points| {
+                    for (i, &q) in points.iter().enumerate() {
+                        let (dx, dy) = transform(q);
                         let dist = (dx * dx + dy * dy).sqrt();
                         if dist < min_dist {
                             min_dist = dist;
-                            closest_pt = Some((*track_id, seg_idx, pt_idx));
+                            closest_pt = Some((*track_id, si, start + i));
                         }
                     }
-                }
+                    false
+                });
             }
         }
 
@@ -1689,32 +1695,28 @@ impl App {
                 if !t.visible || (subtract && !self.selection.tracks.contains(&t.id)) {
                     continue;
                 }
-                let mut fully_inside = true;
-                let mut intersects = false;
-                let mut has_pts = false;
-                for seg in &t.segments {
-                    let mut prev: Option<(f32, f32)> = None;
-                    for pt in &seg.points {
-                        has_pts = true;
-                        let (mx, my) = merc_of(pt.lon, pt.lat);
-                        let sx = (hw + (mx - self.cx) / self.scale) as f32;
-                        let sy = (hh - (my - self.cy) / self.scale) as f32;
-                        let inside = point_in_marquee(sx, sy, x_min, x_max, y_min, y_max);
-                        if !inside { fully_inside = false; }
-                        if inside || prev.is_some_and(|(px, py)|
-                            line_intersects_marquee(px, py, sx, sy, x_min, x_max, y_min, y_max)) {
-                            intersects = true;
-                        }
-                        prev = Some((sx, sy));
-                        if (subtract && intersects) || (!subtract && !fully_inside) {
-                            break;
-                        }
-                    }
-                    if (subtract && intersects) || (!subtract && !fully_inside) {
-                        break;
-                    }
-                }
-                if has_pts && (if subtract { intersects } else { fully_inside }) {
+                let rect = QueryRect { min_x: x_min as f64, max_x: x_max as f64,
+                    min_y: y_min as f64, max_y: y_max as f64 };
+                let transform = |(mx, my): (f64, f64)| (
+                    (hw + (mx - self.cx) / self.scale) as f32 as f64,
+                    (hh - (my - self.cy) / self.scale) as f32 as f64,
+                );
+                let hit = if subtract {
+                    self.tracks_cache.visit_candidates(self.perf.as_ref(), t, rect, &transform, false, |_, _, points| {
+                        points.iter().any(|&q| { let (x, y) = transform(q);
+                            point_in_marquee(x as f32, y as f32, x_min, x_max, y_min, y_max) })
+                    }) || self.tracks_cache.visit_candidates(self.perf.as_ref(), t, rect, &transform, true, |_, _, points| {
+                        points.windows(2).any(|w| {
+                            let (ax, ay) = transform(w[0]);
+                            let (bx, by) = transform(w[1]);
+                            line_intersects_marquee(ax as f32, ay as f32, bx as f32, by as f32,
+                                x_min, x_max, y_min, y_max)
+                        })
+                    })
+                } else {
+                    self.tracks_cache.fully_inside(self.perf.as_ref(), t, rect, &transform)
+                };
+                if hit {
                     apply_marquee_selection(&mut self.selection.tracks, t.id, subtract);
                     found_track = !subtract;
                 }
@@ -6382,35 +6384,11 @@ impl App {
         let hw = sz.width as f64 / 2.0;
         let hh = sz.height as f64 / 2.0;
 
-        let mut best: Option<(f32, u64)> = None;
-
-        for t in &self.tracks {
-            if !t.visible {
-                continue;
-            }
-            for seg in &t.segments {
-                if seg.points.len() < 2 {
-                    continue;
-                }
-                for w in seg.points.windows(2) {
-                    let (mx1, my1) = merc_of(w[0].lon, w[0].lat);
-                    let (mx2, my2) = merc_of(w[1].lon, w[1].lat);
-                    let p1 = Point::new(
-                        (hw + (mx1 - self.cx) / self.scale) as f32,
-                        (hh - (my1 - self.cy) / self.scale) as f32,
-                    );
-                    let p2 = Point::new(
-                        (hw + (mx2 - self.cx) / self.scale) as f32,
-                        (hh - (my2 - self.cy) / self.scale) as f32,
-                    );
-                    let d = dist_to_segment(p, p1, p2);
-                    if d < threshold && best.map_or(true, |(bd, _)| d < bd) {
-                        best = Some((d, t.id));
-                    }
-                }
-            }
-        }
-        best.map(|(_, id)| id).or_else(|| self.tracks.iter().rev().find(|t|
+        let to_screen = |(mx, my): (f64, f64)| Point::new(
+            (hw + (mx - self.cx) / self.scale) as f32,
+            (hh - (my - self.cy) / self.scale) as f32,
+        );
+        self.tracks_cache.hit_track_line(self, p, threshold, to_screen).or_else(|| self.tracks.iter().rev().find(|t|
             t.visible && crate::area::hit_interior(t, p, sz, self.cx, self.cy, self.scale))
             .map(|t| t.id))
     }

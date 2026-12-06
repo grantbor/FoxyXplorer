@@ -280,6 +280,65 @@ impl ProjectionCache {
     }
 }
 
+// A query rectangle in the caller's coordinate system (screen pixels or
+// cursor-relative pixels). Use the caller's original transform, preserving
+// its rounding and exact final hit tests.
+#[derive(Clone, Copy)]
+pub(crate) struct QueryRect {
+    pub(crate) min_x: f64,
+    pub(crate) max_x: f64,
+    pub(crate) min_y: f64,
+    pub(crate) max_y: f64,
+}
+
+impl QueryRect {
+    pub(crate) fn around(p: Point, radius: f32) -> Self {
+        let (x, y, r) = (p.x as f64, p.y as f64, radius as f64);
+        Self { min_x: x - r, max_x: x + r, min_y: y - r, max_y: y + r }
+    }
+
+    fn overlaps(self, b: ProjectedBounds, transform: &impl Fn((f64, f64)) -> (f64, f64)) -> bool {
+        let (ax, ay) = transform((b.min_x, b.min_y));
+        let (bx, by) = transform((b.max_x, b.max_y));
+        if ![ax, ay, bx, by, self.min_x, self.max_x, self.min_y, self.max_y]
+            .iter().all(|v| v.is_finite()) { return true; }
+        // Conservative rounding allowance for the existing f32 edge tests,
+        // including cancellation when the endpoints are far off screen.
+        let pad = 1.0 + 8.0 * f32::EPSILON as f64 * ax.abs().max(ay.abs()).max(bx.abs()).max(by.abs());
+        ax.min(bx) <= self.max_x + pad && ax.max(bx) >= self.min_x - pad
+            && ay.min(by) <= self.max_y + pad && ay.max(by) >= self.min_y - pad
+    }
+
+    fn contains(self, x: f64, y: f64) -> bool {
+        x >= self.min_x && x <= self.max_x && y >= self.min_y && y <= self.max_y
+    }
+}
+
+// Reuse the spatial blocks of the render cache, but always query ORIGINAL
+// vertices and edges, never LOD. Visit in original segment/point order.
+// A true callback result stops traversal. Shared endpoints are visited only
+// once for point queries; edge queries keep them to retain crossing edges.
+fn visit_spatial_candidates(
+    segments: &[Vec<(f64, f64)>], culling: &[SegmentCull], rect: QueryRect,
+    transform: &impl Fn((f64, f64)) -> (f64, f64), edges: bool,
+    mut visit: impl FnMut(usize, usize, &[(f64, f64)]) -> bool,
+) -> bool {
+    for (si, (points, cull)) in segments.iter().zip(culling).enumerate() {
+        if points.is_empty() || (edges && points.len() < 2) { continue; }
+        if cull.bounds.is_some_and(|b| !rect.overlaps(b, transform)) { continue; }
+        if cull.blocks.is_empty() {
+            if visit(si, 0, points) { return true; }
+            continue;
+        }
+        for block in &cull.blocks {
+            if !rect.overlaps(block.bounds, transform) { continue; }
+            let start = block.range.start + if !edges && block.range.start != 0 { 1 } else { 0 };
+            if visit(si, start, &points[start..block.range.end]) { return true; }
+        }
+    }
+    false
+}
+
 /// Keep the expensive paths and ordinary diamonds alive while the operator
 /// changes only point selection. Existing full invalidations still clear all
 /// layers, including previews and derived display colors.
@@ -314,6 +373,62 @@ impl TrackRenderCache {
 
     pub(crate) fn projection_stats(&self) -> (usize, usize, usize) {
         self.projections.borrow().stats()
+    }
+
+    pub(crate) fn visit_candidates(
+        &self, perf: Option<&crate::perf::Perf>, track: &Arc<Track>, rect: QueryRect,
+        transform: &impl Fn((f64, f64)) -> (f64, f64), edges: bool,
+        visit: impl FnMut(usize, usize, &[(f64, f64)]) -> bool,
+    ) -> bool {
+        let mut cache = self.projections.borrow_mut();
+        let (segments, rebuilt, culling) = cache.get(track);
+        if let Some(perf) = perf { perf.record_projection(rebuilt); }
+        visit_spatial_candidates(segments, culling, rect, transform, edges, visit)
+    }
+
+    // Containment can be answered from the extrema of each segment in the
+    // monotonic map transform, except for invalid coordinates (scan those).
+    pub(crate) fn fully_inside(
+        &self, perf: Option<&crate::perf::Perf>, track: &Arc<Track>, rect: QueryRect,
+        transform: &impl Fn((f64, f64)) -> (f64, f64),
+    ) -> bool {
+        let mut cache = self.projections.borrow_mut();
+        let (segments, rebuilt, culling) = cache.get(track);
+        if let Some(perf) = perf { perf.record_projection(rebuilt); }
+        let mut has_points = false;
+        for (points, cull) in segments.iter().zip(culling) {
+            if points.is_empty() { continue; }
+            has_points = true;
+            if let Some(b) = cull.bounds {
+                let (ax, ay) = transform((b.min_x, b.min_y));
+                let (bx, by) = transform((b.max_x, b.max_y));
+                if !rect.contains(ax, ay) || !rect.contains(bx, by) { return false; }
+            } else if !points.iter().all(|&p| { let (x, y) = transform(p); rect.contains(x, y) }) {
+                return false;
+            }
+        }
+        has_points
+    }
+
+    pub(crate) fn hit_track_line(
+        &self, app: &App, p: Point, threshold: f32,
+        to_screen: impl Fn((f64, f64)) -> Point,
+    ) -> Option<u64> {
+        let mut best = None;
+        let mut distance = threshold;
+        let rect = QueryRect::around(p, threshold);
+        let transform = |q| { let q = to_screen(q); (q.x as f64, q.y as f64) };
+        for track in &app.tracks {
+            if !track.visible { continue; }
+            self.visit_candidates(app.perf.as_ref(), track, rect, &transform, true, |_, _, points| {
+                for edge in points.windows(2) {
+                    let d = crate::util::geo::dist_to_segment(p, to_screen(edge[0]), to_screen(edge[1]));
+                    if d < distance { distance = d; best = Some(track.id); }
+                }
+                false
+            });
+        }
+        best
     }
 
     fn colors(&self, app: &App) -> Ref<'_, HashMap<u64, [u8; 3]>> {
@@ -1781,5 +1896,90 @@ mod render_lod_tests {
         assert_eq!(retained[1].last(), Some(&(n - 1)));
         assert!(retained[0].contains(&1) && retained[1].contains(&(n - 2)));
         assert!(cull.blocks[1..5].iter().all(|block| block.lod.get().is_none()));
+    }
+}
+
+#[cfg(test)]
+mod spatial_query_tests {
+    use super::*;
+
+    fn rect() -> QueryRect {
+        QueryRect { min_x: -5.0, max_x: 5.0, min_y: -5.0, max_y: 5.0 }
+    }
+
+    fn index(points: Vec<(f64, f64)>) -> (Vec<Vec<(f64, f64)>>, Vec<SegmentCull>) {
+        let cull = SegmentCull::new(&points);
+        (vec![points], vec![cull])
+    }
+
+    #[test]
+    fn point_query_skips_distant_blocks_and_preserves_original_indices() {
+        let points = (0..1025).map(|i| (i as f64 - 512.0, 0.0)).collect();
+        let (segments, culling) = index(points);
+        let mut found = Vec::new();
+        let mut candidates = 0;
+        visit_spatial_candidates(&segments, &culling, rect(), &|p| p, false, |si, start, pts| {
+            candidates += pts.len();
+            for (i, &(x, y)) in pts.iter().enumerate() {
+                if rect().contains(x, y) { found.push((si, start + i)); }
+            }
+            false
+        });
+        assert_eq!(found, (507..=517).map(|i| (0, i)).collect::<Vec<_>>());
+        assert!(candidates <= 2 * CULL_BLOCK_EDGES + 1);
+    }
+
+    #[test]
+    fn edge_query_keeps_crossings_and_never_joins_segments() {
+        let mut a = vec![(-100.0, 0.0); 2 * CULL_BLOCK_EDGES + 1];
+        a[CULL_BLOCK_EDGES..].fill((100.0, 0.0));
+        let segments = vec![a, vec![(-100.0, 0.0)], vec![(100.0, 0.0)]];
+        let culling: Vec<_> = segments.iter().map(|p| SegmentCull::new(p)).collect();
+        let mut edges = Vec::new();
+        visit_spatial_candidates(&segments, &culling, rect(), &|p| p, true, |si, start, pts| {
+            for (i, w) in pts.windows(2).enumerate() {
+                if crate::util::geo::dist_to_segment(Point::ORIGIN,
+                    Point::new(w[0].0 as f32, w[0].1 as f32),
+                    Point::new(w[1].0 as f32, w[1].1 as f32)) < 5.0 {
+                    edges.push((si, start + i));
+                }
+            }
+            false
+        });
+        assert_eq!(edges, vec![(0, CULL_BLOCK_EDGES - 1)]);
+    }
+
+    #[test]
+    fn candidate_queries_fail_open_for_nonfinite_bounds_and_stop_on_match() {
+        let segments = vec![vec![(f64::NAN, 0.0), (0.0, 0.0)], vec![(0.0, 0.0)]];
+        let culling: Vec<_> = segments.iter().map(|p| SegmentCull::new(p)).collect();
+        let mut visited = Vec::new();
+        assert!(visit_spatial_candidates(&segments, &culling, rect(), &|p| p, false, |si, _, pts| {
+            visited.push(si);
+            pts.iter().any(|&(x,y)| rect().contains(x,y))
+        }));
+        assert_eq!(visited, vec![0]);
+    }
+
+    #[test]
+    fn candidate_queries_match_full_scan_at_different_scales() {
+        let points = (0..4097).map(|i| (i as f64 - 2048.0, (i as f64 * 0.23).sin() * 50.0)).collect();
+        let (segments, culling) = index(points);
+        for scale in [0.1, 1.0, 10.0, 100.0] {
+            let transform = |(x, y): (f64,f64)| ((x / scale) as f32 as f64, (-y / scale) as f32 as f64);
+            let expected: Vec<_> = segments[0].iter().enumerate().filter_map(|(i, &p)| {
+                let (x,y) = transform(p);
+                rect().contains(x,y).then_some(i)
+            }).collect();
+            let mut actual = Vec::new();
+            visit_spatial_candidates(&segments, &culling, rect(), &transform, false, |_, start, pts| {
+                for (i, &p) in pts.iter().enumerate() {
+                    let (x,y) = transform(p);
+                    if rect().contains(x,y) { actual.push(start + i); }
+                }
+                false
+            });
+            assert_eq!(actual, expected);
+        }
     }
 }
