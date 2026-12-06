@@ -101,23 +101,60 @@ fn legacy_session_path() -> PathBuf {
 
 /// The old autosave is a migration source only when no new autosave exists.
 /// Never silently replace a broken new autosave with an outdated JSON one.
-fn load_autosave(path: &Path, legacy: &Path) -> io::Result<Session> {
-    match File::open(path) {
-        Ok(file) => read_session(file),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => read_session(File::open(legacy)?),
-        Err(e) => Err(e),
+fn load_autosave(path: &Path, legacy: &Path) -> Result<Session, (PathBuf, io::Error)> {
+    // A dangling symlink or an inaccessible entry is not a missing autosave.
+    let source = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => legacy,
+        _ => path,
+    };
+    let read = || -> io::Result<Session> {
+        if !std::fs::metadata(source)?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "autosave is not a regular file"));
+        }
+        read_session(File::open(source)?)
+    };
+    read().map_err(|e| (source.to_path_buf(), e))
+}
+
+pub(crate) struct StartupIssue {
+    pub path: PathBuf,
+    pub error: String,
+    pub backup: Result<PathBuf, String>,
+}
+
+// Keep the unreadable bytes, not a decoded/re-encoded approximation. Use a
+// unique name in the same directory; an earlier recovery copy is never lost.
+fn backup_unreadable(path: &Path) -> io::Result<PathBuf> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "autosave is not a regular file"));
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let suffix = if path.extension().is_some_and(|ext| ext == "json") { ".json" } else { ".foxy" };
+    let mut backup = tempfile::Builder::new().prefix("session-recovery-").suffix(suffix).tempfile_in(parent)?;
+    io::copy(&mut File::open(path)?, backup.as_file_mut())?;
+    backup.as_file().sync_all()?;
+    let (_, saved_path) = backup.keep().map_err(|e| e.error)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(saved_path)
+}
+
+fn load_startup(path: &Path, legacy: &Path) -> (Option<Session>, Option<StartupIssue>) {
+    match load_autosave(path, legacy) {
+        Ok(session) => (Some(session), None),
+        Err((source, e)) if e.kind() == io::ErrorKind::NotFound
+            && matches!(std::fs::symlink_metadata(&source), Err(ref missing) if missing.kind() == io::ErrorKind::NotFound) => (None, None),
+        Err((source, e)) => {
+            let backup = backup_unreadable(&source).map_err(|e| e.to_string());
+            eprintln!("FoxyXplorer: autosave read failed: {}: {e}; recovery copy: {backup:?}", source.display());
+            (None, Some(StartupIssue { path: source, error: e.to_string(), backup }))
+        }
     }
 }
 
-pub fn load_session() -> Option<Session> {
-    match load_autosave(&session_path(), &legacy_session_path()) {
-        Ok(session) => Some(session),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => {
-            eprintln!("FoxyXplorer: autosave read failed: {e}");
-            None
-        }
-    }
+pub(crate) fn load_session() -> (Option<Session>, Option<StartupIssue>) {
+    load_startup(&session_path(), &legacy_session_path())
 }
 
 // Remember a successful autosave without retaining strong references to its
@@ -165,6 +202,7 @@ impl SessionStamp {
 #[derive(Default)]
 struct AutosaveState {
     generation: AtomicU64,
+    blocked: Option<String>,
     // Serializes disk writes, including forced saves and session reset.
     last_saved: Mutex<Option<SessionStamp>>,
 }
@@ -173,17 +211,28 @@ struct AutosaveState {
 pub(crate) struct Autosave(Arc<AutosaveState>);
 
 impl Autosave {
+    pub(crate) fn blocked(reason: String) -> Self {
+        Self(Arc::new(AutosaveState { blocked: Some(reason), ..AutosaveState::default() }))
+    }
+
+    pub(crate) fn is_blocked(&self) -> bool { self.0.blocked.is_some() }
+
+    pub(crate) fn is_current(&self, generation: u64) -> bool {
+        self.0.generation.load(Ordering::SeqCst) == generation
+    }
+
     // Allocate on the UI thread, not when a worker eventually starts.
     pub(crate) fn begin(&self) -> u64 {
         self.0.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
     }
 
     pub(crate) fn run(&self, generation: u64, session: Session, force: bool)
-        -> Option<Duration>
+        -> Option<(Duration, Result<(), String>)>
     {
         self.write(generation, session, force, &session_path()).map(|(elapsed, result)| {
-            if let Err(e) = result { eprintln!("FoxyXplorer: autosave write failed: {e}"); }
-            elapsed
+            let result = result.map_err(|e| format!("{}: {e}", session_path().display()));
+            if let Err(e) = &result { eprintln!("FoxyXplorer: autosave write failed: {e}"); }
+            (elapsed, result)
         })
     }
 
@@ -193,6 +242,9 @@ impl Autosave {
         let mut last_saved = self.0.last_saved.lock().unwrap_or_else(|e| e.into_inner());
         if self.0.generation.load(Ordering::SeqCst) != generation {
             return None;
+        }
+        if let Some(reason) = &self.0.blocked {
+            return Some((Duration::ZERO, Err(io::Error::other(reason.clone()))));
         }
         if !force && path.is_file() && last_saved.as_ref().is_some_and(|s| s.matches(&session)) {
             return None;
@@ -208,7 +260,7 @@ impl Autosave {
     fn reset_with(&self, clear: impl FnOnce()) {
         self.begin();
         let mut last_saved = self.0.last_saved.lock().unwrap_or_else(|e| e.into_inner());
-        clear();
+        if !self.is_blocked() { clear(); }
         *last_saved = None;
     }
 
@@ -593,6 +645,83 @@ mod binary_session_tests {
         assert_eq!(std::fs::read(&legacy).unwrap(), json);
         std::fs::write(&path, BINARY_MAGIC).unwrap();
         assert!(load_autosave(&path, &legacy).is_err());
+    }
+
+    #[test]
+    fn startup_preserves_unreadable_autosave_before_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.foxy");
+        let legacy = dir.path().join("session.json");
+        let damaged = b"FOXYSES\x01truncated";
+        std::fs::write(&path, damaged).unwrap();
+        std::fs::write(&legacy, serde_json::to_vec(&sample()).unwrap()).unwrap();
+        let (session, issue) = load_startup(&path, &legacy);
+        assert!(session.is_none());
+        let issue = issue.unwrap();
+        assert_eq!(issue.path, path);
+        let backup = issue.backup.unwrap();
+        assert_ne!(backup, path);
+        assert_eq!(std::fs::read(&backup).unwrap(), damaged);
+        // A second recovery attempt must not replace the first copy.
+        let second = load_startup(&path, &legacy).1.unwrap().backup.unwrap();
+        assert_ne!(backup, second);
+        let saver = Autosave::default();
+        saver.write(saver.begin(), sample(), true, &path).unwrap().1.unwrap();
+        assert!(load_session_from(&path).is_some());
+        assert_eq!(std::fs::read(&backup).unwrap(), damaged);
+    }
+
+    #[test]
+    fn startup_distinguishes_missing_files_and_unreadable_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.foxy");
+        let legacy = dir.path().join("session.json");
+        let (session, issue) = load_startup(&path, &legacy);
+        assert!(session.is_none() && issue.is_none());
+        std::fs::write(&legacy, b"invalid json").unwrap();
+        let (session, issue) = load_startup(&path, &legacy);
+        assert!(session.is_none());
+        let issue = issue.unwrap();
+        assert_eq!(issue.path, legacy);
+        let backup = issue.backup.unwrap();
+        assert_eq!(backup.extension().unwrap(), "json");
+        assert_eq!(std::fs::read(backup).unwrap(), b"invalid json");
+    }
+
+    #[test]
+    fn blocked_autosave_cannot_write_or_clear_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.foxy");
+        std::fs::create_dir(&path).unwrap();
+        let issue = load_startup(&path, &dir.path().join("session.json")).1.unwrap();
+        assert!(issue.backup.is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"protected bytes").unwrap();
+        let saver = Autosave::blocked("recovery copy failed".into());
+        assert!(saver.is_blocked());
+        for force in [false, true] {
+            assert!(saver.write(saver.begin(), sample(), force, &path).unwrap().1.is_err());
+        }
+        saver.reset_with(|| panic!("blocked autosave must not delete files"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"protected bytes");
+        // Explicit saving to an unrelated file remains possible.
+        let manual = dir.path().join("manual.foxy");
+        write_session_to(&sample(), &manual).unwrap();
+        assert!(load_session_from(&manual).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_autosave_symlink_is_not_treated_as_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.foxy");
+        let legacy = dir.path().join("session.json");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &path).unwrap();
+        std::fs::write(&legacy, serde_json::to_vec(&sample()).unwrap()).unwrap();
+        let (session, issue) = load_startup(&path, &legacy);
+        assert!(session.is_none());
+        assert!(issue.unwrap().backup.is_err());
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
     }
 
     #[test]

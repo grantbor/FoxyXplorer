@@ -787,10 +787,45 @@ impl App {
         // These are not ordinary user edits; no undo entry is generated.
     }
 
+    fn finish_exit(&mut self) -> Task<Message> {
+        if let Some(Modal::GeodataImport { job, .. }) = &self.modal { job.cancel(); }
+        if let Some(Modal::KitDownload { progress, ftp_progress, .. }) = &self.modal { progress.cancel(); ftp_progress.cancel(); }
+        if let Some(job) = &self.ftp_job { job.cancel(); }
+        iced::exit()
+    }
+
     pub(crate) fn update(&mut self, m: Message) -> Task<Message> {
         // Autosave and diagnostic messages must not trigger the ordinary map/DEM scheduler.
         match &m {
+            Message::WindowCloseRequested => {
+                // Do not cancel jobs or discard the current editor state until
+                // saving succeeds or the operator explicitly accepts the loss.
+                match crate::try_save_session(self) {
+                    Ok(()) => return self.finish_exit(),
+                    Err(error) => {
+                        self.session_alert = Some(crate::SessionAlert::Exit(error));
+                        return Task::none();
+                    }
+                }
+            }
+            Message::DismissSessionAlert => {
+                self.session_alert = None;
+                return Task::none();
+            }
+            Message::ExitWithoutAutosave => {
+                if matches!(&self.session_alert, Some(crate::SessionAlert::Exit(_))) {
+                    return self.finish_exit();
+                }
+                return Task::none();
+            }
+            Message::KeyPressed(key, _) if self.session_alert.is_some() => {
+                if matches!(key, iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)) {
+                    self.session_alert = None;
+                }
+                return Task::none();
+            }
             Message::AutoSaveTick => {
+                if self.autosave.is_blocked() || self.session_alert.is_some() { return Task::none(); }
                 // Snapshot on the UI thread, serialize and sync on a worker.
                 let session = crate::build_session(self);
                 let autosave = self.autosave.clone();
@@ -799,13 +834,17 @@ impl App {
                     tokio::task::spawn_blocking(move || autosave.run(generation, session, false))
                         .await.unwrap_or_else(|e| {
                             eprintln!("FoxyXplorer: autosave worker failed: {e}");
-                            None
+                            Some((Duration::ZERO, Err(e.to_string())))
                         })
-                }, Message::AutoSaveFinished);
+                }, move |result| Message::AutoSaveFinished(generation, result));
             }
-            Message::AutoSaveFinished(elapsed) => {
-                if let (Some(perf), Some(elapsed)) = (&self.perf, elapsed) {
-                    perf.session_save.record(*elapsed);
+            Message::AutoSaveFinished(generation, result) => {
+                if let Some((elapsed, result)) = result {
+                    if let Some(perf) = &self.perf { perf.session_save.record(*elapsed); }
+                    if self.autosave.is_current(*generation) {
+                        self.autosave_error = result.as_ref().err().map(|error|
+                            crate::tf!("autosave_write_error", error = error));
+                    }
                 }
                 return Task::none();
             }
@@ -911,7 +950,7 @@ impl App {
             }
             self.sync_phase = crate::foxysync::Phase::Off;
             self.sync_generation = self.sync_generation.wrapping_add(1);
-            self.sync_scanning = false;
+            self.reset_sync_imports();
             self.sync_kit = None;
             self.sync_error = Some("Комплект изменён — FoxySync выключен".into());
         }
@@ -938,7 +977,8 @@ impl App {
     fn dispatch_message(&mut self, m: Message) -> Task<Message> {
         match m {
             Message::ImportProgressTick | Message::GeodataImportShowProgress(_) | Message::PerfTick | Message::PerfCopy | Message::PerfReset
-            | Message::AutoSaveTick | Message::AutoSaveFinished(_)
+            | Message::AutoSaveTick | Message::AutoSaveFinished(..)
+            | Message::WindowCloseRequested | Message::DismissSessionAlert | Message::ExitWithoutAutosave
             | Message::SidebarScrolled { .. } => return Task::none(),
             // --- View & Canvas ---
             Message::MapPressed(_) | Message::MapReleased(_)
@@ -1080,7 +1120,7 @@ impl App {
             | Message::KitDownloadFolderPicked(..) | Message::KitDownloadFinished(_)
             | Message::KitDownloadProgressTick | Message::KitDownloadCheckFtp(_)
             | Message::KitDownloadAcceptFtp | Message::KitDownloadFtpFinished(_) | Message::KitDownloadCopyFtpLog
-            | Message::WindowCloseRequested | Message::ModifiersChanged(_) | Message::OsmTileLoaded(..)
+            | Message::ModifiersChanged(_) | Message::OsmTileLoaded(..)
             | Message::OsmRetryTick
             | Message::StatusNoticeTick
             | Message::DemTick | Message::DemRendered(..) | Message::WikimapiaTick | Message::WikimapiaPage(..) | Message::WikimapiaDetails(..) | Message::None => {
@@ -1307,6 +1347,14 @@ impl App {
             });
         }
     }
+    /// Forget all import bookkeeping when replacing the session or restarting
+    /// synchronization. The network connection has its own generation.
+    fn reset_sync_imports(&mut self) {
+        self.sync_import_jobs.invalidate();
+        self.sync_imported.clear();
+        self.sync_owners.clear();
+    }
+
     fn apply_session(&mut self, sess: session::Session) {
         self.track_display_mode = crate::track_display::Mode::Properties;
         self.cancel_area_draft();
@@ -1326,9 +1374,7 @@ impl App {
         self.sync_dismissed = sess.sync_dismissed.clone();
         self.sync_track_slots = sess.sync_track_slots.clone();
         self.sync_waypoint_slots = sess.sync_waypoint_slots.clone();
-        self.sync_imported.clear();
-        self.sync_importing.clear();
-        self.sync_owners.clear();
+        self.reset_sync_imports();
         self.tracks = sess.tracks;
         self.waypoints = sess.waypoints;
         self.next_id = sess.next_id;
@@ -3373,6 +3419,7 @@ impl App {
                 self.wiki_points.clear();
                 self.tracks.clear();
                 self.waypoints.clear();
+                self.reset_sync_imports();
                 self.sync_dismissed = crate::foxysync::dismissed::Dismissed::default();
                 self.sync_track_slots.clear();
                 self.sync_waypoint_slots.clear();
@@ -3887,13 +3934,10 @@ impl App {
                         self.sync_phase = crate::foxysync::Phase::Waiting;
                         self.sync_kit = Some(kit.to_path_buf());
                         self.sync_generation = self.sync_generation.wrapping_add(1);
-                        self.sync_scanning = false;
+                        self.reset_sync_imports();
                         self.sync_track_count = 0;
                         self.sync_exchange_count = Some(0);
                         self.sync_received_seq = 0;
-                        self.sync_imported.clear();
-                        self.sync_importing.clear();
-                        self.sync_owners.clear();
                         self.sync_error = None;
                         let mut cfg = crate::config::load();
                         cfg.foxysync_role = self.sync_role.as_config().into();
@@ -3926,11 +3970,8 @@ impl App {
                 }
                 self.sync_phase = crate::foxysync::Phase::Off;
                 self.sync_generation = self.sync_generation.wrapping_add(1);
-                self.sync_scanning = false;
+                self.reset_sync_imports();
                 self.sync_kit = None;
-                self.sync_imported.clear();
-                self.sync_importing.clear();
-                self.sync_owners.clear();
                 self.sync_error = None;
                 return lock_task;
             }
@@ -3954,7 +3995,7 @@ impl App {
                         let snapshot = service.snapshot();
                         self.sync_phase = snapshot.phase;
                         self.sync_error = snapshot.message;
-                        if snapshot.peer_left && !matches!(&self.modal, Some(Modal::KitDownload { .. } | Modal::GeodataImport { .. } | Modal::WptImportConflicts { .. })) {
+                        if snapshot.peer_left && self.modal.is_none() && self.track_inspection.is_none() {
                             self.modal = Some(Modal::FoxySync);
                         }
                     }
@@ -3972,7 +4013,7 @@ impl App {
                     let before = self.sync_phase;
                     if before != snapshot.phase {
                         if ((before == crate::foxysync::Phase::Connected && snapshot.phase == crate::foxysync::Phase::Lost)
-                            || snapshot.peer_left) && !matches!(&self.modal, Some(Modal::KitDownload { .. } | Modal::GeodataImport { .. } | Modal::WptImportConflicts { .. })) {
+                            || snapshot.peer_left) && self.modal.is_none() && self.track_inspection.is_none() {
                             self.modal_drag_offset = Point::ORIGIN;
                             self.modal = Some(Modal::FoxySync);
                         }
@@ -3980,13 +4021,12 @@ impl App {
                     }
                     self.sync_error = snapshot.message;
                 }
-                if self.sync_phase == crate::foxysync::Phase::Off || self.sync_scanning {
+                if self.sync_phase == crate::foxysync::Phase::Off {
                     return Task::none();
                 }
                 let Some(kit) = self.sync_kit.as_deref() else { return Task::none(); };
-                self.sync_scanning = true;
                 let tracks = crate::foxysync::tracks_dir(kit);
-                let generation = self.sync_generation;
+                let Some(generation) = self.sync_import_jobs.begin_scan() else { return Task::none(); };
                 let coordinator = self.sync_role == crate::foxysync::Role::Coordinator;
                 return Task::perform(async move {
                     tokio::task::spawn_blocking(move || {
@@ -3995,27 +4035,27 @@ impl App {
                 }, move |result| Message::FoxySyncScanned(generation, result));
             }
             Message::FoxySyncScanned(generation, result) => {
-                if generation != self.sync_generation || self.sync_phase == crate::foxysync::Phase::Off {
+                if self.sync_phase == crate::foxysync::Phase::Off
+                    || !self.sync_import_jobs.finish_scan(generation) {
                     return Task::none();
                 }
-                self.sync_scanning = false;
                 match result {
                     Err(e) => self.sync_error = Some(e),
                     Ok(inventory) => {
                         self.sync_track_count = inventory.tracks;
                         self.sync_exchange_count = inventory.exchange;
                         if self.sync_role != crate::foxysync::Role::Coordinator { return Task::none(); }
-                        let tracks = crate::foxysync::tracks_dir(self.sync_kit.as_deref().unwrap());
+                        let Some(kit) = self.sync_kit.as_deref() else { return Task::none(); };
+                        let tracks = crate::foxysync::tracks_dir(kit);
                         let mut tasks = Vec::new();
                         for stamp in inventory.files {
-                            if self.sync_importing.len() >= 4 { break; }
+                            if self.sync_import_jobs.parse_slots_full() { break; }
                             let source = inventory.owned.get(&stamp.path).cloned();
-                            if (self.sync_imported.get(&stamp.path) == Some(&stamp)
-                                && self.sync_owners.get(&stamp.path) == Some(&source))
-                                || !self.sync_importing.insert(stamp.path.clone()) {
+                            if self.sync_imported.get(&stamp.path) == Some(&stamp)
+                                && self.sync_owners.get(&stamp.path) == Some(&source) {
                                 continue;
                             }
-                            let generation = self.sync_generation;
+                            let Some(generation) = self.sync_import_jobs.begin_parse(stamp.path.clone()) else { continue; };
                             let local = tracks.clone();
                             let grid = self.grid.clone();
                             tasks.push(Task::perform(async move {
@@ -4031,9 +4071,16 @@ impl App {
                 }
             }
             Message::FoxySyncFileParsed(generation, stamp, source, result) => {
-                if generation != self.sync_generation || self.sync_phase == crate::foxysync::Phase::Off
-                    || self.sync_role != crate::foxysync::Role::Coordinator { return Task::none(); }
-                self.sync_importing.remove(&stamp.path);
+                if self.sync_phase == crate::foxysync::Phase::Off
+                    || self.sync_role != crate::foxysync::Role::Coordinator
+                    || !self.sync_import_jobs.finish_parse(generation, &stamp.path) { return Task::none(); }
+                let Some(kit) = self.sync_kit.as_deref() else { return Task::none(); };
+                // The worker checked the stamp at the end of parsing, but the
+                // file may have been replaced before its message was delivered.
+                let path = crate::foxysync::tracks_dir(kit).join(&stamp.path);
+                if !crate::foxysync::auto_import::matches_stamp(&path, &stamp) {
+                    return Task::none(); // Retry using a fresh inventory.
+                }
                 match result {
                     Ok(Some(content)) => self.install_foxysync_content(&stamp, source.as_deref(), content),
                     Ok(None) => {
@@ -5806,6 +5853,8 @@ impl App {
             Message::KitPicked(Some(path)) => {
                 if matches!(&self.modal, Some(Modal::GeodataImport { .. })) { return Task::none(); }
                 if self.apply_kit(load_kit(&path)) {
+                    // Pending parses may have captured the previous grid.
+                    self.sync_import_jobs.invalidate();
                     if self.last_kit.as_deref() != Some(path.as_path()) {
                         // A new kit gets a new default remote folder; the first
                         // confirmed upload may replace it with the user's choice.
@@ -5914,13 +5963,6 @@ impl App {
                 }
             }
 
-            Message::WindowCloseRequested => {
-                if let Some(Modal::GeodataImport { job, .. }) = &self.modal { job.cancel(); }
-                if let Some(Modal::KitDownload { progress, ftp_progress, .. }) = &self.modal { progress.cancel(); ftp_progress.cancel(); }
-                if let Some(job) = &self.ftp_job { job.cancel(); }
-                save_session(self);
-                return iced::exit();
-            }
             Message::ModifiersChanged(mods) => {
                 self.modifiers = mods;
                 self.capture_marquee_alt();

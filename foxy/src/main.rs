@@ -716,7 +716,7 @@ pub(crate) enum Message {
     SaveWaypointsWptAppend, SaveWaypointsWptAppendPicked(Option<PathBuf>),
     ToggleAllWaypointsVisible, DeleteSelectedWaypoints,
     ModifiersChanged(Modifiers), SearchTracksChanged(String), SearchWaypointsChanged(String),
-    WindowCloseRequested,
+    WindowCloseRequested, DismissSessionAlert, ExitWithoutAutosave,
     OpenTrackProps(u64), CloseTrackProps, SaveTrackProps, SaveTrackPropsPicked(Option<PathBuf>),
     DraftDescChanged(String), DraftColorChanged([u8; 3]), DraftWidthChanged(String),
     DraftStyleChanged(domain::LineStyle), DraftTypeChanged(domain::PolyType),
@@ -810,7 +810,7 @@ pub(crate) enum Message {
     ExecuteProjection,
     ToggleTheme,
     AutoSaveTick,
-    AutoSaveFinished(Option<std::time::Duration>),
+    AutoSaveFinished(u64, Option<(std::time::Duration, Result<(), String>)>),
     OpenAbout,
     CloseAbout,
     OpenDataLicenses,
@@ -1011,13 +1011,26 @@ pub(crate) fn build_session(app: &App) -> session::Session {
     }
 }
 
-pub(crate) fn save_session(app: &App) {
+pub(crate) fn try_save_session(app: &mut App) -> Result<(), String> {
     let started = app.perf.as_ref().map(|_| std::time::Instant::now());
     let sess = build_session(app);
-    let _ = app.autosave.run(app.autosave.begin(), sess, true);
+    let result = app.autosave.run(app.autosave.begin(), sess, true)
+        .map(|(_, result)| result)
+        .unwrap_or_else(|| Err("autosave superseded".into()));
     if let (Some(perf), Some(started)) = (&app.perf, started) {
         perf.session_save.record(started.elapsed());
     }
+    app.autosave_error = result.as_ref().err().map(|error| crate::tf!("autosave_write_error", error = error));
+    result
+}
+
+pub(crate) fn save_session(app: &mut App) {
+    let _ = try_save_session(app);
+}
+
+pub(crate) enum SessionAlert {
+    Startup(String),
+    Exit(String),
 }
 
 /// Transient review state: never serialized. All selections are suggestions,
@@ -1088,13 +1101,12 @@ pub(crate) struct App {
     pub(crate) sync_kit: Option<PathBuf>,
     pub(crate) sync_error: Option<String>,
     pub(crate) sync_generation: u64,
-    pub(crate) sync_scanning: bool,
+    pub(crate) sync_import_jobs: foxysync::auto_import::ImportJobs,
     pub(crate) sync_track_count: usize,
     pub(crate) sync_exchange_count: Option<usize>,
     pub(crate) sync_received_seq: u64,
     /// Metadata revisions already imported into the live map.
     pub(crate) sync_imported: HashMap<PathBuf, foxysync::FileStamp>,
-    pub(crate) sync_importing: std::collections::HashSet<PathBuf>,
     /// A receipt may become visible after the file's metadata was scanned.
     pub(crate) sync_owners: HashMap<PathBuf, Option<PathBuf>>,
     pub(crate) sync_dismissed: foxysync::dismissed::Dismissed,
@@ -1126,6 +1138,8 @@ pub(crate) struct App {
     pub(crate) last_geom_ms: Cell<f64>,
     pub(crate) perf: Option<perf::Perf>,
     pub(crate) autosave: session::Autosave,
+    pub(crate) autosave_error: Option<String>,
+    pub(crate) session_alert: Option<SessionAlert>,
     pub(crate) last_bounds: Cell<Size>,
     pub(crate) osm_cache: osm::OsmCache,
     pub(crate) osm_client: reqwest::Client,
@@ -1442,11 +1456,11 @@ impl App {
                     sync_kit: None,
                     sync_error: None,
                     sync_generation: 0,
-                    sync_scanning: false,
+                    sync_import_jobs: foxysync::auto_import::ImportJobs::default(),
                     sync_track_count: 0,
                     sync_exchange_count: Some(0),
                     sync_received_seq: 0,
-                    sync_imported: HashMap::new(), sync_importing: std::collections::HashSet::new(),
+                    sync_imported: HashMap::new(),
                     sync_owners: HashMap::new(),
                     sync_dismissed: session.sync_dismissed.clone(),
                     sync_track_slots: session.sync_track_slots.clone(),
@@ -1455,7 +1469,7 @@ impl App {
                     canvas_cache: Cache::default(), grid_cache: Cache::default(), wiki_cache: Cache::default(), osm_canvas_cache: Cache::default(),
                     tracks_cache: canvas::tracks::TrackRenderCache::default(), track_display_mode: track_display::Mode::default(),
                     tile_handles: RefCell::new(ozf_cache::TileCache::new()), dragging: false, middle_panning: false, cursor: None, map_cursor_inside: false,
-                    status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), perf, autosave: session::Autosave::default(), last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
+                    status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), perf, autosave: session::Autosave::default(), autosave_error: None, session_alert: None, last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
                     osm_cache: osm::OsmCache::new(&cache_cfg), osm_client: osm::client(), osm_z: 0,
                     tracks: session.tracks,
                     waypoints: session.waypoints,
@@ -1532,11 +1546,11 @@ impl App {
             sync_kit: None,
             sync_error: None,
             sync_generation: 0,
-            sync_scanning: false,
+            sync_import_jobs: foxysync::auto_import::ImportJobs::default(),
             sync_track_count: 0,
             sync_exchange_count: Some(0),
                     sync_received_seq: 0,
-                    sync_imported: HashMap::new(), sync_importing: std::collections::HashSet::new(),
+                    sync_imported: HashMap::new(),
                     sync_owners: HashMap::new(),
                     sync_dismissed: foxysync::dismissed::Dismissed::default(),
                     sync_track_slots: HashMap::new(),
@@ -1544,7 +1558,7 @@ impl App {
             cx: 0.0, cy: 0.0, scale: 1.0,
             canvas_cache: Cache::default(), grid_cache: Cache::default(), wiki_cache: Cache::default(), osm_canvas_cache: Cache::default(), tracks_cache: canvas::tracks::TrackRenderCache::default(), track_display_mode: track_display::Mode::default(),
             tile_handles: RefCell::new(ozf_cache::TileCache::new()), dragging: false, middle_panning: false, cursor: None, map_cursor_inside: false,
-            status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), perf, autosave: session::Autosave::default(), last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
+            status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), perf, autosave: session::Autosave::default(), autosave_error: None, session_alert: None, last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
             osm_cache: osm::OsmCache::new(&cache_cfg), osm_client: osm::client(), osm_z: 0,
             tracks: Vec::new(), waypoints: Vec::new(), next_id: 0,
             selection: Selection::default(),
@@ -1941,7 +1955,13 @@ impl App {
 
     fn view(&self) -> Element<'_, Message> {
         let started = self.perf.as_ref().map(|_| std::time::Instant::now());
-        let element = self.view_inner();
+        let base = self.view_inner();
+        let element: Element<'_, Message> = if let Some(alert) = &self.session_alert {
+            stack![base, modal_backdrop(), container(self.view_session_alert(alert))
+                .center_x(Length::Fill).center_y(Length::Fill)].into()
+        } else {
+            stack![base].into()
+        };
         if let (Some(perf), Some(started)) = (&self.perf, started) {
             perf.view.record(started.elapsed());
         }
@@ -2072,7 +2092,9 @@ impl App {
                 layout = layout.push(self.view_top_toolbar());
             }
             layout = layout.push(map_row);
-            let displayed_status = if self.dem.is_loading() {
+            let displayed_status = if let Some(error) = &self.autosave_error {
+                error.as_str()
+            } else if self.dem.is_loading() {
                 t!("msg_0620")
             } else {
                 self.status_notice.as_ref()
@@ -2430,7 +2452,7 @@ fn main() -> iced::Result {
     // Read the autosave once, then reuse it for both window settings and App.
     let perf_enabled = std::env::args().skip(1).any(|arg| arg == "--perf");
     let started = perf_enabled.then(std::time::Instant::now);
-    let session = session::load_session();
+    let (session, startup_issue) = session::load_session();
     let first_session_read = started.map(|instant| instant.elapsed());
     
     #[cfg(target_os = "linux")]
@@ -2463,9 +2485,26 @@ fn main() -> iced::Result {
     i18n::set_lang("ru");   // default
     // Iced's boot callback implements Fn, not FnOnce. Move the session out
     // through interior mutability so the callback retains no duplicate data.
-    let startup_session = RefCell::new(session);
+    let startup_session = RefCell::new((session, startup_issue));
     iced::application(
-        move || App::new(initial_mode, first_session_read, startup_session.borrow_mut().take()),
+        move || {
+            let (session, issue) = std::mem::take(&mut *startup_session.borrow_mut());
+            let (mut app, task) = App::new(initial_mode, first_session_read, session);
+            if let Some(issue) = issue {
+                let detail = crate::tf!("autosave_read_error", path = issue.path.display(), error = issue.error);
+                let message = match issue.backup {
+                    Ok(path) => format!("{detail}\n\n{}", crate::tf!("autosave_recovery_copy", path = path.display())),
+                    Err(error) => {
+                        let reason = crate::tf!("autosave_recovery_blocked", error = error);
+                        app.autosave = session::Autosave::blocked(reason.clone());
+                        app.autosave_error = Some(reason.clone());
+                        format!("{detail}\n\n{reason}")
+                    }
+                };
+                app.session_alert = Some(SessionAlert::Startup(message));
+            }
+            (app, task)
+        },
         App::update,
         App::view,
     )

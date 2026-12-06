@@ -2942,5 +2942,49 @@
   "perf_import_apply": {
     "ru": "Проверка/применение пакета",
     "en": "Batch check/apply"
+  },
+  "autosave_read_title": {
+    "ru": "Не удалось восстановить сессию",
+    "en": "Could not restore session"
+  },
+  "autosave_read_error": {
+    "ru": "Не удалось прочитать файл {path}: {error}",
+    "en": "Could not read file {path}: {error}"
+  },
+  "autosave_recovery_copy": {
+    "ru": "Исходные данные сохранены в отдельном файле: {path}. Автосохранение новой сессии будет работать как обычно.",
+    "en": "The original data was copied to: {path}. Autosave of the new session will work normally."
+  },
+  "autosave_recovery_blocked": {
+    "ru": "Не удалось создать резервную копию: {error}. Автосохранение отключено до перезапуска, чтобы не потерять прежние данные. Сохраняйте текущую сессию вручную в другой файл.",
+    "en": "Could not create a recovery copy: {error}. Autosave is disabled until restart to protect the old data. Save the current session manually to a different file."
+  },
+  "autosave_continue": {
+    "ru": "Продолжить работу",
+    "en": "Continue"
+  },
+  "autosave_write_error": {
+    "ru": "Ошибка автосохранения: {error}",
+    "en": "Autosave failed: {error}"
+  },
+  "autosave_exit_title": {
+    "ru": "Не удалось сохранить сессию",
+    "en": "Could not save session"
+  },
+  "autosave_exit_explanation": {
+    "ru": "При выходе без сохранения последние изменения могут быть потеряны. Можно вернуться к работе и сохранить сессию в другой файл.",
+    "en": "Exiting without saving may lose recent changes. You can return and save the session to a different file."
+  },
+  "autosave_retry": {
+    "ru": "Повторить сохранение и выйти",
+    "en": "Retry saving and exit"
+  },
+  "autosave_return": {
+    "ru": "Вернуться к работе",
+    "en": "Return to the application"
+  },
+  "autosave_exit_without": {
+    "ru": "Выйти без автосохранения",
+    "en": "Exit without autosaving"
   }
 }

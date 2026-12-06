@@ -1282,6 +1282,39 @@ impl App {
     // =========================================================
     // Подтверждение Clear All
     // =========================================================
+    pub(crate) fn view_session_alert<'a>(&'a self, alert: &'a crate::SessionAlert) -> Element<'a, Message> {
+        let content = match alert {
+            crate::SessionAlert::Startup(detail) => column![
+                text(t!("autosave_read_title")).size(20),
+                text(detail.as_str()).size(14),
+                self.btn(t!("autosave_continue")).on_press(Message::DismissSessionAlert).width(Length::Fill),
+            ],
+            crate::SessionAlert::Exit(error) => column![
+                text(t!("autosave_exit_title")).size(20),
+                text(error.as_str()).size(14),
+                text(t!("autosave_exit_explanation")).size(14),
+                self.btn(t!("autosave_retry")).on_press(Message::WindowCloseRequested).width(Length::Fill),
+                self.btn_secondary(t!("autosave_return")).on_press(Message::DismissSessionAlert).width(Length::Fill),
+                self.btn_secondary(t!("autosave_exit_without")).on_press(Message::ExitWithoutAutosave).width(Length::Fill),
+            ],
+        }.spacing(10).padding(20);
+        container(scrollable(content))
+            .width(Length::Fixed((self.window_size.width - 32.0).min(540.0).max(1.0)))
+            .max_height((self.window_size.height - 32.0).max(1.0))
+            .style(|theme: &Theme| {
+                let palette = theme.extended_palette();
+                container::Style {
+                    background: Some(palette.background.base.color.into()),
+                    border: iced::Border {
+                        color: palette.background.strong.color,
+                        width: 1.0,
+                        radius: crate::ui::styles::border_radius().into(),
+                    },
+                    ..Default::default()
+                }
+            }).into()
+    }
+
     pub(crate) fn view_confirm_clear_all_modal<'a>(&'a self) -> Element<'a, Message> {
         let content = column![
             text(t!("msg_0166")).size(20),

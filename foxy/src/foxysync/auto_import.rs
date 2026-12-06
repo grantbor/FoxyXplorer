@@ -1,6 +1,6 @@
 //! Coordinator-side silent import of stable on-disk geographic files.
 //! No networking, no import-conflict dialogs, and no UI/Undo mutation here.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -14,6 +14,48 @@ pub struct Inventory {
     pub files: Vec<FileStamp>,
     /// local relative file path => sender's original relative path
     pub owned: HashMap<PathBuf, PathBuf>,
+}
+
+/// UI-side lifetime of scan/parse tasks, independent of the network worker.
+/// Replacing a session invalidates results even if the same kit stays paired.
+#[derive(Default)]
+pub(crate) struct ImportJobs {
+    generation: u64,
+    scanning: bool,
+    parsing: HashSet<PathBuf>,
+}
+
+impl ImportJobs {
+    pub(crate) fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.scanning = false;
+        self.parsing.clear();
+    }
+
+    pub(crate) fn begin_scan(&mut self) -> Option<u64> {
+        if self.scanning { return None; }
+        self.scanning = true;
+        Some(self.generation)
+    }
+
+    pub(crate) fn finish_scan(&mut self, generation: u64) -> bool {
+        if generation != self.generation || !self.scanning { return false; }
+        self.scanning = false;
+        true
+    }
+
+    pub(crate) fn parse_slots_full(&self) -> bool {
+        self.parsing.len() >= 4
+    }
+
+    pub(crate) fn begin_parse(&mut self, path: PathBuf) -> Option<u64> {
+        if self.parse_slots_full() || !self.parsing.insert(path) { return None; }
+        Some(self.generation)
+    }
+
+    pub(crate) fn finish_parse(&mut self, generation: u64, path: &Path) -> bool {
+        generation == self.generation && self.parsing.remove(path)
+    }
 }
 
 /// The ordinary scan runs in an asynchronous blocking worker; no full
@@ -30,7 +72,7 @@ pub fn inventory(tracks: &Path, coordinator: bool) -> Result<Inventory, String> 
     })
 }
 
-fn matches_stamp(path: &Path, expected: &FileStamp) -> bool {
+pub(crate) fn matches_stamp(path: &Path, expected: &FileStamp) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else { return false; };
     if !meta.is_file() || meta.file_type().is_symlink() || meta.len() != expected.size { return false; }
     let modified = meta.modified().ok()
@@ -64,6 +106,48 @@ pub fn load_stable(tracks: &Path, stamp: &FileStamp, active_grid: Option<&grid::
 mod tests {
     use super::*;
     #[test]
+    fn obsolete_scan_cannot_finish_new_session_scan() {
+        let mut jobs = ImportJobs::default();
+        let old = jobs.begin_scan().unwrap();
+        assert!(jobs.begin_scan().is_none());
+        jobs.invalidate();
+        let new = jobs.begin_scan().unwrap();
+        assert_ne!(old, new);
+        assert!(!jobs.finish_scan(old));
+        assert!(jobs.begin_scan().is_none());
+        assert!(jobs.finish_scan(new));
+        assert!(!jobs.finish_scan(new));
+    }
+
+    #[test]
+    fn obsolete_parse_cannot_remove_new_session_pending_file() {
+        let mut jobs = ImportJobs::default();
+        let path = PathBuf::from("route.gpx");
+        let old = jobs.begin_parse(path.clone()).unwrap();
+        jobs.invalidate();
+        let new = jobs.begin_parse(path.clone()).unwrap();
+        assert!(!jobs.finish_parse(old, &path));
+        assert!(jobs.begin_parse(path.clone()).is_none());
+        assert!(jobs.finish_parse(new, &path));
+        assert!(!jobs.finish_parse(new, &path));
+        assert!(jobs.begin_parse(path).is_some());
+    }
+
+    #[test]
+    fn parse_limit_and_reset_are_independent_of_scan() {
+        let mut jobs = ImportJobs::default();
+        let scan = jobs.begin_scan().unwrap();
+        for i in 0..4 {
+            assert_eq!(jobs.begin_parse(PathBuf::from(format!("{i}.gpx"))), Some(scan));
+        }
+        assert!(jobs.begin_parse(PathBuf::from("extra.gpx")).is_none());
+        assert!(jobs.finish_scan(scan));
+        assert!(jobs.begin_parse(PathBuf::from("extra.gpx")).is_none());
+        jobs.invalidate();
+        assert!(jobs.begin_parse(PathBuf::from("extra.gpx")).is_some());
+    }
+
+    #[test]
     fn stamp_detects_changes_and_ignores_non_geodata() {
         let root = std::env::temp_dir().join(format!("foxysync-auto-{}-{}",
             std::process::id(),
@@ -83,6 +167,19 @@ mod tests {
         fs::write(root.join("route.gpx"), b"changed-data").unwrap();
         assert!(!matches_stamp(&root.join("route.gpx"), file));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stamp_can_be_rechecked_after_successful_parse() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("route.gpx");
+        fs::write(&path, br#"<?xml version="1.0"?><gpx><wpt lat="55.1" lon="83.1"><name>Task</name></wpt></gpx>"#).unwrap();
+        let report = inventory(root.path(), true).unwrap();
+        let stamp = &report.files[0];
+        assert!(load_stable(root.path(), stamp, None).unwrap().is_some());
+        assert!(matches_stamp(&path, stamp));
+        fs::write(&path, b"replacement").unwrap();
+        assert!(!matches_stamp(&path, stamp));
     }
 
     #[test]
