@@ -108,7 +108,7 @@ impl Service {
     }
 
     fn rejected_file(&self, path: &Path) {
-        self.notice(format!("FoxySync: файл {} не передан: запрещён или превышен лимит 2OK", path.display()));
+        self.notice(format!("FoxySync: файл {} не передан: получатель отклонил файл (причина в журнале получателя)", path.display()));
     }
 
     pub fn confirm_pairing(&self) {
@@ -546,6 +546,41 @@ impl Receiving {
     }
 }
 
+// Wire paths use '/' on every OS. Accept the old Windows spelling as well,
+// but validate each component before constructing a native PathBuf.
+fn wire_component_valid(part: &str) -> bool {
+    !part.is_empty() && part != "." && part != ".."
+        && !part.contains(['/', '\\', ':', '\0'])
+        && !part.ends_with(['.', ' '])
+}
+
+fn encode_wire_path(path: &Path) -> Option<String> {
+    let parts = path.components().map(|component| {
+        let std::path::Component::Normal(name) = component else { return None; };
+        let name = name.to_str()?;
+        wire_component_valid(name).then_some(name)
+    }).collect::<Option<Vec<_>>>()?;
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn decode_wire_path(path: &str) -> Option<PathBuf> {
+    let mut relative = PathBuf::new();
+    for part in path.split(['/', '\\']) {
+        if !wire_component_valid(part) { return None; }
+        relative.push(part);
+    }
+    super::safe_relative(&relative).then_some(relative)
+}
+
+fn report_incoming_rejection(svc: &Service, path: &str, reason: &str) {
+    let message = format!("FoxySync: входящий файл {path:?} не принят: {reason}");
+    trace(&message);
+    // Avoid flooding the visible log on automatic retries of the same offer.
+    if svc.snapshot().last_event.as_deref() != Some(message.as_str()) {
+        svc.notice(message);
+    }
+}
+
 fn file_stamp_unchanged(tracks: &Path, stamp: &FileStamp) -> bool {
     let Ok(meta) = fs::symlink_metadata(tracks.join(&stamp.path)) else { return false; };
     if !meta.is_file() || meta.file_type().is_symlink() || meta.len() != stamp.size { return false; }
@@ -655,9 +690,13 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
                     if exchange_error.is_some() || exchange_store.as_ref()
                         .is_none_or(|store| store.is_received_owned(&next)) { continue; }
                 }
-                let Some(path) = next.path.to_str() else { continue; };
+                let Some(path) = encode_wire_path(&next.path) else {
+                    svc.notice(format!("FoxySync: исходящий файл {:?} не передан: имя несовместимо с форматом путей FoxySync", next.path));
+                    sent.insert(next.path.clone(), next);
+                    continue;
+                };
                 if let Err(e) = send.send(Wire::Offer {
-                    channel: next.channel, path: path.to_owned(),
+                    channel: next.channel, path,
                     size: next.size, modified_ns: next.modified_ns,
                 }).await { return Outcome::Lost(e); }
                 outgoing = Some(Outgoing::Offered(next));
@@ -682,14 +721,24 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
                     Wire::Goodbye => return receive_remote_goodbye(&mut send, &mut wire_rx).await,
                     Wire::Offer { channel, path, size, modified_ns } => {
                         if incoming.is_some() { return Outcome::Lost("Несколько одновременных файлов".into()); }
-                        let rel = PathBuf::from(path);
+                        let Some(rel) = decode_wire_path(&path) else {
+                            report_incoming_rejection(svc, &path, "Недопустимый относительный путь");
+                            if let Err(e) = send.send(Wire::Decision { send: false, rejected: true }).await { return Outcome::Lost(e); }
+                            continue;
+                        };
                         let offer = FileStamp { path: rel.clone(), channel, size, modified_ns };
-                        let permitted = super::classify(&rel) == Some(channel)
-                            && match channel {
-                                Channel::Tracks => role == Role::Coordinator && size <= transfer::MAX_GEO_FILE,
-                                Channel::Exchange => size <= super::MAX_EXCHANGE_FILE,
-                            };
-                        if !permitted {
+                        let rejection = if super::classify(&rel) != Some(channel) {
+                            Some("Недопустимый путь или расширение файла для этого канала")
+                        } else {
+                            match channel {
+                                Channel::Tracks if role != Role::Coordinator => Some("Треки вне 2OK может принимать только Координатор"),
+                                Channel::Tracks if size > transfer::MAX_GEO_FILE => Some("Превышен допустимый размер геоданных"),
+                                Channel::Exchange if size > super::MAX_EXCHANGE_FILE => Some("Превышен допустимый размер файла 2OK"),
+                                _ => None,
+                            }
+                        };
+                        if let Some(reason) = rejection {
+                            report_incoming_rejection(svc, &path, reason);
                             if let Err(e) = send.send(Wire::Decision { send: false, rejected: true }).await { return Outcome::Lost(e); }
                             continue;
                         }
@@ -699,13 +748,22 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
                                 !store.already_current(&offer)
                             }
                             Channel::Exchange => {
-                                if exchange_error.is_some() || exchange_store.as_ref()
-                                    .is_none_or(|store| !store.may_offer(&offer).unwrap_or(false)) {
-                                    // A large or unsafe attachment is rejected without disconnecting.
-                                    if let Err(e) = send.send(Wire::Decision { send: false, rejected: true }).await { return Outcome::Lost(e); }
-                                    continue;
+                                let check = match (&exchange_error, exchange_store.as_ref()) {
+                                    (Some(e), _) => Err(e.clone()),
+                                    (None, Some(store)) => store.may_offer(&offer).and_then(|allowed| {
+                                        if allowed { Ok(!store.already_current(&offer)) }
+                                        else { Err("Превышен лимит 2OK".into()) }
+                                    }),
+                                    (None, None) => Err("Хранилище 2OK ещё недоступно".into()),
+                                };
+                                match check {
+                                    Ok(needed) => needed,
+                                    Err(e) => {
+                                        report_incoming_rejection(svc, &path, &e);
+                                        if let Err(e) = send.send(Wire::Decision { send: false, rejected: true }).await { return Outcome::Lost(e); }
+                                        continue;
+                                    }
                                 }
-                                !exchange_store.as_ref().unwrap().already_current(&offer)
                             }
                         };
                         if needed {
@@ -722,7 +780,7 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
                             match started {
                                 Ok(value) => incoming = Some(value),
                                 Err(e) if channel == Channel::Exchange => {
-                                    trace(&format!("2OK offer rejected: {e}"));
+                                    report_incoming_rejection(svc, &path, &e);
                                     if let Err(e) = send.send(Wire::Decision { send: false, rejected: true }).await { return Outcome::Lost(e); }
                                     continue;
                                 }
@@ -1108,6 +1166,29 @@ async fn run_cartographer(svc: &Arc<Service>, manual_ip: String, tracks: PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_paths_are_portable_and_accept_legacy_windows_paths() {
+        let expected = Path::new("2OK").join("notes").join("task.txt");
+        assert_eq!(encode_wire_path(&expected).as_deref(), Some("2OK/notes/task.txt"));
+        for path in ["2OK/notes/task.txt", r"2OK\notes\task.txt"] {
+            let decoded = decode_wire_path(path).unwrap();
+            assert_eq!(decoded, expected);
+            assert_eq!(super::super::classify(&decoded), Some(Channel::Exchange));
+        }
+        assert_eq!(decode_wire_path("route.plt").unwrap(), PathBuf::from("route.plt"));
+    }
+
+    #[test]
+    fn wire_paths_reject_ambiguous_or_escaping_components() {
+        for path in ["", "/2OK/file.txt", r"\2OK\file.txt", r"C:\2OK\file.txt",
+            r"2OK\..\file.txt", "2OK/../file.txt", "2OK/./file.txt", "2OK//file.txt",
+            "2OK/file.txt/", "2OK/file.txt:stream", "2OK/file.txt.", "2OK/file.txt "] {
+            assert!(decode_wire_path(path).is_none(), "{path:?}");
+        }
+        #[cfg(unix)]
+        assert!(encode_wire_path(Path::new(r"2OK\file.txt")).is_none());
+    }
 
     #[test]
     fn distinct_signed_hello_payloads() {
