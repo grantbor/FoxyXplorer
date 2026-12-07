@@ -92,6 +92,25 @@ fn sidebar_insertion_gap(visible: bool) -> Element<'static, Message> {
         .into()
 }
 
+// Separate the docked sections without changing their internal row spacing.
+fn sidebar_section_separator() -> Element<'static, Message> {
+    container(Space::new().width(Length::Fill).height(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fixed(2.0))
+        .style(|theme: &iced::Theme| container::Style {
+            background: Some(theme.extended_palette().background.strong.color.into()),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn sidebar_section_title(icon: &'static [u8], title: String) -> Element<'static, Message> {
+    row![
+        lucide_iced::themed_icon(icon, 16.0),
+        text(title).size(14),
+    ].spacing(6).align_y(Alignment::Center).into()
+}
+
 // Shared by the search input and the visibility button in both layouts.
 const SIDEBAR_CONTROL_HEIGHT: f32 = 28.0;
 const SIDEBAR_SEARCH_LINE_HEIGHT: f32 = 16.0;
@@ -231,10 +250,12 @@ impl App {
         }
         column![
             self.view_maps_section(),
+            sidebar_section_separator(),
             self.view_tracks_section(false),
+            sidebar_section_separator(),
             self.view_waypoints_section(false),
         ]
-        .spacing(12)
+        .spacing(5)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -323,7 +344,8 @@ impl App {
             .unwrap_or("");
         
         let header = row![
-            text(format!("{} ({})", t!("msg_0180"), self.layers.len() + crate::BasemapSource::MENU.len())).size(14),
+            sidebar_section_title(lucide_iced::bytes::MAP,
+                format!("{} ({})", t!("msg_0180"), self.layers.len() + crate::BasemapSource::MENU.len())),
             Space::new().width(Length::Fill),
             if !kit_name.is_empty() {
                 text(kit_name).size(11).color(Color::from_rgb(0.6, 0.6, 0.6))
@@ -359,7 +381,8 @@ impl App {
     }
 
     fn view_tracks_section(&self, floating: bool) -> Element<'_, Message> {
-        let header = text(format!("{} ({})", t!("msg_0204"), self.tracks.len())).size(14);
+        let header = sidebar_section_title(lucide_iced::bytes::AUDIO_WAVEFORM,
+            format!("{} ({})", t!("msg_0204"), self.tracks.len()));
 
         let cols = row![
             Space::new().width(24.0),
@@ -662,7 +685,8 @@ impl App {
     }
 
     fn view_waypoints_section(&self, floating: bool) -> Element<'_, Message> {
-        let header = text(format!("{} ({})", t!("msg_0205"),  self.waypoints.len())).size(14);
+        let header = sidebar_section_title(lucide_iced::bytes::LAYOUT_GRID_CIRCLES,
+            format!("{} ({})", t!("msg_0205"), self.waypoints.len()));
 
         let cols = row![
             Space::new().width(24.0),
