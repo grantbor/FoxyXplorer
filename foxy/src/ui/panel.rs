@@ -92,6 +92,10 @@ fn sidebar_insertion_gap(visible: bool) -> Element<'static, Message> {
         .into()
 }
 
+// Shared by the search input and the visibility button in both layouts.
+const SIDEBAR_CONTROL_HEIGHT: f32 = 28.0;
+const SIDEBAR_SEARCH_LINE_HEIGHT: f32 = 16.0;
+
 // Use a conservative viewport bound (the whole window) rather than the
 // measured section height, which can change when a toolbar or panel changes.
 // A full window above the reported offset also covers the native scrollbar
@@ -120,11 +124,17 @@ fn sidebar_space(rows: usize) -> Space {
     Space::new().height(Length::Fixed(rows as f32 * sidebar_row_step()))
 }
 
+// The query must already be lowercased. Share this predicate with range
+// selection so the displayed rows and selectable rows cannot diverge.
+pub(crate) fn sidebar_name_matches(name: &str, query: &str) -> bool {
+    query.is_empty() || name.to_lowercase().contains(query)
+}
+
 // Avoid allocating a list of indices for the common, unfiltered case.
 fn sidebar_filter_indices<'a>(names: impl Iterator<Item = &'a str>, query: &str) -> Option<Vec<usize>> {
     if query.is_empty() { return None; }
     Some(names.enumerate().filter_map(|(index, name)|
-        name.to_lowercase().contains(query).then_some(index)).collect())
+        sidebar_name_matches(name, query).then_some(index)).collect())
 }
 
 impl App {
@@ -137,12 +147,16 @@ impl App {
     ) -> Element<'a, Message> {
         let mut pad = crate::ui::styles::input_padding();
         pad.right += 22.0;
+        let vertical = (SIDEBAR_CONTROL_HEIGHT - SIDEBAR_SEARCH_LINE_HEIGHT) / 2.0;
+        pad.top = vertical;
+        pad.bottom = vertical;
 
         let input = text_input(placeholder, value)
             .padding(pad)
             .style(crate::ui::styles::text_input)
             .on_input(on_input)
-            .size(12);
+            .size(12)
+            .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(SIDEBAR_SEARCH_LINE_HEIGHT)));
 
         // Второй слой stack! присутствует всегда — либо кнопка, либо пустышка.
         // Это стабилизирует дерево виджетов, и text_input не пересоздаётся.
@@ -167,7 +181,7 @@ impl App {
             .into()
         };
 
-        stack![
+        container(stack![
             input,
             container(trailing)
                 .width(Length::Fill)
@@ -175,10 +189,42 @@ impl App {
                 .align_x(Alignment::End)
                 .align_y(Alignment::Center)
                 .padding([0, 3]),
-        ]
+        ])
+        .width(Length::Fill)
+        .height(Length::Fixed(SIDEBAR_CONTROL_HEIGHT))
+        .align_y(Alignment::Center)
         .into()
     }
-    
+
+    fn sidebar_list_controls(&self, kind: SidebarKind) -> Element<'_, Message> {
+        let (all_visible, toggle, hide_hint, show_hint, placeholder, query, change):
+            (bool, Message, &str, &str, &str, &str, fn(String) -> Message) = match kind {
+            SidebarKind::Tracks => (
+                self.tracks.iter().all(|t| t.visible), Message::ToggleAllTracksVisible,
+                t!("msg_0080"), t!("msg_0081"), t!("msg_0082"),
+                &self.search_tracks, Message::SearchTracksChanged,
+            ),
+            SidebarKind::Waypoints => (
+                self.waypoints.iter().all(|w| w.visible), Message::ToggleAllWaypointsVisible,
+                t!("msg_0099"), t!("msg_0100"), t!("msg_0101"),
+                &self.search_waypoints, Message::SearchWaypointsChanged,
+            ),
+        };
+        row![
+            with_tooltip(
+                self.icon_button(lucide_iced::bytes::EYE, toggle)
+                    .width(Length::Fixed(SIDEBAR_CONTROL_HEIGHT))
+                    .height(Length::Fixed(SIDEBAR_CONTROL_HEIGHT)),
+                if all_visible { hide_hint } else { show_hint },
+            ),
+            self.search_input(placeholder, query, change, change(String::new())),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+    }
+
     pub(crate) fn view_right_panel(&self) -> Element<'_, Message> {
         if self.track_inspection.is_some() {
             return self.view_recovery_panel();
@@ -210,9 +256,25 @@ impl App {
         };
         let open = self.fullscreen_lists.open == Some(kind);
         let icon = if open { lucide_iced::bytes::CHEVRON_DOWN } else { lucide_iced::bytes::CHEVRON_RIGHT };
-        mouse_area(container(row![
-            lucide_iced::themed_icon(icon, 14.0), text(title).size(14),
+        // Only the title/chevron is a drag handle. The search field and
+        // visibility button are siblings, never children of this mouse_area.
+        let handle = mouse_area(container(row![
+            lucide_iced::themed_icon(icon, 14.0),
+            text(title).size(14).wrapping(iced::widget::text::Wrapping::None),
         ].spacing(6).align_y(Alignment::Center))
+            .width(if open { Length::FillPortion(2) } else { Length::Fill })
+            .height(Length::Fixed(crate::fullscreen_lists::HEADER_HEIGHT))
+            .align_y(Alignment::Center)
+            .clip(true))
+            .on_press(Message::FullscreenHeaderPressed(kind))
+            .interaction(if self.fullscreen_lists.dragging() { iced::mouse::Interaction::Grabbing }
+                else { iced::mouse::Interaction::Grab });
+        let mut header = row![handle].spacing(6).align_y(Alignment::Center);
+        if open {
+            header = header.push(container(self.sidebar_list_controls(kind))
+                .width(Length::FillPortion(3)));
+        }
+        container(header)
             .width(Length::Fill)
             .height(Length::Fixed(crate::fullscreen_lists::HEADER_HEIGHT))
             .padding([0, 8]).align_y(Alignment::Center)
@@ -223,10 +285,7 @@ impl App {
                     border: iced::Border { color: p.background.strong.color, width: 1.0, ..Default::default() },
                     ..Default::default()
                 }
-            }))
-            .on_press(Message::FullscreenHeaderPressed(kind))
-            .interaction(if self.fullscreen_lists.dragging() { iced::mouse::Interaction::Grabbing }
-                else { iced::mouse::Interaction::Grab })
+            })
             .into()
     }
 
@@ -302,21 +361,6 @@ impl App {
     fn view_tracks_section(&self, floating: bool) -> Element<'_, Message> {
         let header = text(format!("{} ({})", t!("msg_0204"), self.tracks.len())).size(14);
 
-        let all_visible = self.tracks.iter().all(|t| t.visible);
-        let top_bar = row![
-            with_tooltip(
-                self.icon_button(lucide_iced::bytes::EYE, Message::ToggleAllTracksVisible),
-                if all_visible { t!("msg_0080") } else { t!("msg_0081") }
-            ),
-            self.search_input(
-                t!("msg_0082"),
-                &self.search_tracks,
-                Message::SearchTracksChanged,
-                Message::SearchTracksChanged(String::new()),
-            ),
-        ]
-        .spacing(4);
-
         let cols = row![
             Space::new().width(24.0),
             Space::new().width(16.0),
@@ -325,7 +369,7 @@ impl App {
             container(text(t!("msg_0085")).size(11)).width(Length::Fixed(60.0)).align_x(Alignment::End),
         ].spacing(4);
 
-        let query = if floating { String::new() } else { self.search_tracks.to_lowercase() };
+        let query = self.search_tracks.to_lowercase();
         // Use the same temporary colors as the map, including hidden and filtered tracks.
         let display_colors = self.track_display_mode.colors(&self.tracks);
         let mut list = column![].spacing(0).padding([0.0, 12.0]);
@@ -601,7 +645,7 @@ impl App {
 
         column![
             header,
-            container(top_bar).padding(2),
+            container(self.sidebar_list_controls(SidebarKind::Tracks)).padding(2),
             container(cols).padding(2),
             container(scrollable(list)
                 .id(crate::TRACKS_SIDEBAR_SCROLL_ID)
@@ -620,20 +664,6 @@ impl App {
     fn view_waypoints_section(&self, floating: bool) -> Element<'_, Message> {
         let header = text(format!("{} ({})", t!("msg_0205"),  self.waypoints.len())).size(14);
 
-        let all_visible = self.waypoints.iter().all(|w| w.visible);
-        let top_bar = row![
-            with_tooltip(
-                self.icon_button(lucide_iced::bytes::EYE, Message::ToggleAllWaypointsVisible),
-                if all_visible { t!("msg_0099") } else { t!("msg_0100") }
-            ),
-            self.search_input(
-                t!("msg_0101"),
-                &self.search_waypoints,
-                Message::SearchWaypointsChanged,
-                Message::SearchWaypointsChanged(String::new()),
-            ),
-        ].spacing(4);
-
         let cols = row![
             Space::new().width(24.0),
             Space::new().width(14.0),
@@ -643,7 +673,7 @@ impl App {
                 .width(Length::Fixed(100.0)).align_x(Alignment::End),
         ].spacing(4);
 
-        let query = if floating { String::new() } else { self.search_waypoints.to_lowercase() };
+        let query = self.search_waypoints.to_lowercase();
         let mut list = column![].spacing(0).padding([0.0, 12.0]);
         // Keep the same 2 px row spacing at all times; the insertion marker
         // replaces the empty gap instead of occupying the middle of a row.
@@ -916,7 +946,7 @@ impl App {
 
         column![
             header,
-            container(top_bar).padding(2),
+            container(self.sidebar_list_controls(SidebarKind::Waypoints)).padding(2),
             container(cols).padding(2),
             container(scrollable(list)
                 .id(crate::WAYPOINTS_SIDEBAR_SCROLL_ID)

@@ -91,6 +91,26 @@ fn is_session_removal_message(message: &Message) -> bool {
         | Message::DeleteSelectedMapObjects)
 }
 
+/// Extend the selection by a range of matching sidebar rows, including rows
+/// outside the virtualized viewport. A missing/filtered-out anchor starts a
+/// new range at the clicked row; a stale target does not select anything.
+fn select_sidebar_range<'a>(
+    items: impl Iterator<Item = (u64, &'a str)>,
+    query: &str,
+    anchor: Option<u64>,
+    target: u64,
+    selected: &mut HashSet<u64>,
+) {
+    let query = query.to_lowercase();
+    let rows: Vec<u64> = items
+        .filter(|(_, name)| crate::ui::panel::sidebar_name_matches(name, &query))
+        .map(|(id, _)| id)
+        .collect();
+    let Some(end) = rows.iter().position(|&id| id == target) else { return; };
+    let start = anchor.and_then(|a| rows.iter().position(|&id| id == a)).unwrap_or(end);
+    selected.extend(rows[start.min(end)..=start.max(end)].iter().copied());
+}
+
 /// Reorder in place; source and destination refer to the current unfiltered list.
 /// IDs, object contents, and selection are unchanged; only ordering changes.
 fn move_to_index<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool {
@@ -1158,40 +1178,34 @@ impl App {
     // If a search hides the clicked map object, clear only that filter.
     // The index is calculated from the actually rendered sidebar rows.
     fn reveal_track_in_sidebar(&mut self, id: u64) -> Option<Task<Message>> {
-        if self.compact_view {
-            if self.fullscreen_lists.open != Some(crate::SidebarKind::Tracks) { return None; }
-            let row = self.tracks.iter().position(|item| item.id == id)?;
-            self.sidebar_tracks_y = row as f32 * (crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING);
-            return Some(sidebar_scroll_to(crate::TRACKS_SIDEBAR_SCROLL_ID, self.sidebar_tracks_y));
+        if self.compact_view && self.fullscreen_lists.open != Some(crate::SidebarKind::Tracks) {
+            return None;
         }
         let track = self.tracks.iter().find(|t| t.id == id)?;
         let query = self.search_tracks.to_lowercase();
-        if !track.name.to_lowercase().contains(&query) {
+        if !crate::ui::panel::sidebar_name_matches(&track.name, &query) {
             self.search_tracks.clear();
         }
         let query = self.search_tracks.to_lowercase();
         let row = self.tracks.iter()
-            .filter(|t| t.name.to_lowercase().contains(&query))
+            .filter(|t| crate::ui::panel::sidebar_name_matches(&t.name, &query))
             .position(|t| t.id == id)?;
         self.sidebar_tracks_y = row as f32 * (crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING);
         Some(sidebar_scroll_to(crate::TRACKS_SIDEBAR_SCROLL_ID, self.sidebar_tracks_y))
     }
 
     fn reveal_waypoint_in_sidebar(&mut self, id: u64) -> Option<Task<Message>> {
-        if self.compact_view {
-            if self.fullscreen_lists.open != Some(crate::SidebarKind::Waypoints) { return None; }
-            let row = self.waypoints.iter().position(|item| item.id == id)?;
-            self.sidebar_waypoints_y = row as f32 * (crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING);
-            return Some(sidebar_scroll_to(crate::WAYPOINTS_SIDEBAR_SCROLL_ID, self.sidebar_waypoints_y));
+        if self.compact_view && self.fullscreen_lists.open != Some(crate::SidebarKind::Waypoints) {
+            return None;
         }
         let waypoint = self.waypoints.iter().find(|w| w.id == id)?;
         let query = self.search_waypoints.to_lowercase();
-        if !waypoint.name.to_lowercase().contains(&query) {
+        if !crate::ui::panel::sidebar_name_matches(&waypoint.name, &query) {
             self.search_waypoints.clear();
         }
         let query = self.search_waypoints.to_lowercase();
         let row = self.waypoints.iter()
-            .filter(|w| w.name.to_lowercase().contains(&query))
+            .filter(|w| crate::ui::panel::sidebar_name_matches(&w.name, &query))
             .position(|w| w.id == id)?;
         self.sidebar_waypoints_y = row as f32 * (crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING);
         Some(sidebar_scroll_to(crate::WAYPOINTS_SIDEBAR_SCROLL_ID, self.sidebar_waypoints_y))
@@ -2379,6 +2393,7 @@ impl App {
                 if self.compact_view && self.modal.is_none() && self.context_menu.is_none() {
                     let position = self.fullscreen_lists_bounds().position();
                     self.fullscreen_lists.begin(kind, self.global_cursor, position);
+                    self.search_focused = false;
                     self.map_cursor_inside = false;
                     self.tracks_cache.clear();
                 }
@@ -4259,19 +4274,11 @@ impl App {
                     let shift = self.modifiers.shift();
 
                     if shift {
-                        if let Some(last_id) = self.last_track_clicked {
-                            if let (Some(start), Some(end)) = (
-                                self.tracks.iter().position(|t| t.id == last_id),
-                                self.tracks.iter().position(|t| t.id == id),
-                            ) {
-                                let (min, max) = if start < end { (start, end) } else { (end, start) };
-                                for i in min..=max {
-                                    self.selection.tracks.insert(self.tracks[i].id);
-                                }
-                            }
-                        } else {
-                            self.selection.tracks.insert(id);
-                        }
+                        select_sidebar_range(
+                            self.tracks.iter().map(|t| (t.id, t.name.as_str())),
+                            &self.search_tracks, self.last_track_clicked, id,
+                            &mut self.selection.tracks,
+                        );
                     } else if ctrl {
                         if !self.selection.tracks.remove(&id) {
                             self.selection.tracks.insert(id);
@@ -4868,19 +4875,11 @@ impl App {
                     let shift = self.modifiers.shift();
 
                     if shift {
-                        if let Some(last_id) = self.last_waypoint_clicked {
-                            if let (Some(start), Some(end)) = (
-                                self.waypoints.iter().position(|w| w.id == last_id),
-                                self.waypoints.iter().position(|w| w.id == id),
-                            ) {
-                                let (min, max) = if start < end { (start, end) } else { (end, start) };
-                                for i in min..=max {
-                                    self.selection.waypoints.insert(self.waypoints[i].id);
-                                }
-                            }
-                        } else {
-                            self.selection.waypoints.insert(id);
-                        }
+                        select_sidebar_range(
+                            self.waypoints.iter().map(|w| (w.id, w.name.as_str())),
+                            &self.search_waypoints, self.last_waypoint_clicked, id,
+                            &mut self.selection.waypoints,
+                        );
                     } else if ctrl {
                         if !self.selection.waypoints.remove(&id) {
                             self.selection.waypoints.insert(id);
@@ -6876,6 +6875,52 @@ mod tracklist_shared_boundary_split_tests {
         assert!(!split_segment_at_shared_point(&mut segments, 1, 1));
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].points.len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod sidebar_range_selection_tests {
+    use super::{select_sidebar_range, HashSet};
+
+    const ROWS: [(u64, &str); 5] = [
+        (11, "Veter1"), (22, "Lisa1"), (33, "VETER2"),
+        (44, "Lisa2"), (55, "veter3"),
+    ];
+
+    #[test]
+    fn filtered_range_excludes_nonmatching_rows_in_both_directions() {
+        for (start, end) in [(11, 55), (55, 11)] {
+            let mut selected = HashSet::from([start]);
+            select_sidebar_range(ROWS.into_iter(), "VeTeR", Some(start), end, &mut selected);
+            assert_eq!(selected, HashSet::from([11, 33, 55]));
+        }
+    }
+
+    #[test]
+    fn unfiltered_range_preserves_additive_selection() {
+        let mut selected = HashSet::from([11]);
+        select_sidebar_range(ROWS.into_iter(), "", Some(22), 44, &mut selected);
+        assert_eq!(selected, HashSet::from([11, 22, 33, 44]));
+    }
+
+    #[test]
+    fn hidden_missing_or_absent_anchor_starts_at_clicked_row() {
+        for anchor in [Some(22), Some(999), None] {
+            let mut selected = HashSet::new();
+            select_sidebar_range(ROWS.into_iter(), "veter", anchor, 55, &mut selected);
+            assert_eq!(selected, HashSet::from([55]));
+        }
+        let mut selected = HashSet::from([11]);
+        select_sidebar_range(ROWS.into_iter(), "veter", Some(11), 44, &mut selected);
+        assert_eq!(selected, HashSet::from([11]));
+    }
+
+    #[test]
+    fn range_includes_matching_rows_outside_virtualized_viewport() {
+        let mut selected = HashSet::new();
+        select_sidebar_range((0..1000).map(|id| (id, if id % 2 == 0 { "veter" } else { "lisa" })),
+            "veter", Some(0), 998, &mut selected);
+        assert_eq!(selected, (0..1000).step_by(2).collect::<HashSet<u64>>());
     }
 }
 

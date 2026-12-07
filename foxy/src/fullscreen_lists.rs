@@ -3,6 +3,9 @@ use crate::SidebarKind;
 use iced::{Point, Rectangle, Size};
 
 pub(crate) const HEADER_HEIGHT: f32 = 34.0;
+// Keep space for the title/drag handle and the two header controls even
+// when the ordinary sidebar has been resized to its 200 px minimum.
+const PREFERRED_MIN_WIDTH: f32 = 320.0;
 const MARGIN: f32 = 8.0;
 const TOOLBAR_RIGHT: f32 = 64.0;
 // The two existing status rows stay unobstructed.
@@ -35,7 +38,8 @@ pub(crate) fn body_height(window: Size, count: usize) -> f32 {
 
 impl FullscreenLists {
     pub(crate) fn bounds(&self, window: Size, preferred_width: f32, tracks: usize, waypoints: usize) -> Rectangle {
-        let width = preferred_width.min((window.width - TOOLBAR_RIGHT - MARGIN).max(0.0));
+        let width = preferred_width.max(PREFERRED_MIN_WIDTH)
+            .min((window.width - TOOLBAR_RIGHT - MARGIN).max(0.0));
         let height = 2.0 * HEADER_HEIGHT + match self.open {
             Some(SidebarKind::Tracks) => body_height(window, tracks),
             Some(SidebarKind::Waypoints) => body_height(window, waypoints),
@@ -130,6 +134,20 @@ mod tests {
         assert_eq!(body_height(window, 0), 0.0);
         assert_eq!(body_height(window, 1), 36.0);
         assert_eq!(body_height(window, 100), 675.0);
+    }
+
+    #[test]
+    fn header_controls_keep_room_without_exceeding_available_window() {
+        let mut panel = FullscreenLists::default();
+        let window = Size::new(1200.0, 900.0);
+        let collapsed = panel.bounds(window, 200.0, 10, 10);
+        assert_eq!(collapsed.width, PREFERRED_MIN_WIDTH);
+        panel.open = Some(SidebarKind::Tracks);
+        assert_eq!(panel.bounds(window, 200.0, 10, 10).width, collapsed.width);
+        assert_eq!(panel.bounds(window, 400.0, 10, 10).width, 400.0);
+        let small = panel.bounds(Size::new(300.0, 480.0), 200.0, 10, 10);
+        assert_eq!(small.width, 300.0 - TOOLBAR_RIGHT - MARGIN);
+        assert!(small.x + small.width <= 300.0 - MARGIN);
     }
 
     #[test]
