@@ -851,6 +851,10 @@
     "ru": "Список точек",
     "en": "Track point list"
   },
+  "tracklist_distance": {
+    "ru": "Расстояние",
+    "en": "Distance"
+  },
   "msg_0208": {
     "ru": "Курсор:",
     "en": "Cursor position:"

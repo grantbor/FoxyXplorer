@@ -442,7 +442,16 @@ impl App {
         &'a self,
         state: &'a crate::TrackListState,
     ) -> Element<'a, Message> {
-        let track_name = self.tracks.iter().find(|t| t.id == state.track_id).map(|t| t.name.as_str()).unwrap_or(crate::t!("msg_0420"));
+        let track_name = state.source_track.name.as_str();
+        let distance_m = state.source_track.cached_distance_m;
+        let distance = if distance_m >= 1000.0 {
+            format!("{:.1} {}", distance_m / 1000.0, t!("msg_0259"))
+        } else {
+            format!("{:.0} {}", distance_m, t!("msg_0258"))
+        };
+        let title = format!("{} - {}    |    {} - {}    |    {} - {}",
+            t!("msg_0207"), track_name, t!("msg_0084"), state.rows.len(),
+            t!("tracklist_distance"), distance);
         let modal_width = (self.window_size.width - 32.0).min(1240.0).max(1.0);
         // Header and body share exact column widths, including when the body
         // has a vertical scrollbar. Narrow windows scroll both horizontally.
@@ -585,7 +594,7 @@ impl App {
             // Заголовок с кнопкой закрытия
             row![
                 mouse_area(
-                    container(text(format!("{} - {}", t!("msg_0207"), track_name)).size(18))
+                    container(text(title).size(18))
                         .width(Length::Fill)
                         .padding(4)
                         .style(|theme: &Theme| {
