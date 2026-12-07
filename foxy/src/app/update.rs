@@ -982,7 +982,7 @@ impl App {
             | Message::SidebarScrolled { .. } => return Task::none(),
             // --- View & Canvas ---
             Message::MapPressed(_) | Message::MapReleased(_)
-            | Message::MapMiddlePressed(_) | Message::MapMiddleReleased | Message::CircleDragReleased | Message::Moved(_) | Message::MapCursorExited | Message::Scrolled(_)
+            | Message::MapMiddlePressed(_) | Message::MapMiddleReleased | Message::MapGestureReleased | Message::CircleDragReleased | Message::Moved(_) | Message::MapCursorExited | Message::Scrolled(_)
             | Message::Fit | Message::WindowResized(_) | Message::WindowMoved(_)
             | Message::DividerPressed | Message::DividerReleased | Message::CursorMoved(_)
             | Message::FullscreenHeaderPressed(_) | Message::FullscreenPointerReleased
@@ -1902,6 +1902,25 @@ impl App {
         self.tracks_cache.clear();
     }
 
+    fn new_drawn_track(&self, points: Vec<domain::TrackPoint>, color: [u8; 3]) -> domain::Track {
+        let name = crate::tf!("new_track_name", id = self.next_id);
+        let mut track = domain::Track {
+            id: self.next_id, name: name.clone(), color, visible: true,
+            segments: vec![domain::TrackSegment { points }].into(),
+            source: domain::FileSource::New,
+            props: domain::TrackProps { description: name, line_color: color, ..Default::default() },
+            area: None, cached_points: 0, cached_distance_m: 0.0,
+        };
+        domain::recompute_track_stats(&mut track);
+        track
+    }
+
+    fn drawing_color(&self, target: Option<u64>) -> [u8; 3] {
+        target.and_then(|id| self.tracks.iter().find(|t| t.id == id))
+            .map(|t| t.props.line_color)
+            .unwrap_or_else(|| crate::widgets::palette::random_track_color(&self.palette))
+    }
+
     fn finish_freehand(&mut self) {
         if !self.freehand_is_drawing { return; }
         self.freehand_is_drawing = false;
@@ -1951,22 +1970,7 @@ impl App {
                 self.status = crate::tf!("msg_0377", before = before, after = after);
             }
         } else {
-            let new_name = format!("Track{}", self.next_id);
-            let mut new_track = domain::Track {
-                id: self.next_id,
-                name: new_name.clone(),
-                color: [0x2a, 0x7f, 0xff],
-                visible: true,
-                segments: vec![domain::TrackSegment { points: simplified }].into(),
-                source: domain::FileSource::New,
-                props: domain::TrackProps {
-                    description: new_name,
-                    ..Default::default()
-                },
-                area: None, cached_points: 0,
-                cached_distance_m: 0.0,
-            };
-            domain::recompute_track_stats(&mut new_track);
+            let new_track = self.new_drawn_track(simplified, dt.color);
             let new_id = new_track.id;
             self.next_id += 1;
             self.tracks.push(Arc::new(new_track));
@@ -2205,7 +2209,10 @@ impl App {
             let points: Vec<_> = self.ruler_points.iter().map(|&(lon, lat)| to_screen(lon, lat)).collect();
             let nearest = points.iter().enumerate().map(|(i, q)| (i, (p.x - q.x).hypot(p.y - q.y)))
                 .filter(|&(_, d)| d <= 12.0).min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((i, _)) = nearest {
+            let center_hit = crate::area::polygon_center_hit(&points, p);
+            if center_hit && !self.modifiers.control() && !self.modifiers.command() && !self.modifiers.shift() {
+                drag = Some(AreaDrag::Body);
+            } else if let Some((i, _)) = nearest {
                 if self.modifiers.control() || self.modifiers.command() {
                     if self.ruler_points.len() > 3 { self.ruler_points.remove(i); }
                     else { self.status = t!("area_min_vertices").into(); }
@@ -2219,8 +2226,6 @@ impl App {
                     self.ruler_points.insert(i + 1, to_geo(q));
                     drag = Some(AreaDrag::Vertex(i + 1));
                 }
-            } else if crate::area::contains(&points, p) {
-                drag = Some(AreaDrag::Body);
             }
         }
         if let Some(edit) = &mut self.area_edit { edit.drag = drag; }
@@ -2302,22 +2307,7 @@ impl App {
                 self.status = crate::tf!("msg_0379", count = dt.points.len());
             }
         } else {
-            let new_name = format!("Track{}", self.next_id);
-            let mut new_track = domain::Track {
-                id: self.next_id,
-                name: new_name.clone(),
-                color: [0x2a, 0x7f, 0xff],
-                visible: true,
-                segments: vec![domain::TrackSegment { points: new_pts }].into(),
-                source: domain::FileSource::New,
-                props: domain::TrackProps {
-                    description: new_name,
-                    ..Default::default()
-                },
-                area: None, cached_points: 0,
-                cached_distance_m: 0.0,
-            };
-            domain::recompute_track_stats(&mut new_track);
+            let new_track = self.new_drawn_track(new_pts, dt.color);
             let new_id = new_track.id;
             self.next_id += 1;
             self.tracks.push(Arc::new(new_track));
@@ -2335,6 +2325,14 @@ impl App {
     // =========================================================================
     // 1. Логика View (Панорамирование, зум, ресайз окна)
     // =========================================================================
+    fn finish_map_left_gesture(&mut self) {
+        if self.dragging || self.point_press_start.is_some() || self.rubber_band_start.is_some() {
+            if let Some(p) = self.cursor {
+                self.update_view(Message::MapReleased(p));
+            }
+        }
+    }
+
     fn update_view(&mut self, m: Message) {
         // MouseArea events and global subscriptions may reach update_view
         // independently of the map Canvas. A modal must block every map tool.
@@ -2342,17 +2340,25 @@ impl App {
             match m {
                 Message::MapPressed(_) | Message::MapMiddlePressed(_)
                 | Message::Moved(_) | Message::Scrolled(_) => return,
-                Message::MapReleased(_) => {
-                    // Avoid a stuck Pan drag if a modal appears mid-gesture.
+                Message::MapReleased(_) | Message::MapGestureReleased | Message::MapCursorExited => {
+                    if matches!(m, Message::MapCursorExited) { self.map_cursor_inside = false; }
+                    if !self.dragging && !self.moving_points && self.point_press_start.is_none()
+                        && self.rubber_band_start.is_none() { return; }
                     self.dragging = false;
+                    if self.moving_points { self.recompute_affected_tracks(); }
+                    self.moving_points = false;
+                    self.move_start_cursor = None;
+                    self.point_press_start = None;
+                    self.point_pressed_key = None;
+                    self.point_is_dragging = false;
+                    self.rubber_band_start = None;
+                    self.rubber_band_end = None;
+                    self.rubber_band_subtract = false;
+                    self.tracks_cache.clear();
                     return;
                 }
                 Message::MapMiddleReleased => {
                     self.middle_panning = false;
-                    return;
-                }
-                Message::MapCursorExited => {
-                    self.map_cursor_inside = false;
                     return;
                 }
                 _ => {}
@@ -2461,7 +2467,7 @@ impl App {
                             self.selection.points.clear();
                         }
 
-                        self.drawing_track = Some(DrawingTrack { points: Vec::new(), target_track_id: target });
+                        self.drawing_track = Some(DrawingTrack { points: Vec::new(), target_track_id: target, color: self.drawing_color(target) });
                     }
 
                     if let Some(dt) = &mut self.drawing_track {
@@ -2485,7 +2491,7 @@ impl App {
                     // Решение о target откладываем до первого Moved (см. ниже).
                     // Это защищает от случайного клика без Shift, который сбросил бы
                     // выделение до того, как началось реальное рисование.
-                    self.drawing_track = Some(DrawingTrack { points: vec![(lon, lat)], target_track_id: None });
+                    self.drawing_track = Some(DrawingTrack { points: vec![(lon, lat)], target_track_id: None, color: self.drawing_color(None) });
                     self.freehand_is_drawing = true;
                     self.tracks_cache.clear();
                 } else if self.active_tool == crate::Tool::Polygon {
@@ -2563,6 +2569,9 @@ impl App {
                                     let append = shift && self.selection.tracks.len() == 1;
                                     if append {
                                         dt.target_track_id = self.selection.tracks.iter().next().copied();
+                                        if let Some(track) = self.tracks.iter().find(|t| Some(t.id) == dt.target_track_id) {
+                                            dt.color = track.props.line_color;
+                                        }
                                     } else {
                                         dt.target_track_id = None;
                                         if !shift {
@@ -2590,8 +2599,10 @@ impl App {
                     self.refresh_status();
                 }
             }
+            Message::MapGestureReleased => self.finish_map_left_gesture(),
             Message::MapCursorExited => {
                 self.map_cursor_inside = false;
+                self.finish_map_left_gesture();
                 if self.area_edit.is_some()
                     || (self.active_tool == crate::Tool::Circle && self.circle_draft.is_some())
                     || (self.active_tool == crate::Tool::DrawTrack
@@ -2602,9 +2613,9 @@ impl App {
                 }
             }
             Message::MapReleased(p) => {
-                // A release belonging to the floating panel must not be
-                // interpreted as an empty click by the map point editor.
-                if self.compact_view && !self.dragging && self.area_edit.is_none()
+                // Ignore releases without a corresponding map press (including a
+                // duplicate from the global listener).
+                if !self.dragging && self.area_edit.is_none()
                     && matches!(self.active_tool, crate::Tool::SelectPoints | crate::Tool::SelectObjects)
                     && self.point_press_start.is_none() && self.rubber_band_start.is_none()
                 { return; }

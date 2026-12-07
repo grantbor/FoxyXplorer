@@ -74,6 +74,18 @@ pub(crate) fn nearest_on_segment(p: Point, a: Point, b: Point) -> (Point, f32) {
     (q, (p.x - q.x).hypot(p.y - q.y))
 }
 
+/// The label anchor and the polygon translation handle must agree exactly.
+pub(crate) fn polygon_center(points: &[Point]) -> Option<Point> {
+    if points.is_empty() { return None; }
+    let n = points.len() as f32;
+    Some(Point::new(points.iter().map(|p| p.x).sum::<f32>() / n,
+        points.iter().map(|p| p.y).sum::<f32>() / n))
+}
+
+pub(crate) fn polygon_center_hit(points: &[Point], p: Point) -> bool {
+    polygon_center(points).is_some_and(|center| (p.x - center.x).hypot(p.y - center.y) <= 8.0)
+}
+
 pub(crate) fn contains(points: &[Point], p: Point) -> bool {
     if points.len() < 3 { return false; }
     let mut inside = false;
@@ -91,6 +103,17 @@ pub(crate) fn contains(points: &[Point], p: Point) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polygon_translation_requires_center_handle_not_interior() {
+        let points = [Point::new(0.0, 0.0), Point::new(100.0, 0.0),
+            Point::new(100.0, 100.0), Point::new(0.0, 100.0)];
+        assert_eq!(polygon_center(&points), Some(Point::new(50.0, 50.0)));
+        assert!(polygon_center_hit(&points, Point::new(54.0, 53.0)));
+        assert!(contains(&points, Point::new(20.0, 20.0)));
+        assert!(!polygon_center_hit(&points, Point::new(20.0, 20.0)));
+        assert!(!polygon_center_hit(&[], Point::ORIGIN));
+    }
 
     #[test]
     fn track_context_menu_edit_actions_match_object_kind() {

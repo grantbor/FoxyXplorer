@@ -688,7 +688,7 @@ pub(crate) enum Message {
     SettingsWikimapiaKeyChanged(String), SettingsWikimapiaUseAppKeyChanged(bool),
     OpenWikimapiaInfo(u64, String), CloseWikimapiaInfo,
     WikimapiaDetails(u64, Result<wikimapia::Details, &'static str>),
-    Moved(Point), MapCursorExited, Scrolled(ScrollDelta), Fit,
+    Moved(Point), MapCursorExited, MapGestureReleased, Scrolled(ScrollDelta), Fit,
     UndoEdit, RedoEdit, SelectAllMapObjects, ClearMapSelection, DeleteSelectedMapObjects,
     PickKit, KitPicked(Option<PathBuf>),
     OpenKitDownload, CloseKitDownload, KitDownloadInput(String), KitDownloadStart,
@@ -966,6 +966,7 @@ pub(crate) enum FtpKind {
 pub(crate) struct DrawingTrack {
     pub points: Vec<(f64, f64)>, // (lon, lat)
     pub target_track_id: Option<u64>,
+    pub color: [u8; 3],
 }
 
 // A newly created waypoint is only committed when its properties are accepted.
@@ -1787,6 +1788,10 @@ impl App {
                     iced::Event::Mouse(
                         iced::mouse::Event::ButtonReleased(iced::mouse::Button::Middle)
                     ) => Some(Message::MapMiddleReleased),
+                    iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) =>
+                        Some(Message::MapGestureReleased),
+                    iced::Event::Mouse(iced::mouse::Event::CursorLeft)
+                    | iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::MapCursorExited),
                     _ => None,
                 }
             }),

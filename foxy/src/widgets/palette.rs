@@ -131,3 +131,26 @@ mod tests {
         }
     }
 }
+
+/// Ordinary tracks must not consume colors reserved for special callsigns.
+pub(crate) fn random_track_color(palette: &[[u8; 3]]) -> [u8; 3] {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut colors: Vec<_> = palette.iter().chain(EXTENDED_PALETTE.iter()).copied()
+        .filter(|&color| !crate::util::coords::exclusive_track_color(color)).collect();
+    colors.sort_unstable();
+    colors.dedup();
+    if colors.is_empty() { return [255, 0, 0]; }
+    let mut bytes = [0; 8];
+    if SystemRandom::new().fill(&mut bytes).is_err() { return [255, 0, 0]; }
+    colors[(u64::from_ne_bytes(bytes) % colors.len() as u64) as usize]
+}
+
+#[cfg(test)]
+#[test]
+fn drawn_tracks_use_only_allowed_palette_colors() {
+    for _ in 0..100 {
+        let color = random_track_color(&[]);
+        assert!(!crate::util::coords::exclusive_track_color(color));
+        assert!(EXTENDED_PALETTE.contains(&color) || color == [255, 0, 0]);
+    }
+}

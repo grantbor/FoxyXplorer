@@ -1359,7 +1359,7 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
             // ==========================================
             if let Some(dt) = &app.drawing_track {
                 if !dt.points.is_empty() {
-                    let color = Color::from_rgb8(0x2a, 0x7f, 0xff);
+                    let color = Color::from_rgb8(dt.color[0], dt.color[1], dt.color[2]);
                     let is_freehand = app.freehand_is_drawing;
                     
                     let screen_pts: Vec<Point> = dt.points.iter().map(|&(lon, lat)| {
@@ -1599,10 +1599,14 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                     // Preserve the open ruler's original label position. For a
                     // closed area all actual vertices contribute equally.
                     let center_count = if closed { n } else { n - 1 };
-                    let cx = screen_pts.iter().take(center_count).map(|p| p.x).sum::<f32>() / center_count as f32;
-                    let cy = screen_pts.iter().take(center_count).map(|p| p.y).sum::<f32>() / center_count as f32;
-                    if !preview && (cx < 0.0 || cx > bounds.width || cy < 0.0 || cy > bounds.height) { continue; }
-                    draw_area_info(frame, bounds, Point::new(cx, cy), name, &length_text, &area_text);
+                    let Some(center) = crate::area::polygon_center(&screen_pts[..center_count]) else { continue; };
+                    if !preview && (center.x < 0.0 || center.x > bounds.width || center.y < 0.0 || center.y > bounds.height) { continue; }
+                    draw_area_info(frame, bounds, center, name, &length_text, &area_text);
+                    if preview && closed {
+                        let marker = CanvasPath::circle(center, 4.0);
+                        frame.fill(&marker, Color::WHITE);
+                        frame.stroke(&marker, canvas::Stroke::default().with_color(color).with_width(1.5));
+                    }
                 }
             }
 

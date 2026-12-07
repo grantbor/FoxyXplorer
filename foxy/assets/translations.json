@@ -2986,5 +2986,9 @@
   "autosave_exit_without": {
     "ru": "Выйти без автосохранения",
     "en": "Exit without autosaving"
+  },
+  "new_track_name": {
+    "ru": "Новый трек #{id}",
+    "en": "New track #{id}"
   }
 }
