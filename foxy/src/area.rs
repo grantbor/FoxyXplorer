@@ -122,7 +122,7 @@ mod tests {
             id: 42, name: "Track".into(), color: [0, 0, 255], visible: true,
             segments: Default::default(), source: crate::domain::FileSource::New,
             props: crate::domain::TrackProps::default(), area: None,
-            cached_points: 0, cached_distance_m: 0.0,
+            needs_simplification: false, cached_points: 0, cached_distance_m: 0.0,
         };
         let base = || vec![ContextMenuItem::Label("Track".into()),
             ContextMenuItem::Action("List".into(), Message::OpenTrackList(42)),
@@ -240,7 +240,7 @@ mod persistence_tests {
             id: 1, name: "Area".into(), color: [255, 140, 0], visible: true,
             segments: Default::default(), source: FileSource::New,
             props: TrackProps { description: "Area".into(), ..Default::default() },
-            area: None, cached_points: 0, cached_distance_m: 0.0,
+            area: None, needs_simplification: false, cached_points: 0, cached_distance_m: 0.0,
         };
         install_geometry(&mut track, AreaKind::Polygon,
             polygon_ring(&[(10.0, 47.0), (10.01, 47.0), (10.01, 47.01)]).unwrap());

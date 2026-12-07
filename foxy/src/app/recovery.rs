@@ -1015,7 +1015,7 @@ mod inspection_selection_tests {
             id: 1, name: "BPLA: trk#1".into(), color: [0; 3], visible: true,
             segments: Default::default(), source: FileSource::New,
             props: domain::TrackProps::default(), area: None,
-            cached_points: 0, cached_distance_m: 0.0,
+            needs_simplification: false, cached_points: 0, cached_distance_m: 0.0,
         };
         assert!(is_uav_track(&track));
         track.name = "20240807_Bort1".into();
@@ -1040,7 +1040,7 @@ mod inspection_selection_tests {
         let track = domain::Track {
             id: 55, name: "edge".into(), color: [0,0,0], visible: true,
             segments: vec![TrackSegment { points }].into(), source: FileSource::New,
-            props: TrackProps::default(), area: None, cached_points: 0, cached_distance_m: 0.0,
+            props: TrackProps::default(), area: None, needs_simplification: false, cached_points: 0, cached_distance_m: 0.0,
         };
         let mut report = recovery::analyze_with_mode(&track, recovery::MovementMode::Vehicle);
         let ep=|start,end| Episode { segment:0, start, end,
@@ -1075,7 +1075,7 @@ mod inspection_selection_tests {
         let track=domain::Track {
             id: 12, name: "selection".into(), color: [0,0,0], visible:true,
             segments: vec![TrackSegment { points }].into(), source: FileSource::New,
-            props: TrackProps::default(), area: None, cached_points: 0, cached_distance_m:0.0,
+            props: TrackProps::default(), area: None, needs_simplification: false, cached_points: 0, cached_distance_m:0.0,
         };
         let report=recovery::analyze_with_mode(&track,recovery::MovementMode::Foot);
         let idx=report.ranges.iter().position(|r|r.start==10 && r.end==10).unwrap();
@@ -1099,7 +1099,7 @@ mod inspection_selection_tests {
         domain::Track { id: 77, name: "two-pass".into(), visible: true,
             color: [0,0,0], segments: vec![TrackSegment { points }].into(),
             source: FileSource::New, props: TrackProps::default(),
-            area: None, cached_points: 0, cached_distance_m: 0.0 }
+            area: None, needs_simplification: false, cached_points: 0, cached_distance_m: 0.0 }
     }
 
     #[test]
@@ -1217,7 +1217,7 @@ mod one_click_cleanup_tests {
         domain::Track {
             id: 12, name: "one-click".into(), color: [0, 0, 0], visible: true,
             segments: vec![TrackSegment { points }].into(), source: FileSource::New,
-            props: TrackProps::default(), area: None, cached_points: 0, cached_distance_m: 0.0,
+            props: TrackProps::default(), area: None, needs_simplification: false, cached_points: 0, cached_distance_m: 0.0,
         }
     }
 

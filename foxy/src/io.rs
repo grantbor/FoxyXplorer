@@ -205,7 +205,7 @@ pub fn load_user_file(path: &Path, next_id: &mut u64) -> Result<LoadedContent, S
             visible: true,
             segments: segments.into(),
             source: FileSource::File { path: path.to_path_buf(), read_only: is_read_only },
-            area: None, cached_points: 0,
+            area: None, needs_simplification: ext != "plt", cached_points: 0,
             cached_distance_m: 0.0,
             props: TrackProps {
                 description: name,
@@ -789,9 +789,25 @@ mod track_properties_save_tests {
             source: FileSource::New,
             props: TrackProps { description: "New name".into(), ..Default::default() },
             area: None,
-            cached_points: 2,
+            needs_simplification: false, cached_points: 2,
             cached_distance_m: 0.0,
         }
+    }
+
+    #[test]
+    fn imported_tracks_need_simplification_except_plt() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = sample_track();
+        for extension in ["plt", "PLT", "gpx", "kml", "ms", "fit"] {
+            let path = dir.path().join(format!("Route.{extension}"));
+            save_track_from_properties(&track, &path).unwrap();
+            let mut id = 1;
+            let loaded = load_user_file(&path, &mut id).unwrap();
+            assert_eq!(loaded.tracks.len(), 1, "{extension}");
+            assert_eq!(loaded.tracks[0].needs_simplification,
+                !extension.eq_ignore_ascii_case("plt"), "{extension}");
+        }
+        assert!(!track.needs_simplification);
     }
 
     #[test]

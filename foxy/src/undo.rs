@@ -311,7 +311,7 @@ mod tests {
                 lon: 10.0 + id as f64, lat: 40.0, ele: Some(132.2),
                 time: None, hdop: None, speed_m_s: None,
             }] }].into(), source: FileSource::New, props: TrackProps::default(),
-            area: None, cached_points: 1, cached_distance_m: 0.0,
+            area: None, needs_simplification: false, cached_points: 1, cached_distance_m: 0.0,
         };
         domain::recompute_track_stats(&mut track);
         UndoState { tracks: vec![Arc::new(track)], waypoints: Vec::new(),
@@ -321,7 +321,9 @@ mod tests {
     #[test]
     fn spilled_step_restores_data_and_removes_file() {
         let mut storage = UndoStorage::default();
-        let slot = storage.spill(&state(12)).unwrap();
+        let mut before = state(12);
+        Arc::make_mut(&mut before.tracks[0]).needs_simplification = true;
+        let slot = storage.spill(&before).unwrap();
         let path = slot.path.clone();
         assert!(path.is_file());
         let mut stack = vec![HistoryEntry::Disk(slot)];
@@ -330,6 +332,7 @@ mod tests {
         assert_eq!(restored.next_id, 13);
         assert_eq!(restored.tracks[0].segments[0].points[0].lon, 22.0);
         assert_eq!(restored.tracks[0].cached_points, 1);
+        assert!(restored.tracks[0].needs_simplification);
         assert!(!path.exists());
     }
 

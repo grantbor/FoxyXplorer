@@ -105,6 +105,7 @@ pub fn simplify_track(track: &mut Track, tolerance_m: f64) {
     }
 
     // После упрощения нужно пересчитать кэш (количество точек и расстояние)
+    track.needs_simplification = false;
     recompute_track_stats(track);
 }
 
@@ -273,7 +274,7 @@ mod tests {
             ].into(),
             source: FileSource::New,
             props: TrackProps::default(),
-            area: None, cached_points: 0,
+            area: None, needs_simplification: false, cached_points: 0,
             cached_distance_m: 0.0,
         };
         let mut expected = track.clone();
@@ -289,6 +290,24 @@ mod tests {
         }
         assert_eq!(track.cached_points, expected.cached_points);
         assert_eq!(track.cached_distance_m.to_bits(), expected.cached_distance_m.to_bits());
+    }
+
+    #[test]
+    fn simplification_clears_marker_even_if_no_points_are_removed() {
+        use crate::domain::{FileSource, TrackProps, TrackSegment};
+        let mut track = Track {
+            id: 1, name: "Imported".into(), color: [0; 3], visible: true,
+            segments: vec![TrackSegment { points: vec![point(16.0, 48.0, 0), point(16.1, 48.1, 1)] }].into(),
+            source: FileSource::File { path: "test.gpx".into(), read_only: true },
+            props: TrackProps::default(), area: None, needs_simplification: true,
+            cached_points: 2, cached_distance_m: 0.0,
+        };
+        let before = track.clone();
+        simplify_track(&mut track, 2.2);
+        assert!(!track.needs_simplification);
+        assert!(before.needs_simplification);
+        assert_eq!(track.cached_points, 2);
+        assert_eq!(track.source, before.source);
     }
 
     #[test]

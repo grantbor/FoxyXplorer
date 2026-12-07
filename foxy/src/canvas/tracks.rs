@@ -1676,7 +1676,7 @@ mod projection_cache_tests {
             segments: vec![TrackSegment { points: vec![point(37.1, 55.2), point(37.2, 55.3)] },
                 TrackSegment { points: vec![] }, TrackSegment { points: vec![point(-179.0, -70.0)] }].into(),
             source: FileSource::New, props: Default::default(), area: None,
-            cached_points: 3, cached_distance_m: 0.0,
+            needs_simplification: false, cached_points: 3, cached_distance_m: 0.0,
         })
     }
 

@@ -175,6 +175,10 @@ pub struct Track {
     // must occupy its own slot (nil), just like other optional fields.
     #[serde(default)]
     pub area: Option<AreaKind>,
+    /// Imported geometry that has not been explicitly simplified in Foxy.
+    /// Keep this last in the serialized positional schema.
+    #[serde(default)]
+    pub needs_simplification: bool,
     
     #[serde(skip)]
     pub cached_points: usize,
@@ -182,6 +186,16 @@ pub struct Track {
     pub cached_distance_m: f64,
 }
 
+
+/// Imported PLT is considered already prepared; locally created geometry is not marked.
+pub(crate) fn source_needs_simplification(source: &FileSource) -> bool {
+    match source {
+        FileSource::New => false,
+        FileSource::File { path, .. } | FileSource::Synced { path } =>
+            !path.extension().and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("plt")),
+    }
+}
 
 /// Remove zero-based point indices from their original segments.
 ///
@@ -494,7 +508,7 @@ mod removal_tests {
         Track {
             id: 1, name: "fragmented".into(), color: [0; 3], visible: true,
             segments, source: FileSource::New, props: TrackProps::default(),
-            area: None, cached_points: count, cached_distance_m: 0.0,
+            area: None, needs_simplification: false, cached_points: count, cached_distance_m: 0.0,
         }
     }
 
@@ -564,7 +578,7 @@ mod removal_tests {
             }
             Track { id: 1, name: "BPLA".into(), color: [0; 3], visible: true,
                 segments: vec![seg].into(), source: FileSource::New, props: TrackProps::default(),
-                area: None, cached_points: 0, cached_distance_m: 0.0 }
+                area: None, needs_simplification: false, cached_points: 0, cached_distance_m: 0.0 }
         };
         assert_eq!(potential_uav_transfer_links(&make(100.0, 300.0, true)), vec![(0, 6)]);
         assert!(potential_uav_transfer_links(&make(20.0, 300.0, true)).is_empty());
@@ -589,7 +603,7 @@ mod removal_tests {
             }
             Track { id: 1, name: "BPLA".into(), color: [0; 3], visible: true,
                 segments: vec![seg].into(), source: FileSource::New, props: TrackProps::default(),
-                area: None, cached_points: 0, cached_distance_m: 0.0 }
+                area: None, needs_simplification: false, cached_points: 0, cached_distance_m: 0.0 }
         };
         assert_eq!(potential_uav_transfer_links(&make(200.0, 400.0, 6.0)), vec![(0, 16)]);
         assert!(potential_uav_transfer_links(&make(90.0, 400.0, 6.0)).is_empty());

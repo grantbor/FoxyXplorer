@@ -1911,7 +1911,7 @@ impl App {
             segments: vec![domain::TrackSegment { points }].into(),
             source: domain::FileSource::New,
             props: domain::TrackProps { description: name, line_color: color, ..Default::default() },
-            area: None, cached_points: 0, cached_distance_m: 0.0,
+            area: None, needs_simplification: false, cached_points: 0, cached_distance_m: 0.0,
         };
         domain::recompute_track_stats(&mut track);
         track
@@ -2039,7 +2039,7 @@ impl App {
                 poly_type: domain::PolyType::Polygon,
                 fill_color: color, fill_type: domain::FillType::Diagonal1,
                 ..Default::default() },
-            area: None, cached_points: 0, cached_distance_m: 0.0,
+            area: None, needs_simplification: false, cached_points: 0, cached_distance_m: 0.0,
         };
         crate::area::install_geometry(&mut track, kind, ring);
         let id = track.id;
@@ -4409,12 +4409,14 @@ impl App {
                 // Собираем сегменты и id остальных выделенных в порядке списка
                 let mut extra_segments: Vec<domain::TrackSegment> = Vec::new();
                 let mut other_ids: Vec<u64> = Vec::new();
+                let mut needs_simplification = false;
                 for t in &self.tracks {
                     if t.id == target_id { continue; }
                     if !self.selection.tracks.contains(&t.id) { continue; }
                     for seg in &t.segments {
                         extra_segments.push(domain::TrackSegment { points: seg.points.clone() });
                     }
+                    needs_simplification |= t.needs_simplification;
                     other_ids.push(t.id);
                 }
 
@@ -4431,6 +4433,7 @@ impl App {
                     }
                     // После объединения источник-файл больше не соответствует содержимому
                     t_m.source = domain::FileSource::New;
+                    t_m.needs_simplification |= needs_simplification;
                     domain::recompute_track_stats(t_m);
                 }
 
@@ -4481,7 +4484,7 @@ impl App {
                         segments: vec![seg].into(),
                         source: domain::FileSource::New,
                         props: new_props,
-                        area: None, cached_points: 0,
+                        area: None, needs_simplification: track.needs_simplification, cached_points: 0,
                         cached_distance_m: 0.0,
                     };
                     if i != 0 { self.next_id += 1; }
@@ -4689,7 +4692,7 @@ impl App {
                     segments: vec![domain::TrackSegment { points: part2 }].into(),
                     source: domain::FileSource::New,
                     props: new_props,
-                    area: None, cached_points: 0,
+                    area: None, needs_simplification: track.needs_simplification, cached_points: 0,
                     cached_distance_m: 0.0,
                 };
                 domain::recompute_track_stats(&mut new_track);
@@ -7020,7 +7023,7 @@ mod select_all_objects_tests {
             id, name: format!("Track {id}"), color: [0, 0, 255], visible,
             segments: Default::default(), source: domain::FileSource::New,
             props: domain::TrackProps::default(), area,
-            cached_points: 0, cached_distance_m: 0.0,
+            needs_simplification: false, cached_points: 0, cached_distance_m: 0.0,
         })
     }
 
@@ -7200,14 +7203,15 @@ mod foxysync_copy_track_tests {
             segments: vec![domain::TrackSegment { points: vec![domain::TrackPoint {
                 lon: 82.3, lat: 55.1, ele: None, time: None, hdop: None, speed_m_s: None,
             }] }].into(),
-            source: FileSource::Synced { path: PathBuf::from("/tmp/Route.plt") },
-            props: domain::TrackProps::default(), area: None, cached_points: 0, cached_distance_m: 0.0,
+            source: FileSource::Synced { path: PathBuf::from("/tmp/Route.gpx") },
+            props: domain::TrackProps::default(), area: None, needs_simplification: true, cached_points: 0, cached_distance_m: 0.0,
         };
         let mut copy = independent_track_copy(&source, 42, "Route (копия)".into());
         assert_eq!(copy.id, 42);
         assert_eq!(copy.name, "Route (копия)");
         assert_eq!(copy.props.description, "Route (копия)");
         assert!(matches!(copy.source, FileSource::New));
+        assert!(copy.needs_simplification);
         assert_eq!(copy.segments[0].points[0].lon, source.segments[0].points[0].lon);
         assert_eq!(copy.segments.identity(), source.segments.identity());
         copy.segments[0].points[0].lon += 1.0;
@@ -7239,7 +7243,7 @@ mod property_history_tests {
                 lon: 37.0, lat: 55.0, ele: None, time: None, hdop: None, speed_m_s: None,
             }] }].into(),
             source: domain::FileSource::New, props: domain::TrackProps::default(),
-            area: None, cached_points: 1, cached_distance_m: 0.0,
+            area: None, needs_simplification: false, cached_points: 1, cached_distance_m: 0.0,
         })
     }
 

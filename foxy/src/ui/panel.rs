@@ -409,11 +409,13 @@ impl App {
             } else {
                 name_area.on_release(Message::SelectTrack(track_id)).interaction(drag_cursor)
             };
+            let points = text(t.cached_points.to_string()).size(12);
+            let points = if t.needs_simplification { points.color(Color::from_rgb8(230, 48, 48)) } else { points };
             let r = row![
                 self.visibility_button(t.visible, Message::ToggleTrackVisible(t.id, !t.visible)),
                 color_box,
                 container(name_area).width(Length::Fill).clip(true),
-                container(text(t.cached_points.to_string()).size(12)).width(Length::Fixed(30.0)).align_x(Alignment::End),
+                container(points).width(Length::Fixed(30.0)).align_x(Alignment::End),
                 container(text(dist).size(12)).width(Length::Fixed(50.0)).align_x(Alignment::End),
             ].spacing(4).align_y(Alignment::Center)
                 .height(Length::Fixed(crate::SIDEBAR_ROW_HEIGHT));

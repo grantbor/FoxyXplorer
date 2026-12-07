@@ -10,9 +10,10 @@ use crate::domain::{Track, Waypoint};
 // The seven-byte signature identifies Foxy binary sessions; the last byte
 // is the encoding/schema version. Compact MessagePack structs are positional:
 // bump this version and provide a decoder or reject files if their layout changes.
-const BINARY_MAGIC: &[u8; 8] = b"FOXYSES\x02";
+const BINARY_MAGIC: &[u8; 8] = b"FOXYSES\x03";
+const V2_BINARY_MAGIC: &[u8; 8] = b"FOXYSES\x02";
 const LEGACY_BINARY_MAGIC: &[u8; 8] = b"FOXYSES\x01";
-pub(crate) const SESSION_VERSION: u32 = 2;
+pub(crate) const SESSION_VERSION: u32 = 3;
 const IO_BUFFER_SIZE: usize = 64 * 1024;
 
 fn default_show_wiki() -> bool { true }
@@ -382,7 +383,7 @@ fn read_session(file: File) -> io::Result<Session> {
     // Peek at the format without loading the complete file into memory.
     let mut header = [0u8; BINARY_MAGIC.len()];
     reader.read_exact(&mut header)?;
-    let mut session: Session = if &header == BINARY_MAGIC || &header == LEGACY_BINARY_MAGIC {
+    let mut session: Session = if &header == BINARY_MAGIC || &header == V2_BINARY_MAGIC || &header == LEGACY_BINARY_MAGIC {
         let session: Session = rmp_serde::decode::from_read(&mut reader).map_err(io::Error::other)?;
         if session.version != u32::from(header[7]) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "session header/version mismatch"));
@@ -398,10 +399,18 @@ fn read_session(file: File) -> io::Result<Session> {
         reader.rewind()?;
         serde_json::from_reader(reader).map_err(io::Error::other)?
     };
-    if !matches!(session.version, 1 | SESSION_VERSION) {
+    if !matches!(session.version, 1 | 2 | SESSION_VERSION) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported session version"));
     }
     if session.version == 1 { session.kit_overlays = None; }
+    if session.version < SESSION_VERSION {
+        // Older files did not record whether the user had run the filter.
+        // Conservatively mark imported non-PLT tracks, but not local areas.
+        for track in &mut session.tracks {
+            let needs = track.area.is_none() && crate::domain::source_needs_simplification(&track.source);
+            Arc::make_mut(track).needs_simplification = needs;
+        }
+    }
     session.version = SESSION_VERSION;
     Ok(session)
 }
@@ -562,11 +571,12 @@ mod binary_session_tests {
             ].into(),
             source: FileSource::File { path: "test.trk".into(), read_only: true },
             props: TrackProps::default(), area: None,
-            cached_points: 2, cached_distance_m: 123.0,
+            needs_simplification: true, cached_points: 2, cached_distance_m: 123.0,
         };
         let mut circle = track.clone();
         circle.id = 2;
         circle.source = FileSource::New;
+        circle.needs_simplification = false;
         circle.area = Some(AreaKind::Circle { center_lon: 83.0, center_lat: 55.0, radius_m: 100.0 });
         session.tracks = vec![Arc::new(track), Arc::new(circle)];
         let path = PathBuf::from("kit/10-Tracks/synced.wpt");
@@ -588,6 +598,13 @@ mod binary_session_tests {
         session
     }
 
+    // Exact eight-field Track representation used before version 3.
+    fn legacy_tracks(s: &Session) -> Vec<(u64, &str, [u8; 3], bool,
+        &crate::domain::SharedSegments, &FileSource, &TrackProps, &Option<AreaKind>)> {
+        s.tracks.iter().map(|t| (t.id, t.name.as_str(), t.color, t.visible,
+            &t.segments, &t.source, &t.props, &t.area)).collect()
+    }
+
     #[test]
     fn old_binary_array_and_json_upgrade_without_embedded_overlays() {
         let dir = tempfile::tempdir().unwrap();
@@ -596,7 +613,7 @@ mod binary_session_tests {
         // Exactly the v1 positional schema, not a v2 value with its header changed.
         let mut bytes = LEGACY_BINARY_MAGIC.to_vec();
         rmp_serde::encode::write(&mut bytes, &(1u32, &s.last_kit, &s.last_session_file,
-            &s.view, &s.theme, &s.tracks, &s.waypoints, s.next_id, &s.sync_dismissed,
+            &s.view, &s.theme, legacy_tracks(&s), &s.waypoints, s.next_id, &s.sync_dismissed,
             &s.sync_track_slots, &s.sync_waypoint_slots, &s.last_open_dir,
             &s.last_save_dir, &s.ftp_remote_folder, &s.foxydrop_folder)).unwrap();
         std::fs::write(&path, bytes).unwrap();
@@ -604,6 +621,8 @@ mod binary_session_tests {
         assert_eq!(old.version, SESSION_VERSION);
         assert!(old.kit_overlays.is_none());
         assert_eq!(old.tracks.len(), s.tracks.len());
+        assert!(old.tracks[0].needs_simplification);
+        assert!(!old.tracks[1].needs_simplification);
         let mut json = serde_json::to_value(&s).unwrap();
         json["version"] = serde_json::json!(1);
         json.as_object_mut().unwrap().remove("kit_overlays");
@@ -613,6 +632,33 @@ mod binary_session_tests {
         assert!(old.kit_overlays.is_none());
         write_session_to(&old, &path).unwrap();
         assert!(std::fs::read(&path).unwrap().starts_with(BINARY_MAGIC));
+    }
+
+    #[test]
+    fn v2_tracks_migrate_and_v3_preserves_explicit_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2.foxy");
+        let mut s = sample();
+        let mut plt = s.tracks[0].as_ref().clone();
+        plt.id = 4;
+        plt.source = FileSource::File { path: "old.PLT".into(), read_only: false };
+        s.tracks.push(Arc::new(plt));
+        let mut bytes = V2_BINARY_MAGIC.to_vec();
+        rmp_serde::encode::write(&mut bytes, &(2u32, &s.last_kit, &s.last_session_file,
+            &s.view, &s.theme, legacy_tracks(&s), &s.waypoints, s.next_id, &s.sync_dismissed,
+            &s.sync_track_slots, &s.sync_waypoint_slots, &s.last_open_dir,
+            &s.last_save_dir, &s.ftp_remote_folder, &s.foxydrop_folder, &s.kit_overlays)).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let mut restored = load_session_from(&path).unwrap();
+        assert_eq!(restored.version, SESSION_VERSION);
+        assert_eq!(restored.kit_overlays, s.kit_overlays);
+        assert!(restored.tracks[0].needs_simplification);
+        assert!(!restored.tracks[1].needs_simplification);
+        assert!(!restored.tracks[2].needs_simplification);
+        // A simplified TRK must not be re-marked on reading a v3 session.
+        Arc::make_mut(&mut restored.tracks[0]).needs_simplification = false;
+        write_session_to(&restored, &path).unwrap();
+        assert!(!load_session_from(&path).unwrap().tracks[0].needs_simplification);
     }
 
     #[test]
@@ -900,7 +946,7 @@ mod binary_session_tests {
         std::fs::write(&path, invalid).unwrap();
         assert!(load_session_from(&path).is_none());
         let mut invalid = valid;
-        invalid[7] = 3;
+        invalid[7] = (SESSION_VERSION + 1) as u8;
         std::fs::write(&path, invalid).unwrap();
         assert!(load_session_from(&path).is_none());
     }
@@ -912,7 +958,7 @@ mod binary_session_tests {
         let mut original = sample();
         write_session_to(&original, &path).unwrap();
         let valid = std::fs::read(&path).unwrap();
-        original.version = 3;
+        original.version = SESSION_VERSION + 1;
         assert!(write_session_to(&original, &path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), valid);
     }

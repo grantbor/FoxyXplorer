@@ -255,7 +255,7 @@ mod tracklist_virtual_tests {
                     hdop: None, speed_m_s: None,
                 }).collect() }].into(),
             source: domain::FileSource::New, props: domain::TrackProps::default(),
-            area: None, cached_points: 5, cached_distance_m: 0.0,
+            area: None, needs_simplification: false, cached_points: 5, cached_distance_m: 0.0,
         });
         let rows = source.segments.iter().enumerate().flat_map(|(seg, segment)|
             segment.points.iter().enumerate().map(move |(point, p)| TrackRowData {
@@ -297,7 +297,7 @@ mod tracklist_virtual_tests {
                 }).collect(),
             }).collect(), source: domain::FileSource::New,
             props: domain::TrackProps::default(), area: None,
-            cached_points: 6, cached_distance_m: 0.0,
+            needs_simplification: false, cached_points: 6, cached_distance_m: 0.0,
         });
         let rows = source.segments.iter().enumerate().flat_map(|(seg, segment)|
             segment.points.iter().enumerate().map(move |(point, p)| TrackRowData {
