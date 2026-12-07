@@ -1,0 +1,156 @@
+use garminimg::{Img, Tre, degrees};
+use std::{fs::{self, OpenOptions}, io::Write, path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
+
+const BLOCK: usize = 512;
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new(bytes: &[u8]) -> Self {
+        let path = std::env::temp_dir().join(format!("garminimg-{}-{}.img", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        file.write_all(bytes).unwrap();
+        Self(path)
+    }
+    fn open(&self) -> std::io::Result<Img> { Img::open(&self.0) }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+}
+fn put16(b: &mut [u8], p: usize, n: u16) { b[p..p+2].copy_from_slice(&n.to_le_bytes()); }
+fn put32(b: &mut [u8], p: usize, n: u32) { b[p..p+4].copy_from_slice(&n.to_le_bytes()); }
+fn put24(b: &mut [u8], p: usize, n: i32) { b[p..p+3].copy_from_slice(&n.to_le_bytes()[..3]); }
+fn entry(b: &mut [u8], name: &[u8; 11], size: u32, part: u16, blocks: &[u16]) {
+    b.fill(0);
+    b[0] = 1;
+    b[1..12].copy_from_slice(name);
+    put32(b, 12, size);
+    put16(b, 17, part);
+    b[32..].fill(0xff);
+    for (i, &v) in blocks.iter().enumerate() { put16(b, 32+i*2, v); }
+}
+fn sector(b: &mut [u8], n: usize) -> &mut [u8] { &mut b[n*BLOCK..(n+1)*BLOCK] }
+fn disk() -> Vec<u8> {
+    let mut b = vec![0; 10*BLOCK];
+    b[16..23].copy_from_slice(b"DSKIMG\0");
+    b[0x41..0x47].copy_from_slice(b"GARMIN");
+    b[0x40] = 2;
+    b[0x61] = 9;
+    entry(sector(&mut b, 2), b"           ", 6*512, 0, &[0,1,2,3,4,5]);
+    b[2*BLOCK+16] = 3;
+    entry(sector(&mut b, 3), b"A       TRE", 91, 0, &[6]);
+    entry(sector(&mut b, 4), b"A       RGN", 41, 0, &[8]);
+    entry(sector(&mut b, 5), b"STYLE   TYP", 3, 0, &[9]);
+    let t = sector(&mut b, 6);
+    put16(t, 0, 49);
+    t[2..12].copy_from_slice(b"GARMIN TRE");
+    put24(t, 21, 1000); put24(t, 24, 2000); put24(t, 27, -1000); put24(t, 30, -2000);
+    put32(t, 33, 49); put32(t, 37, 8);
+    put32(t, 41, 57); put32(t, 45, 34);
+    t[49..57].copy_from_slice(&[0x81, 22, 1, 0, 0, 24, 1, 0]);
+    t[60] = 0x40; put24(t, 61, -12); put24(t, 64, 34);
+    put16(t, 67, 0x8005); put16(t, 69, 6); put16(t, 71, 2);
+    put24(t, 73, 4); t[76] = 0x80;
+    put32(t, 87, 12);
+    let r = sector(&mut b, 8);
+    put16(r, 0, 29); r[2..12].copy_from_slice(b"GARMIN RGN");
+    put32(r, 21, 29); put32(r, 25, 12);
+    sector(&mut b, 9)[..3].copy_from_slice(b"typ");
+    b
+}
+
+#[test]
+fn inspect_classic_tre() {
+    let fixture = Fixture::new(&disk());
+    let mut img = fixture.open().unwrap();
+    assert_eq!(img.files().count(), 3);
+    assert_eq!(img.block_size(), 512);
+    let t = Tre::read(&mut img, "a.tre").unwrap();
+    assert_eq!(t.levels.len(), 2);
+    assert!(t.levels[0].inherited);
+    assert_eq!(t.subdivisions.len(), 2);
+    assert_eq!(t.bounds.west, -2000);
+    assert_eq!(t.rgn_data, 29..41);
+    assert_eq!(t.subdivisions[0].rgn, 0..4);
+    assert_eq!(t.subdivisions[1].rgn, 4..12);
+    assert_eq!(t.subdivisions[0].next_level, Some(2));
+    assert_eq!(t.subdivisions[0].bounds().west, -32);
+    assert_eq!(t.subdivisions[0].bounds().north, 58);
+    assert!(t.subdivisions[0].last_in_chain);
+    assert_eq!(degrees(-4_194_304), -90.0);
+}
+
+#[test]
+fn reads_fragmented_xor_encoded_subfile_across_blocks() {
+    let mut b = disk();
+    // Replace TRE and RGN entries with two FAT parts of a fragmented file.
+    entry(sector(&mut b, 3), b"DATA    BIN", 700, 0, &[8]);
+    entry(sector(&mut b, 4), b"DATA    BIN", 0, 1, &[6]);
+    sector(&mut b, 8).fill(0x12);
+    sector(&mut b, 6).fill(0x34);
+    for byte in &mut b { *byte ^= 0xa5; }
+    let fixture = Fixture::new(&b);
+    let mut img = fixture.open().unwrap();
+    let mut out = [0; 4];
+    img.read_range("data.bin", 510, &mut out).unwrap();
+    assert_eq!(out, [0x12,0x12,0x34,0x34]);
+    assert_eq!(img.xor_byte(), 0xa5);
+    assert!(img.read_range("DATA.BIN", 698, &mut out).is_err());
+    assert!(img.read_range("DATA.BIN", u64::MAX, &mut out).is_err());
+}
+
+#[test]
+fn rejects_overlapping_blocks() {
+    let mut b = disk();
+    put16(sector(&mut b, 4), 32, 6);
+    assert!(Fixture::new(&b).open().is_err());
+}
+
+#[test]
+fn rejects_missing_and_invalid_blocks() {
+    let mut b = disk();
+    put16(sector(&mut b, 4), 32, u16::MAX);
+    assert!(Fixture::new(&b).open().is_err());
+    put16(sector(&mut b, 4), 32, 100);
+    assert!(Fixture::new(&b).open().is_err());
+    put16(sector(&mut b, 4), 32, 2);
+    assert!(Fixture::new(&b).open().is_err());
+}
+
+#[test]
+fn rejects_bad_fat_continuation() {
+    let mut b = disk();
+    put16(sector(&mut b, 3), 17, 1);
+    assert!(Fixture::new(&b).open().is_err());
+}
+
+#[test]
+fn rejects_out_of_range_tre_table() {
+    let mut b = disk();
+    put32(sector(&mut b, 6), 41, u32::MAX);
+    let fixture = Fixture::new(&b);
+    let mut img = fixture.open().unwrap();
+    assert!(Tre::read(&mut img, "A.TRE").is_err());
+}
+
+#[test]
+fn rejects_decreasing_and_out_of_range_rgn_offsets() {
+    let mut b = disk();
+    put24(sector(&mut b, 6), 57, 8);
+    let fixture = Fixture::new(&b);
+    let mut img = fixture.open().unwrap();
+    assert!(Tre::read(&mut img, "A.TRE").is_err());
+    put24(sector(&mut b, 6), 57, 0);
+    put32(sector(&mut b, 6), 87, 13);
+    let fixture = Fixture::new(&b);
+    let mut img = fixture.open().unwrap();
+    assert!(Tre::read(&mut img, "A.TRE").is_err());
+}
+
+#[test]
+fn refuses_locked_tre() {
+    let mut b = disk();
+    sector(&mut b, 6)[13] = 0x80;
+    let fixture = Fixture::new(&b);
+    let mut img = fixture.open().unwrap();
+    assert_eq!(Tre::read(&mut img, "A.TRE").unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+}
