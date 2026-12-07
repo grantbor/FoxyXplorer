@@ -1056,6 +1056,7 @@ pub(crate) fn build_session(app: &App) -> session::Session {
         sync_dismissed: app.sync_dismissed.clone(),
         sync_track_slots: app.sync_track_slots.clone(),
         sync_waypoint_slots: app.sync_waypoint_slots.clone(),
+        kit_overlays: Some(session::KitOverlays::capture(app.grid.as_ref(), &app.lines, &app.wiki_points)),
     }
 }
 
@@ -1124,6 +1125,8 @@ pub(crate) struct App {
     pub(crate) show_grid: bool,
     pub(crate) show_utm_grid: bool,
     pub(crate) wiki_points: Vec<wiki::WikiPoint>,
+    // Portable overlays are retained on kit changes unless replaced by compatible data.
+    pub(crate) retain_session_overlays: bool,
     pub(crate) show_wiki: bool,
     pub(crate) show_area_labels: bool,
     pub(crate) dem: dem::State,
@@ -1484,7 +1487,7 @@ impl App {
         if !force_osm {
             if let Some(session) = restored {
                 let mut app = App {
-                    layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
+                    layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), retain_session_overlays: false, show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
                     show_grid: true, show_utm_grid: false, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
                     drop_service: Arc::new(foxydrop::DropService::new(PathBuf::from(if session.foxydrop_folder.is_empty() { &cfg.drop_folder } else { &session.foxydrop_folder }))),
                     drop_phase: foxydrop::Phase::Stopped,
@@ -1547,6 +1550,7 @@ impl App {
                 }
 
                 if let Some(kit_path) = &app.last_kit { app.apply_kit(load_kit(kit_path)); }
+                app.restore_kit_overlays(session.kit_overlays);
 
                 app.cx = session.view.cx; app.cy = session.view.cy; app.scale = session.view.scale;
                 // При восстановлении сессии любой онлайн-источник сводится к OSM.
@@ -1574,7 +1578,7 @@ impl App {
         }
 
         let mut app = App {
-            layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
+            layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), retain_session_overlays: false, show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
             show_grid: true, show_utm_grid: false, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
             drop_service: Arc::new(foxydrop::DropService::new(PathBuf::from(&cfg.drop_folder))),
             drop_phase: foxydrop::Phase::Stopped,
@@ -1704,6 +1708,15 @@ impl App {
         self.status = s;
     }
 
+    pub(crate) fn restore_kit_overlays(&mut self, overlays: Option<session::KitOverlays>) {
+        self.retain_session_overlays = overlays.is_some();
+        if let Some(overlays) = overlays {
+            overlays.install(&mut self.grid, &mut self.lines, &mut self.wiki_points);
+            self.grid_cache.clear();
+            self.wiki_cache.clear();
+        }
+    }
+
     pub(crate) fn apply_kit(&mut self, result: Result<(Vec<Layer>, Option<GridData>, Vec<wiki::WikiPoint>, Vec<String>), String>) -> bool {
         match result {
             Ok((layers, gd, wiki_points, notes)) => {
@@ -1711,15 +1724,10 @@ impl App {
                 self.undo_stack.clear();
                 self.redo_stack.clear();
                 let n_layers = layers.len();
-                let n_gpx = gd.as_ref().map_or(0, |(g, _)| g.nodes.len());
                 self.layers = layers;
-                self.grid = None;
-                self.lines.clear();
-                self.wiki_points = wiki_points;
-                if let Some((g, lines)) = gd {
-                    self.grid = Some(g);
-                    self.lines = lines;
-                }
+                session::replace_kit_overlays(&mut self.grid, &mut self.lines, &mut self.wiki_points,
+                    self.retain_session_overlays, gd, wiki_points);
+                let n_gpx = self.grid.as_ref().map_or(0, |g| g.nodes.len());
                 self.active = 0;
                 self.status = if notes.is_empty() {
                     //format!({} "слоёв: {n_layers}, точек GPX: {n_gpx}")

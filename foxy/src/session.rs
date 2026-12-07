@@ -10,8 +10,9 @@ use crate::domain::{Track, Waypoint};
 // The seven-byte signature identifies Foxy binary sessions; the last byte
 // is the encoding/schema version. Compact MessagePack structs are positional:
 // bump this version and provide a decoder or reject files if their layout changes.
-const BINARY_MAGIC: &[u8; 8] = b"FOXYSES\x01";
-pub(crate) const SESSION_VERSION: u32 = 1;
+const BINARY_MAGIC: &[u8; 8] = b"FOXYSES\x02";
+const LEGACY_BINARY_MAGIC: &[u8; 8] = b"FOXYSES\x01";
+pub(crate) const SESSION_VERSION: u32 = 2;
 const IO_BUFFER_SIZE: usize = 64 * 1024;
 
 fn default_show_wiki() -> bool { true }
@@ -35,6 +36,70 @@ pub struct SessionView {
     pub format_str: String,
     pub window_size: Option<(f32, f32)>,
     pub window_pos: Option<(f32, f32)>,
+}
+
+/// Embedded reference grid and local Wiki-WPT layer, independent of the kit's path.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct KitOverlays {
+    // (name, latitude, longitude); None explicitly means no reference grid.
+    grid_nodes: Option<Vec<(String, f64, f64)>>,
+    lines: Vec<Vec<(f64, f64)>>,
+    wiki_points: Vec<crate::wiki::WikiPoint>,
+}
+
+impl KitOverlays {
+    pub(crate) fn capture(grid: Option<&grid::Grid>, lines: &[Vec<(f64, f64)>],
+        wiki_points: &[crate::wiki::WikiPoint]) -> Self {
+        Self {
+            grid_nodes: grid.map(|g| g.nodes.iter().map(|n| (n.name.clone(), n.lat, n.lon)).collect()),
+            lines: lines.to_vec(),
+            wiki_points: wiki_points.to_vec(),
+        }
+    }
+
+    pub(crate) fn install(self, grid: &mut Option<grid::Grid>, lines: &mut Vec<Vec<(f64, f64)>>,
+        wiki_points: &mut Vec<crate::wiki::WikiPoint>) {
+        *grid = self.grid_nodes.map(|nodes| grid::Grid {
+            nodes: nodes.into_iter().map(|(name, lat, lon)| grid::Node { name, lat, lon }).collect(),
+        });
+        *lines = self.lines;
+        *wiki_points = self.wiki_points;
+    }
+}
+
+/// The same named nodes with exactly the same coordinates identify a reference
+/// grid, independently of GPX order and the drawing geometry of its lines.
+fn same_grid(a: &grid::Grid, b: &grid::Grid) -> bool {
+    if a.nodes.len() != b.nodes.len() { return false; }
+    fn ordered(g: &grid::Grid) -> Vec<&grid::Node> {
+        let mut nodes: Vec<_> = g.nodes.iter().collect();
+        nodes.sort_by(|a, b| a.name.cmp(&b.name)
+            .then_with(|| a.lat.total_cmp(&b.lat)).then_with(|| a.lon.total_cmp(&b.lon)));
+        nodes
+    }
+    ordered(a) == ordered(b)
+}
+
+/// Ordinary kit loads replace their overlays as before. In a restored portable
+/// session a kit without a grid must not erase the embedded reference data;
+/// Wiki points without a replacement survive only if the grid is unchanged.
+pub(crate) fn replace_kit_overlays(grid: &mut Option<grid::Grid>, lines: &mut Vec<Vec<(f64, f64)>>,
+    wiki_points: &mut Vec<crate::wiki::WikiPoint>, retain: bool,
+    incoming: Option<crate::GridData>, incoming_wiki: Vec<crate::wiki::WikiPoint>) {
+    if !retain {
+        *grid = None;
+        lines.clear();
+        *wiki_points = incoming_wiki;
+        if let Some((g, new_lines)) = incoming { *grid = Some(g); *lines = new_lines; }
+        return;
+    }
+    if let Some((g, new_lines)) = incoming {
+        let unchanged = grid.as_ref().is_some_and(|old| same_grid(old, &g));
+        *grid = Some(g);
+        *lines = new_lines;
+        if !unchanged { wiki_points.clear(); }
+    }
+    if !incoming_wiki.is_empty() { *wiki_points = incoming_wiki; }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -67,6 +132,10 @@ pub struct Session {
     pub ftp_remote_folder: String,
     #[serde(default)]
     pub foxydrop_folder: String,
+    // Keep at the end: the compact v1 MessagePack array has no such field.
+    // None means legacy/unknown; Some(empty) means explicitly no overlays.
+    #[serde(default)]
+    pub(crate) kit_overlays: Option<KitOverlays>,
 }
 
 pub fn foxy_config_dir() -> PathBuf {
@@ -181,7 +250,7 @@ impl SessionStamp {
         let Session { version, last_kit, last_session_file, view, theme,
             tracks, waypoints, next_id, sync_dismissed, sync_track_slots,
             sync_waypoint_slots, last_open_dir, last_save_dir,
-            ftp_remote_folder, foxydrop_folder } = session;
+            ftp_remote_folder, foxydrop_folder, kit_overlays } = session;
         let m = &self.metadata;
         m.version == *version && m.last_kit == *last_kit
             && m.last_session_file == *last_session_file && m.view == *view
@@ -192,6 +261,7 @@ impl SessionStamp {
             && m.last_open_dir == *last_open_dir && m.last_save_dir == *last_save_dir
             && m.ftp_remote_folder == *ftp_remote_folder
             && m.foxydrop_folder == *foxydrop_folder
+            && m.kit_overlays == *kit_overlays
             && self.tracks.len() == tracks.len()
             && self.waypoints.len() == waypoints.len()
             && self.tracks.iter().zip(tracks).all(|(a, b)| a.as_ptr() == Arc::as_ptr(b))
@@ -312,8 +382,11 @@ fn read_session(file: File) -> io::Result<Session> {
     // Peek at the format without loading the complete file into memory.
     let mut header = [0u8; BINARY_MAGIC.len()];
     reader.read_exact(&mut header)?;
-    let session: Session = if &header == BINARY_MAGIC {
-        let session = rmp_serde::decode::from_read(&mut reader).map_err(io::Error::other)?;
+    let mut session: Session = if &header == BINARY_MAGIC || &header == LEGACY_BINARY_MAGIC {
+        let session: Session = rmp_serde::decode::from_read(&mut reader).map_err(io::Error::other)?;
+        if session.version != u32::from(header[7]) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "session header/version mismatch"));
+        }
         if !reader.fill_buf()?.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "trailing binary session data"));
         }
@@ -325,9 +398,11 @@ fn read_session(file: File) -> io::Result<Session> {
         reader.rewind()?;
         serde_json::from_reader(reader).map_err(io::Error::other)?
     };
-    if session.version != SESSION_VERSION {
+    if !matches!(session.version, 1 | SESSION_VERSION) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported session version"));
     }
+    if session.version == 1 { session.kit_overlays = None; }
+    session.version = SESSION_VERSION;
     Ok(session)
 }
 
@@ -370,7 +445,7 @@ mod session_save_name_tests {
     #[test]
     fn legacy_session_and_remembered_path_round_trip() {
         let mut session: Session = serde_json::from_value(serde_json::json!({
-            "version": 1,
+            "version": SESSION_VERSION,
             "last_kit": null,
             "view": {
                 "cx": 0.0, "cy": 0.0, "scale": 1.0, "active": 0,
@@ -425,7 +500,7 @@ mod trk_session_tests {
         }
         std::fs::write(&source, &bytes).unwrap();
         let mut session: Session = serde_json::from_value(serde_json::json!({
-            "version": 1, "last_kit": null,
+            "version": SESSION_VERSION, "last_kit": null,
             "view": { "cx": 0.0, "cy": 0.0, "scale": 1.0, "active": 0,
                 "show_grid": true, "show_labels": true, "format_str": "Decimal" },
             "tracks": [], "waypoints": [], "next_id": 0
@@ -458,7 +533,7 @@ mod binary_session_tests {
 
     fn sample() -> Session {
         let mut session: Session = serde_json::from_value(serde_json::json!({
-            "version": 1,
+            "version": SESSION_VERSION,
             "last_kit": "maps/kit",
             "last_session_file": "previous.foxy",
             "view": {
@@ -507,7 +582,93 @@ mod binary_session_tests {
         session.sync_dismissed.hide_waypoint(&path, 4);
         session.sync_track_slots.insert(1, 0);
         session.sync_waypoint_slots.insert(3, 5);
+        let grid = grid::Grid { nodes: vec![grid::Node { name: "A1".into(), lat: 55.0, lon: 83.0 }] };
+        session.kit_overlays = Some(KitOverlays::capture(Some(&grid), &[vec![(1.0, 2.0), (3.0, 4.0)]],
+            &[crate::wiki::WikiPoint { name: "Wiki".into(), lat: 55.1, lon: 83.1 }]));
         session
+    }
+
+    #[test]
+    fn old_binary_array_and_json_upgrade_without_embedded_overlays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v1.foxy");
+        let s = sample();
+        // Exactly the v1 positional schema, not a v2 value with its header changed.
+        let mut bytes = LEGACY_BINARY_MAGIC.to_vec();
+        rmp_serde::encode::write(&mut bytes, &(1u32, &s.last_kit, &s.last_session_file,
+            &s.view, &s.theme, &s.tracks, &s.waypoints, s.next_id, &s.sync_dismissed,
+            &s.sync_track_slots, &s.sync_waypoint_slots, &s.last_open_dir,
+            &s.last_save_dir, &s.ftp_remote_folder, &s.foxydrop_folder)).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let old = load_session_from(&path).unwrap();
+        assert_eq!(old.version, SESSION_VERSION);
+        assert!(old.kit_overlays.is_none());
+        assert_eq!(old.tracks.len(), s.tracks.len());
+        let mut json = serde_json::to_value(&s).unwrap();
+        json["version"] = serde_json::json!(1);
+        json.as_object_mut().unwrap().remove("kit_overlays");
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let old = load_session_from(&path).unwrap();
+        assert_eq!(old.version, SESSION_VERSION);
+        assert!(old.kit_overlays.is_none());
+        write_session_to(&old, &path).unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(BINARY_MAGIC));
+    }
+
+    #[test]
+    fn embedded_overlays_restore_without_kit_and_trigger_autosave() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("portable.foxy");
+        let saver = Autosave::default();
+        let mut s = sample();
+        s.last_kit = Some(dir.path().join("missing-kit"));
+        saver.write(saver.begin(), s.clone(), false, &path).unwrap().1.unwrap();
+        let mut restored = load_session_from(&path).unwrap();
+        let mut grid = None;
+        let mut lines = Vec::new();
+        let mut wiki = Vec::new();
+        restored.kit_overlays.take().unwrap().install(&mut grid, &mut lines, &mut wiki);
+        assert_eq!(grid.as_ref().unwrap().nodes[0].name, "A1");
+        assert_eq!(lines, vec![vec![(1.0, 2.0), (3.0, 4.0)]]);
+        assert_eq!(wiki[0].name, "Wiki");
+        assert!(saver.write(saver.begin(), s.clone(), false, &path).is_none());
+        wiki[0].name = "Updated".into();
+        s.kit_overlays = Some(KitOverlays::capture(grid.as_ref(), &lines, &wiki));
+        saver.write(saver.begin(), s, false, &path).unwrap().1.unwrap();
+        assert_eq!(load_session_from(&path).unwrap().kit_overlays.unwrap().wiki_points[0].name, "Updated");
+    }
+
+    #[test]
+    fn portable_kit_replacement_preserves_only_compatible_old_overlays() {
+        fn grid(offset: f64) -> grid::Grid {
+            grid::Grid { nodes: vec![grid::Node { name: "A1".into(), lat: 55.0 + offset, lon: 83.0 },
+                grid::Node { name: "A2".into(), lat: 55.1 + offset, lon: 83.0 }] }
+        }
+        fn wiki(name: &str) -> crate::wiki::WikiPoint {
+            crate::wiki::WikiPoint { name: name.into(), lat: 55.0, lon: 83.0 }
+        }
+        let mut current = Some(grid(0.0));
+        let mut lines = vec![vec![(1.0, 2.0)]];
+        let mut points = vec![wiki("old")];
+        replace_kit_overlays(&mut current, &mut lines, &mut points, true, None, vec![]);
+        assert_eq!(current.as_ref().unwrap().nodes, grid(0.0).nodes);
+        assert_eq!(points[0].name, "old");
+        let mut reordered = grid(0.0);
+        reordered.nodes.reverse();
+        replace_kit_overlays(&mut current, &mut lines, &mut points, true,
+            Some((reordered, vec![vec![(3.0, 4.0)]])), vec![]);
+        assert_eq!(points[0].name, "old");
+        assert_eq!(lines, vec![vec![(3.0, 4.0)]]);
+        replace_kit_overlays(&mut current, &mut lines, &mut points, true,
+            Some((grid(1.0), vec![])), vec![]);
+        assert!(points.is_empty());
+        assert_eq!(current.as_ref().unwrap().nodes, grid(1.0).nodes);
+        replace_kit_overlays(&mut current, &mut lines, &mut points, true,
+            Some((grid(2.0), vec![])), vec![wiki("new")]);
+        assert_eq!(points[0].name, "new");
+        assert_eq!(current.as_ref().unwrap().nodes, grid(2.0).nodes);
+        replace_kit_overlays(&mut current, &mut lines, &mut points, false, None, vec![]);
+        assert!(current.is_none() && lines.is_empty() && points.is_empty());
     }
 
     #[test]
@@ -739,7 +900,7 @@ mod binary_session_tests {
         std::fs::write(&path, invalid).unwrap();
         assert!(load_session_from(&path).is_none());
         let mut invalid = valid;
-        invalid[7] = 2;
+        invalid[7] = 3;
         std::fs::write(&path, invalid).unwrap();
         assert!(load_session_from(&path).is_none());
     }
@@ -751,7 +912,7 @@ mod binary_session_tests {
         let mut original = sample();
         write_session_to(&original, &path).unwrap();
         let valid = std::fs::read(&path).unwrap();
-        original.version = 2;
+        original.version = 3;
         assert!(write_session_to(&original, &path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), valid);
     }

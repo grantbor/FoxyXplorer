@@ -1402,6 +1402,7 @@ impl App {
         self.grid = None;
         self.lines.clear();
         self.wiki_points.clear();
+        self.retain_session_overlays = false;
         self.active = 0;
         self.tile_handles.borrow_mut().clear();
         self.tile_fail_count.clear();
@@ -1427,6 +1428,7 @@ impl App {
         if let Some(kit) = &self.last_kit {
             self.apply_kit(crate::load_kit(kit));
         }
+        self.restore_kit_overlays(sess.kit_overlays);
         self.cx = sess.view.cx;
         self.cy = sess.view.cy;
         self.scale = sess.view.scale;
@@ -3462,6 +3464,7 @@ impl App {
                 self.grid = None;
                 self.lines.clear();
                 self.wiki_points.clear();
+                self.retain_session_overlays = false;
                 self.tracks.clear();
                 self.waypoints.clear();
                 self.reset_sync_imports();
