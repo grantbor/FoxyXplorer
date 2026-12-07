@@ -1579,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "foxyXplorer"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "axum",
  "chrono",
