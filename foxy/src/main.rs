@@ -429,7 +429,7 @@ pub(crate) struct SettingsDraft {
     pub tab: SettingsTab,
     pub garmin_path: String,
     pub coord_input: String,      // единое поле ввода координат
-    pub parsed_lat: Option<f64>,  // результат последнего успешного парсинга
+    pub parsed_lat: Option<f64>,  // результат разбора текущего ввода
     pub parsed_lon: Option<f64>,
     pub lang: String,
     pub simplify_tolerance: f64,
@@ -748,7 +748,7 @@ pub(crate) enum Message {
     DraftWpNameChanged(String), DraftWpDescChanged(String), DraftWpEleChanged(String),
     DraftWpTextColorChanged([u8; 3]), DraftWpBgColorChanged([u8; 3]), DraftWpCoordsChanged(String),
     DraftWpCategoryChanged(String), DraftWpAzimuthChanged(String),
-    AddNewWaypoint, ToggleTrackSaveMenu, ToggleWpSaveMenu, RefreshSystemTheme, SimplifyTracks, SplitTrackBySegments, MergeTracks,
+    ToggleTrackSaveMenu, ToggleWpSaveMenu, RefreshSystemTheme, SimplifyTracks, SplitTrackBySegments, MergeTracks,
     EditTrack(u64), EditArea(u64), ConvertAreaToTrack(u64),
     OpenTrackList(u64),
     CloseTrackList,

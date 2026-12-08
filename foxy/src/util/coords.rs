@@ -365,6 +365,16 @@ pub fn parse_coords(input: &str, grid: Option<&Grid>, declination: f64) -> Optio
     let trimmed = input.trim();
     if trimmed.is_empty() { return None; }
 
+    // Google and Yandex Maps copy decimal degrees as "latitude, longitude".
+    // Recognize a pair of complete numbers before treating commas as decimal
+    // separators. The existing "55,123 82,456" form remains unambiguous.
+    if let Some((lat, lon)) = trimmed.split_once(',') {
+        if let (Ok(lat), Ok(lon)) = (lat.trim().parse::<f64>(), lon.trim().parse::<f64>()) {
+            return ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon))
+                .then_some((lat, lon));
+        }
+    }
+
     if let Some(pair) = parse_hemisphere_pair(trimmed) {
         return Some(pair);
     }
@@ -456,6 +466,36 @@ mod coordinate_input_tests {
         assert_pair("55°26'34.87\" 82°12'10.5\"",
             55.0 + 26.0 / 60.0 + 34.87 / 3600.0,
             82.0 + 12.0 / 60.0 + 10.5 / 3600.0);
+    }
+
+    #[test]
+    fn accepts_decimal_pairs_copied_from_web_maps() {
+        for input in ["55.016359, 82.945971", "55.016359,82.945971",
+            "  55.016359 ,  82.945971  ", "55.016359,\t82.945971"] {
+            assert_pair(input, 55.016359, 82.945971);
+        }
+        assert_pair("-33.8688, 151.2093", -33.8688, 151.2093);
+        assert_pair("40.7128,-74.0060", 40.7128, -74.0060);
+        assert_pair("0, 0", 0.0, 0.0);
+        assert_pair("55,82", 55.0, 82.0);
+        assert_pair("90, -180", 90.0, -180.0);
+    }
+
+    #[test]
+    fn preserves_decimal_commas_in_whitespace_separated_coordinates() {
+        for input in ["55,016359 82,945971", "55,016359 82.945971",
+            "55.016359 82,945971"] {
+            assert_pair(input, 55.016359, 82.945971);
+        }
+        assert_pair("55°26,5' 82°12,25'", 55.0 + 26.5 / 60.0, 82.0 + 12.25 / 60.0);
+    }
+
+    #[test]
+    fn rejects_invalid_comma_separated_decimal_pairs() {
+        for input in ["91.0, 82.0", "55.0, -181.0", "NaN, 82.0",
+            "55.0, inf", "55.0,", ",82.0", "55.0, 82.0, 3.0"] {
+            assert!(parse_coords(input, None, 0.0).is_none(), "{input}");
+        }
     }
 
     #[test]

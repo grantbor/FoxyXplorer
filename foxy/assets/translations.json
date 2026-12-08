@@ -231,10 +231,6 @@
     "ru": "Добавить точку",
     "en": "Add wayoint"
   },
-  "msg_0059": {
-    "ru": "Новая точка",
-    "en": "New Waypoint"
-  },
   "msg_0060": {
     "ru": "Удалить точку",
     "en": "Delete waypoint"
@@ -418,10 +414,6 @@
   "msg_0103": {
     "ru": "Центрировать",
     "en": "Center on screen"
-  },
-  "msg_0104": {
-    "ru": "Добавить точку в центре экрана",
-    "en": "Add new waypoint"
   },
   "msg_0105": {
     "ru": "Свойства точки",
@@ -996,8 +988,8 @@
     "en": "segments"
   },
   "msg_0235": {
-    "ru": "Форматы: dd.dddddd | dd°mm.mmmm' | dd°mm'ss.ss'' (° = o)",
-    "en": "Formats: dd.dddddd | dd°mm.mmmm'| dd°mm'ss.ss'' (° = o)"
+    "ru": "Форматы: dd.dddddd (через пробел или запятую) | dd°mm.mmmm' | dd°mm'ss.ss'' (° = o)",
+    "en": "Formats: dd.dddddd (space or comma separated) | dd°mm.mmmm' | dd°mm'ss.ss'' (° = o)"
   },
   "msg_0236": {
     "ru": "Старовая локация:",

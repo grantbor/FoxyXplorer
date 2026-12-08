@@ -848,10 +848,6 @@ impl App {
 
         let row_normal = row![
             with_tooltip(
-                self.icon_button(lucide_iced::bytes::PLUS, Message::AddNewWaypoint),
-                t!("msg_0104")
-            ),
-            with_tooltip(
                 if one_wp {
                     self.icon_button(lucide_iced::bytes::SETTINGS, Message::OpenWaypointProps(selected_id.unwrap()))
                 } else {

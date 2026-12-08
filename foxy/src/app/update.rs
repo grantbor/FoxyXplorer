@@ -1106,7 +1106,7 @@ impl App {
             // --- Точки ---
             Message::SelectWaypoint(_) | Message::ToggleWaypointVisible(_, _)
             | Message::ToggleAllWaypointsVisible | Message::DeleteSelectedWaypoints
-            | Message::OpenWaypointProps(_) | Message::AddNewWaypoint | Message::ApplyWaypointProps
+            | Message::OpenWaypointProps(_) | Message::ApplyWaypointProps
             | Message::CloseWaypointProps | Message::ToggleWpSaveMenu | Message::CenterOnWaypoint(_)
             | Message::ClearWaypointCrosshair | Message::MeasureWaypoints | Message::CloseWaypointMeasure 
             | Message::DeleteWaypointById(_) | Message::AddWaypointAt(_, _) | Message::AddNamedWaypoint(_, _, _)
@@ -3875,14 +3875,13 @@ impl App {
             }
             Message::SettingsCoordChanged(s) => {
                 if let Some(Modal::Settings { draft }) = &mut self.modal {
-                    draft.coord_input = s.clone();
-                    // Пытаемся распарсить — если успешно, обновляем parsed_lat/parsed_lon
-                    if let Some((lat, lon)) = parse_coords(&s, self.grid.as_ref(), self.declination) {
-                        if lat.abs() <= 90.0 && lon.abs() <= 180.0 {
-                            draft.parsed_lat = Some(lat);
-                            draft.parsed_lon = Some(lon);
-                        }
-                    }
+                    // Validate the current input, not the last successful parse.
+                    // Otherwise Apply can silently save an older location.
+                    let parsed = parse_coords(&s, self.grid.as_ref(), self.declination)
+                        .filter(|(lat, lon)| lat.abs() <= 90.0 && lon.abs() <= 180.0);
+                    draft.coord_input = s;
+                    draft.parsed_lat = parsed.map(|(lat, _)| lat);
+                    draft.parsed_lon = parsed.map(|(_, lon)| lon);
                 }
             }
             Message::SettingsLangChanged(label) => {
@@ -5012,35 +5011,6 @@ impl App {
                         is_new: false,
                     });
                 }
-            }
-            Message::AddNewWaypoint => {
-                self.modal_drag_offset = Point::ORIGIN;
-                let (lon, lat) = lonlat_of(self.cx, self.cy);
-                let new_wp = domain::Waypoint {
-                    id: self.next_id,
-                    name: t!("msg_0059").into(),
-                    lon,
-                    lat,
-                    ele: None, time: None, symbol: None, description: None,
-                    visible: true,
-                    source: domain::FileSource::New,
-                    text_color: [0, 0, 0],
-                    bg_color: [0, 255, 255],
-            category_code: None,
-            azimuth: None,
-            timezone_id: None,
-            utc_offset_minutes: None,
-                };
-                self.next_id += 1;
-                self.waypoints.push(Arc::new(new_wp.clone()));
-                self.waypoint_backup = Some(new_wp.clone());
-                self.modal = Some(Modal::WaypointProps {
-                    waypoint_id: new_wp.id,
-                    draft: new_wp,
-                    coord_input: format!("{:.6} {:.6}", lat, lon),
-                    is_new: true,
-                });
-                self.tracks_cache.clear();
             }
             Message::ApplyWaypointProps => {
                 self.modal_drag_offset = Point::ORIGIN;

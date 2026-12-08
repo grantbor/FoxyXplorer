@@ -2188,7 +2188,7 @@ impl App {
                 // Стартовая локация — единое поле ввода
                 row![
                     text(t!("msg_0236")).width(160),
-                    text_input("55.016359 82.945971", &draft.coord_input)
+                    text_input("55.016359, 82.945971", &draft.coord_input)
                         .on_input(Message::SettingsCoordChanged)
                         .width(240)
                         .padding(input_pad)
