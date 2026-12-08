@@ -1,15 +1,19 @@
 //! Shared Web Mercator scene preparation and diagnostic SVG renderer.
 //! Coordinates and symbol sizes are in viewport units.
 use crate::{Bitmap, Coord, DecodedStyle, ExtendedRgn, Feature, FontStyle, Img, Kind, Labels, Rgb, Surface, Tre, Typ, SEARCH_BACKGROUND, SEARCH_TEXT, degrees, display_label, search_style, text_halo};
-use crate::universal::{polygon_order, universal_style};
-use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}, path::Path, time::{Duration, Instant}};
+use crate::universal::{polygon_order, settlement_point, universal_style};
+use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}, path::Path, sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
 
 const MAX_LAT: f64 = 85.0511287798066;
 // Match the projected metres/logical pixel shown in Foxy's diagnostics.
 const MERCATOR_RADIUS: f64 = 6_378_137.0;
 const MINOR_ROADS_MAX_SCALE: f64 = 15.0;
+const STATIONS_MAX_SCALE: f64 = 10.30;
 const MAX_FEATURES: usize = 100_000;
 const MAX_VERTICES: usize = 2_000_000;
+// Bound repeated long labels independently of geometry. A corrupt file can
+// otherwise refer to the same 64 KiB string from every point.
+const MAX_NAME_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum raster/SVG side, including the interactive pan reserve.
 pub const MAX_RENDER_SIDE: u32 = 2560;
 
@@ -29,6 +33,12 @@ fn address_like(i:&Item)->bool {
 fn label_rank(i:&Item)->u8 {
     if address_like(i) {0} else {match i.key.0 {1=>3,2=>2,_=>1}}
 }
+// Settlement polygons are often split into dozens of RGN pieces. Only
+// deduplicate their names and corresponding settlement points, never roads,
+// house numbers, bodies of water or ordinary POIs.
+fn settlement_label(key: Key) -> bool {
+    (key.0==0 && matches!(key.1,0x01..=0x03)) || (key.0==2 && settlement_point(key.1))
+}
 pub type XY = (f64, f64);
 /// (0 = polygon, 1 = line, 2 = point; original Garmin type code).
 pub type Key = (u8, u32);
@@ -36,6 +46,18 @@ fn key(kind: Kind, code: u32) -> Key {
     (match kind { Kind::Polygon => 0, Kind::Line => 1, _ => 2 }, code)
 }
 fn error(msg: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, msg) }
+fn check_cancelled(cancel: Option<&AtomicBool>) -> io::Result<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted,"Garmin job cancelled"));
+    }
+    Ok(())
+}
+fn reserve_name_bytes(total: &mut usize, bytes: usize) -> io::Result<()> {
+    let next=total.checked_add(bytes).filter(|&n|n<=MAX_NAME_BYTES)
+        .ok_or_else(||error("Garmin scene label byte limit exceeded; choose a smaller area"))?;
+    *total=next;
+    Ok(())
+}
 fn merc(lat: f64) -> f64 { lat.clamp(-MAX_LAT, MAX_LAT).to_radians().tan().asinh() }
 pub struct View { west: f64, south: f64, east: f64, north: f64, scale: f64, width: f64, height: f64, fine_lod: bool, road_detail: bool, feature_tooltips: Option<bool> }
 impl View {
@@ -224,15 +246,15 @@ impl Occupancy {
         if let Some((a,b,c,d))=self.bounds(a,b,c-a,d-b) {for row in b..d {self.cells[row*self.cols+a..row*self.cols+c].fill(true);}}
     }
 }
-fn sort_items(items:&mut [Item],styles:&BTreeMap<Key,DecodedStyle>,typ:Option<&Typ>,profile:Profile) {
+fn sort_items(items:&mut [Item],styles:&BTreeMap<Key,DecodedStyle>,typ:Option<&Typ>,profile:Profile,stripped_liza:bool) {
     let get=|k:Key| styles.get(&k).map(|s|surface(s,profile.night()));
     // Stable order also matters for separately rasterized geometry tiles.
-    items.sort_by_key(|i| (i.key.0,match i.key.0 {0 if i.key.1==0x4a=>0,0=>match typ {Some(t)=>1+u32::from(*t.draw_order.get(&i.key.1).unwrap_or(&0)),None=>u32::from(polygon_order(i.key.1))},1=>u32::from(line_width(get(i.key))),_=>0},i.key.1));
+    items.sort_by_key(|i| (i.key.0,match i.key.0 {0 if i.key.1==0x4a=>0,0=>match typ {Some(t)=>1+u32::from(*t.draw_order.get(&i.key.1).unwrap_or(&0)),None=>u32::from(polygon_order(i.key.1,stripped_liza))},1=>u32::from(line_width(get(i.key))),_=>0},i.key.1));
 }
-fn render(out:&mut impl Write,items:&mut [Item],styles:&BTreeMap<Key,DecodedStyle>,typ:Option<&Typ>,v:&View,profile:Profile,geometry:bool)->io::Result<Vec<PlacedLabel>> {
+fn render(out:&mut impl Write,items:&mut [Item],styles:&BTreeMap<Key,DecodedStyle>,typ:Option<&Typ>,v:&View,profile:Profile,geometry:bool,stripped_liza:bool)->io::Result<Vec<PlacedLabel>> {
     let night=profile.night();
     let get=|k:Key| styles.get(&k).map(|s|surface(s,night));
-    sort_items(items,styles,typ,profile);
+    sort_items(items,styles,typ,profile,stripped_liza);
     let bg=color(profile.background());
     writeln!(out,"<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{:.6}\" height=\"{:.6}\" viewBox=\"0 0 {:.6} {:.6}\">",v.width,v.height,v.width,v.height)?;
     if geometry {
@@ -277,7 +299,14 @@ fn render(out:&mut impl Write,items:&mut [Item],styles:&BTreeMap<Key,DecodedStyl
         labels.sort_by_key(|i|(std::cmp::Reverse(i.key.0),std::cmp::Reverse(font(i.key))));
     }
     let mut placed=Vec::new();
+    let mut settlements=BTreeSet::<String>::new();
     for i in labels {
+        let settlement=if profile.foxy() && settlement_label(i.key) {
+            Some(i.name.trim().to_lowercase())
+        } else {None};
+        // Do not merge two distinct, same-named villages represented by
+        // separate point objects. Their duplicate area labels are suppressed.
+        if i.key.0==0 && settlement.as_ref().is_some_and(|name|settlements.contains(name)) {continue;}
         let size=f64::from(font(i.key));if size==0.0{continue;}
         let Some((x,y))=anchor(i,v) else{continue;};
         // Conservative estimated width (not a font shaping engine).
@@ -290,6 +319,7 @@ fn render(out:&mut impl Write,items:&mut [Item],styles:&BTreeMap<Key,DecodedStyl
         let label=PlacedLabel{name:i.name.clone(),x,baseline:top+size+2.0,size:size as u8,color:c,halo};
         label.write_svg_at(out,label.x,label.baseline)?;
         placed.push(label);
+        if let Some(name)=settlement {settlements.insert(name);}
     }
     if geometry { writeln!(out,"</g>")?; }
     writeln!(out,"</svg>")?;Ok(placed)
@@ -301,6 +331,9 @@ pub struct MapRenderer {
     sections: Vec<Tre>,
     typ: Option<Typ>,
     liza: bool,
+    // Only the known no-TYP sample gets the family-specific palette. This
+    // flag does not change the existing Liza LOD policy.
+    stripped_liza: bool,
     osm: bool,
     bounds: [f64; 4],
 }
@@ -369,9 +402,8 @@ pub fn road_label_class(key: Key, liza: bool) -> bool {
 // move their names to hover. Rail crossings and other safety POIs retain
 // their normal labels.
 fn poi_tooltip_class(key: Key, liza: bool) -> bool {
-    liza && key.0==2 && matches!(key.1,
-        0x2f08 | 0x11017 | 0x1150f | 0x11606 | 0x11607 |
-        0x2f17 | 0x11601 | 0x3001)
+    key.0==2 && (matches!(key.1,0x2f08 | 0x2f17) ||
+        (liza && matches!(key.1,0x11017 | 0x1150f | 0x11606 | 0x11607 | 0x11601 | 0x3001)))
 }
 fn house_number_class(key: Key, liza: bool) -> bool {
     liza && key==(2,0x2c01)
@@ -418,6 +450,19 @@ fn show_minor_roads(v: &View, policy: bool) -> bool {
     !policy || MERCATOR_RADIUS / v.scale <= MINOR_ROADS_MAX_SCALE * (1.0 + 1e-12)
 }
 
+// Compare the projected metres/pixel at the precision displayed by Foxy.
+// A zoom step displayed as 10.30 can be slightly greater than 10.30 before
+// rounding. Use the same parent viewport for labels, geometry and tiles.
+fn show_stations(v: &View) -> bool {
+    MERCATOR_RADIUS / v.scale < STATIONS_MAX_SCALE + 0.005
+}
+
+fn station_class(kind: Kind, code: u32, liza: bool) -> bool {
+    matches!(kind,Kind::Point | Kind::IndexedPoint) &&
+        (code==0x2f17 || (liza && matches!(code,0x11601 | 0x1150f)))
+    // LIZAALER.TYP: 0x11017 is an entrance, not a subway station.
+}
+
 fn keep_feature(f: &Feature, supplemental: bool, mixed: bool, minor_roads: bool) -> bool {
     (minor_roads || !minor_road_class(f.kind, f.type_code)) &&
         (!mixed || road_class(f.kind, f.type_code) == supplemental)
@@ -435,19 +480,46 @@ impl Write for LimitedSvg {
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
+// GMapTool can remove the TYP and reset the family ID in MPS. Recognize
+// the particular supplied Novosibirsk map by its eight TRE names and sizes,
+// plus the original FID 777 index files. Never infer a custom vocabulary
+// from an arbitrary extended code or a file name supplied by the user.
+const STRIPPED_LIZA_TRE: [(&str,u32);8] = [
+    ("81390001.TRE",89475),("81390002.TRE",69959),
+    ("81390003.TRE",69027),("81390004.TRE",64156),
+    ("81390005.TRE",64569),("81390006.TRE",65284),
+    ("81390007.TRE",59621),("81390008.TRE",59840),
+];
+fn stripped_liza_signature(tre_count:usize, size:impl Fn(&str)->Option<u32>)->bool {
+    tre_count==STRIPPED_LIZA_TRE.len() &&
+        size("00000777.MDR")==Some(3604261) && size("00000777.SRT")==Some(890) &&
+        STRIPPED_LIZA_TRE.iter().all(|&(name,expected)|size(name)==Some(expected))
+}
+
 impl MapRenderer {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_inner(path,None)
+    }
+    /// Check for cancellation between sections without changing ordinary CLI callers.
+    pub fn open_cancellable(path: impl AsRef<Path>, cancel: &AtomicBool) -> io::Result<Self> {
+        Self::open_inner(path,Some(cancel))
+    }
+    fn open_inner(path: impl AsRef<Path>, cancel: Option<&AtomicBool>) -> io::Result<Self> {
+        check_cancelled(cancel)?;
         let mut img = Img::open(path)?;
+        check_cancelled(cancel)?;
         let names: Vec<_> = img.files().filter(|f| f.name.ends_with(".TRE")).map(|f| f.name.clone()).collect();
         let typs: Vec<_> = img.files().filter(|f| f.name.ends_with(".TYP")).map(|f| f.name.clone()).collect();
         if names.is_empty() || typs.len() > 1 { return Err(error("expected classic TRE sections and at most one embedded TYP")); }
         // Missing TYP is valid; a present but invalid TYP still reports its error.
         let typ = typs.first().map(|name| Typ::read(&mut img, name)).transpose()?;
         let liza = typ.as_ref().is_some_and(|t| t.family_id == 777 && t.product_id == 1 && typs[0].eq_ignore_ascii_case("LIZAALER.TYP"));
+        let stripped_liza = typ.is_none() && stripped_liza_signature(names.len(),|name|img.subfile(name).map(|f|f.size));
         let mut sections = Vec::new();
         let mut osm = false;
         let mut bounds = [180.0_f64, 90.0_f64, -180.0_f64, -90.0_f64];
         for name in names {
+            check_cancelled(cancel)?;
             let tre = Tre::read(&mut img, &name)?;
             // mkgmap map-info strings precede the level table. Recognize an
             // explicit OSM credit, rather than assuming every IMG is OSM.
@@ -470,23 +542,27 @@ impl MapRenderer {
             bounds[2] = bounds[2].max(degrees(b.east)); bounds[3] = bounds[3].max(degrees(b.north));
             sections.push(tre);
         }
-        Ok(Self { img, sections, typ, liza, osm, bounds })
+        check_cancelled(cancel)?;
+        Ok(Self { img, sections, typ, liza, stripped_liza, osm, bounds })
     }
     /// [west, south, east, north] in degrees.
     pub fn bounds(&self) -> [f64; 4] { self.bounds }
     pub fn osm_credit(&self) -> bool { self.osm }
     pub fn liza_style(&self) -> bool { self.liza }
+    /// Both copies of the recognized map share the same label/hover classes.
+    /// Do not alter the separate, historically TYP-only road LOD policy.
+    pub fn liza_tooltips(&self) -> bool { self.liza || self.stripped_liza }
     /// An explicit level preserves the diagnostic CLI behavior; None selects LOD per section.
     pub fn render_svg(&mut self, v: &View, level: Option<u8>, profile: Profile) -> io::Result<RenderedSvg> {
-        Ok(self.prepare(v,level,profile,true,false,v)?.text)
+        Ok(self.prepare(v,level,profile,true,false,v,None)?.text)
     }
     /// Geometry is returned in draw order, with only text serialized to SVG.
     pub fn render_scene(&mut self, v: &View, level: Option<u8>, profile: Profile) -> io::Result<Scene> {
-        self.prepare(v,level,profile,false,false,v)
+        self.prepare(v,level,profile,false,false,v,None)
     }
     /// Full SVG comparison path with the same scene available for hit testing.
     pub fn render_full_scene(&mut self, v: &View, level: Option<u8>, profile: Profile) -> io::Result<Scene> {
-        self.prepare(v,level,profile,true,false,v)
+        self.prepare(v,level,profile,true,false,v,None)
     }
     /// LOD identity for a viewport, including sections not currently visible.
     pub fn lod_signature(&self, reference: &View) -> Vec<Option<u8>> {
@@ -503,20 +579,34 @@ impl MapRenderer {
             .flat_map(|(base,roads)|[base,roads])
             // A visibility change can occur within the same pair of TRE levels.
             .chain(std::iter::once(Some(u8::from(show_minor_roads(reference, policy)))))
+            .chain(std::iter::once(Some(u8::from(show_stations(reference)))))
             .collect()
     }
     /// Geometry-only tiles use the same per-section LOD as the parent view.
     /// No label lookup, layout or SVG serialization is needed here.
     pub fn render_geometry_scene(&mut self, v: &View, reference: &View, profile: Profile) -> io::Result<Scene> {
-        self.prepare(v,None,profile,false,true,reference)
+        self.prepare(v,None,profile,false,true,reference,None)
     }
-    fn prepare(&mut self, v: &View, level: Option<u8>, profile: Profile, geometry: bool, geometry_only: bool, reference: &View) -> io::Result<Scene> {
+    /// Cooperative cancellation for an interactive background job. Never
+    /// publish a partial scene; ordinary diagnostic methods remain unchanged.
+    pub fn render_scene_cancellable(&mut self, v: &View, profile: Profile, cancel: &AtomicBool) -> io::Result<Scene> {
+        self.prepare(v,None,profile,false,false,v,Some(cancel))
+    }
+    pub fn render_geometry_scene_cancellable(&mut self, v: &View, reference: &View, profile: Profile, cancel: &AtomicBool) -> io::Result<Scene> {
+        self.prepare(v,None,profile,false,true,reference,Some(cancel))
+    }
+    fn prepare(&mut self, v: &View, level: Option<u8>, profile: Profile, geometry: bool, geometry_only: bool, reference: &View, cancel: Option<&AtomicBool>) -> io::Result<Scene> {
+        check_cancelled(cancel)?;
         let started=Instant::now();
         let mut subdivisions=0usize;
         let road_policy = self.liza && profile.foxy() && level.is_none() && reference.road_detail && !reference.fine_lod;
         let minor_roads = show_minor_roads(reference, road_policy);
+        let stations = !profile.foxy() || show_stations(reference);
+        let liza_stations = self.liza_tooltips();
         let mut items=Vec::new();let mut styles=BTreeMap::new();let mut missing=BTreeSet::new();let mut fallback=0;let mut skipped=0;let mut vertices=0usize;let mut matched_level=false;
+        let mut name_bytes=0usize;
         for tre in &self.sections {
+            check_cancelled(cancel)?;
             let Some(base) = select_level(tre, level, reference) else { continue; };
             let roads=road_level(tre,base,road_policy);
             matched_level=true;
@@ -524,14 +614,20 @@ impl MapRenderer {
             if !v.intersects(degrees(b.west),degrees(b.south),degrees(b.east),degrees(b.north)){continue;}
             let extended=ExtendedRgn::read(&mut self.img,tre)?;let labels=if geometry_only {None} else {Some(Labels::read(&mut self.img,tre)?)};
             for (index,s) in tre.subdivisions.iter().enumerate() {
+                if index%256==0 {check_cancelled(cancel)?;}
                 let supplemental=roads==Some(s.level);
                 if s.level!=base && !supplemental{continue;}let b=s.bounds();let m=degrees(1<<(24-s.bits));
                 if !v.intersects(degrees(b.west)-m,degrees(b.south)-m,degrees(b.east)+m,degrees(b.north)+m){continue;}
+                check_cancelled(cancel)?;
                 subdivisions+=1;
                 let standard=if supplemental {tre.standard_lines(&mut self.img,index)?} else {tre.standard_features(&mut self.img,index)?};
                 let extra=if supplemental {extended.lines(&mut self.img,tre,index)?} else {extended.features(&mut self.img,tre,index)?};
-                for f in standard.into_iter().chain(extra) {
+                for (i,f) in standard.into_iter().chain(extra).enumerate() {
+                    if i%256==0 {check_cancelled(cancel)?;}
                     if !keep_feature(&f,supplemental,roads.is_some(),minor_roads){continue;}
+                    // Exclude the whole feature, including its label and hover
+                    // entry, rather than hiding only its rendered bitmap.
+                    if !stations && station_class(f.kind,f.type_code,liza_stations){continue;}
                     if !feature_intersects(&v,&f){continue;}if !valid(&f){skipped+=1;continue;}
                     vertices+=f.vertices.len();if vertices>MAX_VERTICES||items.len()>=MAX_FEATURES{return Err(error("diagnostic view too large; choose a smaller area or coarser level"));}
                     let k=key(f.kind,f.type_code);
@@ -543,7 +639,7 @@ impl MapRenderer {
                                 let decoded=if profile.foxy(){search_style(f.kind,f.type_code,&decoded,self.liza)}else{decoded};
                                 styles.insert(k,decoded);
                             } else {missing.insert(k);}
-                        } else if let Some(mut decoded)=universal_style(f.kind,f.type_code) {
+                        } else if let Some(mut decoded)=universal_style(f.kind,f.type_code,self.stripped_liza) {
                             if profile==Profile::Day && k.0==0 && matches!(k.1,0x4a | 0x4b) {
                                 decoded.day=Surface::Solid(profile.background());
                             }
@@ -552,18 +648,21 @@ impl MapRenderer {
                     }
                     if missing.contains(&k){fallback+=1;}
                     let name=if let Some(labels)=&labels {labels.resolve(f.label)?.iter().map(|s|display_label(s)).find(|s|!s.is_empty()).unwrap_or_default()} else {String::new()};
+                    reserve_name_bytes(&mut name_bytes,name.len())?;
                     items.push(Item{key:k,xy:f.vertices.iter().map(|c|v.project(*c)).collect(),name});
                 }
             }
         }
+        check_cancelled(cancel)?;
         if !matched_level{return Err(error("requested non-inherited level absent from map"));}
         let collect_time=started.elapsed();
         let started=Instant::now();
         let mut out = LimitedSvg(Vec::new());
         let placed_labels = if geometry_only {
-            sort_items(&mut items,&styles,self.typ.as_ref(),profile);
+            sort_items(&mut items,&styles,self.typ.as_ref(),profile,self.stripped_liza);
             Vec::new()
-        } else {render(&mut out,&mut items,&styles,self.typ.as_ref(),v,profile,geometry)?};
+        } else {render(&mut out,&mut items,&styles,self.typ.as_ref(),v,profile,geometry,self.stripped_liza)?};
+        check_cancelled(cancel)?;
         let text = RenderedSvg { svg:out.0, features:items.len(), vertices, skipped, labels:placed_labels.len(),
             styles:styles.len(), fallback, fallback_types:missing.into_iter().collect(),
             subdivisions, collect_time, svg_time:started.elapsed() };
@@ -574,6 +673,15 @@ impl MapRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cumulative_name_budget_is_bounded() {
+        let mut bytes=MAX_NAME_BYTES-1;
+        reserve_name_bytes(&mut bytes,1).unwrap();
+        assert_eq!(bytes,MAX_NAME_BYTES);
+        assert!(reserve_name_bytes(&mut bytes,1).is_err());
+        assert_eq!(bytes,MAX_NAME_BYTES);
+        assert!(reserve_name_bytes(&mut bytes,usize::MAX).is_err());
+    }
     #[test]
     fn automatic_lod_ignores_inherited_level() {
         let level = |number, bits, inherited| crate::Level { number, bits, inherited, subdivisions:0..1 };
@@ -643,6 +751,33 @@ mod tests {
         }
     }
     #[test]
+    fn station_threshold_matches_displayed_zoom() {
+        for (scale,visible) in [(8.24_f64,true),(10.30,true),(10.304,true),
+            (10.306,false),(12.87,false),(20.0,false),(61.41,false)] {
+            let dx=(1500.0*scale/MERCATOR_RADIUS).to_degrees();
+            for lat in [0.0,55.03,70.0] {
+                let view=View::new(82.92-dx/2.0,lat-dx/16.0,82.92+dx/2.0,lat+dx/16.0,1500.0).unwrap();
+                assert_eq!(show_stations(&view),visible,"scale {scale}, latitude {lat}");
+            }
+        }
+    }
+    #[test]
+    fn only_station_points_are_subject_to_zoom_limit() {
+        for kind in [Kind::Point,Kind::IndexedPoint] {
+            assert!(station_class(kind,0x2f17,false));
+            for code in [0x11601,0x1150f] {
+                assert!(station_class(kind,code,true));
+                assert!(!station_class(kind,code,false));
+            }
+            for code in [0x11017,0x2f08,0x11606,0x11607,0x6400,0x3002,0x0500] {
+                assert!(!station_class(kind,code,true),"type {code:05X}");
+            }
+        }
+        assert!(!station_class(Kind::Line,0x14,true));
+        assert!(!station_class(Kind::Line,0x1150f,true));
+        assert!(!station_class(Kind::Polygon,0x11601,true));
+    }
+    #[test]
     fn minor_roads_filtered_at_both_levels_but_main_roads_retained() {
         for (kind,code,minor) in [
             (Kind::Line,0x07,true),(Kind::Line,0x0a,true),(Kind::Line,0x0e,true),
@@ -687,14 +822,35 @@ mod tests {
         let mut items=codes.iter().map(|&code|Item {
             key:(0,code), xy:vec![(20.0,20.0),(100.0,20.0),(100.0,100.0)],name:String::new()
         }).collect::<Vec<_>>();
-        let styles=codes.iter().filter_map(|&code|universal_style(Kind::Polygon,code).map(|s|((0,code),s))).collect();
-        sort_items(&mut items,&styles,None,Profile::Foxy);
+        let styles=codes.iter().filter_map(|&code|universal_style(Kind::Polygon,code,false).map(|s|((0,code),s))).collect();
+        sort_items(&mut items,&styles,None,Profile::Foxy,false);
         let expected=vec![0x4a,0x4b,0x10f01,0x04,0x50,0x3f,0x13];
         assert_eq!(items.iter().map(|i|i.key.1).collect::<Vec<_>>(),expected);
         items.reverse();
         let mut svg=Vec::new();
-        render(&mut svg,&mut items,&styles,None,&v,Profile::Foxy,true).unwrap();
+        render(&mut svg,&mut items,&styles,None,&v,Profile::Foxy,true,false).unwrap();
         assert_eq!(items.iter().map(|i|i.key.1).collect::<Vec<_>>(),expected);
+    }
+
+    #[test]
+    fn stripped_liza_signature_requires_all_original_sections() {
+        let mut sizes=BTreeMap::from(STRIPPED_LIZA_TRE);
+        sizes.insert("00000777.MDR",3604261);
+        sizes.insert("00000777.SRT",890);
+        assert!(stripped_liza_signature(8,|name|sizes.get(name).copied()));
+        assert!(!stripped_liza_signature(9,|name|sizes.get(name).copied()));
+        sizes.remove("81390001.TRE");
+        assert!(!stripped_liza_signature(8,|name|sizes.get(name).copied()));
+    }
+    #[test]
+    fn stripped_liza_forest_and_marsh_draw_above_urban_background() {
+        let codes=[0x10100,0x51,0x4b,0x13,0x02,0x50,0x3f];
+        let mut items=codes.iter().map(|&code|Item {
+            key:(0,code), xy:vec![(20.0,20.0),(100.0,20.0),(100.0,100.0)],name:String::new()
+        }).collect::<Vec<_>>();
+        let styles=codes.iter().filter_map(|&code|universal_style(Kind::Polygon,code,true).map(|s|((0,code),s))).collect();
+        sort_items(&mut items,&styles,None,Profile::Foxy,true);
+        assert_eq!(items.iter().map(|i|i.key.1).collect::<Vec<_>>(),vec![0x4b,0x02,0x50,0x10100,0x51,0x3f,0x13]);
     }
 
     #[test]
@@ -706,12 +862,12 @@ mod tests {
         let styles=BTreeMap::from([((0,1),style(Rgb(255,0,0))),((0,2),style(Rgb(0,255,0)))]);
         let xy=vec![(20.0,20.0),(100.0,20.0),(100.0,100.0)];
         let mut items=vec![Item{key:(0,1),xy:xy.clone(),name:"hidden".into()},Item{key:(0,2),xy,name:String::new()}];
-        let mut out=Vec::new();assert_eq!(render(&mut out,&mut items,&styles,Some(&typ),&v,Profile::Day,true).unwrap().len(),0);
+        let mut out=Vec::new();assert_eq!(render(&mut out,&mut items,&styles,Some(&typ),&v,Profile::Day,true,false).unwrap().len(),0);
         let svg=String::from_utf8(out).unwrap();
         assert!(svg.find("#00ff00").unwrap()<svg.find("#ff0000").unwrap());assert!(!svg.contains("hidden"));
         items.reverse();
         let mut text=Vec::new();
-        assert_eq!(render(&mut text,&mut items,&styles,Some(&typ),&v,Profile::Day,false).unwrap().len(),0);
+        assert_eq!(render(&mut text,&mut items,&styles,Some(&typ),&v,Profile::Day,false,false).unwrap().len(),0);
         let text=String::from_utf8(text).unwrap();
         assert!(text.contains("<svg"));assert!(!text.contains("<path"));assert!(!text.contains("<rect"));
         assert_eq!(items.iter().map(|i|i.key.1).collect::<Vec<_>>(),vec![2,1]);
@@ -728,10 +884,10 @@ mod tests {
             Item{key:(2,1),xy:vec![(300.0,600.0)],name:"Town".into()},
         ];
         let mut out=Vec::new();
-        let placed=render(&mut out,&mut items,&BTreeMap::new(),Some(&typ),&v,Profile::Foxy,false).unwrap();
+        let placed=render(&mut out,&mut items,&BTreeMap::new(),Some(&typ),&v,Profile::Foxy,false,false).unwrap();
         assert_eq!(placed.len(),4);
         let v=v.with_feature_tooltips(true);
-        let placed=render(&mut Vec::new(),&mut items,&BTreeMap::new(),Some(&typ),&v,Profile::Foxy,false).unwrap();
+        let placed=render(&mut Vec::new(),&mut items,&BTreeMap::new(),Some(&typ),&v,Profile::Foxy,false,false).unwrap();
         assert_eq!(placed.len(),2);
         assert!(placed.iter().any(|p|p.name=="River"));
         assert!(placed.iter().any(|p|p.name=="Town"));
@@ -754,13 +910,36 @@ mod tests {
         let mut items=cases.iter().enumerate().map(|(i,&(code,name,_))|Item {
             key:(2,code), xy:vec![(200.0+350.0*(i%3) as f64,100.0+200.0*(i/3) as f64)],name:name.into()
         }).collect::<Vec<_>>();
-        let placed=render(&mut Vec::new(),&mut items,&BTreeMap::new(),Some(&typ),&v,Profile::Foxy,false).unwrap();
+        let placed=render(&mut Vec::new(),&mut items,&BTreeMap::new(),Some(&typ),&v,Profile::Foxy,false,false).unwrap();
         for (code,name,visible) in cases {
             assert_eq!(placed.iter().any(|p|p.name==name),visible,"{name}");
             assert_eq!(tooltip_label_class((2,code),true),!matches!(code,0x6400 | 0x3002 | 0x3008));
-            assert!(!tooltip_label_class((2,code),false));
+            assert_eq!(tooltip_label_class((2,code),false),matches!(code,0x2f08 | 0x2f17));
         }
         assert_eq!(items.len(),cases.len());
+    }
+
+    #[test]
+    fn settlement_fragments_share_one_label_but_addresses_and_other_places_do_not() {
+        let v=View::new(0.0,0.0,1.0,1.0,1200.0).unwrap();
+        let square=|x:f64,y:f64|vec![(x-90.0,y-50.0),(x+90.0,y-50.0),(x+90.0,y+50.0),(x-90.0,y+50.0)];
+        let mut items=vec![
+            Item{key:(0,0x02),xy:square(200.0,150.0),name:"Town".into()},
+            Item{key:(0,0x02),xy:square(600.0,150.0),name:"Town".into()},
+            Item{key:(2,0x0500),xy:vec![(600.0,350.0)],name:"Town".into()},
+            Item{key:(0,0x02),xy:square(900.0,150.0),name:"Other town".into()},
+            Item{key:(2,0x2c01),xy:vec![(200.0,650.0)],name:"15".into()},
+            Item{key:(2,0x2c01),xy:vec![(600.0,650.0)],name:"15".into()},
+            Item{key:(0,0x51),xy:square(200.0,850.0),name:"Town".into()},
+        ];
+        let placed=render(&mut Vec::new(),&mut items,&BTreeMap::new(),None,&v,Profile::Foxy,false,true).unwrap();
+        assert_eq!(placed.iter().filter(|p|p.name=="Town").count(),2); // one town + unrelated marsh
+        assert!(placed.iter().any(|p|p.name=="Town" && p.x==600.0));
+        assert_eq!(placed.iter().filter(|p|p.name=="15").count(),2);
+        assert!(placed.iter().any(|p|p.name=="Other town"));
+        items.retain(|i|i.key!=(2,0x0500) && i.key!=(0,0x51));
+        let placed=render(&mut Vec::new(),&mut items,&BTreeMap::new(),None,&v,Profile::Foxy,false,true).unwrap();
+        assert_eq!(placed.iter().filter(|p|p.name=="Town").count(),1); // fallback to one polygon label
     }
 
     #[test]
@@ -769,8 +948,8 @@ mod tests {
         let typ=Typ {code_page:1251,family_id:0,product_id:0,points:BTreeMap::new(),lines:BTreeMap::new(),polygons:BTreeMap::new(),draw_order:BTreeMap::new(),draw_levels:0};
         let mut items=vec![Item{key:(2,1),xy:vec![(300.0,300.0)],name:"Test & place".into()}];
         let mut full=Vec::new();let mut text=Vec::new();
-        assert_eq!(render(&mut full,&mut items,&BTreeMap::new(),Some(&typ),&v,Profile::Foxy,true).unwrap().len(),1);
-        assert_eq!(render(&mut text,&mut items,&BTreeMap::new(),Some(&typ),&v,Profile::Foxy,false).unwrap().len(),1);
+        assert_eq!(render(&mut full,&mut items,&BTreeMap::new(),Some(&typ),&v,Profile::Foxy,true,false).unwrap().len(),1);
+        assert_eq!(render(&mut text,&mut items,&BTreeMap::new(),Some(&typ),&v,Profile::Foxy,false,false).unwrap().len(),1);
         let full=String::from_utf8(full).unwrap();let text=String::from_utf8(text).unwrap();
         assert_eq!(full.lines().find(|s|s.starts_with("<text ")),text.lines().find(|s|s.starts_with("<text ")));
         assert!(text.contains("Test &amp; place"));assert!(!text.contains("<circle"));
@@ -780,7 +959,7 @@ mod tests {
             let style=DecodedStyle{day:Surface::Solid(Rgb(0,0,0)),night:None,metadata,line_orientation:false};
             let styles=BTreeMap::from([((2,1),style)]);
             let mut out=Vec::new();
-            let placed=render(&mut out,&mut items,&styles,Some(&typ),&v,Profile::Foxy,false).unwrap();
+            let placed=render(&mut out,&mut items,&styles,Some(&typ),&v,Profile::Foxy,false,false).unwrap();
             assert_eq!(placed.len(),1);
             assert_eq!(placed[0].size,size);
         }

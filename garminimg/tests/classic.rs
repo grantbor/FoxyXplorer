@@ -232,6 +232,7 @@ fn renderer_accepts_classic_img_without_typ_and_styles_geometry() {
     let fixture = Fixture::new(&b);
     let mut renderer = MapRenderer::open(&fixture.0).unwrap();
     assert!(!renderer.liza_style());
+    assert!(!renderer.liza_tooltips());
     let v = View::new(-0.02,-0.01,0.02,0.01,800.0).unwrap();
     let scene = renderer.render_geometry_scene(&v,&v,Profile::Foxy).unwrap();
     assert_eq!(scene.items.len(),1);
@@ -257,6 +258,7 @@ fn renderer_with_typ_preserves_family_and_missing_record_policy() {
     let fixture = Fixture::new(&b);
     let mut renderer = MapRenderer::open(&fixture.0).unwrap();
     assert!(renderer.liza_style());
+    assert!(renderer.liza_tooltips());
     let v = View::new(-0.02,-0.01,0.02,0.01,800.0).unwrap();
     let scene = renderer.render_geometry_scene(&v,&v,Profile::Foxy).unwrap();
     assert_eq!(scene.items.len(),1);
@@ -275,4 +277,97 @@ fn renderer_does_not_treat_invalid_or_multiple_typs_as_missing() {
     let fixture = Fixture::new(&b);
     let err = MapRenderer::open(&fixture.0).err().unwrap();
     assert!(err.to_string().contains("at most one embedded TYP"));
+}
+
+#[test]
+fn station_zoom_filters_scene_labels_and_tiles_consistently() {
+    use garminimg::render::{MapRenderer, Profile, View};
+    let mut b=town_map();
+    // Replace the TYP with a minimal LBL table, and the town in the
+    // non-inherited level with one railway station and one bus stop.
+    let strings=b"\0Station\0Bus\0";
+    entry(sector(&mut b,5),b"A       LBL",96+strings.len() as u32,0,&[9]);
+    let lbl=sector(&mut b,9);
+    lbl.fill(0);
+    put16(lbl,0,96);
+    lbl[2..12].copy_from_slice(b"GARMIN LBL");
+    put32(lbl,21,96);
+    put32(lbl,25,strings.len() as u32);
+    lbl[30]=9; // byte-oriented ASCII
+    lbl[96..96+strings.len()].copy_from_slice(strings);
+    put32(sector(&mut b,6),87,26);
+    put32(sector(&mut b,4),12,55);
+    let r=sector(&mut b,8);
+    put32(r,25,26);
+    r[37..55].copy_from_slice(&[
+        0x2f,1,0,0x80,0,0,0,0,0x17, // railway station
+        0x2f,9,0,0x80,100,0,0,0,0x08, // bus stop
+    ]);
+    let fixture=Fixture::new(&b);
+    let mut renderer=MapRenderer::open(&fixture.0).unwrap();
+    let view=|scale:f64| {
+        let dx=(800.0*scale/6_378_137.0).to_degrees();
+        View::new(-dx/2.0,-dx/4.0,dx/2.0,dx/4.0,800.0).unwrap()
+    };
+    let near=view(10.30);
+    let far=view(12.87);
+    let station=(2,0x2f17);
+    let bus=(2,0x2f08);
+    let scene=renderer.render_scene(&near,None,Profile::Foxy).unwrap();
+    assert!(scene.items.iter().any(|i|i.key==station && i.name=="Station"));
+    assert!(scene.items.iter().any(|i|i.key==bus && i.name=="Bus"));
+    let scene=renderer.render_full_scene(&far,None,Profile::Foxy).unwrap();
+    assert_eq!(scene.items.len(),1);
+    assert_eq!(scene.items[0].key,bus);
+    assert!(!scene.styles.contains_key(&station));
+    assert!(!scene.placed_labels.iter().any(|l|l.name=="Station"));
+    // Tiles use the parent viewport's zoom, even if their own view differs.
+    let tile=renderer.render_geometry_scene(&near,&far,Profile::Foxy).unwrap();
+    assert_eq!(tile.items.len(),1);
+    assert_eq!(tile.items[0].key,bus);
+    let tile=renderer.render_geometry_scene(&far,&near,Profile::Foxy).unwrap();
+    assert!(tile.items.iter().any(|i|i.key==station));
+    assert_eq!(renderer.lod_signature(&near),renderer.lod_signature(&far));
+    assert_ne!(renderer.geometry_lod_signature(&near),renderer.geometry_lod_signature(&far));
+    // Do not limit the raw Day/Night diagnostic profiles.
+    assert!(renderer.render_scene(&far,None,Profile::Day).unwrap().items.iter().any(|i|i.key==station));
+}
+
+#[test]
+fn rejects_non_regular_img_paths_before_opening() {
+    assert_eq!(Img::open(std::env::temp_dir()).unwrap_err().kind(),std::io::ErrorKind::InvalidData);
+    #[cfg(unix)]
+    assert_eq!(Img::open("/dev/null").unwrap_err().kind(),std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn cancelled_jobs_do_not_poison_the_reader() {
+    use garminimg::render::{MapRenderer, Profile, View};
+    use std::{io::ErrorKind, sync::atomic::AtomicBool};
+    let mut b=town_map();
+    // Use a minimal valid LBL so both interactive render paths can run.
+    entry(sector(&mut b,5),b"A       LBL",97,0,&[9]);
+    let lbl=sector(&mut b,9);
+    lbl.fill(0);
+    put16(lbl,0,96);
+    lbl[2..12].copy_from_slice(b"GARMIN LBL");
+    put32(lbl,21,96);
+    put32(lbl,25,1);
+    lbl[30]=9;
+    let fixture=Fixture::new(&b);
+    let cancel=AtomicBool::new(true);
+    assert_eq!(MapRenderer::open_cancellable(&fixture.0,&cancel).unwrap_err().kind(),ErrorKind::Interrupted);
+    cancel.store(false,Ordering::Relaxed);
+    let mut renderer=MapRenderer::open_cancellable(&fixture.0,&cancel).unwrap();
+    let v=View::new(-0.02,-0.01,0.02,0.01,800.0).unwrap();
+    cancel.store(true,Ordering::Relaxed);
+    assert_eq!(renderer.render_scene_cancellable(&v,Profile::Foxy,&cancel).unwrap_err().kind(),ErrorKind::Interrupted);
+    assert_eq!(renderer.render_geometry_scene_cancellable(&v,&v,Profile::Foxy,&cancel).unwrap_err().kind(),ErrorKind::Interrupted);
+    cancel.store(false,Ordering::Relaxed);
+    let scene=renderer.render_scene_cancellable(&v,Profile::Foxy,&cancel).unwrap();
+    assert_eq!(scene.items.len(),1);
+    assert_eq!(scene.items[0].key,(2,0x0500));
+    let scene=renderer.render_geometry_scene_cancellable(&v,&v,Profile::Foxy,&cancel).unwrap();
+    assert_eq!(scene.items.len(),1);
+    assert_eq!(scene.items[0].key,(2,0x0500));
 }

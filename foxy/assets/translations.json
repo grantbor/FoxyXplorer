@@ -2943,17 +2943,77 @@
     "ru": "Фоновая задача свободна",
     "en": "Worker idle"
   },
+  "perf_img_opening": {
+    "ru": "Загрузка IMG",
+    "en": "Opening IMG"
+  },
+  "perf_img_error": {
+    "ru": "Ошибка IMG",
+    "en": "IMG error"
+  },
+  "perf_img_active": {
+    "ru": "Карта активна",
+    "en": "Map active"
+  },
+  "perf_img_standby": {
+    "ru": "Карта загружена, неактивна",
+    "en": "Map loaded, inactive"
+  },
+  "perf_img_unloaded": {
+    "ru": "Карта не загружена",
+    "en": "Map not loaded"
+  },
+  "perf_img_jobs_legend": {
+    "ru": "IMG, с момента сброса: успешно / без кадра / ошибок / устаревших",
+    "en": "IMG, since reset: successful / no frame / errors / superseded"
+  },
+  "perf_img_open": {
+    "ru": "Загрузка",
+    "en": "Open"
+  },
+  "perf_img_render": {
+    "ru": "Отрисовка",
+    "en": "Render"
+  },
+  "perf_img_upload": {
+    "ru": "Подготовка изображения",
+    "en": "Image allocation"
+  },
+  "perf_img_retries": {
+    "ru": "Готовых CPU-кадров: без запаса после ошибки / с резервной отрисовкой",
+    "en": "Ready CPU frames: unbuffered retry / tile fallback"
+  },
+  "perf_img_mode_tiles": {
+    "ru": "Тайлы + кэш подписей",
+    "en": "Tiles + cached text"
+  },
+  "perf_img_mode_fallback": {
+    "ru": "Резервная отрисовка + кэш подписей",
+    "en": "Fallback drawing + cached text"
+  },
+  "perf_img_mode_direct": {
+    "ru": "Прямая отрисовка + кэш подписей",
+    "en": "Direct drawing + cached text"
+  },
+  "perf_img_unsupported": {
+    "ru": "Пропущено объектов / с резервным стилем / типов резервного стиля",
+    "en": "Skipped features / fallback-styled features / fallback types"
+  },
+  "perf_img_roads": {
+    "ru": "дороги",
+    "en": "roads"
+  },
   "perf_img_frame": {
-    "ru": "Последний кадр, пикс.",
-    "en": "Last frame, px"
+    "ru": "Установленный кадр, пикс.",
+    "en": "Installed frame, px"
   },
   "perf_img_text_cache": {
-    "ru": "Кэш подписей (попадания / промахи / записей / объём)",
-    "en": "Text cache (hits / misses / entries / size)"
+    "ru": "Кэш подписей при построении кадра (попадания / промахи / записей / объём)",
+    "en": "Frame text cache (hits / misses / entries / size)"
   },
   "perf_img_tile_cache": {
-    "ru": "Кэш тайлов геометрии (попадания / промахи / записей / объём)",
-    "en": "Geometry tile cache (hits / misses / entries / size)"
+    "ru": "Кэш тайлов при построении кадра (попадания / промахи / записей / объём)",
+    "en": "Frame tile cache (hits / misses / entries / size)"
   },
   "perf_img_cache": {
     "ru": "Кэш готовых кадров (кол-во / RGBA)",

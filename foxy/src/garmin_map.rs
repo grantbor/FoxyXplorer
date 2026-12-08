@@ -1,7 +1,7 @@
-//! Experimental Garmin basemap. One background job, current and previous frames.
-//! Geometry uses tiny-skia; cached label sprites are shaped by usvg/resvg.
-//! FOXY_GARMIN_SVG=1 retains the original full-SVG comparison path.
-use std::{path::PathBuf, sync::{Arc, Mutex, OnceLock}, time::{Duration, Instant}};
+//! Regional Garmin basemap. One background job, current and previous frames.
+//! Geometry uses tiny-skia with a tile cache; cached label sprites are shaped
+//! by usvg/resvg. Full-SVG diagnostics remain in the garminimg library.
+use std::{path::PathBuf, sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use garminimg::render::{MAX_RENDER_SIDE, MapRenderer, Profile, View};
 use iced::{Rectangle, Size, widget::image::{Allocation, Handle}};
 use crate::util::geo::{R, lonlat_of, merc_of};
@@ -12,17 +12,25 @@ pub(crate) struct Map {
     pub bounds: [f64; 4], // projected west, south, east, north
     pub osm_credit: bool,
     pub liza_style: bool,
+    liza_tooltips: bool,
     reader: Arc<Mutex<MapRenderer>>,
     text_cache: Arc<Mutex<crate::garmin_text::Cache>>,
     tile_cache: Arc<Mutex<crate::garmin_tiles::Cache>>,
 }
 impl Map {
-    pub fn open(path: PathBuf) -> Result<Self, String> {
-        let reader = MapRenderer::open(&path).map_err(|e| e.to_string())?;
+    pub fn open(path: PathBuf, cancel: &AtomicBool) -> Result<Self, String> {
+        let reader = MapRenderer::open_cancellable(&path,cancel)
+            .map_err(|e| format!("{}: {e}",path.display()))?;
         let [w,s,e,n] = reader.bounds();
         let (w,s) = merc_of(w,s);
         let (e,n) = merc_of(e,n);
-        Ok(Self {path, bounds:[w,s,e,n], osm_credit:reader.osm_credit(), liza_style:reader.liza_style(), reader:Arc::new(Mutex::new(reader)),text_cache:Default::default(),tile_cache:Default::default()})
+        Ok(Self {path, bounds:[w,s,e,n], osm_credit:reader.osm_credit(), liza_style:reader.liza_style(), liza_tooltips:reader.liza_tooltips(), reader:Arc::new(Mutex::new(reader)),text_cache:Default::default(),tile_cache:Default::default()})
+    }
+    fn release_render_caches(&mut self) {
+        // Do not lock a cache on the UI thread. The obsolete worker retains
+        // its own Arcs until it exits; a future render starts with empty caches.
+        self.text_cache=Default::default();
+        self.tile_cache=Default::default();
     }
     pub fn name(&self) -> String {
         self.path.file_name().unwrap_or(self.path.as_os_str()).to_string_lossy().into_owned()
@@ -78,18 +86,21 @@ pub(crate) struct Rendered {
     hover: Option<Arc<crate::garmin_hover::Index>>,
     // Keep the renderer allocation alive for as long as this frame is displayed.
     _allocation: Option<Allocation>,
-    pub elapsed_ms: u128,
     pub features: usize,
     pub vertices: usize,
     pub labels: usize,
     pub subdivisions: usize,
+    pub skipped: usize,
+    pub fallback_features: usize,
+    pub fallback_types: usize,
+    pub unbuffered_retry: bool,
+    pub tile_fallback: bool,
     pub lod_levels: Vec<u8>,
     pub road_lod_levels: Vec<u8>,
     pub svg_bytes: usize,
     pub pixel_size: (u32,u32),
     pub timings: Timings,
-    pub direct: bool,
-    pub text_cache: Option<crate::garmin_text::Stats>,
+    pub text_cache: crate::garmin_text::Stats,
     pub tile_cache: Option<crate::garmin_tiles::Stats>,
 }
 #[derive(Debug, Clone, Copy)]
@@ -103,6 +114,7 @@ pub(crate) struct Timings {
     pub total: Duration,
 }
 impl Rendered {
+    pub fn scale(&self)->f64 { self.viewport.scale }
     pub fn pin(mut self, allocation:Allocation)->Self {
         self._allocation=Some(allocation);
         self
@@ -163,27 +175,36 @@ fn font_database()->Arc<resvg::usvg::fontdb::Database> {
     }).clone()
 }
 
-pub(crate) fn render(map:Map,viewport:Viewport)->Result<Option<Rendered>,String> {
+pub(crate) fn check_cancelled(cancel:&AtomicBool)->Result<(),String> {
+    if cancel.load(Ordering::Relaxed) {Err("Garmin job cancelled".into())} else {Ok(())}
+}
+
+pub(crate) fn render(map:Map,viewport:Viewport,cancel:&AtomicBool)->Result<Option<Rendered>,String> {
+    check_cancelled(cancel)?;
     let started=Instant::now();
     let buffered=viewport.buffered();
-    let mut result=match render_frame(&map,buffered) {
+    let mut retried=false;
+    let mut result=match render_frame(&map,buffered,cancel) {
         // A dense map can hit the existing object/vertex/SVG limits in the
         // extra margin. Retry only the requested viewport rather than losing it.
-        Err(_) if buffered!=viewport => render_frame(&map,viewport),
+        Err(_) if buffered!=viewport && !cancel.load(Ordering::Relaxed) => {
+            retried=true;
+            render_frame(&map,viewport,cancel)
+        },
         result=>result,
     }?;
+    check_cancelled(cancel)?;
     if let Some(frame)=&mut result {
         frame.timings.total=started.elapsed();
-        frame.elapsed_ms=frame.timings.total.as_millis();
+        frame.unbuffered_retry=retried;
     }
     Ok(result)
 }
 
-fn render_frame(map:&Map,viewport:Viewport)->Result<Option<Rendered>,String> {
+fn render_frame(map:&Map,viewport:Viewport,cancel:&AtomicBool)->Result<Option<Rendered>,String> {
+    check_cancelled(cancel)?;
     let started=Instant::now();let bounds=viewport.bounds();
-    let direct=std::env::var_os("FOXY_GARMIN_SVG").as_deref()!=Some(std::ffi::OsStr::new("1"));
-    let tiled=direct && std::env::var_os("FOXY_GARMIN_GEOMETRY_CACHE").as_deref()!=Some(std::ffi::OsStr::new("0"));
-    let grid=if tiled {crate::garmin_tiles::Grid::new(bounds,viewport.scale)} else {None};
+    let grid=crate::garmin_tiles::Grid::new(bounds,viewport.scale);
     // Integer world-pixel alignment keeps cached tiles, labels and overlays in
     // the same coordinate system. The frame reports its actual aligned bounds.
     let bounds=grid.map_or(bounds,|g|g.bounds(viewport.scale));
@@ -194,32 +215,27 @@ fn render_frame(map:&Map,viewport:Viewport)->Result<Option<Rendered>,String> {
     let max_lat=85.0511287798066;
     let side=grid.map_or_else(||(((e-w).max(n-s))/viewport.scale).clamp(2.0,f64::from(MAX_RENDER_SIDE-1)),|g|{let (w,h)=g.size();f64::from(w.max(h))});
     let view=View::new(west.clamp(-180.0,180.0),south.clamp(-max_lat,max_lat),east.clamp(-180.0,180.0),north.clamp(-max_lat,max_lat),side).map_err(|e|e.to_string())?;
-    let fine_lod=std::env::var_os("FOXY_GARMIN_FINE_LOD").as_deref()==Some(std::ffi::OsStr::new("1"));
-    let road_detail=std::env::var_os("FOXY_GARMIN_ROAD_DETAIL").as_deref()!=Some(std::ffi::OsStr::new("0"));
-    let view=view.with_fine_lod(fine_lod).with_road_detail(road_detail).with_feature_tooltips(map.liza_style);
+    // Use the established interactive LOD policy (View defaults).
+    let view=view.with_feature_tooltips(map.liza_tooltips);
     let (scene,lod_levels,road_lod_levels) = {
         let mut reader=map.reader.lock().map_err(|_|"Garmin renderer lock poisoned".to_owned())?;
         let mut lod_levels:Vec<_>=reader.lod_signature(&view).into_iter().flatten().collect();
         lod_levels.sort_unstable();lod_levels.dedup();
         let mut road_lod_levels:Vec<_>=reader.road_lod_signature(&view).into_iter().flatten().collect();
         road_lod_levels.sort_unstable();road_lod_levels.dedup();
-        let scene=(if direct {reader.render_scene(&view,None,Profile::Foxy)}
-            else {reader.render_full_scene(&view,None,Profile::Foxy)}).map_err(|e|e.to_string())?;
+        let scene=reader.render_scene_cancellable(&view,Profile::Foxy,cancel).map_err(|e|e.to_string())?;
         (scene,lod_levels,road_lod_levels)
     };
+    check_cancelled(cancel)?;
     let svg=&scene.text;
     let stage=Instant::now();
     let options=resvg::usvg::Options{fontdb:font_database(),..Default::default()};
     let fonts=stage.elapsed();
-    let cached=direct && std::env::var_os("FOXY_GARMIN_TEXT_SVG").as_deref()!=Some(std::ffi::OsStr::new("1"));
-    let stage=Instant::now();
-    let tree=if cached {None} else {Some(resvg::usvg::Tree::from_data(&svg.svg,&options).map_err(|e|e.to_string())?)};
-    let mut parse=if cached {Duration::ZERO} else {stage.elapsed()};
+    check_cancelled(cancel)?;
     let stage=Instant::now();
     // Match the six-decimal SVG viewport dimensions and usvg's f32 size.
     let rounded=|n:f64| ((n*1_000_000.0).round()/1_000_000.0) as f32;
-    let (w,h)=if let Some(tree)=&tree {(tree.size().width(),tree.size().height())}
-        else {(rounded(scene.width),rounded(scene.height))};
+    let (w,h)=(rounded(scene.width),rounded(scene.height));
     let (width,height)=grid.map_or((w.ceil() as u32,h.ceil() as u32),|g|g.size());
     if width==0||height==0||width>MAX_RENDER_SIDE||height>MAX_RENDER_SIDE{return Err("Garmin frame exceeds size limit".into());}
     let mut pixmap=resvg::tiny_skia::Pixmap::new(width,height).ok_or_else(||"Cannot allocate Garmin frame".to_owned())?;
@@ -227,42 +243,38 @@ fn render_frame(map:&Map,viewport:Viewport)->Result<Option<Rendered>,String> {
     let garminimg::Rgb(r,g,b)=garminimg::SEARCH_BACKGROUND;
     pixmap.fill(resvg::tiny_skia::Color::from_rgba8(r,g,b,255));
     let mut tile_cache=None;
-    if direct {
-        if let Some(grid)=grid {
-            let mut reader=map.reader.lock().map_err(|_|"Garmin renderer lock poisoned".to_owned())?;
-            let mut cache=map.tile_cache.lock().map_err(|_|"Garmin tile cache lock poisoned".to_owned())?;
-            // A very dense padded tile can exceed the normal scene limits.
-            // Preserve the established full-frame path rather than lose the map.
-            tile_cache=cache.draw(&mut pixmap,grid,viewport.scale,&mut reader,&view).ok();
-        }
-        if tile_cache.is_none() {
-            pixmap.fill(resvg::tiny_skia::Color::from_rgba8(r,g,b,255));
-            crate::garmin_raster::draw(&mut pixmap,&scene)?;
-        }
+    if let Some(grid)=grid {
+        let mut reader=map.reader.lock().map_err(|_|"Garmin renderer lock poisoned".to_owned())?;
+        let mut cache=map.tile_cache.lock().map_err(|_|"Garmin tile cache lock poisoned".to_owned())?;
+        // A very dense padded tile can exceed the normal scene limits.
+        // Preserve the established full-frame path rather than lose the map.
+        tile_cache=cache.draw(&mut pixmap,grid,viewport.scale,&mut reader,&view,cancel).ok();
     }
+    check_cancelled(cancel)?;
+    if tile_cache.is_none() {
+        pixmap.fill(resvg::tiny_skia::Color::from_rgba8(r,g,b,255));
+        crate::garmin_raster::draw(&mut pixmap,&scene)?;
+    }
+    check_cancelled(cancel)?;
     let geometry=stage.elapsed();
+    let (text_cache,parse,raster)=map.text_cache.lock().map_err(|_|"Garmin text cache lock poisoned".to_owned())?
+        .draw(&mut pixmap,&scene.placed_labels,f64::from(w),f64::from(h),&options)?;
     let stage=Instant::now();
-    let mut text_cache=None;
-    let raster=if cached {
-        let (stats,label_parse,label_raster)=map.text_cache.lock().map_err(|_|"Garmin text cache lock poisoned".to_owned())?
-            .draw(&mut pixmap,&scene.placed_labels,f64::from(w),f64::from(h),&options)?;
-        text_cache=Some(stats);parse+=label_parse;label_raster
-    } else {
-        let tree=tree.as_ref().ok_or_else(||"Missing Garmin SVG tree".to_owned())?;
-        resvg::render(tree,resvg::tiny_skia::Transform::from_scale(width as f32/w,height as f32/h),&mut pixmap.as_mut());
-        stage.elapsed()
-    };
-    let stage=Instant::now();
+    check_cancelled(cancel)?;
     let image=Handle::from_rgba(width,height,pixmap.take());
     let raster=raster+stage.elapsed();
     let stage=Instant::now();
-    let hover=Some(Arc::new(crate::garmin_hover::Index::from_scene(&scene,map.liza_style)));
+    let hover=Some(Arc::new(crate::garmin_hover::Index::from_scene(&scene,map.liza_tooltips)));
+    check_cancelled(cancel)?;
     let index_time=stage.elapsed();
     let total=started.elapsed();
     let timings=Timings{collect:svg.collect_time+index_time,svg:svg.svg_time,fonts,parse,geometry,raster,total};
-    Ok(Some(Rendered{viewport,bounds,image,hover,_allocation:None,elapsed_ms:total.as_millis(),features:svg.features,
-        vertices:svg.vertices,labels:svg.labels,subdivisions:svg.subdivisions,lod_levels,road_lod_levels,svg_bytes:svg.svg.len(),
-        pixel_size:(width,height),timings,direct,text_cache,tile_cache}))
+    Ok(Some(Rendered{viewport,bounds,image,hover,_allocation:None,features:svg.features,
+        vertices:svg.vertices,labels:svg.labels,subdivisions:svg.subdivisions,
+        skipped:svg.skipped,fallback_features:svg.fallback,fallback_types:svg.fallback_types.len(),
+        unbuffered_retry:false,tile_fallback:grid.is_some() && tile_cache.is_none(),
+        lod_levels,road_lod_levels,svg_bytes:svg.svg.len(),
+        pixel_size:(width,height),timings,text_cache,tile_cache}))
 }
 
 #[derive(Default)]
@@ -273,6 +285,7 @@ pub(crate) struct State {
     opening:bool,
     select_on_open:bool,
     pub busy:bool,
+    cpu_job:Option<Arc<AtomicBool>>,
     pub generation:u64,
     pub frame:Option<Rendered>,
     previous:Option<Rendered>,
@@ -284,6 +297,21 @@ pub(crate) struct State {
 impl State {
     pub fn wants_tick(&self)->bool {self.active||self.pending.is_some()}
     pub fn is_opening(&self)->bool { self.opening }
+    pub fn begin_cpu_job(&mut self)->Arc<AtomicBool> {
+        debug_assert!(!self.busy);
+        let cancel=Arc::new(AtomicBool::new(false));
+        self.busy=true;
+        self.cpu_job=Some(cancel.clone());
+        cancel
+    }
+    fn finish_cpu_job(&mut self) {
+        self.cpu_job=None;
+        self.busy=false;
+    }
+    pub fn finish_render(&mut self,generation:u64)->bool {
+        self.finish_cpu_job();
+        generation==self.generation && self.active
+    }
     pub fn request_open(&mut self,path:PathBuf,select:bool) {
         self.clear();
         self.pending=Some(path); self.opening=true; self.select_on_open=select;
@@ -291,7 +319,13 @@ impl State {
     // Selecting another basemap must not cancel the global file load.
     pub fn deactivate(&mut self) {
         self.select_on_open=false;
-        if !self.opening { self.generation=self.generation.wrapping_add(1); }
+        if !self.opening {
+            self.generation=self.generation.wrapping_add(1);
+            if let Some(cancel)=&self.cpu_job {cancel.store(true,Ordering::Relaxed);}
+        }
+        if self.active {
+            if let Some(map)=&mut self.map {map.release_render_caches();}
+        }
         self.active=false;
         self.clear_frames();self.uploading=None;self.candidate=None;self.attempted=None;
         if self.map.is_some() { self.error=None; }
@@ -306,7 +340,7 @@ impl State {
         else if self.map.is_some() { self.activate(); }
     }
     pub fn finish_open(&mut self,generation:u64)->Option<bool> {
-        self.busy=false;
+        self.finish_cpu_job();
         if generation!=self.generation || !self.opening { return None; }
         self.opening=false;
         Some(std::mem::take(&mut self.select_on_open))
@@ -383,9 +417,10 @@ mod tests {
     fn frame(v:Viewport)->Rendered {
         let zero=Duration::ZERO;
         Rendered{viewport:v,bounds:v.bounds(),image:Handle::from_rgba(1,1,vec![0_u8;4]),hover:None,_allocation:None,
-            elapsed_ms:0,features:0,vertices:0,labels:0,subdivisions:0,lod_levels:vec![],road_lod_levels:vec![],svg_bytes:0,
+            features:0,vertices:0,labels:0,subdivisions:0,skipped:0,fallback_features:0,fallback_types:0,
+            unbuffered_retry:false,tile_fallback:false,lod_levels:vec![],road_lod_levels:vec![],svg_bytes:0,
             pixel_size:(1,1),timings:Timings{collect:zero,svg:zero,fonts:zero,parse:zero,
-                geometry:zero,raster:zero,total:zero},direct:true,text_cache:None,tile_cache:None}
+                geometry:zero,raster:zero,total:zero},text_cache:Default::default(),tile_cache:None}
     }
     #[test] fn hover_matches_the_displayed_frame_and_scale() {
         use garminimg::render::{Item, Scene, RenderedSvg};
@@ -509,6 +544,49 @@ mod tests {
         s.select_default();
         let generation=s.generation; s.pending.take();
         assert_eq!(s.finish_open(generation),Some(true));
+    }
+    #[test] fn switching_away_cancels_render_but_not_configured_open() {
+        let mut s=State::default();
+        s.active=true;
+        let generation=s.generation;
+        let render=s.begin_cpu_job();
+        s.deactivate();
+        assert!(render.load(Ordering::Relaxed));
+        assert!(s.busy);
+        assert!(!s.finish_render(generation));
+        assert!(!s.busy);
+        s.request_open("map.img".into(),true);
+        s.pending.take();
+        let generation=s.generation;
+        let open=s.begin_cpu_job();
+        s.deactivate();
+        assert!(!open.load(Ordering::Relaxed));
+        assert!(s.busy);
+        assert_eq!(s.finish_open(generation),Some(false));
+        assert!(!s.busy);
+    }
+    #[test] fn replacing_configuration_cancels_old_open_without_releasing_slot() {
+        let mut s=State::default();
+        s.request_open("old.img".into(),true);
+        s.pending.take();
+        let old=s.generation;
+        let cancel=s.begin_cpu_job();
+        s.request_open("new.img".into(),true);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(s.busy);
+        assert_eq!(s.finish_open(old),None);
+        assert!(!s.busy);
+        assert!(s.is_opening());
+        assert_eq!(s.pending.as_deref(),Some(std::path::Path::new("new.img")));
+        s.pending.take();
+        let fresh=s.begin_cpu_job();
+        assert!(!fresh.load(Ordering::Relaxed));
+        let generation=s.generation;
+        s.clear();
+        assert!(fresh.load(Ordering::Relaxed));
+        assert!(s.busy);
+        assert_eq!(s.finish_open(generation),None);
+        assert!(!s.busy);
     }
     #[test] fn clearing_never_releases_inflight_worker_slot() {
         let mut s=State::default();s.busy=true;s.request_open("map.img".into(),true);let id=s.generation;

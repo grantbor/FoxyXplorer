@@ -50,6 +50,50 @@ impl Timer {
     }
 }
 
+// Completion outcomes are counted since reset, not just for the last sample.
+// A superseded result (including a cancelled worker) is never an error of the
+// current map. Count each phase separately; a CPU frame is not yet displayed.
+#[derive(Clone, Copy)]
+pub(crate) enum GarminJob { Open, Render, Upload }
+#[derive(Clone, Copy)]
+pub(crate) enum GarminOutcome { Ready, Empty, Error, Discarded }
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct JobCounts { ready:u64, empty:u64, errors:u64, discarded:u64 }
+impl JobCounts {
+    fn record(&mut self,outcome:GarminOutcome) {
+        let count=match outcome {
+            GarminOutcome::Ready=>&mut self.ready,
+            GarminOutcome::Empty=>&mut self.empty,
+            GarminOutcome::Error=>&mut self.errors,
+            GarminOutcome::Discarded=>&mut self.discarded,
+        };
+        *count=count.saturating_add(1);
+    }
+    fn report(self,label:&str)->String {
+        format!("{label}: {} / {} / {} / {}",self.ready,self.empty,self.errors,self.discarded)
+    }
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct GarminJobs {
+    open:JobCounts, render:JobCounts, upload:JobCounts,
+    unbuffered_retries:u64, tile_fallbacks:u64,
+}
+impl GarminJobs {
+    fn record(&mut self,job:GarminJob,outcome:GarminOutcome) {
+        let counts=match job {
+            GarminJob::Open=>&mut self.open,
+            GarminJob::Render=>&mut self.render,
+            GarminJob::Upload=>&mut self.upload,
+        };
+        counts.record(outcome);
+    }
+    fn record_fallbacks(&mut self,unbuffered:bool,tiles:bool) {
+        if unbuffered { self.unbuffered_retries=self.unbuffered_retries.saturating_add(1); }
+        if tiles { self.tile_fallbacks=self.tile_fallbacks.saturating_add(1); }
+    }
+}
+
 pub(crate) struct Perf {
     pub(crate) update: Timer,
     pub(crate) view: Timer,
@@ -67,6 +111,7 @@ pub(crate) struct Perf {
     garmin_geometry: Timer,
     garmin_raster: Timer,
     garmin_total: Timer,
+    garmin_jobs: Cell<GarminJobs>,
     pub(crate) line_points: Cell<Option<usize>>,
     pub(crate) line_points_before_lod: Cell<Option<usize>>,
     projection_points: Cell<usize>,
@@ -85,6 +130,7 @@ impl Default for Perf {
             import_read: Timer::default(), import_apply: Timer::default(),
             garmin_collect: Timer::default(), garmin_svg: Timer::default(), garmin_fonts: Timer::default(),
             garmin_parse: Timer::default(), garmin_geometry: Timer::default(), garmin_raster: Timer::default(), garmin_total: Timer::default(),
+            garmin_jobs: Cell::new(GarminJobs::default()),
             line_points: Cell::new(None), line_points_before_lod: Cell::new(None), projection_points: Cell::new(0), ozf_misses: Cell::new(0), ozf_evictions: Cell::new(0), map_calls: Cell::new(0),
             last_sample: Cell::new(Instant::now()), report: RefCell::new(String::new()),
         }
@@ -128,7 +174,21 @@ impl Perf {
         self.garmin_total.record(t.total);
     }
 
+    pub(crate) fn record_garmin_job(&self,job:GarminJob,outcome:GarminOutcome) {
+        let mut jobs=self.garmin_jobs.get();
+        jobs.record(job,outcome);
+        self.garmin_jobs.set(jobs);
+    }
+
+    pub(crate) fn record_garmin_frame(&self,frame:&crate::garmin_map::Rendered) {
+        self.record_garmin(frame.timings);
+        let mut jobs=self.garmin_jobs.get();
+        jobs.record_fallbacks(frame.unbuffered_retry,frame.tile_fallback);
+        self.garmin_jobs.set(jobs);
+    }
+
     pub(crate) fn reset(&self) {
+        self.garmin_jobs.set(GarminJobs::default());
         for timer in [&self.update, &self.view, &self.map_build, &self.track_draw,
             &self.track_lines, &self.session_save, &self.session_read, &self.import_read, &self.import_apply, &self.garmin_collect, &self.garmin_svg,
             &self.garmin_fonts, &self.garmin_parse, &self.garmin_geometry, &self.garmin_raster, &self.garmin_total] { timer.reset(); }
@@ -192,26 +252,42 @@ impl Perf {
             self.garmin_geometry.report(t!("perf_img_geometry")),
             format!("{} | {}", self.garmin_raster.report(t!("perf_img_raster")), self.garmin_total.report(t!("perf_img_total"))),
         ];
-        if app.garmin.active {
-            lines.push(format!("IMG: {}", if app.garmin.busy { t!("perf_img_busy") } else { t!("perf_img_idle") }));
+        let jobs=self.garmin_jobs.get();
+        if app.garmin.active || app.garmin.map.is_some() || app.garmin.is_opening()
+            || app.garmin.busy || app.garmin.error.is_some() || jobs!=GarminJobs::default() {
+            let state=if app.garmin.is_opening() {t!("perf_img_opening")}
+                else if app.garmin.error.is_some() {t!("perf_img_error")}
+                else if app.garmin.active {t!("perf_img_active")}
+                else if app.garmin.map.is_some() {t!("perf_img_standby")}
+                else {t!("perf_img_unloaded")};
+            lines.push(format!("IMG: {state} | {}", if app.garmin.busy { t!("perf_img_busy") } else { t!("perf_img_idle") }));
+            lines.push(t!("perf_img_jobs_legend").into());
+            lines.push(format!("{} | {} | {}",jobs.open.report(t!("perf_img_open")),
+                jobs.render.report(t!("perf_img_render")),jobs.upload.report(t!("perf_img_upload"))));
+            lines.push(format!("IMG: {}: {} / {}",t!("perf_img_retries"),jobs.unbuffered_retries,jobs.tile_fallbacks));
             if let Some(frame) = &app.garmin.frame {
                 let (w,h) = frame.pixel_size;
-                lines.push(format!("IMG: {}: {w} × {h} | {}: {} / {} / {} / {} | SVG: {:.2} MiB | RGBA: {:.2} MiB | {}",
-                    t!("perf_img_frame"), t!("perf_img_counts"), frame.subdivisions, frame.features, frame.vertices, frame.labels,
-                    mib(frame.svg_bytes as u64), mib(u64::from(w)*u64::from(h)*4),
-                    if frame.tile_cache.is_some() {"tiny-skia tiles + text"} else if frame.text_cache.is_some() {"tiny-skia + cached text"} else if frame.direct {"tiny-skia + SVG text"} else {"full SVG"}));
-                lines.push(format!("IMG: TRE LOD: {:?}, roads: {:?}",frame.lod_levels,frame.road_lod_levels));
-                if let Some(stats)=frame.text_cache {
-                    lines.push(format!("IMG: {}: {} / {} / {} / {:.2} MiB",t!("perf_img_text_cache"),
-                        stats.hits,stats.misses,stats.entries,mib(stats.bytes as u64)));
-                }
+                let mode=if frame.tile_cache.is_some() {t!("perf_img_mode_tiles")}
+                    else if frame.tile_fallback {t!("perf_img_mode_fallback")}
+                    else {t!("perf_img_mode_direct")};
+                lines.push(format!("IMG: {}: {w} × {h} | {}: {:.2} | {:.2} ms | {mode}",
+                    t!("perf_img_frame"),t!("perf_scale"),frame.scale(),frame.timings.total.as_secs_f64()*1000.0));
+                lines.push(format!("IMG: {}: {} / {} / {} / {} | SVG: {:.2} MiB | RGBA: {:.2} MiB",
+                    t!("perf_img_counts"),frame.subdivisions,frame.features,frame.vertices,frame.labels,
+                    mib(frame.svg_bytes as u64),mib(u64::from(w)*u64::from(h)*4)));
+                lines.push(format!("IMG: {}: {} / {} / {}",t!("perf_img_unsupported"),
+                    frame.skipped,frame.fallback_features,frame.fallback_types));
+                lines.push(format!("IMG: TRE LOD: {:?}, {}: {:?}",frame.lod_levels,t!("perf_img_roads"),frame.road_lod_levels));
+                let stats=frame.text_cache;
+                lines.push(format!("IMG: {}: {} / {} / {} / {:.2} MiB",t!("perf_img_text_cache"),
+                    stats.hits,stats.misses,stats.entries,mib(stats.bytes as u64)));
                 if let Some(stats)=frame.tile_cache {
                     lines.push(format!("IMG: {}: {} / {} / {} / {:.2} MiB",t!("perf_img_tile_cache"),
                         stats.hits,stats.misses,stats.entries,mib(stats.bytes as u64)));
                 }
-                let (count,bytes)=app.garmin.cache_usage();
-                lines.push(format!("IMG: {}: {count} / {:.2} MiB",t!("perf_img_cache"),mib(bytes)));
             }
+            let (count,bytes)=app.garmin.cache_usage();
+            lines.push(format!("IMG: {}: {count} / {:.2} MiB",t!("perf_img_cache"),mib(bytes)));
             lines.extend(timings);
         }
         *self.report.borrow_mut() = lines.join("\n");
@@ -289,6 +365,43 @@ mod tests {
             &perf.garmin_parse, &perf.garmin_geometry, &perf.garmin_raster, &perf.garmin_total] {
             assert_eq!(timer.take().peak_ms, 0.0);
         }
+    }
+
+    #[test]
+    fn garmin_job_outcomes_are_separate_and_reset() {
+        use GarminJob::*;
+        use GarminOutcome::*;
+        let perf=Perf::default();
+        perf.record_garmin_job(Open,Ready);
+        perf.record_garmin_job(Open,Error);
+        perf.record_garmin_job(Open,Discarded);
+        perf.record_garmin_job(Render,Ready);
+        perf.record_garmin_job(Render,Empty);
+        perf.record_garmin_job(Render,Discarded);
+        perf.record_garmin_job(Upload,Error);
+        perf.record_garmin_job(Upload,Discarded);
+        let jobs=perf.garmin_jobs.get();
+        assert_eq!(jobs.open.report("open"),"open: 1 / 0 / 1 / 1");
+        assert_eq!(jobs.render.report("render"),"render: 1 / 1 / 0 / 1");
+        assert_eq!(jobs.upload.report("upload"),"upload: 0 / 0 / 1 / 1");
+        perf.reset();
+        assert!(perf.garmin_jobs.get()==GarminJobs::default());
+    }
+
+    #[test]
+    fn garmin_fallbacks_are_independent() {
+        let perf=Perf::default();
+        let mut jobs=GarminJobs::default();
+        jobs.record_fallbacks(true,false);
+        jobs.record_fallbacks(false,true);
+        jobs.record_fallbacks(true,true);
+        jobs.record_fallbacks(false,false);
+        assert_eq!(jobs.unbuffered_retries,2);
+        assert_eq!(jobs.tile_fallbacks,2);
+        assert!(jobs.render==JobCounts::default());
+        perf.garmin_jobs.set(jobs);
+        perf.reset();
+        assert!(perf.garmin_jobs.get()==GarminJobs::default());
     }
 
     #[test]

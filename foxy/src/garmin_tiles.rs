@@ -1,6 +1,7 @@
 //! Bounded, per-map raster cache for geometry only. Labels remain a single
 //! viewport-wide overlay. Tiles share the exact Mercator scale and TRE LOD.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, sync::atomic::AtomicBool};
+use crate::garmin_map::check_cancelled;
 use garminimg::{SEARCH_BACKGROUND, Rgb, render::{MapRenderer, Profile, View, MAX_RENDER_SIDE}};
 use resvg::tiny_skia::{Color, Pixmap};
 use crate::util::geo::{R, lonlat_of};
@@ -95,7 +96,8 @@ impl Cache {
         }
         self.entries.insert(key,Entry{tile,used:now});
     }
-    pub(crate) fn draw(&mut self,dst:&mut Pixmap,grid:Grid,scale:f64,reader:&mut MapRenderer,reference:&View)->Result<Stats,String> {
+    pub(crate) fn draw(&mut self,dst:&mut Pixmap,grid:Grid,scale:f64,reader:&mut MapRenderer,reference:&View,cancel:&AtomicBool)->Result<Stats,String> {
+        check_cancelled(cancel)?;
         if (dst.width(),dst.height())!=grid.size(){return Err("Garmin tile grid size mismatch".into());}
         let identity=self.identity(scale,reader.geometry_lod_signature(reference));
         let mut stats=Stats::default();
@@ -109,22 +111,25 @@ impl Cache {
             } else {stats.misses+=1;missing.insert((x,y));}
         }}
         for batch in batches(missing) {
+            check_cancelled(cancel)?;
             // Rasterize a contiguous missing rectangle once, then cut it into
             // ordinary tiles. Padding is needed only around its outside edge.
             // A dense combined scene may exceed the library's safety limits;
             // retry the individual tiles in that case, as before.
-            match render_batch(reader,reference,scale,batch) {
+            match render_batch(reader,reference,scale,batch,cancel) {
                 Ok(padded)=>self.store_batch(dst,grid,&identity,batch,&padded)?,
                 Err(_) if batch.width>1 || batch.height>1=>{
+                    check_cancelled(cancel)?;
                     for y in batch.y..batch.y+batch.height {for x in batch.x..batch.x+batch.width {
                         let single=Batch{x,y,width:1,height:1};
-                        let padded=render_batch(reader,reference,scale,single)?;
+                        let padded=render_batch(reader,reference,scale,single,cancel)?;
                         self.store_batch(dst,grid,&identity,single,&padded)?;
                     }}
                 }
                 Err(e)=>return Err(e),
             }
         }
+        check_cancelled(cancel)?;
         stats.entries=self.entries.len();stats.bytes=stats.entries*(SIDE*SIDE*4) as usize;
         Ok(stats)
     }
@@ -154,16 +159,19 @@ fn batches(mut missing:BTreeSet<(i64,i64)>)->Vec<Batch> {
     }
     result
 }
-fn render_batch(reader:&mut MapRenderer,reference:&View,scale:f64,batch:Batch)->Result<Pixmap,String> {
+fn render_batch(reader:&mut MapRenderer,reference:&View,scale:f64,batch:Batch,cancel:&AtomicBool)->Result<Pixmap,String> {
+    check_cancelled(cancel)?;
     let (l,t)=(batch.x*SIDE-PAD,batch.y*SIDE-PAD);
     let (width,height)=(batch.width*SIDE+2*PAD,batch.height*SIDE+2*PAD);
     let (west,south)=lonlat_of(l as f64*scale,-((t+height) as f64)*scale);
     let (east,north)=lonlat_of((l+width) as f64*scale,-(t as f64)*scale);
     let view=View::new(west,south,east,north,width.max(height) as f64).map_err(|e|e.to_string())?;
-    let scene=reader.render_geometry_scene(&view,reference,Profile::Foxy).map_err(|e|e.to_string())?;
+    let scene=reader.render_geometry_scene_cancellable(&view,reference,Profile::Foxy,cancel).map_err(|e|e.to_string())?;
+    check_cancelled(cancel)?;
     let mut padded=Pixmap::new(width as u32,height as u32).ok_or_else(||"Cannot allocate Garmin padded batch".to_owned())?;
     let Rgb(r,g,b)=SEARCH_BACKGROUND;padded.fill(Color::from_rgba8(r,g,b,255));
     crate::garmin_raster::draw(&mut padded,&scene)?;
+    check_cancelled(cancel)?;
     Ok(padded)
 }
 fn crop_tile(padded:&Pixmap,x:i64,y:i64)->Result<Pixmap,String> {

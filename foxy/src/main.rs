@@ -2074,7 +2074,6 @@ impl App {
             let name=self.garmin.map.as_ref().map(|m|m.name()).unwrap_or_default();
             if let Some(error)=&self.garmin.error { format!("IMG: {name} | {error}") }
             else if self.garmin.busy { format!("IMG: {name} | {}",t!("garmin_rendering")) }
-            else if let Some(frame)=&self.garmin.frame { format!("IMG: {name} ({} ms, {})",frame.elapsed_ms,frame.features) }
             else {format!("IMG: {name}")}
         } else { match self.online_basemap() {
             Some(src) => {

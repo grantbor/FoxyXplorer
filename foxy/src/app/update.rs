@@ -26,6 +26,7 @@ use crate::util::geo::merc_of;
 use crate::canvas::tracks::QueryRect;
 use crate::t;
 use crate::SettingsDraft;
+use crate::perf::{GarminJob, GarminOutcome};
 
 /// Removing an entire synced object is a session display action, not an edit
 /// of the geodata owned by the cartographer. Never delete its backing file.
@@ -811,6 +812,7 @@ impl App {
         if let Some(Modal::GeodataImport { job, .. }) = &self.modal { job.cancel(); }
         if let Some(Modal::KitDownload { progress, ftp_progress, .. }) = &self.modal { progress.cancel(); ftp_progress.cancel(); }
         if let Some(job) = &self.ftp_job { job.cancel(); }
+        self.garmin.clear();
         iced::exit()
     }
 
@@ -3839,7 +3841,8 @@ impl App {
                                     self.modal = None;
                                     save_session(self);
                                     if new_cfg.garmin_path != old_cfg.garmin_path
-                                        || (!new_cfg.garmin_path.is_empty() && self.garmin.map.is_none() && !self.garmin.is_opening()) {
+                                        || (!new_cfg.garmin_path.is_empty() && !self.garmin.is_opening()
+                                            && (self.garmin.map.is_none() || self.garmin.error.is_some())) {
                                         let select = self.garmin.active || self.osm_active();
                                         if new_cfg.garmin_path.is_empty() { self.garmin.clear(); }
                                         else {
@@ -5751,10 +5754,10 @@ impl App {
     fn garmin_tick(&mut self) -> Task<Message> {
         if self.garmin.busy { return Task::none(); }
         if let Some(path)=self.garmin.pending.take() {
-            self.garmin.busy=true;
+            let cancel=self.garmin.begin_cpu_job();
             let generation=self.garmin.generation;
             return Task::perform(async move {
-                tokio::task::spawn_blocking(move || crate::garmin_map::Map::open(path))
+                tokio::task::spawn_blocking(move || crate::garmin_map::Map::open(path,&cancel))
                     .await.unwrap_or_else(|e|Err(e.to_string()))
             }, move |result| Message::GarminOpened(generation,result));
         }
@@ -5762,10 +5765,10 @@ impl App {
         let Some(map)=self.garmin.map.clone() else {return Task::none();};
         let Some(view)=crate::garmin_map::Viewport::new(self.cx,self.cy,self.scale,self.last_bounds.get()) else {return Task::none();};
         if !self.garmin.next_view(view) {return Task::none();}
-        self.garmin.busy=true;
+        let cancel=self.garmin.begin_cpu_job();
         let generation=self.garmin.generation;
         Task::perform(async move {
-            tokio::task::spawn_blocking(move || crate::garmin_map::render(map,view))
+            tokio::task::spawn_blocking(move || crate::garmin_map::render(map,view,&cancel))
                 .await.unwrap_or_else(|e|Err(e.to_string()))
         },move |result| Message::GarminRendered(generation,result))
     }
@@ -5788,7 +5791,13 @@ impl App {
                 }
             }
             Message::GarminOpened(generation,result) => {
-                let Some(select)=self.garmin.finish_open(generation) else {return Task::none();};
+                let Some(select)=self.garmin.finish_open(generation) else {
+                    if let Some(perf)=&self.perf {perf.record_garmin_job(GarminJob::Open,GarminOutcome::Discarded);}
+                    return Task::none();
+                };
+                if let Some(perf)=&self.perf {
+                    perf.record_garmin_job(GarminJob::Open,if result.is_ok() {GarminOutcome::Ready} else {GarminOutcome::Error});
+                }
                 match result {
                     Ok(map) => {
                         self.garmin.map=Some(map);
@@ -5805,11 +5814,20 @@ impl App {
                 }
             }
             Message::GarminRendered(generation,result) => {
-                self.garmin.busy=false;
-                if generation!=self.garmin.generation || !self.garmin.active {return Task::none();}
+                if !self.garmin.finish_render(generation) {
+                    if let Some(perf)=&self.perf {perf.record_garmin_job(GarminJob::Render,GarminOutcome::Discarded);}
+                    return Task::none();
+                }
+                if let Some(perf)=&self.perf {
+                    perf.record_garmin_job(GarminJob::Render,match &result {
+                        Ok(Some(_))=>GarminOutcome::Ready,
+                        Ok(None)=>GarminOutcome::Empty,
+                        Err(_)=>GarminOutcome::Error,
+                    });
+                }
                 match result {
                     Ok(Some(frame)) => {
-                        if let Some(perf)=&self.perf {perf.record_garmin(frame.timings);}
+                        if let Some(perf)=&self.perf {perf.record_garmin_frame(&frame);}
                         let handle=self.garmin.begin_upload(frame);
                         return iced::widget::image::allocate(handle).map(move |result|
                             Message::GarminAllocated(generation,result.map_err(|e|format!("Image allocation failed: {e:?}"))));
@@ -5822,7 +5840,13 @@ impl App {
             }
             Message::GarminAllocated(generation,result) => {
                 // The old allocation is still pinned while the new image is uploaded.
-                let Some(frame)=self.garmin.finish_upload(generation) else {return Task::none();};
+                let Some(frame)=self.garmin.finish_upload(generation) else {
+                    if let Some(perf)=&self.perf {perf.record_garmin_job(GarminJob::Upload,GarminOutcome::Discarded);}
+                    return Task::none();
+                };
+                if let Some(perf)=&self.perf {
+                    perf.record_garmin_job(GarminJob::Upload,if result.is_ok() {GarminOutcome::Ready} else {GarminOutcome::Error});
+                }
                 match result {
                     Ok(allocation) => {
                         self.garmin.install_frame(frame.pin(allocation));

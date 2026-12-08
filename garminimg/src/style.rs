@@ -1,8 +1,9 @@
-//! Foxy Search: a light, low-saturation search-map profile derived from TYP.
-//! Keep the original symbol shapes, alpha, line widths and draw order. Exact
-//! overrides for extended types are specific to the tested LizaAlert family;
-//! other maps use a conservative color wash rather than assuming their meaning.
+//! Foxy Search: calm built-in palette with TYP as the authoritative source
+//! of specialized symbols, patterns and polygon draw order. Ordinary land
+//! cover and roads use the shared palette whether or not a TYP is present. Family-specific
+//! overrides are restricted to recognized LizaAlert maps.
 use crate::{DecodedStyle, Kind, Rgb, Surface};
+use crate::universal::{built_in_surface, resize_typ_icon, polygon_color as palette_color, RELIEF};
 
 pub const SEARCH_BACKGROUND: Rgb = Rgb(248, 246, 237);
 pub const SEARCH_TEXT: Rgb = Rgb(48, 53, 49);
@@ -12,35 +13,15 @@ fn mix(a: Rgb, b: Rgb, weight: u16) -> Rgb {
     Rgb(c(a.0,b.0),c(a.1,b.1),c(a.2,b.2))
 }
 
-// The extended codes are not a universal semantic vocabulary. These overrides
-// were checked against the descriptions in LIZAALER.TYP (FID 777, PID 1).
-fn polygon_target(code: u32) -> Option<Rgb> {
-    Some(match code {
-        0x4a|0x4b => SEARCH_BACKGROUND,
-        0x01..=0x03|0x10 => Rgb(231,228,219),
-        0x13 => Rgb(174,158,143),
-        0x0c|0x0f|0x23|0x10102|0x10909|0x10f03|0x10f10 => Rgb(210,205,202),
-        0x15..=0x17|0x50|0x10100|0x10101 => Rgb(188,214,177),
-        0x18|0x19|0x21|0x4e|0x4f|0x10c02|0x10f00 => Rgb(220,230,197),
-        0x1a => Rgb(192,208,184),
-        0x32|0x3c|0x3e|0x3f|0x43|0x46 => Rgb(151,200,222),
-        0x40|0x51|0x10f01|0x10f02 => Rgb(137,184,192),
-        0x4d => Rgb(213,233,238),
-        0x52|0x10c06|0x10f12|0x10f13 => Rgb(234,216,181),
-        0x10f14|0x10f15|0x10f16|0x10f17 => Rgb(205,186,153),
-        _ => return None,
-    })
-}
-
 fn polygon_color(code: u32, original: Rgb, liza: bool, patterned: bool) -> Rgb {
     if liza {
-        if let Some(target) = polygon_target(code) {
-            // Preserve a difference between the two colors of a pattern, while
-            // using exact colors for solid polygons.
-            return if patterned { mix(target,original,28) } else { target };
+        if let Some(target) = palette_color(code,true) {
+            // Retain every original pattern pixel and its alpha. Keeping some
+            // of the original color also preserves the two-color contrast.
+            return if patterned { mix(target,original,14) } else { target };
         }
     }
-    mix(original,SEARCH_BACKGROUND,57)
+    mix(original,SEARCH_BACKGROUND,65)
 }
 
 fn line_color(code: u32, original: Rgb, liza: bool) -> Rgb {
@@ -48,6 +29,15 @@ fn line_color(code: u32, original: Rgb, liza: bool) -> Rgb {
     let low = r.min(g).min(b);
     let high = r.max(g).max(b);
     if liza {
+        // Relief symbols remain brown rather than disappearing into grey.
+        if matches!(code,0x10107 | 0x10108 | 0x11507) && (high-low>45 || high<170) {
+            return mix(RELIEF,original,18);
+        }
+        // Dark minor roads and tracks are readable but no longer black.
+        if matches!(code,0x07 | 0x0a | 0x0e | 0x10 | 0x12 | 0x13 | 0x16 |
+            0x10f18 | 0x10f19 | 0x11501..=0x11505 | 0x11509) && high<180 {
+            return mix(original,Rgb(139,122,98),65);
+        }
         // Do not recolor white gaps or dark casings to the same hue as the road.
         if high-low > 45 {
             let target = match code {
@@ -61,7 +51,7 @@ fn line_color(code: u32, original: Rgb, liza: bool) -> Rgb {
         }
     }
     // Keep dark roads/rails/paths distinct and preserve light gaps in patterns.
-    mix(original,Rgb(224,220,210),if high-low>45 {38} else {18})
+    mix(original,Rgb(224,220,210),if high-low>45 {48} else {38})
 }
 
 /// Produce a light Foxy Search variant of an already decoded TYP style.
@@ -69,8 +59,27 @@ fn line_color(code: u32, original: Rgb, liza: bool) -> Rgb {
 /// semantic palette; callers should opt in only for that family of maps.
 pub fn search_style(kind: Kind, code: u32, original: &DecodedStyle, liza_family: bool) -> DecodedStyle {
     let mut result = original.clone();
-    let surface = &mut result.day;
-    match surface {
+    let replacement = if liza_family {
+        match kind {
+            // Ordinary land cover uses the *same* palette even when the
+            // original TYP used a bright opaque texture. Keep specialized
+            // patterns (restricted areas, cemeteries, intermittent water,
+            // peat works, etc.) as such, rather than flattening every area.
+            Kind::Polygon if matches!(code,0x15 | 0x17 | 0x18 | 0x50 | 0x51 |
+                0x10100 | 0x10101 | 0x10f00) => built_in_surface(kind,code,true),
+            Kind::Polygon if matches!(&result.day,Surface::Solid(_)) => built_in_surface(kind,code,true),
+            // The TYP uses black bitmap strokes for many everyday paths.
+            // Replace those too, not just solid strokes. Special structures
+            // (bridges, cliffs, rail banks, power lines, etc.) keep their TYP
+            // geometry and transparency with the quieter color treatment.
+            Kind::Line if matches!(code,0x01..=0x07 | 0x09..=0x0e | 0x11 | 0x14 | 0x16 | 0x10f05 | 0x10f13 |
+                0x11501..=0x11505 | 0x11509) &&
+                !matches!(&result.day,Surface::Stroke{width:0,..}) => built_in_surface(kind,code,true),
+            _ => None,
+        }
+    } else { None };
+    if let Some(surface)=replacement { result.day=surface; }
+    else { match &mut result.day {
         Surface::Solid(c) => *c=polygon_color(code,*c,liza_family,false),
         Surface::Stroke{color,width:_,casing} => {
             *color=line_color(code,*color,liza_family);
@@ -86,7 +95,8 @@ pub fn search_style(kind: Kind, code: u32, original: &DecodedStyle, liza_family:
             }
         }
         Surface::Icon(_) => {}, // retain recognizable safety and navigation symbols
-    }
+    }}
+    resize_typ_icon(kind,code,liza_family,&mut result.day);
     result.night=None;
     result.metadata.day_text=Some(SEARCH_TEXT);
     result.metadata.night_text=None;
@@ -118,7 +128,7 @@ mod tests {
     #[test]
     fn texture_alpha_and_contrast() {
         let s=original(Surface::Pattern(Bitmap{width:3,height:1,pixels:vec![[0,255,0,255],[0,0,0,128],[0,0,0,0]]}));
-        let Surface::Pattern(b)=search_style(Kind::Polygon,0x50,&s,true).day else {panic!()};
+        let Surface::Pattern(b)=search_style(Kind::Polygon,0x16,&s,true).day else {panic!()};
         assert_ne!(b.pixels[0][..3],b.pixels[1][..3]);
         assert_eq!(b.pixels.iter().map(|p|p[3]).collect::<Vec<_>>(),vec![255,128,0]);
         assert_eq!((b.width,b.height),(3,1));
@@ -127,11 +137,56 @@ mod tests {
     fn roads_and_icons() {
         let s=original(Surface::Stroke{color:Rgb(255,202,0),width:3,casing:Some((Rgb(0,0,0),5))});
         let Surface::Stroke{color,width,casing}=search_style(Kind::Line,1,&s,true).day else {panic!()};
-        assert_eq!(color,Rgb(231,199,139));assert_eq!(width,3);
-        let (outer,outer_width)=casing.unwrap();assert_eq!(outer_width,5);assert_ne!(outer,color);
+        assert_eq!(color,Rgb(231,199,139));assert_eq!(width,5);
+        let (outer,outer_width)=casing.unwrap();assert_eq!(outer_width,7);assert_ne!(outer,color);
         let s=original(Surface::Icon(Bitmap{width:1,height:1,pixels:vec![[200,0,0,255]]}));
-        let f=search_style(Kind::Point,0x2c00,&s,true);
+        let f=search_style(Kind::Point,0x2c01,&s,true);
         assert_eq!(s.day,f.day);assert_eq!(f.metadata.font,FontStyle::Hidden);
+    }
+    #[test]
+    fn known_areas_and_roads_match_built_in_palette() {
+        let s=original(Surface::Solid(Rgb(0,255,0)));
+        for code in [0x13,0x50,0x51,0x10100] {
+            let rendered=search_style(Kind::Polygon,code,&s,true);
+            assert_eq!(rendered.day,built_in_surface(Kind::Polygon,code,true).unwrap());
+            assert_eq!(rendered.metadata.font,s.metadata.font);
+        }
+        let s=original(Surface::Stroke{color:Rgb(0,0,0),width:3,casing:None});
+        assert_eq!(search_style(Kind::Line,6,&s,true).day,built_in_surface(Kind::Line,6,true).unwrap());
+    }
+    #[test]
+    fn special_typ_patterns_preserve_shape_alpha_and_metadata() {
+        let b=Bitmap{width:3,height:2,pixels:vec![[255,0,0,255],[0,0,0,0],[255,0,0,128],[0,0,0,0],[255,0,0,255],[0,0,0,0]]};
+        let mut s=original(Surface::Pattern(b.clone()));
+        s.line_orientation=true;
+        s.metadata.descriptions.push((0,"relief".into()));
+        // Preserve specialized relief and culvert patterns, not ordinary
+        // railway patterns (these deliberately use the shared calm style).
+        for code in [0x11506,0x11507,0x10107,0x10108,0x1ffff] {
+            let result=search_style(Kind::Line,code,&s,true);
+            let Surface::Pattern(p)=result.day else {panic!("lost TYP pattern {code:05X}")};
+            assert_eq!((p.width,p.height),(b.width,b.height),"type {code:05X}");
+            assert_eq!(p.pixels.iter().map(|p|p[3]).collect::<Vec<_>>(),b.pixels.iter().map(|p|p[3]).collect::<Vec<_>>());
+            assert!(result.line_orientation);
+            assert_eq!(result.metadata.descriptions,s.metadata.descriptions);
+        }
+    }
+    #[test]
+    fn ordinary_typ_patterns_use_same_calm_style_as_stripped_map() {
+        let b=Bitmap{width:2,height:2,pixels:vec![[0,255,0,255],[0,255,0,255],[0,0,0,255],[0,0,0,255]]};
+        let authored=original(Surface::Pattern(b.clone()));
+        for (kind,code) in [(Kind::Polygon,0x15),(Kind::Polygon,0x10100),(Kind::Polygon,0x51),
+            (Kind::Line,0x16),(Kind::Line,0x11504),
+            (Kind::Line,0x14),(Kind::Line,0x10f05),(Kind::Line,0x10f13)] {
+            let result=search_style(kind,code,&authored,true);
+            assert_eq!(result.day,built_in_surface(kind,code,true).unwrap(),"type {code:05X}");
+            assert_eq!(result.metadata.font,authored.metadata.font);
+        }
+        let result=search_style(Kind::Line,0x10107,&authored,true);
+        assert!(matches!(result.day,Surface::Pattern(ref p) if (p.width,p.height)==(2,2)));
+        let ico=original(Surface::Icon(b));
+        let result=search_style(Kind::Point,0x2f08,&ico,true);
+        assert!(matches!(result.day,Surface::Icon(ref p) if (p.width,p.height)==(14,14)));
     }
     #[test]
     fn halos() {

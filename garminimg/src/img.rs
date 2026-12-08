@@ -54,11 +54,17 @@ fn component(bytes: &[u8]) -> io::Result<&str> {
 
 impl Img {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path=path.as_ref();
+        // Reject directories and special files before opening them (a FIFO
+        // can otherwise block the sole background worker indefinitely).
+        if !std::fs::metadata(path)?.is_file() {return Err(invalid("IMG path is not a regular file"));}
         Self::from_file(File::open(path)?)
     }
 
     pub fn from_file(mut file: File) -> io::Result<Self> {
-        let size = file.metadata()?.len();
+        let metadata=file.metadata()?;
+        if !metadata.is_file() {return Err(invalid("IMG is not a regular file"));}
+        let size = metadata.len();
         let mut h = [0; 512];
         read_at(&mut file, 0, &mut h, 0)?;
         let xor = h[0];

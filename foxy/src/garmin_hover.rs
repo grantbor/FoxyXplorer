@@ -1,6 +1,6 @@
 //! Read-only spatial index of named map features from a completed Garmin frame.
 //! Local frame pixels keep the index independent of the current pan position.
-use garminimg::render::{Scene, XY, tooltip_label_class};
+use garminimg::{Surface, render::{Scene, XY, tooltip_label_class}};
 
 const CELL: f64 = 64.0;
 const MAX_CELLS_PER_FEATURE: usize = 64;
@@ -10,6 +10,7 @@ const MAX_REFERENCES: usize = 1_000_000;
 struct Feature {
     name: String,
     points: Vec<XY>,
+    half_size: XY, // displayed icon half-width / half-height; zero for lines
 }
 
 #[derive(Debug)]
@@ -38,7 +39,13 @@ impl Index {
         let mut index = Self::new(scene.width, scene.height);
         for item in &scene.items {
             if tooltip_label_class(item.key, liza) && !item.name.trim().is_empty() {
-                index.insert(&item.name, &item.xy);
+                let half_size=if item.key.0==2 {
+                    match scene.styles.get(&item.key).map(|style|&style.day) {
+                        Some(Surface::Icon(b)) => (f64::from(b.width)/2.0,f64::from(b.height)/2.0),
+                        _ => (2.0,2.0),
+                    }
+                } else {(0.0,0.0)};
+                index.insert(&item.name, &item.xy,half_size);
             }
         }
         index
@@ -50,13 +57,14 @@ impl Index {
         (col(x0),row(y0),col(x1),row(y1))
     }
 
-    fn insert(&mut self, name:&str, points:&[XY]) {
+    fn insert(&mut self, name:&str, points:&[XY], half_size:XY) {
         if points.is_empty() {return;}
         let (mut x0,mut y0,mut x1,mut y1)=(f64::INFINITY,f64::INFINITY,f64::NEG_INFINITY,f64::NEG_INFINITY);
-        // A point is indexed only when its anchor lies inside the frame.
+        // Index the complete visible symbol, not just its coordinate.
         if let [p]=points {
             if p.0<0.0 || p.0>self.width || p.1<0.0 || p.1>self.height {return;}
-            (x0,y0,x1,y1)=(p.0,p.1,p.0,p.1);
+            (x0,y0,x1,y1)=((p.0-half_size.0).max(0.0),(p.1-half_size.1).max(0.0),
+                (p.0+half_size.0).min(self.width),(p.1+half_size.1).min(self.height));
         }
         // Only actual segments crossing the frame can be hit. Clip for
         // indexing, but retain the original polyline for exact distances.
@@ -73,7 +81,7 @@ impl Index {
         let (c0,r0,c1,r1)=self.cell_range(x0,y0,x1,y1);
         let count=(c1-c0+1)*(r1-r0+1);
         let id=self.features.len();
-        self.features.push(Feature{name:name.to_owned(),points:points.to_vec()});
+        self.features.push(Feature{name:name.to_owned(),points:points.to_vec(),half_size});
         if count>MAX_CELLS_PER_FEATURE || self.references+count>MAX_REFERENCES {
             self.overflow.push(id);return;
         }
@@ -87,12 +95,19 @@ impl Index {
         let (c0,r0,c1,r1)=self.cell_range(x-radius,y-radius,x+radius,y+radius);
         let mut best=None;
         let mut distance=radius*radius;
+        let mut point_center=f64::INFINITY;
         let mut check=|id:usize| {
             let points=&self.features[id].points;
             if let [p]=points.as_slice() {
-                let d=(x-p.0).powi(2)+(y-p.1).powi(2);
-                if d<=distance && (d<distance || best.is_none_or(|old:usize|self.features[old].points.len()!=1 || id<old)) {
-                    distance=d;best=Some(id);
+                let (dx,dy)=((x-p.0).abs(),(y-p.1).abs());
+                let (hw,hh)=self.features[id].half_size;
+                let d=(dx-hw).max(0.0).powi(2)+(dy-hh).max(0.0).powi(2);
+                let center=dx*dx+dy*dy;
+                // On an icon, prefer its tooltip over a road under it. If
+                // icons overlap, the nearest center is the tie breaker.
+                if d<=distance && (d<distance || best.is_none_or(|old:usize|
+                    self.features[old].points.len()!=1 || center<point_center || (center==point_center && id<old))) {
+                    distance=d;point_center=center;best=Some(id);
                 }
                 return;
             }
@@ -120,27 +135,37 @@ mod tests {
     use super::*;
     #[test] fn nearest_road_across_cell_boundary() {
         let mut index=Index::new(256.0,256.0);
-        index.insert("first",&[(0.0,63.0),(200.0,63.0)]);
-        index.insert("second",&[(0.0,72.0),(200.0,72.0)]);
+        index.insert("first",&[(0.0,63.0),(200.0,63.0)],(0.0,0.0));
+        index.insert("second",&[(0.0,72.0),(200.0,72.0)],(0.0,0.0));
         assert_eq!(index.hit(65.0,65.0,8.0),Some("first"));
         assert_eq!(index.hit(65.0,70.0,8.0),Some("second"));
         assert_eq!(index.hit(65.0,90.0,8.0),None);
     }
     #[test] fn point_tooltips_share_index_with_roads() {
         let mut index=Index::new(256.0,256.0);
-        index.insert("Street",&[(0.0,64.0),(200.0,64.0)]);
-        index.insert("Metro",&[(64.0,64.0)]);
-        index.insert("17",&[(100.0,76.0)]);
-        index.insert("outside",&[(-1.0,70.0)]);
+        index.insert("Street",&[(0.0,64.0),(200.0,64.0)],(0.0,0.0));
+        index.insert("Metro",&[(64.0,64.0)],(0.0,0.0));
+        index.insert("17",&[(100.0,76.0)],(0.0,0.0));
+        index.insert("outside",&[(-1.0,70.0)],(0.0,0.0));
         assert_eq!(index.hit(64.0,64.0,8.0),Some("Metro"));
         assert_eq!(index.hit(100.0,78.0,8.0),Some("17"));
         assert_eq!(index.hit(120.0,64.0,8.0),Some("Street"));
         assert_eq!(index.hit(0.0,75.0,8.0),None);
     }
+    #[test] fn large_icon_can_be_hovered_at_its_edge() {
+        let mut index=Index::new(256.0,256.0);
+        index.insert("Street",&[(0.0,63.0),(200.0,63.0)],(0.0,0.0));
+        index.insert("Metro",&[(63.0,63.0)],(13.5,13.5));
+        index.insert("Bus",&[(82.0,63.0)],(13.5,13.5));
+        assert_eq!(index.hit(50.0,63.0,8.0),Some("Metro"));
+        assert_eq!(index.hit(74.0,63.0,8.0),Some("Bus"));
+        assert_eq!(index.hit(104.0,63.0,8.0),Some("Street"));
+        assert_eq!(index.hit(50.0,90.0,8.0),None);
+    }
     #[test] fn clipped_and_long_roads_remain_queryable() {
         let mut index=Index::new(2048.0,2048.0);
-        index.insert("outside",&[(-20.0,-5.0),(100.0,-5.0)]);
-        index.insert("diagonal",&[(-100.0,-100.0),(3000.0,3000.0)]);
+        index.insert("outside",&[(-20.0,-5.0),(100.0,-5.0)],(0.0,0.0));
+        index.insert("diagonal",&[(-100.0,-100.0),(3000.0,3000.0)],(0.0,0.0));
         assert_eq!(index.overflow.len(),1);
         assert_eq!(index.hit(1000.0,1001.0,8.0),Some("diagonal"));
         assert_eq!(index.hit(100.0,0.0,8.0),None);
