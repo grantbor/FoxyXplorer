@@ -207,3 +207,72 @@ fn extended_point_index_reads_only_requested_subdivision() {
     assert_eq!((f[0].vertices[0].lon,f[0].vertices[0].lat),(3,4));
     assert!(index.features(&mut img,&tre,2).is_err());
 }
+
+// A valid classic map with one town point in the non-inherited level.
+fn town_map() -> Vec<u8> {
+    let mut b = disk();
+    let t = sector(&mut b, 6);
+    t[60] = 0x10;
+    put24(t, 73, 8);
+    t[76] = 0x10;
+    put32(t, 87, 16);
+    put32(sector(&mut b, 4), 12, 45);
+    let r = sector(&mut b, 8);
+    put32(r, 25, 16);
+    r[29..45].copy_from_slice(&[5,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0]);
+    b
+}
+
+#[test]
+fn renderer_accepts_classic_img_without_typ_and_styles_geometry() {
+    use garminimg::{Surface, render::{MapRenderer, Profile, View}};
+    let mut b = town_map();
+    // Remove only the FAT entry for TYP; the unused block is harmless.
+    sector(&mut b, 5).fill(0);
+    let fixture = Fixture::new(&b);
+    let mut renderer = MapRenderer::open(&fixture.0).unwrap();
+    assert!(!renderer.liza_style());
+    let v = View::new(-0.02,-0.01,0.02,0.01,800.0).unwrap();
+    let scene = renderer.render_geometry_scene(&v,&v,Profile::Foxy).unwrap();
+    assert_eq!(scene.items.len(),1);
+    assert_eq!(scene.items[0].key,(2,0x0500));
+    assert!(matches!(&scene.styles[&(2,0x0500)].day,Surface::Icon(_)));
+    assert_eq!(scene.text.fallback,0);
+}
+
+#[test]
+fn renderer_with_typ_preserves_family_and_missing_record_policy() {
+    use garminimg::render::{MapRenderer, Profile, View};
+    let mut b = town_map();
+    // A valid but empty TYP with the known LizaAlert identity. Its missing
+    // town symbol must retain the old fallback, not the new universal icon.
+    entry(sector(&mut b, 5), b"LIZAALERTYP", 0x5b, 0, &[9]);
+    let t = sector(&mut b, 9);
+    t.fill(0);
+    put16(t,0,0x5b);
+    t[2..12].copy_from_slice(b"GARMIN TYP");
+    put16(t,0x15,1251);
+    put16(t,0x2f,777);
+    put16(t,0x31,1);
+    let fixture = Fixture::new(&b);
+    let mut renderer = MapRenderer::open(&fixture.0).unwrap();
+    assert!(renderer.liza_style());
+    let v = View::new(-0.02,-0.01,0.02,0.01,800.0).unwrap();
+    let scene = renderer.render_geometry_scene(&v,&v,Profile::Foxy).unwrap();
+    assert_eq!(scene.items.len(),1);
+    assert!(scene.styles.is_empty());
+    assert_eq!(scene.text.fallback,1);
+    assert_eq!(scene.text.fallback_types,vec![(2,0x0500)]);
+}
+
+#[test]
+fn renderer_does_not_treat_invalid_or_multiple_typs_as_missing() {
+    use garminimg::render::MapRenderer;
+    let mut b = disk();
+    let fixture = Fixture::new(&b);
+    assert!(MapRenderer::open(&fixture.0).is_err()); // deliberately truncated TYP
+    entry(sector(&mut b, 4), b"OTHER   TYP", 3, 0, &[8]);
+    let fixture = Fixture::new(&b);
+    let err = MapRenderer::open(&fixture.0).err().unwrap();
+    assert!(err.to_string().contains("at most one embedded TYP"));
+}

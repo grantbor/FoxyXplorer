@@ -15,7 +15,7 @@ fn run()->io::Result<()> {
     let result=map.render_svg(&v,Some(level),profile)?;
     let mut out=io::BufWriter::new(io::stdout().lock());
     out.write_all(&result.svg)?;out.flush()?;
-    eprintln!("Rendered {} features, vertices={}, skipped={}, labels={}, TYP styles={}, fallback features={}, fallback types={}",result.features,result.vertices,result.skipped,result.labels,result.styles,result.fallback,result.fallback_types.len());
+    eprintln!("Rendered {} features, vertices={}, skipped={}, labels={}, styles={}, fallback features={}, fallback types={}",result.features,result.vertices,result.skipped,result.labels,result.styles,result.fallback,result.fallback_types.len());
     if !result.fallback_types.is_empty() {
         let codes=result.fallback_types.iter().map(|(kind,code)|format!("{kind}:{code:05X}")).collect::<Vec<_>>().join(", ");
         eprintln!("Fallback types (0=polygon,1=line,2=point): {codes}");

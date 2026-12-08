@@ -1,6 +1,7 @@
 //! Shared Web Mercator scene preparation and diagnostic SVG renderer.
 //! Coordinates and symbol sizes are in viewport units.
 use crate::{Bitmap, Coord, DecodedStyle, ExtendedRgn, Feature, FontStyle, Img, Kind, Labels, Rgb, Surface, Tre, Typ, SEARCH_BACKGROUND, SEARCH_TEXT, degrees, display_label, search_style, text_halo};
+use crate::universal::{polygon_order, universal_style};
 use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}, path::Path, time::{Duration, Instant}};
 
 const MAX_LAT: f64 = 85.0511287798066;
@@ -223,12 +224,12 @@ impl Occupancy {
         if let Some((a,b,c,d))=self.bounds(a,b,c-a,d-b) {for row in b..d {self.cells[row*self.cols+a..row*self.cols+c].fill(true);}}
     }
 }
-fn sort_items(items:&mut [Item],styles:&BTreeMap<Key,DecodedStyle>,typ:&Typ,profile:Profile) {
+fn sort_items(items:&mut [Item],styles:&BTreeMap<Key,DecodedStyle>,typ:Option<&Typ>,profile:Profile) {
     let get=|k:Key| styles.get(&k).map(|s|surface(s,profile.night()));
     // Stable order also matters for separately rasterized geometry tiles.
-    items.sort_by_key(|i| (i.key.0,match i.key.0 {0 if i.key.1==0x4a=>0,0=>1+u32::from(*typ.draw_order.get(&i.key.1).unwrap_or(&0)),1=>u32::from(line_width(get(i.key))),_=>0},i.key.1));
+    items.sort_by_key(|i| (i.key.0,match i.key.0 {0 if i.key.1==0x4a=>0,0=>match typ {Some(t)=>1+u32::from(*t.draw_order.get(&i.key.1).unwrap_or(&0)),None=>u32::from(polygon_order(i.key.1))},1=>u32::from(line_width(get(i.key))),_=>0},i.key.1));
 }
-fn render(out:&mut impl Write,items:&mut [Item],styles:&BTreeMap<Key,DecodedStyle>,typ:&Typ,v:&View,profile:Profile,geometry:bool)->io::Result<Vec<PlacedLabel>> {
+fn render(out:&mut impl Write,items:&mut [Item],styles:&BTreeMap<Key,DecodedStyle>,typ:Option<&Typ>,v:&View,profile:Profile,geometry:bool)->io::Result<Vec<PlacedLabel>> {
     let night=profile.night();
     let get=|k:Key| styles.get(&k).map(|s|surface(s,night));
     sort_items(items,styles,typ,profile);
@@ -298,7 +299,7 @@ fn render(out:&mut impl Write,items:&mut [Item],styles:&BTreeMap<Key,DecodedStyl
 pub struct MapRenderer {
     img: Img,
     sections: Vec<Tre>,
-    typ: Typ,
+    typ: Option<Typ>,
     liza: bool,
     osm: bool,
     bounds: [f64; 4],
@@ -439,9 +440,10 @@ impl MapRenderer {
         let mut img = Img::open(path)?;
         let names: Vec<_> = img.files().filter(|f| f.name.ends_with(".TRE")).map(|f| f.name.clone()).collect();
         let typs: Vec<_> = img.files().filter(|f| f.name.ends_with(".TYP")).map(|f| f.name.clone()).collect();
-        if names.is_empty() || typs.len() != 1 { return Err(error("expected classic TRE sections and exactly one embedded TYP")); }
-        let typ = Typ::read(&mut img, &typs[0])?;
-        let liza = typ.family_id == 777 && typ.product_id == 1 && typs[0].eq_ignore_ascii_case("LIZAALER.TYP");
+        if names.is_empty() || typs.len() > 1 { return Err(error("expected classic TRE sections and at most one embedded TYP")); }
+        // Missing TYP is valid; a present but invalid TYP still reports its error.
+        let typ = typs.first().map(|name| Typ::read(&mut img, name)).transpose()?;
+        let liza = typ.as_ref().is_some_and(|t| t.family_id == 777 && t.product_id == 1 && typs[0].eq_ignore_ascii_case("LIZAALER.TYP"));
         let mut sections = Vec::new();
         let mut osm = false;
         let mut bounds = [180.0_f64, 90.0_f64, -180.0_f64, -90.0_f64];
@@ -534,10 +536,17 @@ impl MapRenderer {
                     vertices+=f.vertices.len();if vertices>MAX_VERTICES||items.len()>=MAX_FEATURES{return Err(error("diagnostic view too large; choose a smaller area or coarser level"));}
                     let k=key(f.kind,f.type_code);
                     if !styles.contains_key(&k)&&!missing.contains(&k) {
-                        if let Some(r)=self.typ.style(f.kind,f.type_code) {
-                            let decoded=match f.kind{Kind::Polygon=>r.decode_polygon(self.typ.code_page),Kind::Line=>r.decode_line(self.typ.code_page),_=>r.decode_point(self.typ.code_page)}
-                                .map_err(|e|io::Error::new(e.kind(),format!("TYP {:?} {:05X}: {e}",f.kind,f.type_code)))?;
-                            let decoded=if profile.foxy(){search_style(f.kind,f.type_code,&decoded,self.liza)}else{decoded};
+                        if let Some(typ)=&self.typ {
+                            if let Some(r)=typ.style(f.kind,f.type_code) {
+                                let decoded=match f.kind{Kind::Polygon=>r.decode_polygon(typ.code_page),Kind::Line=>r.decode_line(typ.code_page),_=>r.decode_point(typ.code_page)}
+                                    .map_err(|e|io::Error::new(e.kind(),format!("TYP {:?} {:05X}: {e}",f.kind,f.type_code)))?;
+                                let decoded=if profile.foxy(){search_style(f.kind,f.type_code,&decoded,self.liza)}else{decoded};
+                                styles.insert(k,decoded);
+                            } else {missing.insert(k);}
+                        } else if let Some(mut decoded)=universal_style(f.kind,f.type_code) {
+                            if profile==Profile::Day && k.0==0 && matches!(k.1,0x4a | 0x4b) {
+                                decoded.day=Surface::Solid(profile.background());
+                            }
                             styles.insert(k,decoded);
                         } else {missing.insert(k);}
                     }
@@ -552,9 +561,9 @@ impl MapRenderer {
         let started=Instant::now();
         let mut out = LimitedSvg(Vec::new());
         let placed_labels = if geometry_only {
-            sort_items(&mut items,&styles,&self.typ,profile);
+            sort_items(&mut items,&styles,self.typ.as_ref(),profile);
             Vec::new()
-        } else {render(&mut out,&mut items,&styles,&self.typ,v,profile,geometry)?};
+        } else {render(&mut out,&mut items,&styles,self.typ.as_ref(),v,profile,geometry)?};
         let text = RenderedSvg { svg:out.0, features:items.len(), vertices, skipped, labels:placed_labels.len(),
             styles:styles.len(), fallback, fallback_types:missing.into_iter().collect(),
             subdivisions, collect_time, svg_time:started.elapsed() };
@@ -672,6 +681,23 @@ mod tests {
     #[test] fn segment_clip(){assert_eq!(clip((-5.0,5.0),(15.0,5.0),10.0,10.0,0.0),Some((0.25,0.75)));assert_eq!(clip((-5.0,15.0),(15.0,15.0),10.0,10.0,0.0),None);}
     #[test] fn label_collision(){let v=View::new(0.0,0.0,1.0,1.0,1200.0).unwrap();let mut o=Occupancy::new(&v);assert!(o.claim(10.0,10.0,20.0,10.0));assert!(!o.claim(20.0,12.0,20.0,10.0));assert!(o.claim(40.0,40.0,10.0,10.0));assert!(!o.claim(-1.0,0.0,10.0,10.0));}
     #[test]
+    fn universal_polygon_order_keeps_background_below_features() {
+        let v=View::new(0.0,0.0,1.0,1.0,800.0).unwrap();
+        let codes=[0x13,0x50,0x4b,0x3f,0x10f01,0x04,0x4a];
+        let mut items=codes.iter().map(|&code|Item {
+            key:(0,code), xy:vec![(20.0,20.0),(100.0,20.0),(100.0,100.0)],name:String::new()
+        }).collect::<Vec<_>>();
+        let styles=codes.iter().filter_map(|&code|universal_style(Kind::Polygon,code).map(|s|((0,code),s))).collect();
+        sort_items(&mut items,&styles,None,Profile::Foxy);
+        let expected=vec![0x4a,0x4b,0x10f01,0x04,0x50,0x3f,0x13];
+        assert_eq!(items.iter().map(|i|i.key.1).collect::<Vec<_>>(),expected);
+        items.reverse();
+        let mut svg=Vec::new();
+        render(&mut svg,&mut items,&styles,None,&v,Profile::Foxy,true).unwrap();
+        assert_eq!(items.iter().map(|i|i.key.1).collect::<Vec<_>>(),expected);
+    }
+
+    #[test]
     fn svg_layer_order_and_hidden_label() {
         let v=View::new(0.0,0.0,1.0,1.0,1200.0).unwrap();
         let typ=Typ {code_page:1251,family_id:0,product_id:0,points:BTreeMap::new(),lines:BTreeMap::new(),polygons:BTreeMap::new(),draw_order:BTreeMap::from([(1,2),(2,1)]),draw_levels:2};
@@ -680,12 +706,12 @@ mod tests {
         let styles=BTreeMap::from([((0,1),style(Rgb(255,0,0))),((0,2),style(Rgb(0,255,0)))]);
         let xy=vec![(20.0,20.0),(100.0,20.0),(100.0,100.0)];
         let mut items=vec![Item{key:(0,1),xy:xy.clone(),name:"hidden".into()},Item{key:(0,2),xy,name:String::new()}];
-        let mut out=Vec::new();assert_eq!(render(&mut out,&mut items,&styles,&typ,&v,Profile::Day,true).unwrap().len(),0);
+        let mut out=Vec::new();assert_eq!(render(&mut out,&mut items,&styles,Some(&typ),&v,Profile::Day,true).unwrap().len(),0);
         let svg=String::from_utf8(out).unwrap();
         assert!(svg.find("#00ff00").unwrap()<svg.find("#ff0000").unwrap());assert!(!svg.contains("hidden"));
         items.reverse();
         let mut text=Vec::new();
-        assert_eq!(render(&mut text,&mut items,&styles,&typ,&v,Profile::Day,false).unwrap().len(),0);
+        assert_eq!(render(&mut text,&mut items,&styles,Some(&typ),&v,Profile::Day,false).unwrap().len(),0);
         let text=String::from_utf8(text).unwrap();
         assert!(text.contains("<svg"));assert!(!text.contains("<path"));assert!(!text.contains("<rect"));
         assert_eq!(items.iter().map(|i|i.key.1).collect::<Vec<_>>(),vec![2,1]);
@@ -702,10 +728,10 @@ mod tests {
             Item{key:(2,1),xy:vec![(300.0,600.0)],name:"Town".into()},
         ];
         let mut out=Vec::new();
-        let placed=render(&mut out,&mut items,&BTreeMap::new(),&typ,&v,Profile::Foxy,false).unwrap();
+        let placed=render(&mut out,&mut items,&BTreeMap::new(),Some(&typ),&v,Profile::Foxy,false).unwrap();
         assert_eq!(placed.len(),4);
         let v=v.with_feature_tooltips(true);
-        let placed=render(&mut Vec::new(),&mut items,&BTreeMap::new(),&typ,&v,Profile::Foxy,false).unwrap();
+        let placed=render(&mut Vec::new(),&mut items,&BTreeMap::new(),Some(&typ),&v,Profile::Foxy,false).unwrap();
         assert_eq!(placed.len(),2);
         assert!(placed.iter().any(|p|p.name=="River"));
         assert!(placed.iter().any(|p|p.name=="Town"));
@@ -728,7 +754,7 @@ mod tests {
         let mut items=cases.iter().enumerate().map(|(i,&(code,name,_))|Item {
             key:(2,code), xy:vec![(200.0+350.0*(i%3) as f64,100.0+200.0*(i/3) as f64)],name:name.into()
         }).collect::<Vec<_>>();
-        let placed=render(&mut Vec::new(),&mut items,&BTreeMap::new(),&typ,&v,Profile::Foxy,false).unwrap();
+        let placed=render(&mut Vec::new(),&mut items,&BTreeMap::new(),Some(&typ),&v,Profile::Foxy,false).unwrap();
         for (code,name,visible) in cases {
             assert_eq!(placed.iter().any(|p|p.name==name),visible,"{name}");
             assert_eq!(tooltip_label_class((2,code),true),!matches!(code,0x6400 | 0x3002 | 0x3008));
@@ -743,8 +769,8 @@ mod tests {
         let typ=Typ {code_page:1251,family_id:0,product_id:0,points:BTreeMap::new(),lines:BTreeMap::new(),polygons:BTreeMap::new(),draw_order:BTreeMap::new(),draw_levels:0};
         let mut items=vec![Item{key:(2,1),xy:vec![(300.0,300.0)],name:"Test & place".into()}];
         let mut full=Vec::new();let mut text=Vec::new();
-        assert_eq!(render(&mut full,&mut items,&BTreeMap::new(),&typ,&v,Profile::Foxy,true).unwrap().len(),1);
-        assert_eq!(render(&mut text,&mut items,&BTreeMap::new(),&typ,&v,Profile::Foxy,false).unwrap().len(),1);
+        assert_eq!(render(&mut full,&mut items,&BTreeMap::new(),Some(&typ),&v,Profile::Foxy,true).unwrap().len(),1);
+        assert_eq!(render(&mut text,&mut items,&BTreeMap::new(),Some(&typ),&v,Profile::Foxy,false).unwrap().len(),1);
         let full=String::from_utf8(full).unwrap();let text=String::from_utf8(text).unwrap();
         assert_eq!(full.lines().find(|s|s.starts_with("<text ")),text.lines().find(|s|s.starts_with("<text ")));
         assert!(text.contains("Test &amp; place"));assert!(!text.contains("<circle"));
@@ -754,7 +780,7 @@ mod tests {
             let style=DecodedStyle{day:Surface::Solid(Rgb(0,0,0)),night:None,metadata,line_orientation:false};
             let styles=BTreeMap::from([((2,1),style)]);
             let mut out=Vec::new();
-            let placed=render(&mut out,&mut items,&styles,&typ,&v,Profile::Foxy,false).unwrap();
+            let placed=render(&mut out,&mut items,&styles,Some(&typ),&v,Profile::Foxy,false).unwrap();
             assert_eq!(placed.len(),1);
             assert_eq!(placed[0].size,size);
         }

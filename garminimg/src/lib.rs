@@ -18,6 +18,7 @@ mod style;
 mod tre;
 mod typ;
 mod typ_pixels;
+mod universal;
 
 pub use extended::ExtendedRgn;
 pub use img::{Img, Subfile};
