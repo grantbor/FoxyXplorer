@@ -6,7 +6,7 @@ use crate::domain;
 use crate::widgets::palette::get_extended_palette;
 use crate::{App, Message, ContextMenuState, ContextMenuItem, ColorPickerKind};
 use crate::t;
-use crate::SettingsDraft;
+use crate::{SettingsDraft, SettingsTab};
 use crate::wpt_import::{Conflicts, Resolution};
 
 // Include the repository README at compile time: the Windows EXE and other
@@ -2182,6 +2182,115 @@ impl App {
             wm_personal_input.on_input(Message::SettingsWikimapiaKeyChanged)
         } else { wm_personal_input };
 
+        // The entire draft is shared by the tabs. Only the active page is mounted.
+        let page: Element<'a, Message> = match draft.tab {
+            SettingsTab::General => column![
+                // Стартовая локация — единое поле ввода
+                row![
+                    text(t!("msg_0236")).width(160),
+                    text_input("55.016359 82.945971", &draft.coord_input)
+                        .on_input(Message::SettingsCoordChanged)
+                        .width(240)
+                        .padding(input_pad)
+                        .style(coord_style),
+                ].align_y(Alignment::Center).spacing(6),
+
+                // Подсказка по форматам
+                container(
+                    text(t!("msg_0235"))
+                        .size(11)
+                        .color(Color::from_rgb(0.5, 0.5, 0.5))
+                ).padding(iced::Padding::new(0.0).left(166.0)),
+
+                // Язык
+                row![
+                    text(t!("msg_0237")).width(160),
+                    pick_list(
+                        [crate::t!("msg_0364"), crate::t!("msg_0365")],
+                        Some(current_lang_label),
+                        |label: &str| Message::SettingsLangChanged(label.to_string())
+                    ).padding(pick_pad).style(pick_style.clone()),
+                ].align_y(Alignment::Center),
+
+                // Глобальная тема: встроенные варианты iced::Theme.
+                row![
+                    text(crate::t!("msg_0361")).width(160),
+                    pick_list(
+                        crate::THEME_FAMILY_LABELS.to_vec(),
+                        Some(crate::theme_family_name(&draft.ui_theme)),
+                        |family| Message::SettingsThemeChanged(crate::theme_from_family(family)),
+                    ).padding(pick_pad).style(pick_style.clone()),
+                ].align_y(Alignment::Center).spacing(6),
+
+                row![
+                    text(t!("msg_0238")).width(160),
+                    iced::widget::slider(0.1..=10.0, draft.simplify_tolerance, Message::SettingsToleranceChanged)
+                        .step(0.1)
+                        .width(200),
+                    text(format!("{:.1} {}", draft.simplify_tolerance, t!("msg_0221"))).width(50),
+                ].align_y(Alignment::Center).spacing(6),
+
+            ].spacing(12).width(Length::Fill).into(),
+            SettingsTab::Maps => column![
+                row![
+                    text(t!("garmin_setting_path")).width(160),
+                    text_input(t!("garmin_path_placeholder"), &draft.garmin_path)
+                        .on_input(Message::SettingsGarminPathChanged)
+                        .width(Length::Fill).padding(input_pad).style(input_style.clone()),
+                    self.btn_secondary("...").on_press(Message::SettingsChooseGarmin),
+                    self.icon_button(lucide_iced::bytes::X, Message::SettingsGarminPathChanged(String::new())),
+                ].align_y(Alignment::Center).spacing(6),
+                text(t!("garmin_setting_hint")).size(11),
+
+                separator(),
+                // Настраиваемый цвет линий и узлов сетки.
+                grid_color_setting,
+                grid_color_picker,
+                separator(),
+                wm_app_checkbox,
+                row![
+                    text(t!("wm_personal_key")).width(160),
+                    wm_personal_input,
+                ].align_y(Alignment::Center).spacing(6),
+                text(if !crate::wikimapia::has_application_key() { t!("wm_app_key_unavailable") }
+                    else if draft.wikimapia_use_app_key { t!("wm_app_key_hint") }
+                    else { t!("wm_personal_key_hint") }).size(11),
+                text(t!("wm_key_hint")).size(11),
+            ].spacing(12).width(Length::Fill).into(),
+            SettingsTab::Transfer => column![
+                row![
+                    text(crate::t!("msg_0362")).width(160),
+                    text_input("", &draft.drop_folder)
+                        .width(Length::Fill)
+                        .padding(input_pad)
+                        // Поле без on_input (только чтение): не используем бледный disabled-стиль.
+                        .style(|theme: &Theme, _status| {
+                            let pal = theme.extended_palette();
+                            iced::widget::text_input::Style {
+                                background: pal.background.weak.color.into(),
+                                border: iced::Border {
+                                    color: pal.background.strong.color,
+                                    width: 1.0,
+                                    radius: crate::ui::styles::border_radius().into(),
+                                },
+                                icon: pal.background.base.text,
+                                placeholder: pal.background.base.text,
+                                value: pal.background.base.text,
+                                selection: pal.primary.weak.color,
+                            }
+                        }),
+                    self.btn_secondary("...").on_press(Message::SettingsChooseDropFolder),
+                ].align_y(Alignment::Center).spacing(6),
+
+                separator(),
+                ftp_settings,
+            ].spacing(12).width(Length::Fill).into(),
+        };
+        let tab_button = |tab, label: &str| {
+            let button = if draft.tab == tab { self.btn(label) } else { self.btn_secondary(label) };
+            button.width(Length::Fill).on_press(Message::SettingsTabChanged(tab))
+        };
+
         let content = column![
             // Заголовок
             row![
@@ -2204,108 +2313,17 @@ impl App {
 
             separator(),
 
-            // Прокручивается только содержимое настроек; кнопки остаются видимыми.
-            scrollable(column![
-            // Стартовая локация — единое поле ввода
             row![
-                text(t!("msg_0236")).width(160),
-                text_input("55.016359 82.945971", &draft.coord_input)
-                    .on_input(Message::SettingsCoordChanged)
-                    .width(240)
-                    .padding(input_pad)
-                    .style(coord_style),
-            ].align_y(Alignment::Center).spacing(6),
+                tab_button(SettingsTab::General, t!("settings_tab_general")),
+                tab_button(SettingsTab::Maps, t!("settings_tab_maps")),
+                tab_button(SettingsTab::Transfer, t!("settings_tab_transfer")),
+            ].spacing(6).width(Length::Fill),
 
-            // Подсказка по форматам
-            container(
-                text(t!("msg_0235"))
-                    .size(11)
-                    .color(Color::from_rgb(0.5, 0.5, 0.5))
-            ).padding([0, 160]),
-
-            row![
-                text(t!("garmin_setting_path")).width(160),
-                text_input(t!("garmin_path_placeholder"), &draft.garmin_path)
-                    .on_input(Message::SettingsGarminPathChanged)
-                    .width(Length::Fill).padding(input_pad).style(input_style.clone()),
-                self.btn_secondary("...").on_press(Message::SettingsChooseGarmin),
-                self.icon_button(lucide_iced::bytes::X, Message::SettingsGarminPathChanged(String::new())),
-            ].align_y(Alignment::Center).spacing(6),
-            text(t!("garmin_setting_hint")).size(11),
-
-            // Язык
-            row![
-                text(t!("msg_0237")).width(160),
-                pick_list(
-                    [crate::t!("msg_0364"), crate::t!("msg_0365")],
-                    Some(current_lang_label),
-                    |label: &str| Message::SettingsLangChanged(label.to_string())
-                ).padding(pick_pad).style(pick_style.clone()),
-            ].align_y(Alignment::Center),
-
-            // Допуск упрощения
-            // Глобальная тема: встроенные варианты iced::Theme.
-        row![
-            text(crate::t!("msg_0361")).width(160),
-            pick_list(
-                crate::THEME_FAMILY_LABELS.to_vec(),
-                Some(crate::theme_family_name(&draft.ui_theme)),
-                |family| Message::SettingsThemeChanged(crate::theme_from_family(family)),
-            )
-            .padding(pick_pad)
-            .style(pick_style.clone()),
-        ].align_y(Alignment::Center).spacing(6),
-
-        row![
-                text(t!("msg_0238")).width(160),
-                iced::widget::slider(0.1..=10.0, draft.simplify_tolerance, Message::SettingsToleranceChanged)
-                    .step(0.1)
-                    .width(200),
-                text(format!("{:.1} {}", draft.simplify_tolerance, t!("msg_0221"))).width(50),
-            ].align_y(Alignment::Center).spacing(6),
-
-            separator(),
-            row![
-                text(crate::t!("msg_0362")).width(160),
-                text_input("", &draft.drop_folder)
-                    .width(Length::Fill)
-                    .padding(input_pad)
-                    // Поле без on_input (только чтение): не используем бледный disabled-стиль.
-                    .style(|theme: &Theme, _status| {
-                        let pal = theme.extended_palette();
-                        iced::widget::text_input::Style {
-                            background: pal.background.weak.color.into(),
-                            border: iced::Border {
-                                color: pal.background.strong.color,
-                                width: 1.0,
-                                radius: crate::ui::styles::border_radius().into(),
-                            },
-                            icon: pal.background.base.text,
-                            placeholder: pal.background.base.text,
-                            value: pal.background.base.text,
-                            selection: pal.primary.weak.color,
-                        }
-                    }),
-                self.btn_secondary("...").on_press(Message::SettingsChooseDropFolder),
-            ].align_y(Alignment::Center).spacing(6),
-
-            separator(),
-            ftp_settings,
-            separator(),
-            // Настраиваемый цвет линий и узлов сетки.
-            grid_color_setting,
-            grid_color_picker,
-            separator(),
-            wm_app_checkbox,
-            row![
-                text(t!("wm_personal_key")).width(160),
-                wm_personal_input,
-            ].align_y(Alignment::Center).spacing(6),
-            text(if !crate::wikimapia::has_application_key() { t!("wm_app_key_unavailable") }
-                else if draft.wikimapia_use_app_key { t!("wm_app_key_hint") }
-                else { t!("wm_personal_key_hint") }).size(11),
-            text(t!("wm_key_hint")).size(11),
-            ].spacing(12).width(Length::Fill)).height(Length::Fill),
+            // Key the scrollable by tab so each page starts at the top and
+            // does not inherit focus or scroll state from a different page.
+            iced::widget::keyed_column![(draft.tab,
+                scrollable(page).spacing(8).width(Length::Fill).height(Length::Fill)
+            )].width(Length::Fill).height(Length::Fill),
 
             // Кнопки всегда видны, даже если палитра раскрыта.
             row![
@@ -2330,17 +2348,9 @@ impl App {
                     ..Default::default()
                 }
             })
-            .width(Length::Fixed(580.0_f32.min((self.window_size.width - 32.0).max(280.0))))
-            // Высота ограничена реальным размером окна, основная часть прокручивается.
-            .height(Length::Fixed(
-                (if draft.grid_color_manual && self.show_color_picker == Some(ColorPickerKind::GridColor) {
-                    if draft.ftp_enabled { 1050.0_f32 } else { 880.0_f32 }
-                } else if draft.ftp_enabled {
-                    890.0_f32
-                } else {
-                    690.0_f32
-                }).min((self.window_size.height - 64.0).max(240.0))
-            ))
+            .width(Length::Fixed(660.0_f32.min((self.window_size.width - 32.0).max(280.0))))
+            // Keep the dialog size stable across tabs; shrink on small screens.
+            .height(Length::Fixed(660.0_f32.min((self.window_size.height - 64.0).max(240.0))))
             .into()
     }
 }

@@ -418,7 +418,15 @@ impl TrackListState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsTab {
+    General,
+    Maps,
+    Transfer,
+}
+
 pub(crate) struct SettingsDraft {
+    pub tab: SettingsTab,
     pub garmin_path: String,
     pub coord_input: String,      // единое поле ввода координат
     pub parsed_lat: Option<f64>,  // результат последнего успешного парсинга
@@ -829,6 +837,7 @@ pub(crate) enum Message {
     UpdateCheckFinished(Result<Option<String>, ()>),
     OpenUrl(String),
     OpenSettings,
+    SettingsTabChanged(SettingsTab),
     CloseSettings,
     ApplySettings,
     SettingsCoordChanged(String),

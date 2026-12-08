@@ -1507,6 +1507,18 @@
     "ru": "Папка FoxyDrop",
     "en": "FoxyDrop folder"
   },
+  "settings_tab_general": {
+    "ru": "Общие",
+    "en": "General"
+  },
+  "settings_tab_maps": {
+    "ru": "Карты",
+    "en": "Maps"
+  },
+  "settings_tab_transfer": {
+    "ru": "Обмен данными",
+    "en": "Data transfer"
+  },
   "grid_color_auto": {
     "ru": "Цвет сетки - автовыбор",
     "en": "Grid color - automatic"

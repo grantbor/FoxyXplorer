@@ -1035,7 +1035,7 @@ impl App {
             | Message::OpenDataLicenses | Message::CloseDataLicenses
             | Message::OpenWikimapiaInfo(..) | Message::CloseWikimapiaInfo
             | Message::CheckForUpdates | Message::UpdateCheckFinished(_)
-            | Message::OpenSettings | Message::CloseSettings | Message::ApplySettings
+            | Message::OpenSettings | Message::SettingsTabChanged(_) | Message::CloseSettings | Message::ApplySettings
             | Message::SettingsCoordChanged(_) | Message::SettingsWikimapiaKeyChanged(_)
             | Message::SettingsWikimapiaUseAppKeyChanged(_)
             | Message::SettingsLangChanged(_) | Message::SettingsToleranceChanged(_)
@@ -3696,6 +3696,7 @@ impl App {
                 };
                 self.modal = Some(Modal::Settings {
                     draft: SettingsDraft {
+                        tab: crate::SettingsTab::General,
                         garmin_path: cfg.garmin_path.clone(),
                         coord_input: coord_input.clone(),
                         parsed_lat: Some(cfg.default_lat),
@@ -3718,6 +3719,14 @@ impl App {
                         original_ui_theme: self.ui_theme.clone(),
                     },
                 });
+            }
+            Message::SettingsTabChanged(tab) => {
+                if let Some(Modal::Settings { draft }) = &mut self.modal {
+                    if draft.tab != tab {
+                        draft.tab = tab;
+                        self.show_color_picker = None;
+                    }
+                }
             }
             Message::CloseSettings => {
                 // Cancel/X: revert only live-previewed preferences, do not write config.json.

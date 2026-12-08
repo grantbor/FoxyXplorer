@@ -363,18 +363,22 @@ pub fn road_label_class(key: Key, liza: bool) -> bool {
     key.0==1 && road_class(Kind::Line,key.1) && (liza || key.1<0x10000)
 }
 
-// Verified against LIZAALER.TYP (FID 777, PID 1): bus/public transport
-// stops, subway entrances and subway stations; not railway stations.
-fn transport_label_class(key: Key, liza: bool) -> bool {
-    liza && key.0==2 && matches!(key.1,0x2f08 | 0x11017 | 0x1150f | 0x11606 | 0x11607)
+// Verified against LIZAALER.TYP (FID 777, PID 1): public transport,
+// subway, both railway-station codes, and police. Keep the point icons;
+// move their names to hover. Rail crossings and other safety POIs retain
+// their normal labels.
+fn poi_tooltip_class(key: Key, liza: bool) -> bool {
+    liza && key.0==2 && matches!(key.1,
+        0x2f08 | 0x11017 | 0x1150f | 0x11606 | 0x11607 |
+        0x2f17 | 0x11601 | 0x3001)
 }
 fn house_number_class(key: Key, liza: bool) -> bool {
     liza && key==(2,0x2c01)
 }
-/// All named roads, selected transport points and house-number points can
+/// All named roads, selected POIs and house-number points can
 /// be queried, including house numbers that remain permanently labelled.
 pub fn tooltip_label_class(key: Key, liza: bool) -> bool {
-    road_label_class(key,liza) || transport_label_class(key,liza) || house_number_class(key,liza)
+    road_label_class(key,liza) || poi_tooltip_class(key,liza) || house_number_class(key,liza)
 }
 // Numeric anchors, not a count of physical buildings: an increment of ten
 // selects every fifth number in each parity sequence. Use the leading
@@ -385,7 +389,7 @@ fn house_number_anchor(name: &str) -> bool {
     last_digit.is_none_or(|b|matches!(b,b'0' | b'5'))
 }
 fn hide_label_for_tooltip(item: &Item, liza: bool) -> bool {
-    road_label_class(item.key,liza) || transport_label_class(item.key,liza) ||
+    road_label_class(item.key,liza) || poi_tooltip_class(item.key,liza) ||
         (house_number_class(item.key,liza) && !house_number_anchor(&item.name))
 }
 
@@ -712,20 +716,22 @@ mod tests {
     }
 
     #[test]
-    fn transport_and_house_numbers_keep_only_numeric_anchors() {
+    fn selected_pois_and_house_numbers_keep_only_numeric_anchors() {
         let v=View::new(0.0,0.0,1.0,1.0,1200.0).unwrap().with_feature_tooltips(true);
         let typ=Typ {code_page:1251,family_id:0,product_id:0,points:BTreeMap::new(),lines:BTreeMap::new(),polygons:BTreeMap::new(),draw_order:BTreeMap::new(),draw_levels:0};
         let cases=[(0x2f08,"Bus stop",false),(0x11017,"Metro entrance",false),
             (0x1150f,"Metro",false),(0x11606,"Stop 2",false),(0x11607,"Stop 3",false),
-            (0x2f17,"Railway",true),(0x2c01,"11",false),(0x2c01,"15A",true),
-            (0x2c01,"20/1",true),(0x2c01,"23",false),(0x2c01,"Unusual",true)];
+            (0x2f17,"Railway",false),(0x11601,"Station",false),(0x3001,"Police",false),
+            (0x2c01,"11",false),(0x2c01,"15A",true),(0x2c01,"20/1",true),
+            (0x2c01,"23",false),(0x2c01,"Unusual",true),
+            (0x6400,"Crossing",true),(0x3002,"Hospital",true),(0x3008,"Fire dept",true)];
         let mut items=cases.iter().enumerate().map(|(i,&(code,name,_))|Item {
             key:(2,code), xy:vec![(200.0+350.0*(i%3) as f64,100.0+200.0*(i/3) as f64)],name:name.into()
         }).collect::<Vec<_>>();
         let placed=render(&mut Vec::new(),&mut items,&BTreeMap::new(),&typ,&v,Profile::Foxy,false).unwrap();
         for (code,name,visible) in cases {
             assert_eq!(placed.iter().any(|p|p.name==name),visible,"{name}");
-            assert_eq!(tooltip_label_class((2,code),true),code!=0x2f17);
+            assert_eq!(tooltip_label_class((2,code),true),!matches!(code,0x6400 | 0x3002 | 0x3008));
             assert!(!tooltip_label_class((2,code),false));
         }
         assert_eq!(items.len(),cases.len());
