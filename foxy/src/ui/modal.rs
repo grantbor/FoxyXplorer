@@ -2223,6 +2223,16 @@ impl App {
                     .color(Color::from_rgb(0.5, 0.5, 0.5))
             ).padding([0, 160]),
 
+            row![
+                text(t!("garmin_setting_path")).width(160),
+                text_input(t!("garmin_path_placeholder"), &draft.garmin_path)
+                    .on_input(Message::SettingsGarminPathChanged)
+                    .width(Length::Fill).padding(input_pad).style(input_style.clone()),
+                self.btn_secondary("...").on_press(Message::SettingsChooseGarmin),
+                self.icon_button(lucide_iced::bytes::X, Message::SettingsGarminPathChanged(String::new())),
+            ].align_y(Alignment::Center).spacing(6),
+            text(t!("garmin_setting_hint")).size(11),
+
             // Язык
             row![
                 text(t!("msg_0237")).width(160),

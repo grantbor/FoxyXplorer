@@ -56,14 +56,15 @@ impl canvas::Program<Message> for WikimapiaProgram<'_> {
     }
 }
 
-/// The label is above map/grid/tracks, without affecting input dispatch.
+/// Shared map tooltip, above map/grid/tracks and without input interception.
+/// Wikimapia keeps its existing priority when both sources overlap.
 pub struct WikimapiaHoverProgram<'a> { pub app: &'a App }
 impl canvas::Program<Message> for WikimapiaHoverProgram<'_> {
     type State = ();
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle,
         _cursor: iced::mouse::Cursor) -> Vec<Geometry> {
         let app = self.app;
-        if !app.wikimapia.enabled || !app.map_cursor_inside || app.modal.is_some()
+        if (!app.wikimapia.enabled && !app.garmin.active) || !app.map_cursor_inside || app.modal.is_some()
             || app.context_menu.is_some() || app.dragging || app.middle_panning
             || app.active_tool != crate::Tool::Pan || app.area_edit.is_some()
             || app.fullscreen_lists.has_gesture() || app.fullscreen_lists_contains(app.global_cursor) {
@@ -75,15 +76,21 @@ impl canvas::Program<Message> for WikimapiaHoverProgram<'_> {
             app.cy-(f64::from(pt.y)-f64::from(bounds.height)/2.0)*app.scale);
         // Dataset is drawn largest-first. Hit the topmost (smallest bounding
         // box) polygon, including a child building inside a larger site.
-        let Some(p) = hit_place(app, bounds, world) else { return vec![]; };
-        if p.name.trim().is_empty() { return vec![]; }
+        let wiki_name = if app.wikimapia.enabled {
+            hit_place(app,bounds,world).map(|p|p.name.as_str()).filter(|n|!n.trim().is_empty())
+        } else {None};
+        let name=wiki_name.or_else(|| {
+            let view=crate::garmin_map::Viewport::new(app.cx,app.cy,app.scale,bounds.size())?;
+            app.garmin.feature_at(view,pt)
+        });
+        let Some(name)=name else {return vec![];};
         let max_width = (bounds.width-72.0).min(420.0);
         if max_width < 40.0 { return vec![]; }
         // Use the existing measured label width (14 px) to wrap long names.
         let measure = |s: &str| super::waypoint_label::waypoint_label_bounds(Point::ORIGIN,s).width;
         let mut lines: Vec<String> = Vec::new();
         let mut line = String::new();
-        for word in p.name.split_whitespace() {
+        for word in name.split_whitespace() {
             let candidate = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
             if measure(&candidate) <= max_width { line = candidate; continue; }
             if !line.is_empty() { lines.push(std::mem::take(&mut line)); }

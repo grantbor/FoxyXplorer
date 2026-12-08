@@ -345,7 +345,7 @@ impl App {
         
         let header = row![
             sidebar_section_title(lucide_iced::bytes::MAP,
-                format!("{} ({})", t!("msg_0180"), self.layers.len() + crate::BasemapSource::MENU.len())),
+                format!("{} ({})", t!("msg_0180"), self.layers.len() + crate::BasemapSource::MENU.len() + self.garmin.map.is_some() as usize)),
             Space::new().width(Length::Fill),
             if !kit_name.is_empty() {
                 text(kit_name).size(11).color(Color::from_rgb(0.6, 0.6, 0.6))
@@ -360,21 +360,27 @@ impl App {
         // Список локальных карт
         for (i, l) in self.layers.iter().enumerate() {
             list = list.push(
-                self.list_item(lucide_iced::bytes::FOLDER_KANBAN, &l.name, self.active == i, Message::Layer(i))
+                self.list_item(lucide_iced::bytes::FOLDER_KANBAN, &l.name, !self.garmin.active && self.active == i, Message::Layer(i))
             );
         }
         
+        if let Some(map)=&self.garmin.map {
+            list=list.push(self.list_item(lucide_iced::bytes::PACKAGE,&map.name(),self.garmin.active,Message::GarminSelect));
+        }
         for source in crate::BasemapSource::MENU {
             let index = self.layers.len() + source.index();
             list = list.push(self.list_item(
-                lucide_iced::bytes::GLOBE, source.menu_name(), self.active == index, Message::Layer(index),
+                lucide_iced::bytes::GLOBE, source.menu_name(), !self.garmin.active && self.active == index, Message::Layer(index),
             ));
         }
 
-        column![
-            header,
-            container(scrollable(list).height(Length::Fixed(150.0))).padding(2),
-        ]
+        let mut section = column![header];
+        if self.garmin.is_opening() {
+            section = section.push(text(t!("garmin_opening")).size(11));
+        } else if self.garmin.map.is_none() && self.garmin.error.is_some() {
+            section = section.push(text(t!("garmin_unavailable")).size(11));
+        }
+        section.push(container(scrollable(list).height(Length::Fixed(150.0))).padding(2))
         .spacing(4)
         .width(Length::Fill)
         .into()

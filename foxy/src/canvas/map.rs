@@ -375,7 +375,24 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
         app.last_bounds.set(bounds.size());
         let mut rebuilt = false;
 
-        let geom = if let Some(source) = app.online_basemap() {
+        let geom = if app.garmin.active {
+            app.canvas_cache.draw(renderer,bounds.size(),|frame| {
+                rebuilt = true;
+                let garminimg::Rgb(r,g,b)=garminimg::SEARCH_BACKGROUND;
+                frame.fill_rectangle(Point::ORIGIN,bounds.size(),Color::from_rgb8(r,g,b));
+                if let (Some(rendered),Some(view))=(&app.garmin.frame,
+                    crate::garmin_map::Viewport::new(app.cx,app.cy,app.scale,bounds.size())) {
+                    if let Some(previous)=app.garmin.underlay(view) {
+                        if let Some(rect)=previous.rect(view) {
+                            frame.draw_image(rect,canvas::Image::new(previous.image.clone()));
+                        }
+                    }
+                    if let Some(rect)=rendered.rect(view) {
+                        frame.draw_image(rect,canvas::Image::new(rendered.image.clone()));
+                    }
+                }
+            })
+        } else if let Some(source) = app.online_basemap() {
             app.osm_canvas_cache
                 .draw(renderer, bounds.size(), |frame| {
                     rebuilt = true;
@@ -695,9 +712,20 @@ impl<'a> canvas::Program<Message> for AttributionProgram<'a> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let dem_visible = self.app.dem.visible(self.app.current_dem_view()).is_some();
         let mut rows = attribution_rows(self.app.online_basemap(), dem_visible);
+        if self.app.garmin.active {
+            if let Some(map) = &self.app.garmin.map {
+                if map.liza_style {
+                    rows.insert(0, ("Style: © Sergey Lvov — LizaAlert / Foxy Search", 300.0));
+                }
+                if map.osm_credit {
+                    rows.insert(0, ("© OpenStreetMap contributors · openstreetmap.org/copyright", 395.0));
+                }
+            }
+        }
         if self.app.wikimapia.enabled {
             rows.push(("© Wikimapia.org · CC BY-SA 3.0", 245.0));
         }
+        let row_count = rows.len();
         let right = (bounds.width - 4.0).max(0.0);
         for (row, (text, target_width)) in rows.into_iter().enumerate() {
             // Basemap first (bottom), DEM second (above). With just one
@@ -723,7 +751,7 @@ impl<'a> canvas::Program<Message> for AttributionProgram<'a> {
         if self.app.wikimapia.enabled {
             let status = self.app.wikimapia.status(crate::wikimapia::viewport(self.app));
             let width = 300.0_f32.min((bounds.width - 8.0).max(0.0));
-            let y = attribution_top(bounds.height, self.app.online_basemap().is_some() as usize + dem_visible as usize + 1);
+            let y = attribution_top(bounds.height, row_count);
             if y >= 0.0 && width > 0.0 {
                 frame.fill_rectangle(Point::new(right-width,y),Size::new(width,ONLINE_ATTR_HEIGHT),Color::from_rgba8(0,0,0,0.6));
                 frame.fill_text(canvas::Text {content: status, position: Point::new(right-4.0,y+ONLINE_ATTR_HEIGHT/2.0),

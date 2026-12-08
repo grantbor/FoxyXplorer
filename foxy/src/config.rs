@@ -30,6 +30,9 @@ pub struct Config {
     pub foxysync_role: String,
     #[serde(default)]
     pub foxysync_peer_ip: String,
+    /// A single regional Garmin basemap, independent of sessions and kits.
+    #[serde(default)]
+    pub garmin_path: String,
 }
 
 fn default_sync_role() -> String { "cartographer".into() }
@@ -56,6 +59,7 @@ impl Default for Config {
             ftp_enabled: false,
             foxysync_role: default_sync_role(),
             foxysync_peer_ip: String::new(),
+            garmin_path: String::new(),
         }
     }
 }
@@ -100,6 +104,18 @@ mod grid_color_config_tests {
         let restored: Config = serde_json::from_value(json).unwrap();
         assert!(!restored.grid_color_manual);
         assert_eq!(restored.grid_color, cfg.grid_color);
+    }
+
+    #[test]
+    fn garmin_path_defaults_to_empty_and_round_trips() {
+        let mut cfg = Config::default();
+        let mut json = serde_json::to_value(&cfg).unwrap();
+        json.as_object_mut().unwrap().remove("garmin_path");
+        let legacy: Config = serde_json::from_value(json).unwrap();
+        assert!(legacy.garmin_path.is_empty());
+        cfg.garmin_path = "maps/Region 2026.img".into();
+        let restored: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(restored.garmin_path, cfg.garmin_path);
     }
 
     #[test]

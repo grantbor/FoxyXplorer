@@ -735,6 +735,38 @@
     "ru": "Загрузить комплект карт или карту",
     "en": "Load map or map kit"
   },
+  "garmin_setting_path": {
+    "ru": "Карта Garmin IMG",
+    "en": "Garmin IMG map"
+  },
+  "garmin_path_placeholder": {
+    "ru": "Не выбрана",
+    "en": "Not selected"
+  },
+  "garmin_setting_hint": {
+    "ru": "Региональная карта по умолчанию. Пустое поле отключает IMG.",
+    "en": "Default regional map. Leave empty to disable IMG."
+  },
+  "garmin_use_settings": {
+    "ru": "Выберите региональную IMG-карту в настройках приложения.",
+    "en": "Choose the regional IMG map in application settings."
+  },
+  "garmin_unavailable": {
+    "ru": "IMG недоступна — проверьте путь и формат в настройках.",
+    "en": "IMG unavailable — check the path and format in settings."
+  },
+  "garmin_opening": {
+    "ru": "Открытие карты Garmin…",
+    "en": "Opening Garmin map…"
+  },
+  "garmin_loaded": {
+    "ru": "Карта Garmin открыта",
+    "en": "Garmin map opened"
+  },
+  "garmin_rendering": {
+    "ru": "Отрисовка…",
+    "en": "Rendering…"
+  },
   "msg_0182": {
     "ru": "Геоданные",
     "en": "Geodata"
@@ -2862,6 +2894,62 @@
   "perf_disk": {
     "ru": "Диск",
     "en": "Disk"
+  },
+  "perf_img_collect": {
+    "ru": "IMG: выборка и подготовка",
+    "en": "IMG: collect and prepare"
+  },
+  "perf_img_svg": {
+    "ru": "SVG: построение",
+    "en": "SVG: build"
+  },
+  "perf_img_fonts": {
+    "ru": "SVG: база шрифтов",
+    "en": "SVG: font database"
+  },
+  "perf_img_parse": {
+    "ru": "SVG: разбор",
+    "en": "SVG: parse"
+  },
+  "perf_img_geometry": {
+    "ru": "IMG: прямая отрисовка геометрии",
+    "en": "IMG: direct geometry drawing"
+  },
+  "perf_img_raster": {
+    "ru": "SVG: растеризация",
+    "en": "SVG: rasterize"
+  },
+  "perf_img_total": {
+    "ru": "IMG: всего (фоновая задача)",
+    "en": "IMG: total (worker)"
+  },
+  "perf_img_busy": {
+    "ru": "Фоновая задача выполняется",
+    "en": "Worker busy"
+  },
+  "perf_img_idle": {
+    "ru": "Фоновая задача свободна",
+    "en": "Worker idle"
+  },
+  "perf_img_frame": {
+    "ru": "Последний кадр, пикс.",
+    "en": "Last frame, px"
+  },
+  "perf_img_text_cache": {
+    "ru": "Кэш подписей (попадания / промахи / записей / объём)",
+    "en": "Text cache (hits / misses / entries / size)"
+  },
+  "perf_img_tile_cache": {
+    "ru": "Кэш тайлов геометрии (попадания / промахи / записей / объём)",
+    "en": "Geometry tile cache (hits / misses / entries / size)"
+  },
+  "perf_img_cache": {
+    "ru": "Кэш готовых кадров (кол-во / RGBA)",
+    "en": "Completed frame cache (count / RGBA)"
+  },
+  "perf_img_counts": {
+    "ru": "Подразделения / объекты / вершины / подписи",
+    "en": "Subdivisions / features / vertices / labels"
   },
   "perf_timing_legend": {
     "ru": "Время на стороне CPU, мс: вызовы / среднее / максимум за интервал / пик с момента сброса",

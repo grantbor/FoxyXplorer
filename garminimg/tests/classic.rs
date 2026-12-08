@@ -154,3 +154,56 @@ fn refuses_locked_tre() {
     let mut img = fixture.open().unwrap();
     assert_eq!(Tre::read(&mut img, "A.TRE").unwrap_err().kind(), std::io::ErrorKind::Unsupported);
 }
+
+#[test]
+fn reads_standard_geometry_through_container() {
+    let mut b = disk();
+    // First subdivision: a single point. Second: one short line.
+    let t = sector(&mut b, 6);
+    t[60] = 0x10;
+    put24(t, 73, 8);
+    t[76] = 0x40;
+    put32(t, 87, 19);
+    put32(sector(&mut b, 4), 12, 48);
+    let r = sector(&mut b, 8);
+    put32(r, 25, 19);
+    r[29..37].copy_from_slice(&[0x01,0,0,0,2,0,3,0]);
+    r[37..48].copy_from_slice(&[0x02,0,0,0,0,0,0,0,1,0,0x6d]);
+    let fixture = Fixture::new(&b);
+    let mut img = fixture.open().unwrap();
+    let t = Tre::read(&mut img, "A.TRE").unwrap();
+    let f = t.standard_features(&mut img, 0).unwrap();
+    assert_eq!(f[0].vertices, [garminimg::Coord { lon: -4, lat: 46 }]);
+    let f = t.standard_features(&mut img, 1).unwrap();
+    assert_eq!(f[0].vertices, [garminimg::Coord {lon:0,lat:0}, garminimg::Coord {lon:2,lat:-1}]);
+    assert!(t.standard_features(&mut img, 2).is_err());
+}
+
+#[test]
+fn extended_point_index_reads_only_requested_subdivision() {
+    use garminimg::{ExtendedRgn, Kind};
+    let mut b = disk();
+    put32(sector(&mut b,3),12,195);
+    put32(sector(&mut b,4),12,143);
+    let t = sector(&mut b,6);
+    t.copy_within(49..91,138);
+    t[49..138].fill(0);
+    put16(t,0,138);
+    put32(t,33,138); put32(t,41,146);
+    put32(t,0x7c,180); put32(t,0x80,15); put16(t,0x84,5); put32(t,0x86,4);
+    put32(t,190,6); // terminal point offset; first subdivision empty
+    let r = sector(&mut b,8);
+    put16(r,0,125); put32(r,21,125);
+    put32(r,85,137); put32(r,89,6);
+    r[137..143].copy_from_slice(&[0x16,1,3,0,4,0]);
+    let fixture = Fixture::new(&b);
+    let mut img = fixture.open().unwrap();
+    let tre = Tre::read(&mut img,"A.TRE").unwrap();
+    let index = ExtendedRgn::read(&mut img,&tre).unwrap();
+    assert!(index.features(&mut img,&tre,0).unwrap().is_empty());
+    let f = index.features(&mut img,&tre,1).unwrap();
+    assert_eq!(f.len(),1); assert_eq!(f[0].kind,Kind::Point);
+    assert_eq!(f[0].type_code,0x11601);
+    assert_eq!((f[0].vertices[0].lon,f[0].vertices[0].lat),(3,4));
+    assert!(index.features(&mut img,&tre,2).is_err());
+}

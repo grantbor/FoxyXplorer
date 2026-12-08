@@ -868,6 +868,7 @@ impl App {
                 }
                 return Task::none();
             }
+            Message::GarminTick => return self.garmin_tick(),
             Message::ImportProgressTick => return Task::none(),
             Message::GeodataImportShowProgress(requested) => {
                 // A timer from a completed/superseded job must not affect a new one.
@@ -996,7 +997,7 @@ impl App {
 
     fn dispatch_message(&mut self, m: Message) -> Task<Message> {
         match m {
-            Message::ImportProgressTick | Message::GeodataImportShowProgress(_) | Message::PerfTick | Message::PerfCopy | Message::PerfReset
+            Message::GarminTick | Message::ImportProgressTick | Message::GeodataImportShowProgress(_) | Message::PerfTick | Message::PerfCopy | Message::PerfReset
             | Message::AutoSaveTick | Message::AutoSaveFinished(..)
             | Message::WindowCloseRequested | Message::DismissSessionAlert | Message::ExitWithoutAutosave
             | Message::SidebarScrolled { .. } => return Task::none(),
@@ -1040,6 +1041,7 @@ impl App {
             | Message::SettingsLangChanged(_) | Message::SettingsToleranceChanged(_)
             | Message::SettingsGridColorChanged(_) | Message::SettingsGridColorManualChanged(_)
             | Message::SettingsThemeChanged(_)
+            | Message::SettingsGarminPathChanged(_) | Message::SettingsChooseGarmin | Message::SettingsGarminPicked(_)
             | Message::SettingsChooseDropFolder | Message::SettingsDropFolderPicked(_)
             | Message::OpenFoxySync | Message::CloseFoxySync
             | Message::FoxySyncRoleSelected(_) | Message::FoxySyncPeerIpChanged(_)
@@ -1132,7 +1134,9 @@ impl App {
             }
 
             // --- Система и прочее ---
-            Message::ExternalPathDropped(_) | Message::PickKit | Message::KitPicked(_) | Message::PickTrack | Message::TracksPicked(_)
+            Message::GarminSelect
+            | Message::GarminOpened(..) | Message::GarminRendered(..) | Message::GarminAllocated(..)
+            | Message::ExternalPathDropped(_) | Message::PickKit | Message::KitPicked(_) | Message::PickTrack | Message::TracksPicked(_)
             | Message::ResolveWptImport(_) | Message::CancelWptImport
             | Message::GeodataImportFinished(..) | Message::CancelGeodataImport
             | Message::OpenKitDownload | Message::CloseKitDownload | Message::KitDownloadInput(_)
@@ -1412,6 +1416,7 @@ impl App {
         // A session replaces the entire map kit, including the case where
         // last_kit is None. Otherwise layers from the previous session linger
         // in the map list (and the grid may still be drawn).
+        self.garmin.deactivate();
         self.layers.clear();
         self.grid = None;
         self.lines.clear();
@@ -1447,6 +1452,8 @@ impl App {
         self.cy = sess.view.cy;
         self.scale = sess.view.scale;
         self.active = sess.view.active.min(self.layers.len());
+        if self.active >= self.layers.len() { self.garmin.select_default(); }
+        else { self.garmin.deactivate(); }
         self.osm_cache.set_source(crate::BasemapSource::Osm);
         self.show_grid = sess.view.show_grid;
         self.show_utm_grid = sess.view.show_utm_grid;
@@ -2683,6 +2690,11 @@ impl App {
                 // Приоритет: сетка → локальная карта. OSM — только если нет ни сетки, ни локальной.
                 let did_fit = if self.fit_to_grid() {
                     true
+                } else if self.garmin.active {
+                    if let Some(map) = &self.garmin.map {
+                        (self.cx,self.cy,self.scale)=map.fit(self.last_bounds.get());
+                        true
+                    } else { false }
                 } else if !self.osm_active() {
                     let idx = self.active;
                     self.fit_to_layer(idx);
@@ -3474,8 +3486,10 @@ impl App {
                 self.track_inspection = None;
                 
                 // --- Данные ---
+                self.garmin.deactivate();
                 self.layers.clear();
                 self.active = 0;
+                self.garmin.select_default();
                 self.grid = None;
                 self.lines.clear();
                 self.wiki_points.clear();
@@ -3682,6 +3696,7 @@ impl App {
                 };
                 self.modal = Some(Modal::Settings {
                     draft: SettingsDraft {
+                        garmin_path: cfg.garmin_path.clone(),
                         coord_input: coord_input.clone(),
                         parsed_lat: Some(cfg.default_lat),
                         parsed_lon: Some(cfg.default_lon),
@@ -3747,7 +3762,8 @@ impl App {
                                     return Task::none();
                                 }
                             }
-                            let old_wm_preference = crate::config::load().wikimapia_use_app_key;
+                            let old_cfg = crate::config::load();
+                            let old_wm_preference = old_cfg.wikimapia_use_app_key;
                             let new_wm_key = draft.wikimapia_key.trim();
                             let has_app_key = crate::wikimapia::has_application_key();
                             let wm_preference = if has_app_key || !new_wm_key.is_empty() {
@@ -3782,6 +3798,7 @@ impl App {
                                 } else { draft.ftp_enabled },
                                 foxysync_role: self.sync_role.as_config().into(),
                                 foxysync_peer_ip: self.sync_peer_ip.clone(),
+                                garmin_path: if draft.garmin_path.trim().is_empty() { String::new() } else { draft.garmin_path.clone() },
                             };
                             match crate::config::save(&new_cfg) {
                                 Ok(_) => {
@@ -3812,6 +3829,18 @@ impl App {
                                     self.status = crate::t!("msg_0385").into();
                                     self.modal = None;
                                     save_session(self);
+                                    if new_cfg.garmin_path != old_cfg.garmin_path
+                                        || (!new_cfg.garmin_path.is_empty() && self.garmin.map.is_none() && !self.garmin.is_opening()) {
+                                        let select = self.garmin.active || self.osm_active();
+                                        if new_cfg.garmin_path.is_empty() { self.garmin.clear(); }
+                                        else {
+                                            self.garmin.request_open(PathBuf::from(&new_cfg.garmin_path), select);
+                                        }
+                                        self.garmin_refresh_view();
+                                        self.status = if new_cfg.garmin_path.is_empty() { t!("msg_0385").into() }
+                                            else { t!("garmin_opening").into() };
+                                        return Task::batch([self.request_osm_tiles(), self.garmin_tick()]);
+                                    }
                                 }
                                 Err(e) => {
                                     self.status = crate::tf!("msg_0388", error = e);
@@ -3862,6 +3891,22 @@ impl App {
                     draft.simplify_tolerance = (v * 10.0).round() / 10.0;
                 }
             }
+            Message::SettingsGarminPathChanged(path) => {
+                if let Some(Modal::Settings { draft }) = &mut self.modal { draft.garmin_path = path; }
+            }
+            Message::SettingsChooseGarmin => {
+                let Some(Modal::Settings { draft }) = &self.modal else { return Task::none(); };
+                let mut dialog = rfd::AsyncFileDialog::new().add_filter("Garmin IMG", &["img"]);
+                let current = PathBuf::from(&draft.garmin_path);
+                if let Some(dir) = current.parent().filter(|p| p.is_dir()).or(self.last_open_dir.as_deref()) {
+                    dialog = dialog.set_directory(dir);
+                }
+                return Task::perform(async move { dialog.pick_file().await.map(|h|h.path().to_path_buf()) }, Message::SettingsGarminPicked);
+            }
+            Message::SettingsGarminPicked(Some(path)) => {
+                if let Some(Modal::Settings { draft }) = &mut self.modal { draft.garmin_path = path.to_string_lossy().into_owned(); }
+            }
+            Message::SettingsGarminPicked(None) => {}
             Message::SettingsChooseDropFolder => {
                 let mut dlg = rfd::AsyncFileDialog::new();
                 // Suggest the kit's 10-Tracks in the picker without writing it
@@ -4244,6 +4289,7 @@ impl App {
         match m {
             Message::Layer(i) => {
                 if i < self.layers.len() + crate::BasemapSource::MENU.len() {
+                    self.garmin.deactivate();
                     self.tile_fail_count.clear();
                     self.active = i;
                     if let Some(src) = self.online_basemap() {
@@ -5693,8 +5739,89 @@ impl App {
         }
     }
 
+    fn garmin_tick(&mut self) -> Task<Message> {
+        if self.garmin.busy { return Task::none(); }
+        if let Some(path)=self.garmin.pending.take() {
+            self.garmin.busy=true;
+            let generation=self.garmin.generation;
+            return Task::perform(async move {
+                tokio::task::spawn_blocking(move || crate::garmin_map::Map::open(path))
+                    .await.unwrap_or_else(|e|Err(e.to_string()))
+            }, move |result| Message::GarminOpened(generation,result));
+        }
+        if !self.garmin.active {return Task::none();}
+        let Some(map)=self.garmin.map.clone() else {return Task::none();};
+        let Some(view)=crate::garmin_map::Viewport::new(self.cx,self.cy,self.scale,self.last_bounds.get()) else {return Task::none();};
+        if !self.garmin.next_view(view) {return Task::none();}
+        self.garmin.busy=true;
+        let generation=self.garmin.generation;
+        Task::perform(async move {
+            tokio::task::spawn_blocking(move || crate::garmin_map::render(map,view))
+                .await.unwrap_or_else(|e|Err(e.to_string()))
+        },move |result| Message::GarminRendered(generation,result))
+    }
+
+    fn garmin_refresh_view(&mut self) {
+        self.canvas_cache.clear(); self.osm_canvas_cache.clear();
+        self.grid_cache.clear(); self.wiki_cache.clear(); self.tracks_cache.clear();
+        self.maybe_update_declination(true);
+        self.refresh_status();
+    }
+
     fn update_system(&mut self, m: Message) -> Task<Message> {
         match m {
+            Message::GarminSelect => {
+                if self.modal.is_some() || self.track_inspection.is_some() || self.session_alert.is_some() {return Task::none();}
+                if !self.garmin.active && self.garmin.map.is_some() {
+                    self.garmin.activate();
+                    self.garmin_refresh_view();
+                    return self.request_osm_tiles();
+                }
+            }
+            Message::GarminOpened(generation,result) => {
+                let Some(select)=self.garmin.finish_open(generation) else {return Task::none();};
+                match result {
+                    Ok(map) => {
+                        self.garmin.map=Some(map);
+                        // The startup location or restored session view belongs to
+                        // the user, not to the regional map's bounding rectangle.
+                        if select { self.garmin.activate(); self.garmin_refresh_view(); }
+                        self.status=t!("garmin_loaded").into();
+                        return self.request_osm_tiles();
+                    }
+                    Err(error) => {
+                        self.garmin.error=Some(error.clone());
+                        self.status=format!("IMG: {error}");
+                    }
+                }
+            }
+            Message::GarminRendered(generation,result) => {
+                self.garmin.busy=false;
+                if generation!=self.garmin.generation || !self.garmin.active {return Task::none();}
+                match result {
+                    Ok(Some(frame)) => {
+                        if let Some(perf)=&self.perf {perf.record_garmin(frame.timings);}
+                        let handle=self.garmin.begin_upload(frame);
+                        return iced::widget::image::allocate(handle).map(move |result|
+                            Message::GarminAllocated(generation,result.map_err(|e|format!("Image allocation failed: {e:?}"))));
+                    }
+                    Ok(None) => {
+                        self.garmin.clear_frames();self.garmin.error=None;self.canvas_cache.clear();
+                    }
+                    Err(error) => {self.garmin.error=Some(error.clone());self.status=format!("IMG: {error}");}
+                }
+            }
+            Message::GarminAllocated(generation,result) => {
+                // The old allocation is still pinned while the new image is uploaded.
+                let Some(frame)=self.garmin.finish_upload(generation) else {return Task::none();};
+                match result {
+                    Ok(allocation) => {
+                        self.garmin.install_frame(frame.pin(allocation));
+                        self.garmin.error=None;self.canvas_cache.clear();
+                    }
+                    Err(error) => {self.garmin.error=Some(error.clone());self.status=format!("IMG: {error}");}
+                }
+            }
             Message::StatusNoticeTick => {
                 if self.status_notice.as_ref()
                     .is_some_and(|(_, deadline)| Instant::now() >= *deadline) {
@@ -5713,6 +5840,9 @@ impl App {
                         return self.update_system(Message::KitPicked(Some(path)));
                     }
                     self.status = crate::tf!("msg_0611", path = path.display());
+                } else if path.extension().and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("img")) {
+                    self.status = t!("garmin_use_settings").into();
                 } else if path.extension().and_then(|ext| ext.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("map")) {
                     if let Some(parent) = path.parent() {

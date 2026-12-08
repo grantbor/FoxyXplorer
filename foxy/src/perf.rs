@@ -60,6 +60,13 @@ pub(crate) struct Perf {
     pub(crate) session_read: Timer,
     pub(crate) import_read: Timer,
     pub(crate) import_apply: Timer,
+    garmin_collect: Timer,
+    garmin_svg: Timer,
+    garmin_fonts: Timer,
+    garmin_parse: Timer,
+    garmin_geometry: Timer,
+    garmin_raster: Timer,
+    garmin_total: Timer,
     pub(crate) line_points: Cell<Option<usize>>,
     pub(crate) line_points_before_lod: Cell<Option<usize>>,
     projection_points: Cell<usize>,
@@ -76,6 +83,8 @@ impl Default for Perf {
             update: Timer::default(), view: Timer::default(), map_build: Timer::default(),
             track_draw: Timer::default(), track_lines: Timer::default(), session_save: Timer::default(), session_read: Timer::default(),
             import_read: Timer::default(), import_apply: Timer::default(),
+            garmin_collect: Timer::default(), garmin_svg: Timer::default(), garmin_fonts: Timer::default(),
+            garmin_parse: Timer::default(), garmin_geometry: Timer::default(), garmin_raster: Timer::default(), garmin_total: Timer::default(),
             line_points: Cell::new(None), line_points_before_lod: Cell::new(None), projection_points: Cell::new(0), ozf_misses: Cell::new(0), ozf_evictions: Cell::new(0), map_calls: Cell::new(0),
             last_sample: Cell::new(Instant::now()), report: RefCell::new(String::new()),
         }
@@ -109,9 +118,20 @@ impl Perf {
         self.projection_points.set(self.projection_points.get().saturating_add(vertices));
     }
 
+    pub(crate) fn record_garmin(&self, t: crate::garmin_map::Timings) {
+        self.garmin_collect.record(t.collect);
+        self.garmin_svg.record(t.svg);
+        self.garmin_fonts.record(t.fonts);
+        self.garmin_parse.record(t.parse);
+        self.garmin_geometry.record(t.geometry);
+        self.garmin_raster.record(t.raster);
+        self.garmin_total.record(t.total);
+    }
+
     pub(crate) fn reset(&self) {
         for timer in [&self.update, &self.view, &self.map_build, &self.track_draw,
-            &self.track_lines, &self.session_save, &self.session_read, &self.import_read, &self.import_apply] { timer.reset(); }
+            &self.track_lines, &self.session_save, &self.session_read, &self.import_read, &self.import_apply, &self.garmin_collect, &self.garmin_svg,
+            &self.garmin_fonts, &self.garmin_parse, &self.garmin_geometry, &self.garmin_raster, &self.garmin_total] { timer.reset(); }
         self.line_points.set(None);
         self.line_points_before_lod.set(None);
         self.projection_points.set(0);
@@ -140,7 +160,7 @@ impl Perf {
         let line_points = self.line_points.get().map(|n| n.to_string()).unwrap_or_else(|| "—".into());
         let before_lod = self.line_points_before_lod.get().map(|n| n.to_string()).unwrap_or_else(|| "—".into());
         let (projected_tracks, projected_vertices, projected_bytes) = app.tracks_cache.projection_stats();
-        let lines = [
+        let mut lines = vec![
             format!("FoxyXplorer {} | {:.1} s | {}: {:.1}/s | RSS: {rss}",
                 env!("CARGO_PKG_VERSION"), elapsed, t!("perf_map_calls"), rate),
             format!("{}: {:.0} × {:.0} | {}: {:.2}", t!("perf_viewport"), bounds.width, bounds.height,
@@ -164,6 +184,36 @@ impl Perf {
             format!("{} | {}", self.session_save.report(t!("perf_session_save")), self.session_read.report(t!("perf_session_read"))),
             format!("{} | {}", self.import_read.report(t!("perf_import_read")), self.import_apply.report(t!("perf_import_apply"))),
         ];
+        // Drain counters even when another basemap is active, so interval statistics
+        // are never carried over from an earlier interval.
+        let timings = [
+            format!("{} | {}", self.garmin_collect.report(t!("perf_img_collect")), self.garmin_svg.report(t!("perf_img_svg"))),
+            format!("{} | {}", self.garmin_fonts.report(t!("perf_img_fonts")), self.garmin_parse.report(t!("perf_img_parse"))),
+            self.garmin_geometry.report(t!("perf_img_geometry")),
+            format!("{} | {}", self.garmin_raster.report(t!("perf_img_raster")), self.garmin_total.report(t!("perf_img_total"))),
+        ];
+        if app.garmin.active {
+            lines.push(format!("IMG: {}", if app.garmin.busy { t!("perf_img_busy") } else { t!("perf_img_idle") }));
+            if let Some(frame) = &app.garmin.frame {
+                let (w,h) = frame.pixel_size;
+                lines.push(format!("IMG: {}: {w} × {h} | {}: {} / {} / {} / {} | SVG: {:.2} MiB | RGBA: {:.2} MiB | {}",
+                    t!("perf_img_frame"), t!("perf_img_counts"), frame.subdivisions, frame.features, frame.vertices, frame.labels,
+                    mib(frame.svg_bytes as u64), mib(u64::from(w)*u64::from(h)*4),
+                    if frame.tile_cache.is_some() {"tiny-skia tiles + text"} else if frame.text_cache.is_some() {"tiny-skia + cached text"} else if frame.direct {"tiny-skia + SVG text"} else {"full SVG"}));
+                lines.push(format!("IMG: TRE LOD: {:?}, roads: {:?}",frame.lod_levels,frame.road_lod_levels));
+                if let Some(stats)=frame.text_cache {
+                    lines.push(format!("IMG: {}: {} / {} / {} / {:.2} MiB",t!("perf_img_text_cache"),
+                        stats.hits,stats.misses,stats.entries,mib(stats.bytes as u64)));
+                }
+                if let Some(stats)=frame.tile_cache {
+                    lines.push(format!("IMG: {}: {} / {} / {} / {:.2} MiB",t!("perf_img_tile_cache"),
+                        stats.hits,stats.misses,stats.entries,mib(stats.bytes as u64)));
+                }
+                let (count,bytes)=app.garmin.cache_usage();
+                lines.push(format!("IMG: {}: {count} / {:.2} MiB",t!("perf_img_cache"),mib(bytes)));
+            }
+            lines.extend(timings);
+        }
         *self.report.borrow_mut() = lines.join("\n");
     }
 
@@ -217,6 +267,28 @@ mod tests {
         assert_eq!(timer.take().peak_ms, 30.0);
         timer.reset();
         assert_eq!(timer.take().peak_ms, 0.0);
+    }
+
+    #[test]
+    fn garmin_timings_are_recorded_and_reset_independently() {
+        let perf = Perf::default();
+        perf.record_garmin(crate::garmin_map::Timings {
+            collect: Duration::from_millis(10), svg: Duration::from_millis(20),
+            fonts: Duration::from_millis(30), parse: Duration::from_millis(40),
+            geometry: Duration::from_millis(5), raster: Duration::from_millis(50), total: Duration::from_millis(155),
+        });
+        assert_eq!(perf.garmin_collect.take().total_ms, 10.0);
+        assert_eq!(perf.garmin_svg.take().total_ms, 20.0);
+        assert_eq!(perf.garmin_fonts.take().total_ms, 30.0);
+        assert_eq!(perf.garmin_parse.take().total_ms, 40.0);
+        assert_eq!(perf.garmin_geometry.take().total_ms, 5.0);
+        assert_eq!(perf.garmin_raster.take().total_ms, 50.0);
+        assert_eq!(perf.garmin_total.take().total_ms, 155.0);
+        perf.reset();
+        for timer in [&perf.garmin_collect, &perf.garmin_svg, &perf.garmin_fonts,
+            &perf.garmin_parse, &perf.garmin_geometry, &perf.garmin_raster, &perf.garmin_total] {
+            assert_eq!(timer.take().peak_ms, 0.0);
+        }
     }
 
     #[test]

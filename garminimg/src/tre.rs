@@ -64,13 +64,13 @@ pub struct Tre {
     pub extended_offsets: Option<(Range<u32>, u16)>,
 }
 
-fn extent(offset: u32, length: u32, size: u32, header: u32) -> io::Result<Range<u32>> {
+pub(crate) fn extent(offset: u32, length: u32, size: u32, header: u32) -> io::Result<Range<u32>> {
     let end = offset.checked_add(length).ok_or_else(|| invalid("section length overflow"))?;
     if offset < header || end > size { return Err(invalid("section outside subfile")); }
     Ok(offset..end)
 }
 
-fn read_table(img: &mut Img, name: &str, range: Range<u32>) -> io::Result<Vec<u8>> {
+pub(crate) fn read_table(img: &mut Img, name: &str, range: Range<u32>) -> io::Result<Vec<u8>> {
     let length = range.end - range.start;
     if length > MAX_TABLE { return Err(unsupported("TRE table exceeds inspection limit")); }
     let mut result = vec![0; length as usize];
@@ -78,7 +78,7 @@ fn read_table(img: &mut Img, name: &str, range: Range<u32>) -> io::Result<Vec<u8
     Ok(result)
 }
 
-fn header(img: &mut Img, name: &str, kind: &[u8; 10], minimum: u16) -> io::Result<Vec<u8>> {
+pub(crate) fn header(img: &mut Img, name: &str, kind: &[u8; 10], minimum: u16) -> io::Result<Vec<u8>> {
     let mut base = [0; 21];
     img.read_range(name, 0, &mut base)?;
     if &base[2..12] != kind { return Err(invalid("unexpected Garmin subfile signature")); }

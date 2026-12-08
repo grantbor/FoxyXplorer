@@ -10,6 +10,7 @@ winresource = "0.1"
 [dependencies]
 coord = { version = "0.1.0", path = "../coord" }
 declination = { version = "0.1.0", path = "../declination" }
+garminimg = { version = "0.1.0", path = "../garminimg" }
 geoio = { version = "0.1.0", path = "../geoio" }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 grid = { version = "0.1.0", path = "../grid" }

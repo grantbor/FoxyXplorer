@@ -5,6 +5,11 @@ mod foxysync;
 mod foxyupload;
 mod canvas;
 mod dem;
+mod garmin_map;
+mod garmin_hover;
+mod garmin_raster;
+mod garmin_text;
+mod garmin_tiles;
 mod circle;
 mod area;
 mod fullscreen_lists;
@@ -414,6 +419,7 @@ impl TrackListState {
 }
 
 pub(crate) struct SettingsDraft {
+    pub garmin_path: String,
     pub coord_input: String,      // единое поле ввода координат
     pub parsed_lat: Option<f64>,  // результат последнего успешного парсинга
     pub parsed_lon: Option<f64>,
@@ -691,6 +697,10 @@ pub(crate) enum Message {
     Moved(Point), MapCursorExited, MapGestureReleased, Scrolled(ScrollDelta), Fit,
     UndoEdit, RedoEdit, SelectAllMapObjects, ClearMapSelection, DeleteSelectedMapObjects,
     PickKit, KitPicked(Option<PathBuf>),
+    GarminSelect, GarminTick,
+    GarminOpened(u64, Result<garmin_map::Map, String>),
+    GarminRendered(u64, Result<Option<garmin_map::Rendered>, String>),
+    GarminAllocated(u64, Result<iced::widget::image::Allocation, String>),
     OpenKitDownload, CloseKitDownload, KitDownloadInput(String), KitDownloadStart,
     KitDownloadChecked(Result<kit_download::Plan, kit_download::Error>),
     KitDownloadFolderPicked(kit_download::Plan, Option<PathBuf>),
@@ -827,6 +837,9 @@ pub(crate) enum Message {
     SettingsGridColorChanged([u8; 3]),
     SettingsGridColorManualChanged(bool),
     SettingsThemeChanged(iced::Theme),
+    SettingsGarminPathChanged(String),
+    SettingsChooseGarmin,
+    SettingsGarminPicked(Option<PathBuf>),
     SettingsChooseDropFolder,
     SettingsDropFolderPicked(Option<PathBuf>),
     OpenFoxyDrop,
@@ -1035,7 +1048,8 @@ pub(crate) fn build_session(app: &App) -> session::Session {
             cx: app.cx,
             cy: app.cy,
             scale: app.scale,
-            active: app.active,
+            // Garmin is a global basemap; use the existing online fallback slot.
+            active: if app.garmin.active { app.layers.len() } else { app.active },
             show_grid: app.show_grid,
             show_utm_grid: app.show_utm_grid,
             show_labels: app.show_labels,
@@ -1119,6 +1133,7 @@ pub(crate) struct TrackInspection {
 
 pub(crate) struct App {
     pub(crate) layers: Vec<Layer>,
+    pub(crate) garmin: garmin_map::State,
     pub(crate) active: usize,
     pub(crate) grid: Option<grid::Grid>,
     pub(crate) lines: Vec<Vec<(f64, f64)>>,
@@ -1446,13 +1461,14 @@ pub(crate) fn theme_for(selected: &iced::Theme, mode: AppTheme) -> iced::Theme {
 
 impl App {
     pub(crate) fn online_basemap(&self) -> Option<BasemapSource> {
+        if self.garmin.active { return None; }
         self.active.checked_sub(self.layers.len()).and_then(BasemapSource::from_index)
     }
 
     pub(crate) fn effective_grid_color(&self) -> [u8; 3] {
         canvas::grid::effective_grid_color(
             self.grid_color_manual, self.grid_color, self.online_basemap(),
-            self.layers.get(self.active).map(|layer| layer.name.as_str()),
+            if self.garmin.active { None } else { self.layers.get(self.active).map(|layer| layer.name.as_str()) },
         )
     }
 
@@ -1487,7 +1503,7 @@ impl App {
         if !force_osm {
             if let Some(session) = restored {
                 let mut app = App {
-                    layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), retain_session_overlays: false, show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
+                    layers: Vec::new(), garmin: garmin_map::State::default(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), retain_session_overlays: false, show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
                     show_grid: true, show_utm_grid: false, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
                     drop_service: Arc::new(foxydrop::DropService::new(PathBuf::from(if session.foxydrop_folder.is_empty() { &cfg.drop_folder } else { &session.foxydrop_folder }))),
                     drop_phase: foxydrop::Phase::Stopped,
@@ -1571,6 +1587,10 @@ impl App {
                     app.theme = theme_for(&app.ui_theme, app.current_theme);
                 }
                 app.status = format!("{} ({} {} {} {})", t!("msg_0224"), t!("msg_0225"), app.tracks.len(), t!("msg_0226"), app.waypoints.len());
+                if !cfg.garmin_path.is_empty() {
+                    let select = app.osm_active();
+                    app.garmin.request_open(PathBuf::from(&cfg.garmin_path), select);
+                }
                 let task = app.request_osm_tiles();
                 app.maybe_update_declination(true);
                 return (app, task);
@@ -1578,7 +1598,7 @@ impl App {
         }
 
         let mut app = App {
-            layers: Vec::new(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), retain_session_overlays: false, show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
+            layers: Vec::new(), garmin: garmin_map::State::default(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), retain_session_overlays: false, show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
             show_grid: true, show_utm_grid: false, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
             drop_service: Arc::new(foxydrop::DropService::new(PathBuf::from(&cfg.drop_folder))),
             drop_phase: foxydrop::Phase::Stopped,
@@ -1655,6 +1675,10 @@ impl App {
         } else {
             Task::none()
         };
+        if !cfg.garmin_path.is_empty() {
+            let select = !force_osm && app.osm_active();
+            app.garmin.request_open(PathBuf::from(&cfg.garmin_path), select);
+        }
         app.maybe_update_declination(true); 
 
         (app, task)
@@ -1724,11 +1748,13 @@ impl App {
                 self.undo_stack.clear();
                 self.redo_stack.clear();
                 let n_layers = layers.len();
+                self.garmin.deactivate();
                 self.layers = layers;
                 session::replace_kit_overlays(&mut self.grid, &mut self.lines, &mut self.wiki_points,
                     self.retain_session_overlays, gd, wiki_points);
                 let n_gpx = self.grid.as_ref().map_or(0, |g| g.nodes.len());
                 self.active = 0;
+                if self.layers.is_empty() { self.garmin.select_default(); }
                 self.status = if notes.is_empty() {
                     //format!({} "слоёв: {n_layers}, точек GPX: {n_gpx}")
                     format!("{} {}, {} {}", t!("msg_0211"), {n_layers}, t!("msg_0212"), {n_gpx})
@@ -1825,6 +1851,9 @@ impl App {
             iced::system::theme_changes().map(|_| Message::RefreshSystemTheme),
         ];
 
+        if self.garmin.wants_tick() {
+            subs.push(iced::time::every(std::time::Duration::from_millis(40)).map(|_| Message::GarminTick));
+        }
         if self.perf.is_some() {
             subs.push(iced::time::every(std::time::Duration::from_secs(1))
                 .map(|_| Message::PerfTick));
@@ -2032,7 +2061,13 @@ impl App {
     }
 
     fn view_inner(&self) -> Element<'_, Message> {
-        let name = match self.online_basemap() {
+        let name = if self.garmin.active {
+            let name=self.garmin.map.as_ref().map(|m|m.name()).unwrap_or_default();
+            if let Some(error)=&self.garmin.error { format!("IMG: {name} | {error}") }
+            else if self.garmin.busy { format!("IMG: {name} | {}",t!("garmin_rendering")) }
+            else if let Some(frame)=&self.garmin.frame { format!("IMG: {name} ({} ms, {})",frame.elapsed_ms,frame.features) }
+            else {format!("IMG: {name}")}
+        } else { match self.online_basemap() {
             Some(src) => {
                 let pending = self.osm_cache.pending.borrow().len();
                 let cached = self.osm_cache.mem.borrow().len();
@@ -2048,7 +2083,7 @@ impl App {
                 .get(self.active)
                 .map(|l| l.name.clone())
                 .unwrap_or_else(|| "-".into()),
-        };
+        }};
         
         // Count only objects that still exist in the current session. This avoids
         // reporting stale selection IDs after an object has been removed.
