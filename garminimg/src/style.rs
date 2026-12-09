@@ -96,6 +96,18 @@ pub fn search_style(kind: Kind, code: u32, original: &DecodedStyle, liza_family:
         }
         Surface::Icon(_) => {}, // retain recognizable safety and navigation symbols
     }}
+    // LIZAALER.TYP 0x11507 (cliff): the teeth currently lie on the
+    // wrong side of the directed line in our map renderer. Mirror only
+    // the transverse axis of this symbol; do not reverse the path or
+    // change the along-line phase. Keep other relief symbols untouched.
+    if liza_family && kind==Kind::Line && code==0x11507 {
+        if let Surface::Pattern(b)=&mut result.day {
+            let (w,h)=(usize::from(b.width),usize::from(b.height));
+            for y in 0..h/2 {
+                for x in 0..w { b.pixels.swap(y*w+x,(h-1-y)*w+x); }
+            }
+        }
+    }
     resize_typ_icon(kind,code,liza_family,&mut result.day);
     result.night=None;
     result.metadata.day_text=Some(SEARCH_TEXT);
@@ -162,7 +174,7 @@ mod tests {
         s.metadata.descriptions.push((0,"relief".into()));
         // Preserve specialized relief and culvert patterns, not ordinary
         // railway patterns (these deliberately use the shared calm style).
-        for code in [0x11506,0x11507,0x10107,0x10108,0x1ffff] {
+        for code in [0x11506,0x10f17,0x10107,0x10108,0x1010a,0x1ffff] {
             let result=search_style(Kind::Line,code,&s,true);
             let Surface::Pattern(p)=result.day else {panic!("lost TYP pattern {code:05X}")};
             assert_eq!((p.width,p.height),(b.width,b.height),"type {code:05X}");
@@ -170,6 +182,30 @@ mod tests {
             assert!(result.line_orientation);
             assert_eq!(result.metadata.descriptions,s.metadata.descriptions);
         }
+    }
+    #[test]
+    fn liza_cliff_teeth_are_mirrored_across_the_line_only() {
+        // Alpha mask of the 32x9 cliff in the supplied LIZAALER.TYP.
+        let rows=[0x30303030u32,0x30303030,0x30303030,u32::MAX,u32::MAX,0,0,0,0];
+        let b=Bitmap{width:32,height:9,pixels:rows.iter().flat_map(|&row| {
+            (0..32).map(move |x| if row & (1u32<<x)!=0 {[130,70,30,255]} else {[0;4]})
+        }).collect()};
+        let mut s=original(Surface::Pattern(b.clone()));
+        s.line_orientation=true;
+        s.metadata.descriptions.push((0,"cliff".into()));
+        let fixed=search_style(Kind::Line,0x11507,&s,true);
+        let Surface::Pattern(p)=&fixed.day else {panic!("expected cliff pattern")};
+        assert_eq!((p.width,p.height),(32,9));
+        for (row,expected) in p.pixels.chunks_exact(32).zip(rows.iter().rev()) {
+            let mask=row.iter().enumerate().fold(0u32,|mask,(x,p)|mask | (u32::from(p[3]!=0)<<x));
+            assert_eq!(mask,*expected);
+        }
+        assert_eq!(s.day,Surface::Pattern(b.clone()));
+        assert!(fixed.line_orientation);
+        assert_eq!(fixed.metadata.descriptions,s.metadata.descriptions);
+        // The identical private code in an unrelated map is not modified.
+        let Surface::Pattern(p)=search_style(Kind::Line,0x11507,&s,false).day else {panic!()};
+        assert!(p.pixels.iter().zip(&b.pixels).all(|(a,b)|a[3]==b[3]));
     }
     #[test]
     fn ordinary_typ_patterns_use_same_calm_style_as_stripped_map() {

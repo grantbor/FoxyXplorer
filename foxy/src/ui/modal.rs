@@ -198,28 +198,14 @@ fn tracklist_hdop_band(value: Option<f64>) -> Option<usize> {
 }
 
 fn tracklist_hdop_color(value: Option<f64>, background: Color) -> Option<Color> {
-    let (dark, light) = match tracklist_hdop_band(value)? {
-        0 => ([0, 100, 40], [155, 250, 173]), // green
-        2 => ([112, 82, 0], [255, 231, 110]), // yellow
-        3 => ([155, 59, 0], [255, 208, 142]), // orange
-        4 => ([165, 0, 24], [255, 200, 207]), // red
+    let fraction = match tracklist_hdop_band(value)? {
+        0 => 0.0,  // green
+        2 => 0.5,  // yellow
+        3 => 0.75, // orange
+        4 => 1.0,  // red
         _ => return None,
     };
-    let dark = Color::from_rgb8(dark[0], dark[1], dark[2]);
-    let light = Color::from_rgb8(light[0], light[1], light[2]);
-
-    fn luminance(c: Color) -> f32 {
-        let linear = |v: f32| {
-            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
-    }
-    let bg = luminance(background);
-    let contrast = |c: Color| {
-        let fg = luminance(c);
-        (bg.max(fg) + 0.05) / (bg.min(fg) + 0.05)
-    };
-    Some(if contrast(dark) >= contrast(light) { dark } else { light })
+    Some(crate::ui::styles::measurement_color(fraction, background))
 }
 
 #[cfg(test)]
@@ -230,14 +216,14 @@ mod tracklist_measurement_tests {
     #[test]
     fn hdop_color_bands_and_missing_values() {
         let bg = Color::WHITE;
-        for (value, rgb) in [
-            (0.0, [0, 100, 40]), (1.99, [0, 100, 40]),
-            (5.0, [112, 82, 0]), (9.99, [112, 82, 0]),
-            (10.0, [155, 59, 0]), (19.99, [155, 59, 0]),
-            (20.0, [165, 0, 24]), (100.0, [165, 0, 24]),
+        for (value, fraction) in [
+            (0.0, 0.0), (1.99, 0.0),
+            (5.0, 0.5), (9.99, 0.5),
+            (10.0, 0.75), (19.99, 0.75),
+            (20.0, 1.0), (100.0, 1.0),
         ] {
             assert_eq!(tracklist_hdop_color(Some(value), bg),
-                Some(Color::from_rgb8(rgb[0], rgb[1], rgb[2])));
+                Some(crate::ui::styles::measurement_color(fraction, bg)));
         }
         for value in [Some(2.0), Some(4.99), None, Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
             assert_eq!(tracklist_hdop_color(value, bg), None);
@@ -247,12 +233,11 @@ mod tracklist_measurement_tests {
     #[test]
     fn hdop_color_adapts_to_dark_and_selected_backgrounds() {
         for bg in [Color::BLACK, Color::from_rgb8(73, 77, 179)] {
-            for (value, rgb) in [
-                (1.0, [155, 250, 173]), (5.0, [255, 231, 110]),
-                (10.0, [255, 208, 142]), (20.0, [255, 200, 207]),
+            for (value, fraction) in [
+                (1.0, 0.0), (5.0, 0.5), (10.0, 0.75), (20.0, 1.0),
             ] {
                 assert_eq!(tracklist_hdop_color(Some(value), bg),
-                    Some(Color::from_rgb8(rgb[0], rgb[1], rgb[2])));
+                    Some(crate::ui::styles::measurement_color(fraction, bg)));
             }
         }
     }

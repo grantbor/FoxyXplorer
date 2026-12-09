@@ -51,6 +51,9 @@ before-packaging-command = "bash ./build-universal.sh"
 
 [package.metadata.packager.linux]
 
+[profile.dev]
+incremental = false
+
 
 [profile.release]
 strip = true

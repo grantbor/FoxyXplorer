@@ -11,6 +11,7 @@
 mod bitstream;
 mod extended;
 mod img;
+pub mod index;
 mod labels;
 mod rgn;
 pub mod render;

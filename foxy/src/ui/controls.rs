@@ -29,6 +29,19 @@ pub fn with_tooltip<'a>(
     .into()
 }
 
+// Keep the same trailing button in the toolbar and sidebar search fields.
+// A placeholder of the same size keeps layout stable when the query is empty.
+pub(crate) fn search_clear_button<'a>(visible: bool, on_clear: Message) -> Element<'a, Message> {
+    if !visible {
+        return iced::widget::Space::new().width(Length::Fixed(22.0))
+            .height(Length::Fixed(22.0)).into();
+    }
+    button(container(lucide_iced::themed_icon(lucide_iced::bytes::CIRCLE_X, 14.0))
+        .center_x(Length::Fill).center_y(Length::Fill))
+        .width(Length::Fixed(22.0)).height(Length::Fixed(22.0)).padding(0)
+        .style(crate::ui::styles::button).on_press(on_clear).into()
+}
+
 impl App {
     // =========================================================
     // Основные кнопки

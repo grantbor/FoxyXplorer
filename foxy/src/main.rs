@@ -6,6 +6,8 @@ mod foxyupload;
 mod canvas;
 mod dem;
 mod garmin_map;
+mod garmin_search;
+mod global_search;
 mod garmin_hover;
 mod garmin_raster;
 mod garmin_text;
@@ -707,6 +709,11 @@ pub(crate) enum Message {
     PickKit, KitPicked(Option<PathBuf>),
     GarminSelect, GarminTick,
     GarminOpened(u64, Result<garmin_map::Map, String>),
+    GarminIndexFinished(u64, Result<std::sync::Arc<garmin_search::Ready>, String>),
+    GlobalSearchFocus(bool), GlobalSearchChanged(String), GlobalSearchDismiss, GlobalSearchTick,
+    GlobalSearchFinished(u64, Result<Arc<global_search::Results>, String>),
+    GlobalSearchExpand(u64, usize), GlobalSearchSelect(u64, usize, Option<usize>), GlobalSearchFit(u64, usize),
+    GlobalSearchMarkerExpired(std::time::Instant),
     GarminRendered(u64, Result<Option<garmin_map::Rendered>, String>),
     GarminAllocated(u64, Result<iced::widget::image::Allocation, String>),
     OpenKitDownload, CloseKitDownload, KitDownloadInput(String), KitDownloadStart,
@@ -1143,6 +1150,7 @@ pub(crate) struct TrackInspection {
 pub(crate) struct App {
     pub(crate) layers: Vec<Layer>,
     pub(crate) garmin: garmin_map::State,
+    pub(crate) global_search: global_search::State,
     pub(crate) active: usize,
     pub(crate) grid: Option<grid::Grid>,
     pub(crate) lines: Vec<Vec<(f64, f64)>>,
@@ -1512,7 +1520,7 @@ impl App {
         if !force_osm {
             if let Some(session) = restored {
                 let mut app = App {
-                    layers: Vec::new(), garmin: garmin_map::State::default(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), retain_session_overlays: false, show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
+                    layers: Vec::new(), garmin: garmin_map::State::default(), global_search: global_search::State::default(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), retain_session_overlays: false, show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
                     show_grid: true, show_utm_grid: false, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
                     drop_service: Arc::new(foxydrop::DropService::new(PathBuf::from(if session.foxydrop_folder.is_empty() { &cfg.drop_folder } else { &session.foxydrop_folder }))),
                     drop_phase: foxydrop::Phase::Stopped,
@@ -1607,7 +1615,7 @@ impl App {
         }
 
         let mut app = App {
-            layers: Vec::new(), garmin: garmin_map::State::default(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), retain_session_overlays: false, show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
+            layers: Vec::new(), garmin: garmin_map::State::default(), global_search: global_search::State::default(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), retain_session_overlays: false, show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
             show_grid: true, show_utm_grid: false, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
             drop_service: Arc::new(foxydrop::DropService::new(PathBuf::from(&cfg.drop_folder))),
             drop_phase: foxydrop::Phase::Stopped,
@@ -1860,6 +1868,9 @@ impl App {
             iced::system::theme_changes().map(|_| Message::RefreshSystemTheme),
         ];
 
+        if self.global_search.wants_tick() {
+            subs.push(iced::time::every(std::time::Duration::from_millis(50)).map(|_| Message::GlobalSearchTick));
+        }
         if self.garmin.wants_tick() {
             subs.push(iced::time::every(std::time::Duration::from_millis(40)).map(|_| Message::GarminTick));
         }
@@ -2093,6 +2104,11 @@ impl App {
                 .unwrap_or_else(|| "-".into()),
         }};
         
+        let name = match self.garmin.search.status_key() {
+            Some(key) => format!("{name} | {}", crate::i18n::translate(key)),
+            None => name,
+        };
+
         // Count only objects that still exist in the current session. This avoids
         // reporting stale selection IDs after an object has been removed.
         let (selected_tracks, selected_track_distance_m) = self.tracks.iter()

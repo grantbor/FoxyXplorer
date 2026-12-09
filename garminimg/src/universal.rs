@@ -146,15 +146,15 @@ fn line(code: u32) -> Option<Surface> {
     })
 }
 
-// A center line with short perpendicular hachures. The paired bank codes
-// in the sample share the same coordinates and draw on opposite sides.
+// A center line with short perpendicular hachures on its right side,
+// matching the corrected LizaAlert cliff symbol in the Foxy profile.
 fn hachures() -> Surface {
     let (w,h)=(8usize,5usize);
     let mut pixels=vec![[0;4];w*h];
     for x in 0..w {
         pixels[2*w+x]=rgba(RELIEF);
         if x==1 || x==5 {
-            for y in 0..h { pixels[y*w+x]=rgba(RELIEF); }
+            for y in 3..h { pixels[y*w+x]=rgba(RELIEF); }
         }
     }
     Surface::Pattern(Bitmap{width:w as u8,height:h as u8,pixels})
@@ -172,9 +172,8 @@ fn rail_bank(lower: bool) -> Surface {
 }
 fn liza_line(code: u32) -> Option<Surface> {
     Some(match code {
-        // Verified against the geometry around Cherbuzy and Seyatel.
-        // The stripped map does not prove which side is uphill; use a
-        // symmetric relief symbol instead of inventing a slope direction.
+        // Match the corrected TYP cliff's side on the directed geometry.
+        // No elevation or slope inference is attempted here.
         0x11507 => hachures(), // cliff / steep bank
         0x11506 => { // culvert, not a cliff (verified TYP description)
             Surface::Pattern(Bitmap {width:8,height:5,pixels:(0..40).map(|i| {
@@ -448,6 +447,19 @@ mod tests {
         let Surface::Icon(b)=surface else {panic!()};
         assert_eq!((b.width,b.height),(2,1));
         assert_eq!(b.pixels,vec![[1,2,3,255],[0;4]]);
+    }
+    #[test]
+    fn stripped_liza_cliff_has_teeth_on_one_side_only() {
+        let style=universal_style(Kind::Line,0x11507,true).unwrap();
+        for surface in [style.day,style.night.unwrap()] {
+            let Surface::Pattern(b)=surface else {panic!("expected cliff pattern")};
+            let w=usize::from(b.width);
+            assert!(b.pixels[..2*w].iter().all(|p|p[3]==0));
+            assert!(b.pixels[2*w..3*w].iter().all(|p|p[3]==255));
+            for row in b.pixels[3*w..].chunks_exact(w) {
+                assert_eq!(row.iter().filter(|p|p[3]!=0).count(),2);
+            }
+        }
     }
     #[test]
     fn original_typ_distinguishes_culverts_from_cliffs_and_rail_from_roads() {

@@ -143,17 +143,13 @@ fn sidebar_space(rows: usize) -> Space {
     Space::new().height(Length::Fixed(rows as f32 * sidebar_row_step()))
 }
 
-// The query must already be lowercased. Share this predicate with range
-// selection so the displayed rows and selectable rows cannot diverge.
-pub(crate) fn sidebar_name_matches(name: &str, query: &str) -> bool {
-    query.is_empty() || name.to_lowercase().contains(query)
-}
-
+// Keep the sidebar filter and range selection on the same shared matcher.
 // Avoid allocating a list of indices for the common, unfiltered case.
 fn sidebar_filter_indices<'a>(names: impl Iterator<Item = &'a str>, query: &str) -> Option<Vec<usize>> {
+    let query = crate::util::search_text::NameQuery::new(query);
     if query.is_empty() { return None; }
     Some(names.enumerate().filter_map(|(index, name)|
-        sidebar_name_matches(name, query).then_some(index)).collect())
+        query.matches(name).then_some(index)).collect())
 }
 
 impl App {
@@ -179,26 +175,7 @@ impl App {
 
         // Второй слой stack! присутствует всегда — либо кнопка, либо пустышка.
         // Это стабилизирует дерево виджетов, и text_input не пересоздаётся.
-        let trailing: Element<'a, Message> = if value.is_empty() {
-            Space::new()
-                .width(Length::Fixed(22.0))
-                .height(Length::Fixed(22.0))
-                .into()
-        } else {
-            iced::widget::button(
-                iced::widget::container(
-                    lucide_iced::themed_icon(lucide_iced::bytes::CIRCLE_X, 14.0)
-                )
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-            )
-            .width(Length::Fixed(22.0))
-            .height(Length::Fixed(22.0))
-            .padding(0)
-            .style(crate::ui::styles::button)
-            .on_press(on_clear)
-            .into()
-        };
+        let trailing = crate::ui::controls::search_clear_button(!value.is_empty(), on_clear);
 
         container(stack![
             input,
@@ -398,7 +375,7 @@ impl App {
             container(text(t!("msg_0085")).size(11)).width(Length::Fixed(60.0)).align_x(Alignment::End),
         ].spacing(4);
 
-        let query = self.search_tracks.to_lowercase();
+        let query = &self.search_tracks;
         // Use the same temporary colors as the map, including hidden and filtered tracks.
         let display_colors = self.track_display_mode.colors(&self.tracks);
         let mut list = column![].spacing(0).padding([0.0, 12.0]);
@@ -416,7 +393,7 @@ impl App {
                 sidebar_drop_gap(from, to)
             });
 
-        let filtered = sidebar_filter_indices(self.tracks.iter().map(|item| item.name.as_str()), &query);
+        let filtered = sidebar_filter_indices(self.tracks.iter().map(|item| item.name.as_str()), query);
         let count = filtered.as_ref().map_or(self.tracks.len(), Vec::len);
         let visible = sidebar_visible_rows(count, self.sidebar_tracks_y, self.window_size.height);
         list = list.push(sidebar_space(visible.start));
@@ -703,7 +680,7 @@ impl App {
                 .width(Length::Fixed(100.0)).align_x(Alignment::End),
         ].spacing(4);
 
-        let query = self.search_waypoints.to_lowercase();
+        let query = &self.search_waypoints;
         let mut list = column![].spacing(0).padding([0.0, 12.0]);
         // Keep the same 2 px row spacing at all times; the insertion marker
         // replaces the empty gap instead of occupying the middle of a row.
@@ -719,7 +696,7 @@ impl App {
                 sidebar_drop_gap(from, to)
             });
 
-        let filtered = sidebar_filter_indices(self.waypoints.iter().map(|item| item.name.as_str()), &query);
+        let filtered = sidebar_filter_indices(self.waypoints.iter().map(|item| item.name.as_str()), query);
         let count = filtered.as_ref().map_or(self.waypoints.len(), Vec::len);
         let visible = sidebar_visible_rows(count, self.sidebar_waypoints_y, self.window_size.height);
         list = list.push(sidebar_space(visible.start));
@@ -1072,5 +1049,6 @@ mod sidebar_virtual_tests {
         assert_eq!(sidebar_filter_indices(names.into_iter(), ""), None);
         assert_eq!(sidebar_filter_indices(names.into_iter(), "alpha"), Some(vec![0, 2, 4]));
         assert_eq!(sidebar_filter_indices(names.into_iter(), "missing"), Some(vec![]));
+        assert_eq!(sidebar_filter_indices(["20261208_Lisa2_Fantom", "Veter"].into_iter(), "Фантом"), Some(vec![0]));
     }
 }

@@ -17,7 +17,7 @@ impl App {
         };
         // The extra buttons must not make the session/settings controls
         // unreachable on a small window. Keep the usual layout on wide screens.
-        let narrow = self.window_size.width < 1200.0;
+        let narrow = self.window_size.width < 1450.0;
         let toolbar = row![
             with_tooltip(
                 self.icon_button(lucide_iced::bytes::CLOUD_DOWNLOAD, Message::OpenKitDownload),
@@ -126,6 +126,10 @@ impl App {
             Space::new().width(Length::Fixed(8.0)),
             action(lucide_iced::bytes::TRASH, Message::DeleteSelectedMapObjects,
                 selection_available && has_objects, t!("toolbar_delete_selected")),
+            Space::new().width(Length::Fixed(if narrow { 16.0 } else { 40.0 })),
+            self.view_global_search(narrow),
+            // Restore the original right-aligned session/settings group.
+            // A fill spacer is unsuitable inside a horizontal scrollable.
             Space::new().width(if narrow { Length::Fixed(8.0) } else { Length::Fill }),
 
             with_tooltip(

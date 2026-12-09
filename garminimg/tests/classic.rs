@@ -371,3 +371,241 @@ fn cancelled_jobs_do_not_poison_the_reader() {
     assert_eq!(scene.items.len(),1);
     assert_eq!(scene.items[0].key,(2,0x0500));
 }
+
+// A CP1251 label shared by points on both levels of a classic map.
+fn named_town_map() -> Vec<u8> {
+    let mut b = town_map();
+    let text = [0, 0xc1, 0xe5, 0xf0, 0xb8, 0xe7, 0xee, 0xe2, 0xea, 0xe0, 0];
+    entry(sector(&mut b, 5), b"A       LBL", 172 + text.len() as u32, 0, &[9]);
+    let lbl = sector(&mut b, 9);
+    lbl.fill(0);
+    put16(lbl, 0, 172);
+    lbl[2..12].copy_from_slice(b"GARMIN LBL");
+    put32(lbl, 21, 172);
+    put32(lbl, 25, text.len() as u32);
+    lbl[30] = 9;
+    put16(lbl, 170, 1251);
+    lbl[172..172 + text.len()].copy_from_slice(&text);
+    let r = sector(&mut b, 8);
+    r[30] = 1;
+    r[38] = 1;
+    b
+}
+
+#[test]
+fn name_index_reads_both_levels_and_extended_geometry_without_typ() {
+    use garminimg::{Coord, index::SearchIndex};
+    let mut b = named_town_map();
+    // Add a named extended point to the second subdivision, retaining both
+    // standard points and their labels from the original fixture.
+    put32(sector(&mut b, 3), 12, 195);
+    put32(sector(&mut b, 4), 12, 150);
+    let t = sector(&mut b, 6);
+    t.copy_within(49..91, 138);
+    t[49..138].fill(0);
+    put16(t, 0, 138);
+    put32(t, 33, 138); put32(t, 41, 146);
+    put32(t, 0x7c, 180); put32(t, 0x80, 15); put16(t, 0x84, 5); put32(t, 0x86, 4);
+    put32(t, 190, 9);
+    let r = sector(&mut b, 8);
+    r.copy_within(29..45, 125);
+    r[29..125].fill(0);
+    put16(r, 0, 125); put32(r, 21, 125);
+    put32(r, 85, 141); put32(r, 89, 9);
+    r[141..150].copy_from_slice(&[0x16, 0x21, 3, 0, 4, 0, 1, 0, 0]);
+    let fixture = Fixture::new(&b);
+    let index = SearchIndex::build(&mut fixture.open().unwrap()).unwrap();
+    assert_eq!(index.sections(), &["A.TRE".to_string()]);
+    assert_eq!(index.names().len(), 1);
+    assert_eq!(index.names()[0].text, "Берёзовка");
+    assert_eq!(index.statistics.subdivisions, 2);
+    assert_eq!(index.statistics.all.features, 3);
+    assert_eq!(index.statistics.all.named_features, 3);
+    assert_eq!(index.statistics.all.associations, 3);
+    assert_eq!(index.statistics.finest.named_features, 2);
+    assert_eq!(index.statistics.levels[&(1, 22)].named_features, 1);
+    assert_eq!(index.statistics.levels[&(0, 24)].named_features, 2);
+    assert_eq!(index.matching_entries("БЕРЕЗ").count(), 3);
+    assert_eq!(index.entries()[0].position, Coord { lon: -12, lat: 34 });
+    assert_eq!(index.entries()[2].position, Coord { lon: 3, lat: 4 });
+    assert_eq!(index.entries()[2].type_code, 0x11601);
+}
+
+#[test]
+fn name_index_counts_unnamed_records_and_rejects_invalid_labels() {
+    use garminimg::index::SearchIndex;
+    let mut b = named_town_map();
+    sector(&mut b, 8)[30] = 0;
+    let fixture = Fixture::new(&b);
+    let index = SearchIndex::build(&mut fixture.open().unwrap()).unwrap();
+    assert_eq!(index.statistics.all.features, 2);
+    assert_eq!(index.statistics.all.named_features, 1);
+    assert_eq!(index.entries().len(), 1);
+    sector(&mut b, 8)[30] = 0xff;
+    let fixture = Fixture::new(&b);
+    let error = SearchIndex::build(&mut fixture.open().unwrap()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("A.TRE subdivision 1"));
+}
+
+#[test]
+fn name_index_inter_level_dedup_and_raw_mode() {
+    use garminimg::{Coord, index::{IndexOptions, SearchIndex}};
+    let mut b = named_town_map();
+    // Same named point in both subdivisions; the finer coordinate is
+    // two map units away, within the coarser level's quantization step.
+    let t = sector(&mut b, 6);
+    put24(t, 77, -10);
+    put24(t, 80, 34);
+    let fixture = Fixture::new(&b);
+    let raw = SearchIndex::build_with_options(&mut fixture.open().unwrap(),
+        IndexOptions { deduplicate: false, ..IndexOptions::default() }).unwrap();
+    let index = SearchIndex::build(&mut fixture.open().unwrap()).unwrap();
+    assert_eq!(raw.matching_entries("берез").count(), 2);
+    assert_eq!(index.matching_entries("берез").count(), 1);
+    assert_eq!(index.entries()[0].position, Coord { lon: -10, lat: 34 });
+    assert_eq!(index.entries()[0].level, 0);
+    assert_eq!(index.statistics.all, raw.statistics.all);
+    assert_eq!(index.statistics.finest, raw.statistics.finest);
+    assert_eq!(index.statistics.dedup.points, 1);
+    assert_eq!(index.statistics.all.associations, index.entries().len() as u64 + index.statistics.dedup.removed());
+}
+
+#[test]
+fn name_index_joins_lines_only_in_full_mode_and_preserves_other_geometry() {
+    use garminimg::{Coord, Kind, index::{IndexOptions, SearchIndex}};
+    let mut b = named_town_map();
+    // Coarse subdivision keeps its named point. Replace the fine point
+    // with two named line records with delta (2,-1) and a shared endpoint.
+    let t = sector(&mut b,6);
+    t[76] = 0x40;
+    put32(t,87,30);
+    put32(sector(&mut b,4),12,59);
+    let r = sector(&mut b,8);
+    put32(r,25,30);
+    r[37..59].copy_from_slice(&[
+        0x18,1,0,0,0,0,0,0,1,0,0x6d,
+        0x18,1,0,0,2,0,0xff,0xff,1,0,0x6d,
+    ]);
+    let fixture = Fixture::new(&b);
+    for options in [
+        IndexOptions { deduplicate: false, ..IndexOptions::default() },
+        IndexOptions { merge_lines: false, ..IndexOptions::default() },
+    ] {
+        let raw = SearchIndex::build_with_options(&mut fixture.open().unwrap(),options).unwrap();
+        assert_eq!(raw.entries().len(),3);
+        assert_eq!(raw.statistics.line_merge.removed,0);
+    }
+    let merged = SearchIndex::build(&mut fixture.open().unwrap()).unwrap();
+    assert_eq!(merged.statistics.all.associations,3);
+    assert_eq!(merged.statistics.line_merge.removed,1);
+    assert_eq!(merged.statistics.line_merge.input_vertices,4);
+    assert_eq!(merged.statistics.dedup.removed(),0);
+    assert_eq!(merged.entries().len(),2);
+    let line = merged.entries().iter().find(|e| e.kind==Kind::Line).unwrap();
+    assert_eq!(line.bounds,[0,-2,4,0]);
+    assert_eq!(line.position,Coord { lon:2,lat:-1 });
+    assert!(merged.entries().iter().any(|e| e.kind==Kind::Point));
+    assert_eq!(merged.matching_entries("берез").count(),2);
+}
+
+#[test]
+fn name_index_joins_polygons_at_subdivision_seam_and_can_disable_it() {
+    use garminimg::{Kind, index::{IndexOptions, SearchIndex}};
+    let mut b=named_town_map();
+    // One coarse point plus two fine square polygons on adjacent TRE
+    // subdivision rectangles [0,0,4,4] and [4,0,8,4].
+    put32(sector(&mut b,3),12,105);
+    put32(sector(&mut b,4),12,65);
+    let t=sector(&mut b,6);
+    put32(t,45,48);
+    put16(t,55,2);
+    put24(t,61,4); put24(t,64,4);
+    put16(t,67,0x8002); put16(t,69,2);
+    for (p,offset,x,last) in [(73,8,2,false),(87,22,6,true)] {
+        put24(t,p,offset); t[p+3]=0x80;
+        put24(t,p+4,x); put24(t,p+7,2);
+        put16(t,p+10,if last {0x8002} else {2}); put16(t,p+12,2);
+    }
+    put32(t,101,36);
+    let r=sector(&mut b,8);
+    put32(r,25,36);
+    // Mixed-sign 4-bit coordinate deltas: (4,0),(0,4),(-4,0).
+    let polygon=[3,1,0,0,0xfe,0xff,0xfe,0xff,4,0x11,0x10,0x00,0x31,0x00];
+    r[37..51].copy_from_slice(&polygon);
+    r[51..65].copy_from_slice(&polygon);
+    let fixture=Fixture::new(&b);
+    for options in [
+        IndexOptions {deduplicate:false,..IndexOptions::default()},
+        IndexOptions {merge_polygons:false,..IndexOptions::default()},
+    ] {
+        let index=SearchIndex::build_with_options(&mut fixture.open().unwrap(),options).unwrap();
+        assert_eq!(index.entries().len(),3);
+        assert_eq!(index.statistics.polygon_merge.removed,0);
+        let mut boxes: Vec<_>=index.entries().iter().filter(|e|e.kind==Kind::Polygon).map(|e|e.bounds).collect();
+        boxes.sort(); assert_eq!(boxes,vec![[0,0,4,4],[4,0,8,4]]);
+    }
+    let index=SearchIndex::build(&mut fixture.open().unwrap()).unwrap();
+    assert_eq!(index.statistics.all.associations,3);
+    assert_eq!(index.statistics.polygon_merge.removed,1);
+    assert_eq!(index.statistics.polygon_merge.input_vertices,8);
+    assert_eq!(index.entries().len(),2);
+    assert!(index.entries().iter().any(|e|e.kind==Kind::Polygon && e.bounds==[0,0,8,4]));
+    assert_eq!(index.matching_entries("берез").count(),2);
+}
+
+#[test]
+fn name_index_sidecar_roundtrip_and_same_size_img_change() {
+    use garminimg::index::{IndexOptions, SearchIndex, cache::{Source, sidecar_path}};
+    let original=named_town_map();
+    let fixture=Fixture::new(&original);
+    let cache=sidecar_path(&fixture.0);
+    struct CacheGuard(PathBuf);
+    impl Drop for CacheGuard { fn drop(&mut self) { let _=fs::remove_file(&self.0); } }
+    let _guard=CacheGuard(cache.clone());
+    let mut source=Source::open(&fixture.0).unwrap();
+    let options=IndexOptions::default();
+    assert_eq!(source.cache_path(),cache.as_path());
+    assert_eq!(source.load(options).unwrap_err().kind(),std::io::ErrorKind::NotFound);
+    let index=SearchIndex::build_with_options(&mut source.reader().unwrap(),options).unwrap();
+    source.save(options,&index).unwrap();
+    assert_eq!(fs::read(&fixture.0).unwrap(),original);
+    assert_eq!(Source::open(&fixture.0).unwrap().load(options).unwrap(),index);
+    let saved=fs::read(&cache).unwrap();
+    let mut changed=original.clone();
+    // Change a byte in the TYP/unused sector without changing file length.
+    let last=changed.len()-1; changed[last]^=1;
+    fs::write(&fixture.0,&changed).unwrap();
+    assert_eq!(changed.len(),original.len());
+    assert!(Source::open(&fixture.0).unwrap().load(options).is_err());
+    assert!(source.save(options,&index).is_err());
+    assert_eq!(fs::read(&cache).unwrap(),saved);
+}
+
+#[test]
+fn cancellable_index_api_preserves_cache_and_never_returns_partial_index() {
+    use garminimg::index::{IndexOptions, SearchIndex, cache::{Source, sidecar_path}};
+    use std::{io::ErrorKind, sync::atomic::{AtomicBool, Ordering}};
+    let original = named_town_map();
+    let fixture = Fixture::new(&original);
+    let cache = sidecar_path(&fixture.0);
+    struct CacheGuard(PathBuf);
+    impl Drop for CacheGuard { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } }
+    let _guard = CacheGuard(cache.clone());
+    let options = IndexOptions::default();
+    let cancel = AtomicBool::new(true);
+    assert!(matches!(Source::open_cancellable(&fixture.0, &cancel), Err(e) if e.kind() == ErrorKind::Interrupted));
+    cancel.store(false, Ordering::Relaxed);
+    let mut source = Source::open_cancellable(&fixture.0, &cancel).unwrap();
+    let mut reader = source.reader().unwrap();
+    let index = SearchIndex::build_cancellable(&mut reader, options, &cancel).unwrap();
+    source.save_cancellable(options, &index, &cancel).unwrap();
+    assert_eq!(source.load_cancellable(options, &cancel).unwrap(), index);
+    let saved = fs::read(&cache).unwrap();
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(SearchIndex::build_cancellable(&mut reader, options, &cancel).unwrap_err().kind(), ErrorKind::Interrupted);
+    assert_eq!(source.load_cancellable(options, &cancel).unwrap_err().kind(), ErrorKind::Interrupted);
+    assert_eq!(source.save_cancellable(options, &index, &cancel).unwrap_err().kind(), ErrorKind::Interrupted);
+    assert_eq!(fs::read(&cache).unwrap(), saved);
+    assert_eq!(fs::read(&fixture.0).unwrap(), original);
+}

@@ -8,3 +8,5 @@ pub mod recovery;
 pub mod foxysync;
 
 pub mod kit_download;
+
+pub mod global_search;

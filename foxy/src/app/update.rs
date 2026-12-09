@@ -102,9 +102,9 @@ fn select_sidebar_range<'a>(
     target: u64,
     selected: &mut HashSet<u64>,
 ) {
-    let query = query.to_lowercase();
+    let query = crate::util::search_text::NameQuery::new(query);
     let rows: Vec<u64> = items
-        .filter(|(_, name)| crate::ui::panel::sidebar_name_matches(name, &query))
+        .filter(|(_, name)| query.matches(name))
         .map(|(id, _)| id)
         .collect();
     let Some(end) = rows.iter().position(|&id| id == target) else { return; };
@@ -234,6 +234,27 @@ fn selection_for_visible_objects(
         waypoints: waypoints.iter().filter(|w| w.visible).map(|w| w.id).collect(),
         points: HashSet::new(),
     }
+}
+
+/// Selecting a search hit is a display action, just like enabling an eye
+/// toggle and clicking an object on the map. Validate before mutating; Shift
+/// extends the selection by one object, never by a range of sidebar rows.
+fn select_search_object(
+    selection: &mut Selection, tracks: &mut [Arc<domain::Track>],
+    waypoints: &mut [Arc<domain::Waypoint>], is_waypoint: bool, id: u64, append: bool,
+) -> bool {
+    if is_waypoint {
+        let Some(waypoint) = waypoints.iter_mut().find(|w| w.id == id) else { return false; };
+        if !waypoint.visible { Arc::make_mut(waypoint).visible = true; }
+    } else {
+        // Areas share the track list and its visibility/selection state.
+        let Some(track) = tracks.iter_mut().find(|t| t.id == id) else { return false; };
+        if !track.visible { Arc::make_mut(track).visible = true; }
+    }
+    if !append { *selection = Selection::default(); }
+    if is_waypoint { selection.waypoints.insert(id); }
+    else { selection.tracks.insert(id); }
+    true
 }
 
 /// Split one segment, preserving the chosen recorded fix as the common
@@ -813,6 +834,7 @@ impl App {
         if let Some(Modal::KitDownload { progress, ftp_progress, .. }) = &self.modal { progress.cancel(); ftp_progress.cancel(); }
         if let Some(job) = &self.ftp_job { job.cancel(); }
         self.garmin.clear();
+        self.sync_global_search();
         iced::exit()
     }
 
@@ -826,6 +848,7 @@ impl App {
                     Ok(()) => return self.finish_exit(),
                     Err(error) => {
                         self.session_alert = Some(crate::SessionAlert::Exit(error));
+                        self.sync_global_search();
                         return Task::none();
                     }
                 }
@@ -871,6 +894,26 @@ impl App {
                 return Task::none();
             }
             Message::GarminTick => return self.garmin_tick(),
+            Message::GarminIndexFinished(generation, result) => {
+                self.garmin.search.finish(*generation, result.clone());
+                self.sync_global_search();
+                return self.garmin_index_tick();
+            }
+            Message::GlobalSearchFocus(_) | Message::GlobalSearchChanged(_) | Message::GlobalSearchDismiss
+            | Message::GlobalSearchTick | Message::GlobalSearchFinished(..) | Message::GlobalSearchExpand(..)
+            | Message::GlobalSearchSelect(..) | Message::GlobalSearchFit(..) | Message::GlobalSearchMarkerExpired(_) => return self.update_global_search(m),
+            // All keys belong to the native search input while it is focused;
+            // never run editing shortcuts or tool changes behind the dropdown.
+            Message::KeyPressed(key, modifiers) if self.global_search.open => {
+                self.modifiers = *modifiers;
+                return match key {
+                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) =>
+                        self.update_global_search(Message::GlobalSearchDismiss),
+                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter) =>
+                        self.update_global_search(Message::GlobalSearchSelect(self.global_search.revision,0,None)),
+                    _ => Task::none(),
+                };
+            }
             Message::ImportProgressTick => return Task::none(),
             Message::GeodataImportShowProgress(requested) => {
                 // A timer from a completed/superseded job must not affect a new one.
@@ -926,6 +969,7 @@ impl App {
         let old_layout = (self.compact_view, self.fullscreen_lists.open, self.track_inspection.is_some());
         let mut lock_task = self.lock_if_coordinator_started();
         let task = self.dispatch_message(m);
+        self.sync_global_search();
         let layout_changed = old_layout != (self.compact_view, self.fullscreen_lists.open, self.track_inspection.is_some());
         let sidebar_task = if layout_changed {
             self.sidebar_tracks_y = 0.0;
@@ -999,7 +1043,10 @@ impl App {
 
     fn dispatch_message(&mut self, m: Message) -> Task<Message> {
         match m {
-            Message::GarminTick | Message::ImportProgressTick | Message::GeodataImportShowProgress(_) | Message::PerfTick | Message::PerfCopy | Message::PerfReset
+            Message::GlobalSearchFocus(_) | Message::GlobalSearchChanged(_) | Message::GlobalSearchDismiss
+            | Message::GlobalSearchTick | Message::GlobalSearchFinished(..) | Message::GlobalSearchExpand(..)
+            | Message::GlobalSearchSelect(..) | Message::GlobalSearchFit(..) | Message::GlobalSearchMarkerExpired(_)
+            | Message::GarminTick | Message::GarminIndexFinished(..) | Message::ImportProgressTick | Message::GeodataImportShowProgress(_) | Message::PerfTick | Message::PerfCopy | Message::PerfReset
             | Message::AutoSaveTick | Message::AutoSaveFinished(..)
             | Message::WindowCloseRequested | Message::DismissSessionAlert | Message::ExitWithoutAutosave
             | Message::SidebarScrolled { .. } => return Task::none(),
@@ -1181,6 +1228,29 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// Reuse the normal sidebar reveal path for both search navigation actions.
+    /// A stale ID must not clear the operator's previous selection.
+    pub(crate) fn select_global_search_object(&mut self, is_waypoint: bool, id: u64)
+        -> Option<Task<Message>> {
+        let append = self.modifiers.shift();
+        if !select_search_object(&mut self.selection, &mut self.tracks, &mut self.waypoints,
+            is_waypoint, id, append) { return None; }
+        if !append { self.reset_selection_anchors(); }
+        // A search click is not the first half of a sidebar double-click.
+        self.last_track_click = None;
+        self.last_waypoint_click = None;
+        self.search_focused = false;
+        let task = if is_waypoint {
+            self.last_waypoint_clicked = Some(id);
+            self.reveal_waypoint_in_sidebar(id)
+        } else {
+            self.last_track_clicked = Some(id);
+            self.reveal_track_in_sidebar(id)
+        };
+        self.tracks_cache.clear();
+        Some(task.unwrap_or_else(Task::none))
+    }
+
     // If a search hides the clicked map object, clear only that filter.
     // The index is calculated from the actually rendered sidebar rows.
     fn reveal_track_in_sidebar(&mut self, id: u64) -> Option<Task<Message>> {
@@ -1188,13 +1258,13 @@ impl App {
             return None;
         }
         let track = self.tracks.iter().find(|t| t.id == id)?;
-        let query = self.search_tracks.to_lowercase();
-        if !crate::ui::panel::sidebar_name_matches(&track.name, &query) {
+        let query = crate::util::search_text::NameQuery::new(&self.search_tracks);
+        if !query.matches(&track.name) {
             self.search_tracks.clear();
         }
-        let query = self.search_tracks.to_lowercase();
+        let query = crate::util::search_text::NameQuery::new(&self.search_tracks);
         let row = self.tracks.iter()
-            .filter(|t| crate::ui::panel::sidebar_name_matches(&t.name, &query))
+            .filter(|t| query.matches(&t.name))
             .position(|t| t.id == id)?;
         self.sidebar_tracks_y = row as f32 * (crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING);
         Some(sidebar_scroll_to(crate::TRACKS_SIDEBAR_SCROLL_ID, self.sidebar_tracks_y))
@@ -1205,13 +1275,13 @@ impl App {
             return None;
         }
         let waypoint = self.waypoints.iter().find(|w| w.id == id)?;
-        let query = self.search_waypoints.to_lowercase();
-        if !crate::ui::panel::sidebar_name_matches(&waypoint.name, &query) {
+        let query = crate::util::search_text::NameQuery::new(&self.search_waypoints);
+        if !query.matches(&waypoint.name) {
             self.search_waypoints.clear();
         }
-        let query = self.search_waypoints.to_lowercase();
+        let query = crate::util::search_text::NameQuery::new(&self.search_waypoints);
         let row = self.waypoints.iter()
-            .filter(|w| crate::ui::panel::sidebar_name_matches(&w.name, &query))
+            .filter(|w| query.matches(&w.name))
             .position(|w| w.id == id)?;
         self.sidebar_waypoints_y = row as f32 * (crate::SIDEBAR_ROW_HEIGHT + crate::SIDEBAR_ROW_SPACING);
         Some(sidebar_scroll_to(crate::WAYPOINTS_SIDEBAR_SCROLL_ID, self.sidebar_waypoints_y))
@@ -1408,6 +1478,8 @@ impl App {
         self.space_pan_active = false;
         self.active_tool = crate::Tool::Pan;
         self.waypoint_crosshair = None;
+        self.global_search.focus(false,Instant::now());
+        self.global_search.marker = None;
         self.context_menu = None;
         self.modal = None;
         self.track_backup = None;
@@ -3852,6 +3924,11 @@ impl App {
                                         self.status = if new_cfg.garmin_path.is_empty() { t!("msg_0385").into() }
                                             else { t!("garmin_opening").into() };
                                         return Task::batch([self.request_osm_tiles(), self.garmin_tick()]);
+                                    } else if self.garmin.search.failed() {
+                                        if let Some(map) = &self.garmin.map {
+                                            self.garmin.search.request(map.path.clone(), map.index_options());
+                                            return self.garmin_index_tick();
+                                        }
                                     }
                                 }
                                 Err(e) => {
@@ -5721,6 +5798,14 @@ impl App {
         }
     }
 
+    fn garmin_index_tick(&mut self) -> Task<Message> {
+        let Some((generation, request, cancel)) = self.garmin.search.begin() else { return Task::none(); };
+        Task::perform(async move {
+            tokio::task::spawn_blocking(move || crate::garmin_search::prepare(request, &cancel))
+                .await.unwrap_or_else(|e| Err(e.to_string()))
+        }, move |result| Message::GarminIndexFinished(generation, result))
+    }
+
     fn garmin_tick(&mut self) -> Task<Message> {
         if self.garmin.busy { return Task::none(); }
         if let Some(path)=self.garmin.pending.take() {
@@ -5770,12 +5855,13 @@ impl App {
                 }
                 match result {
                     Ok(map) => {
+                        self.garmin.search.request(map.path.clone(), map.index_options());
                         self.garmin.map=Some(map);
                         // The startup location or restored session view belongs to
                         // the user, not to the regional map's bounding rectangle.
                         if select { self.garmin.activate(); self.garmin_refresh_view(); }
                         self.status=t!("garmin_loaded").into();
-                        return self.request_osm_tiles();
+                        return Task::batch([self.request_osm_tiles(), self.garmin_index_tick()]);
                     }
                     Err(error) => {
                         self.garmin.error=Some(error.clone());
@@ -7030,6 +7116,14 @@ mod sidebar_range_selection_tests {
     }
 
     #[test]
+    fn transliterated_filter_and_range_use_the_same_matching_rows() {
+        let mut selected=HashSet::new();
+        select_sidebar_range([(1,"Fantom1"),(2,"Veter"),(3,"Фантом2")].into_iter(),
+            "Фантом",Some(1),3,&mut selected);
+        assert_eq!(selected,HashSet::from([1,3]));
+    }
+
+    #[test]
     fn unfiltered_range_preserves_additive_selection() {
         let mut selected = HashSet::from([11]);
         select_sidebar_range(ROWS.into_iter(), "", Some(22), 44, &mut selected);
@@ -7218,6 +7312,37 @@ mod select_all_objects_tests {
         assert_eq!(selection.tracks, HashSet::from([1, 3]));
         assert_eq!(selection.waypoints, HashSet::from([5]));
         assert!(selection.points.is_empty());
+    }
+
+    #[test]
+    fn search_selection_shows_objects_replaces_or_appends_without_range() {
+        let mut tracks = [track(1, false, None), track(2, false, None),
+            track(3, false, Some(domain::AreaKind::Polygon)),
+            track(4, false, Some(domain::AreaKind::Circle {
+                center_lon: 83.0, center_lat: 54.0, radius_m: 50.0 }))];
+        let mut wp = new_user_waypoint(5, "Hidden".into(), 83.0, 54.0);
+        wp.visible = false;
+        let mut waypoints = [Arc::new(wp)];
+        let mut selection = Selection { tracks: HashSet::from([2]),
+            waypoints: HashSet::from([5]), points: HashSet::from([(2, 0, 0)]) };
+        assert!(select_search_object(&mut selection, &mut tracks, &mut waypoints, false, 1, false));
+        assert_eq!(selection.tracks, HashSet::from([1]));
+        assert!(selection.waypoints.is_empty() && selection.points.is_empty());
+        assert!(tracks[0].visible && !tracks[1].visible);
+        assert!(select_search_object(&mut selection, &mut tracks, &mut waypoints, false, 3, true));
+        assert!(select_search_object(&mut selection, &mut tracks, &mut waypoints, true, 5, true));
+        assert!(select_search_object(&mut selection, &mut tracks, &mut waypoints, true, 5, true));
+        assert_eq!(selection.tracks, HashSet::from([1, 3]));
+        assert_eq!(selection.waypoints, HashSet::from([5]));
+        assert!(tracks[2].visible && waypoints[0].visible && !tracks[1].visible);
+        assert!(!select_search_object(&mut selection, &mut tracks, &mut waypoints, false, 99, false));
+        assert_eq!(selection.tracks, HashSet::from([1, 3]));
+        assert_eq!(selection.waypoints, HashSet::from([5]));
+        assert!(select_search_object(&mut selection, &mut tracks, &mut waypoints, false, 4, false));
+        assert_eq!(selection.tracks, HashSet::from([4]));
+        assert!(selection.waypoints.is_empty());
+        // Deselecting an object must not hide it.
+        assert!(tracks[0].visible && tracks[2].visible && tracks[3].visible && waypoints[0].visible);
     }
 
     #[test]
