@@ -3275,6 +3275,10 @@
     "ru": "Координаты",
     "en": "Coordinates"
   },
+  "global_search_coordinate_outside_map": {
+    "ru": "Вне диапазона отображения карты",
+    "en": "Outside the map projection"
+  },
   "search_class_settlement": {
     "ru": "Населённый пункт",
     "en": "Settlement"

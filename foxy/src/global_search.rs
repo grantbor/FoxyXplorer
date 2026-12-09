@@ -25,8 +25,41 @@ pub(crate) struct Row {
     pub collection: bool,
 }
 
+/// A complete coordinate query is a single virtual result, not a waypoint
+/// or a session edit. Keep the unrounded geographic coordinates for clicks.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CoordinateHit {
+    pub lat: f64,
+    pub lon: f64,
+    pub distance_metres: Option<f64>,
+}
+
+impl CoordinateHit {
+    fn from_query(query:&str, grid:Option<&grid::Grid>, declination:f64, center:(f64,f64)) -> Option<Self> {
+        let (lat,lon)=crate::util::coords::parse_search_coords(query,grid,declination)?;
+        let (center_lon,center_lat)=lonlat_of(center.0,center.1);
+        let distance=crate::domain::haversine_m(center_lat,center_lon,lat,lon);
+        let distance_metres=(center.0.is_finite() && center.1.is_finite() && distance.is_finite())
+            .then_some(distance);
+        Some(Self {lat,lon,distance_metres})
+    }
+
+    pub fn label(&self)->String {
+        coord::format_pair(self.lat,self.lon,coord::CoordFormat::Decimal)
+    }
+
+    pub fn target(&self)->Option<(f64,f64)> {
+        // Do not silently clamp a valid polar coordinate to another place.
+        // The map's Web Mercator domain cannot display it exactly.
+        if self.lat.abs()>85.05112878 {return None;}
+        let (x,y)=merc_of(self.lon,self.lat);
+        (x.is_finite() && y.is_finite()).then_some((x,y))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Results {
+    pub coordinate: Option<CoordinateHit>,
     // Live session objects always occupy the prefix of the displayed list.
     // The following IMG rows retain their existing grouping/ranking rules.
     pub session_rows: Vec<Hit>,
@@ -39,10 +72,13 @@ pub(crate) struct Results {
 
 impl Results {
     fn empty() -> Self {
-        Self {session_rows:Vec::new(),rows:Vec::new(),total:0,grouped:true,
+        Self {coordinate:None,session_rows:Vec::new(),rows:Vec::new(),total:0,grouped:true,
             family:MapFamily::Standard,img_error:false}
     }
-    pub fn shown(&self) -> usize { self.session_rows.len()+self.rows.len() }
+    fn for_coordinate(hit:CoordinateHit)->Self {
+        Self {coordinate:Some(hit),total:1,..Self::empty()}
+    }
+    pub fn shown(&self) -> usize { (self.coordinate.is_some() as usize)+self.session_rows.len()+self.rows.len() }
     fn prepend_session(&mut self,mut hits:Vec<Hit>) {
         self.total+=hits.len();
         hits.truncate(MAX_RESULTS);
@@ -123,7 +159,7 @@ fn run_img(ready: &Ready, query: &str, context: RankContext, cancel: &AtomicBool
     };
     check()?;
     rows.sort_by_key(|row| row.rank);
-    Ok(Results { session_rows:Vec::new(),rows,total,grouped,family,img_error:false })
+    Ok(Results { coordinate:None,session_rows:Vec::new(),rows,total,grouped,family,img_error:false })
 }
 
 fn run(ready:Option<&Ready>,session:Snapshot,query:&str,context:RankContext,
@@ -258,6 +294,10 @@ impl State {
         if !self.open || self.revision!=revision { return None; }
         self.results.as_ref()?.img_row(row)
     }
+    fn current_coordinate(&self,revision:u64,row:usize)->Option<CoordinateHit> {
+        if !self.open || self.revision!=revision || row!=0 {return None;}
+        self.results.as_ref()?.coordinate
+    }
     fn current_session(&self,revision:u64,row:usize)->Option<&Hit> {
         if !self.open || self.revision!=revision {return None;}
         self.results.as_ref()?.session_rows.get(row)
@@ -298,9 +338,19 @@ impl App {
     fn global_search_tick(&mut self) -> Task<Message> {
         let now=Instant::now();
         let Some((revision,query,cancel))=self.global_search.begin(now) else { return Task::none(); };
+        let center=(self.cx,self.cy);
+        // Resolve coordinates before cloning session inputs or starting the
+        // IMG worker. No index or active basemap is required.
+        if let Some(hit)=CoordinateHit::from_query(&query,self.grid.as_ref(),self.declination,center) {
+            let results=Arc::new(Results::for_coordinate(hit));
+            if self.perf.is_some() {
+                crate::ui::global_search::report_search_distance_colors(&self.theme,&results);
+            }
+            self.global_search.finish(revision,Ok(results));
+            return Task::none();
+        }
         let ready=self.garmin.search.ready.clone();
         let session=Snapshot {tracks:self.tracks.clone(),waypoints:self.waypoints.clone()};
-        let center=(self.cx,self.cy);
         let context=rank_context(self.cx,self.cy,self.scale,self.last_bounds.get());
         Task::perform(async move {
             tokio::task::spawn_blocking(move ||run(ready.as_deref(),session,&query,context,center,&cancel))
@@ -349,6 +399,18 @@ impl App {
                     Message::GlobalSearchFit(revision,row)=>(revision,row,None,true),
                     _=>unreachable!(),
                 };
+                if let Some(hit)=self.global_search.current_coordinate(revision,row) {
+                    if fit || member.is_some() {return Task::none();}
+                    // A grid-based expression depends on the loaded grid and
+                    // declination. Never navigate to an old resolved position.
+                    if crate::util::coords::parse_search_coords(&self.global_search.query,self.grid.as_ref(),self.declination)
+                        != Some((hit.lat,hit.lon)) {
+                        self.global_search.invalidate(now);
+                        return Task::none();
+                    }
+                    let Some(target)=hit.target() else {return Task::none();};
+                    return self.navigate_search((target,self.scale),(hit.lon,hit.lat),now);
+                }
                 // Session hits are the first rows, even when no IMG is ready.
                 // They address live objects by stable ID, never by list index.
                 if let Some(hit)=self.global_search.current_session(revision,row) {
@@ -415,6 +477,45 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn coordinate_result_keeps_precision_and_uses_geographic_distance() {
+        let center=merc_of(83.0,54.0);
+        let hit=CoordinateHit::from_query("54.123456789, 83.0",None,0.0,center).unwrap();
+        assert_eq!(hit.label(),"54.123457  83.000000");
+        assert_eq!(hit.lat,54.123456789);
+        let (x,y)=hit.target().unwrap();
+        let (lon,lat)=lonlat_of(x,y);
+        assert!((lat-hit.lat).abs()<1e-10 && (lon-hit.lon).abs()<1e-10);
+        let expected=6_371_000.0*0.123456789_f64.to_radians();
+        assert!((hit.distance_metres.unwrap()-expected).abs()<1e-6);
+        let same=CoordinateHit::from_query("54 83",None,0.0,center).unwrap();
+        assert!(same.distance_metres.unwrap()<1e-6);
+        let polar=CoordinateHit::from_query("90 -180",None,0.0,center).unwrap();
+        assert_eq!(polar.label(),"90.000000  -180.000000");
+        assert!(polar.target().is_none());
+        assert!(polar.distance_metres.is_some());
+        assert!(CoordinateHit::from_query("91 82",None,0.0,center).is_none());
+    }
+
+    #[test]
+    fn coordinate_query_has_one_row_and_rejects_stale_clicks() {
+        let now=Instant::now(); let mut state=State::default();
+        state.change("54 83".into(),now);
+        let (revision,query,_)=state.begin(now+DEBOUNCE).unwrap();
+        let hit=CoordinateHit::from_query(&query,None,0.0,(0.0,0.0)).unwrap();
+        let results=Results::for_coordinate(hit);
+        assert_eq!((results.total,results.shown()),(1,1));
+        assert!(results.session_rows.is_empty() && results.rows.is_empty());
+        state.finish(revision,Ok(Arc::new(results)));
+        assert!(state.running.is_none());
+        assert_eq!(state.current_coordinate(revision,0).unwrap().lat,54.0);
+        assert!(state.current_coordinate(revision,1).is_none());
+        assert!(state.current_row(revision,0).is_none());
+        assert!(state.current_session(revision,0).is_none());
+        state.change("Фантом".into(),now);
+        assert!(state.current_coordinate(revision,0).is_none());
+    }
+
     #[test]
     fn search_runs_without_a_configured_img() {
         let now=Instant::now(); let mut state=State::default();

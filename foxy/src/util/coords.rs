@@ -362,6 +362,19 @@ fn parse_hemisphere_pair(input: &str) -> Option<(f64, f64)> {
 }
 
 pub fn parse_coords(input: &str, grid: Option<&Grid>, declination: f64) -> Option<(f64, f64)> {
+    parse_coords_impl(input, grid, declination, false)
+}
+
+/// Global search must recognize a complete coordinate expression, not just
+/// numbers extracted from a track name or description. Share the existing
+/// formats and grid calculation without changing the legacy input fields.
+pub(crate) fn parse_search_coords(input: &str, grid: Option<&Grid>, declination: f64) -> Option<(f64, f64)> {
+    let (lat, lon) = parse_coords_impl(input, grid, declination, true)?;
+    ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon))
+        .then_some((lat, lon))
+}
+
+fn parse_coords_impl(input: &str, grid: Option<&Grid>, declination: f64, strict: bool) -> Option<(f64, f64)> {
     let trimmed = input.trim();
     if trimmed.is_empty() { return None; }
 
@@ -390,8 +403,11 @@ pub fn parse_coords(input: &str, grid: Option<&Grid>, declination: f64) -> Optio
                     if parts.len() == 1 {
                         return Some((node.lat, node.lon));
                     }
-                    if parts.len() >= 3 {
+                    if parts.len() >= 3 && (!strict || parts.len() == 3) {
                         if let (Ok(az), Ok(dist)) = (parts[1].parse::<f64>(), parts[2].parse::<f64>()) {
+                            if strict && (!az.is_finite() || !dist.is_finite() || dist < 0.0 || !declination.is_finite()) {
+                                return None;
+                            }
                             return Some(grid::locate_observer(node, az, dist, declination));
                         }
                     }
@@ -428,6 +444,24 @@ pub fn parse_coords(input: &str, grid: Option<&Grid>, declination: f64) -> Optio
             if sub.is_empty() { continue; }
             if let Ok(v) = sub.parse::<f64>() {
                 nums.push(v);
+            } else if strict {
+                return None;
+            }
+        }
+    }
+
+    if strict {
+        if nums.iter().any(|v| !v.is_finite()) { return None; }
+        // In DM/DMS, all but the last component must be integral and
+        // minutes/seconds must be in [0,60). The degree sign applies to
+        // the whole axis, including negative zero degrees.
+        let components = match nums.len() { 4 => 2, 6 => 3, _ => 0 };
+        if components != 0 {
+            for axis in nums.chunks_exact(components) {
+                if axis[..components-1].iter().any(|v| v.fract() != 0.0)
+                    || axis[1..].iter().any(|v| !(0.0..60.0).contains(v)) {
+                    return None;
+                }
             }
         }
     }
@@ -457,6 +491,56 @@ mod coordinate_input_tests {
         let (actual_lat, actual_lon) = parse_coords(input, None, 0.0).unwrap();
         assert!((actual_lat - lat).abs() < 1e-9, "latitude for {input}: {actual_lat}");
         assert!((actual_lon - lon).abs() < 1e-9, "longitude for {input}: {actual_lon}");
+    }
+
+    #[test]
+    fn global_search_coordinates_use_all_existing_formats() {
+        let expected = (54.7513, 83.057766);
+        for input in ["54.7513, 83.057766", "54,7513 83,057766", "54.7513 83.057766",
+            "N 54.7513 E 83.057766", "54.7513 N 83.057766 E", "5e1 8e1"] {
+            let legacy = parse_coords(input, None, 0.0).unwrap();
+            assert_eq!(parse_search_coords(input, None, 0.0), Some(legacy), "{input}");
+        }
+        for (lat, lon) in [expected, (-0.5, -0.25), (0.0, 0.0), (-54.5, 179.99)] {
+            for format in [coord::CoordFormat::Decimal, coord::CoordFormat::DegMin, coord::CoordFormat::DegMinSec] {
+                for input in [coord::format_pair(lat, lon, format), format_coordinate_menu_pair(lat, lon, format)] {
+                    let (a,b) = parse_search_coords(&input, None, 0.0).unwrap();
+                    assert!((a-lat).abs() <= 2e-6 && (b-lon).abs() <= 2e-6, "{input}");
+                }
+            }
+        }
+        for input in ["54o45.078' 83o03.466'", "54o44'40.25'' 83o03'43.75''",
+            "54°44′40.25″ 83°03′43.75″", "С 54°44′40,25″ В 83°03′43,75″",
+            "-0°30′ -0°15′", "55 26.5 82 12.25", "55 26 34.87 82 12 10.5"] {
+            assert_eq!(parse_search_coords(input, None, 0.0), parse_coords(input, None, 0.0), "{input}");
+            assert!(parse_search_coords(input, None, 0.0).is_some(), "{input}");
+        }
+    }
+
+    #[test]
+    fn global_search_rejects_partial_and_invalid_coordinate_expressions() {
+        for input in ["Фантом", "20261208_Lisa2_Fantom", "55 82 track", "55 82 мусор",
+            "55 # 82", "55 82 5", "91 82", "55 181", "55 -181", "55 60 82 0",
+            "55 -1 82 0", "55.5 1 82 0", "55 1.5 0 82 0 0", "55 0 60 82 0 0",
+            "55 NaN", "NaN 82", "55 inf", "N 54°60′ E 83°3′", "N 54° E 83° garbage"] {
+            assert!(parse_search_coords(input, None, 0.0).is_none(), "{input}");
+        }
+        assert_eq!(parse_search_coords("90 -180", None, 0.0), Some((90.0,-180.0)));
+        // Strict recognition does not change the existing coordinate editor.
+        assert_eq!(parse_coords("55 # 82", None, 0.0), Some((55.0,82.0)));
+    }
+
+    #[test]
+    fn global_search_coordinates_resolve_complete_grid_queries() {
+        let node = Node { name: "H12".into(), lat: 54.945816, lon: 83.084312 };
+        let grid = Grid { nodes: vec![node.clone()] };
+        assert_eq!(parse_search_coords("h12", Some(&grid), 8.0), Some((node.lat,node.lon)));
+        assert_eq!(parse_search_coords("H12 120 110", Some(&grid), 8.0),
+            Some(grid::locate_observer(&node,120.0,110.0,8.0)));
+        for input in ["H12 120", "H12 120 110 track", "H12 120 -1", "H12 inf 110", "H12 120 NaN", "H13"] {
+            assert!(parse_search_coords(input, Some(&grid), 8.0).is_none(), "{input}");
+        }
+        assert!(parse_search_coords("H12", None, 0.0).is_none());
     }
 
     #[test]

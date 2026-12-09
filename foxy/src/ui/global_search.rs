@@ -1,5 +1,5 @@
 use crate::{App,Message,t};
-use crate::global_search::{MIN_CHARS,session_objects::{Hit,Kind as SessionKind}};
+use crate::global_search::{CoordinateHit,MIN_CHARS,session_objects::{Hit,Kind as SessionKind}};
 use garminimg::index::{classification::ObjectClass, ranking::Visibility};
 use iced::{Alignment,Color,Element,Length,Theme};
 use iced::widget::{button,column,container,row,scrollable,text,text_input};
@@ -155,6 +155,8 @@ pub(crate) fn report_search_distance_colors(theme:&Theme,results:&crate::global_
         }
     };
     let valid=|v:f64|v.is_finite() && v>=0.0;
+    report("coordinate",results.coordinate.iter().filter_map(|hit|
+        hit.distance_metres.filter(|m|valid(*m)).map(|m|(0,m))).collect());
     report("session",results.session_rows.iter().enumerate().filter_map(|(i,hit)|
         hit.distance_metres.filter(|m|valid(*m)).map(|m|(i,m))).collect());
     report("img",results.rows.iter().enumerate().filter_map(|(i,hit)|
@@ -205,6 +207,21 @@ impl App {
         container(result_row).width(Length::Fill).padding([0,2]).style(result_background).into()
     }
 
+    fn view_coordinate_result(&self,hit:&CoordinateHit)->Element<'_,Message> {
+        let can_navigate=hit.target().is_some();
+        let suffix=if can_navigate {String::new()} else {
+            format!("| {}",t!("global_search_coordinate_outside_map"))
+        };
+        let subtitle=result_subtitle(t!("search_source_coordinate"),hit.distance_metres,suffix,&self.theme);
+        let content=column![text(hit.label()).size(14),subtitle].spacing(2).width(Length::Fill);
+        let line=row![lucide_iced::themed_icon(lucide_iced::bytes::MAP_PIN,20.0),content]
+            .align_y(Alignment::Center).spacing(8).width(Length::Fill);
+        let mut main=button(line).width(Length::Fill).padding([5,8]).style(result_button);
+        if can_navigate {main=main.on_press(Message::GlobalSearchSelect(self.global_search.revision,0,None));}
+        container(row![main].width(Length::Fill)).width(Length::Fill).padding([0,2])
+            .style(result_background).into()
+    }
+
     fn view_global_search_popup(&self)->Element<'_,Message> {
         let state=&self.global_search;
         let mut header=column![].spacing(3);
@@ -213,6 +230,10 @@ impl App {
             header=header.push(text(t!("global_search_hint")).size(13));
         } else if state.error {
             header=header.push(text(t!("global_search_error")).size(13));
+        } else if let Some(hit)=state.results.as_ref().and_then(|r|r.coordinate.as_ref()) {
+            // A coordinate is independent of IMG availability or progress.
+            header=header.push(text(crate::tf!("global_search_count",shown=1,total=1)).size(13));
+            list=list.push(self.view_coordinate_result(hit));
         } else if let Some(results)=&state.results {
             if results.img_error || self.garmin.search.failed() {
                 header=header.push(text(t!("garmin_index_error")).size(12));
