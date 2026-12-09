@@ -1,4 +1,4 @@
-//! Regional Garmin basemap. One background job, current and previous frames.
+//! Regional Garmin basemap. One rendering/open worker, current and previous frames.
 //! Geometry uses tiny-skia with a tile cache; cached label sprites are shaped
 //! by usvg/resvg. Full-SVG diagnostics remain in the garminimg library.
 use std::{path::PathBuf, sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
@@ -31,6 +31,9 @@ impl Map {
         // its own Arcs until it exits; a future render starts with empty caches.
         self.text_cache=Default::default();
         self.tile_cache=Default::default();
+    }
+    pub fn index_options(&self) -> garminimg::index::IndexOptions {
+        garminimg::index::IndexOptions { liza_water_codes: self.liza_tooltips, ..Default::default() }
     }
     pub fn name(&self) -> String {
         self.path.file_name().unwrap_or(self.path.as_os_str()).to_string_lossy().into_owned()
@@ -280,6 +283,7 @@ fn render_frame(map:&Map,viewport:Viewport,cancel:&AtomicBool)->Result<Option<Re
 #[derive(Default)]
 pub(crate) struct State {
     pub map:Option<Map>,
+    pub search:crate::garmin_search::State,
     pub active:bool,
     pub pending:Option<PathBuf>,
     opening:bool,
@@ -332,6 +336,7 @@ impl State {
         // Do not clear busy: an in-flight job still owns the worker slot.
     }
     pub fn clear(&mut self) {
+        self.search.clear();
         self.opening=false; self.pending=None;
         self.deactivate(); self.map=None; self.error=None;
     }
@@ -587,6 +592,20 @@ mod tests {
         assert!(s.busy);
         assert_eq!(s.finish_open(generation),None);
         assert!(!s.busy);
+    }
+    #[test] fn search_job_survives_basemap_switch_but_not_map_replacement() {
+        let mut s=State::default();
+        s.search.request("old.img".into(), Default::default());
+        let (id, _, cancel)=s.search.begin().unwrap();
+        s.active=true;
+        s.deactivate();
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert_eq!(s.search.status_key(),Some("garmin_index_preparing"));
+        s.request_open("new.img".into(),false);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!s.search.finish(id, Err("obsolete".into())));
+        assert!(s.search.status_key().is_none());
+        assert!(s.search.begin().is_none());
     }
     #[test] fn clearing_never_releases_inflight_worker_slot() {
         let mut s=State::default();s.busy=true;s.request_open("map.img".into(),true);let id=s.generation;

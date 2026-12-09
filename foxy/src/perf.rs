@@ -290,6 +290,7 @@ impl Perf {
             lines.push(format!("IMG: {}: {count} / {:.2} MiB",t!("perf_img_cache"),mib(bytes)));
             lines.extend(timings);
         }
+        if let Some(index_report) = app.garmin.search.report() { lines.push(index_report); }
         *self.report.borrow_mut() = lines.join("\n");
     }
 

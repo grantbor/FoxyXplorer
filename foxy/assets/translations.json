@@ -3146,5 +3146,293 @@
   "new_track_name": {
     "ru": "Новый трек #{id}",
     "en": "New track #{id}"
+  },
+  "garmin_index_preparing": {
+    "ru": "Подготовка индекса IMG…",
+    "en": "Preparing IMG search index…"
+  },
+  "garmin_index_error": {
+    "ru": "Ошибка индекса IMG",
+    "en": "IMG search index failed"
+  },
+  "garmin_index_memory_only": {
+    "ru": "Индекс IMG только в памяти",
+    "en": "IMG index in memory only"
+  },
+  "garmin_index_loaded": {
+    "ru": "Индекс загружен",
+    "en": "Index loaded"
+  },
+  "garmin_index_saved": {
+    "ru": "Индекс построен и сохранён",
+    "en": "Index built and saved"
+  },
+  "garmin_index_cancelling": {
+    "ru": "Отмена индексирования IMG",
+    "en": "Cancelling IMG indexing"
+  },
+  "perf_img_index_counts": {
+    "ru": "Названия / записи",
+    "en": "Names / entries"
+  },
+  "perf_img_index_times": {
+    "ru": "Сигнатура / загрузка или построение / сохранение / всего",
+    "en": "Fingerprint / load or build / save / total"
+  },
+  "global_search_placeholder": {
+    "ru": "Глобальный поиск",
+    "en": "Global search"
+  },
+  "global_search_hint": {
+    "ru": "Введите не менее 2 символов",
+    "en": "Enter at least 2 characters"
+  },
+  "global_search_no_img": {
+    "ru": "Карта IMG не подключена",
+    "en": "No IMG map configured"
+  },
+  "global_search_error": {
+    "ru": "Ошибка поиска",
+    "en": "Search failed"
+  },
+  "global_search_empty": {
+    "ru": "Ничего не найдено",
+    "en": "No results"
+  },
+  "global_search_count": {
+    "ru": "Показано {shown} из {total}",
+    "en": "Showing {shown} of {total}"
+  },
+  "global_search_broad": {
+    "ru": "Слишком широкий запрос: без группировки",
+    "en": "Query too broad: grouping skipped"
+  },
+  "global_search_refine": {
+    "ru": "Уточните запрос для сокращения выдачи",
+    "en": "Refine the query for fewer results"
+  },
+  "global_search_running": {
+    "ru": "Поиск…",
+    "en": "Searching…"
+  },
+  "global_search_to_anchor": {
+    "ru": "до метки",
+    "en": "to anchor"
+  },
+  "global_search_expand": {
+    "ru": "Развернуть",
+    "en": "Expand"
+  },
+  "global_search_collapse": {
+    "ru": "Свернуть",
+    "en": "Collapse"
+  },
+  "global_search_fit_object": {
+    "ru": "Вместить объект в экран",
+    "en": "Fit object to screen"
+  },
+  "global_search_visible": {
+    "ru": "на экране",
+    "en": "in view"
+  },
+  "global_search_culvert_collection": {
+    "ru": "Водопропускные сооружения",
+    "en": "Culverts"
+  },
+  "global_search_collection_count": {
+    "ru": "Объектов: {count}",
+    "en": "Objects: {count}"
+  },
+  "search_source_waypoint": {
+    "ru": "Путевая точка",
+    "en": "Waypoint"
+  },
+  "search_source_track": {
+    "ru": "Трек",
+    "en": "Track"
+  },
+  "search_source_circle": {
+    "ru": "Окружность",
+    "en": "Circle"
+  },
+  "search_source_polygon": {
+    "ru": "Многоугольник",
+    "en": "Polygon"
+  },
+  "global_search_session_hidden": {
+    "ru": "скрыт",
+    "en": "hidden"
+  },
+  "global_search_session_no_position": {
+    "ru": "нет координат",
+    "en": "no coordinates"
+  },
+  "global_search_matched_description": {
+    "ru": "Описание",
+    "en": "Description"
+  },
+  "search_source_coordinate": {
+    "ru": "Координаты",
+    "en": "Coordinates"
+  },
+  "search_class_settlement": {
+    "ru": "Населённый пункт",
+    "en": "Settlement"
+  },
+  "search_class_neighbourhood": {
+    "ru": "Микрорайон",
+    "en": "Neighbourhood"
+  },
+  "search_class_road": {
+    "ru": "Дорога / улица",
+    "en": "Road / street"
+  },
+  "search_class_trail": {
+    "ru": "Тропа",
+    "en": "Trail"
+  },
+  "search_class_watercourse": {
+    "ru": "Водоток",
+    "en": "Watercourse"
+  },
+  "search_class_waterbody": {
+    "ru": "Водоём",
+    "en": "Water body"
+  },
+  "search_class_water_feature": {
+    "ru": "Водный объект",
+    "en": "Water feature"
+  },
+  "search_class_spring": {
+    "ru": "Родник",
+    "en": "Spring"
+  },
+  "search_class_wetland": {
+    "ru": "Болото",
+    "en": "Wetland"
+  },
+  "search_class_railway": {
+    "ru": "Железная дорога",
+    "en": "Railway"
+  },
+  "search_class_railway_station": {
+    "ru": "Ж/д станция",
+    "en": "Railway station"
+  },
+  "search_class_metro_station": {
+    "ru": "Станция метро",
+    "en": "Metro station"
+  },
+  "search_class_metro_entrance": {
+    "ru": "Вход в метро",
+    "en": "Metro entrance"
+  },
+  "search_class_transit_stop": {
+    "ru": "Остановка",
+    "en": "Transit stop"
+  },
+  "search_class_airport": {
+    "ru": "Аэропорт",
+    "en": "Airport"
+  },
+  "search_class_ferry": {
+    "ru": "Паром",
+    "en": "Ferry"
+  },
+  "search_class_transport": {
+    "ru": "Транспорт",
+    "en": "Transport"
+  },
+  "search_class_locality": {
+    "ru": "Урочище",
+    "en": "Locality"
+  },
+  "search_class_forest": {
+    "ru": "Лес",
+    "en": "Forest"
+  },
+  "search_class_terrain": {
+    "ru": "Рельеф",
+    "en": "Terrain"
+  },
+  "search_class_park": {
+    "ru": "Парк",
+    "en": "Park"
+  },
+  "search_class_bridge": {
+    "ru": "Мост",
+    "en": "Bridge"
+  },
+  "search_class_culvert": {
+    "ru": "Водопропускное сооружение",
+    "en": "Culvert"
+  },
+  "search_class_pipeline": {
+    "ru": "Трубопровод",
+    "en": "Pipeline"
+  },
+  "search_class_power_line": {
+    "ru": "Линия электропередачи",
+    "en": "Power line"
+  },
+  "search_class_building": {
+    "ru": "Здание",
+    "en": "Building"
+  },
+  "search_class_drinking_water": {
+    "ru": "Питьевая вода",
+    "en": "Drinking water"
+  },
+  "search_class_infrastructure": {
+    "ru": "Инфраструктура",
+    "en": "Infrastructure"
+  },
+  "search_class_medical": {
+    "ru": "Медицина",
+    "en": "Medical"
+  },
+  "search_class_emergency": {
+    "ru": "Экстренная служба",
+    "en": "Emergency service"
+  },
+  "search_class_fuel": {
+    "ru": "Заправка",
+    "en": "Fuel"
+  },
+  "search_class_service": {
+    "ru": "Услуги",
+    "en": "Service"
+  },
+  "search_class_religious": {
+    "ru": "Религиозный объект",
+    "en": "Religious site"
+  },
+  "search_class_monument": {
+    "ru": "Памятник",
+    "en": "Monument"
+  },
+  "search_class_cemetery": {
+    "ru": "Кладбище",
+    "en": "Cemetery"
+  },
+  "search_class_poi": {
+    "ru": "Ориентир",
+    "en": "POI"
+  },
+  "search_class_address": {
+    "ru": "Адрес",
+    "en": "Address"
+  },
+  "search_class_boundary": {
+    "ru": "Граница",
+    "en": "Boundary"
+  },
+  "search_class_map_background": {
+    "ru": "Фон карты",
+    "en": "Map background"
+  },
+  "search_class_unknown": {
+    "ru": "Неизвестный тип",
+    "en": "Unknown type"
   }
 }

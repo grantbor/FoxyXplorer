@@ -100,3 +100,16 @@ ETag, Last-Modified, Cache-Control, Expires, Date и Age. Успешный 304
 Для ручной проверки: переключить подложки, повторно посетить область,
 перезапустить приложение и проверить `.http-meta`; с отключённой сетью
 убедиться, что доступные сохранённые тайлы показываются, кроме запрещённых политикой сервера. Не удалять кэш для проверки обычного повторного просмотра.
+
+### IMG search-index preparation
+
+The configured IMG is indexed independently of the visible basemap. The report
+shows preparation/cancellation or the index origin (sidecar hit, built and
+saved, or memory only), name/entry counts, estimated retained heap MiB, and
+fingerprint, load/build, save and total durations. A completed index reports
+its most recent preparation, not geometry render times or process RSS. On a
+cache miss the load attempt also contributes to the total; a save can include
+a second source fingerprint. Error details and map paths are not included.
+Use a fresh sidecar name or move the existing `.img.idx` out of the directory
+while the app is closed to measure the initial build separately from a hit.
+See `img-index.md` for limits and cancellation behavior.

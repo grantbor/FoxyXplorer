@@ -1271,6 +1271,10 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                 let (mx, my) = merc_of(lon, lat);
                 draw_crosshair(frame, to_screen(mx, my));
             }
+            if let Some((lon, lat, _)) = app.global_search.marker {
+                let (mx, my) = merc_of(lon, lat);
+                draw_crosshair(frame, to_screen(mx, my));
+            }
 
             // ==========================================
             // Stored circle measurements and the independent editing preview.
