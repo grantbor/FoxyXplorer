@@ -36,6 +36,7 @@ impl Bounds {
 #[derive(Clone, Copy)]
 struct Style { color: [u8; 3], fill: Option<[u8; 3]>, width: f32, closed: bool }
 struct Part { points: Vec<Point>, bounds: Bounds, style: Style, grid: bool }
+#[derive(Clone, Copy)]
 struct Marker { position: Point, color: [u8; 3], grid: bool }
 
 #[derive(Default)]
@@ -49,6 +50,7 @@ pub struct Geometry {
 #[derive(Default, Debug, Clone, Copy)]
 pub struct DrawStats {
     pub parts: usize, pub vertices: usize, pub markers: usize,
+    pub polygon_parts: usize,
     pub clear_ms: f64,
     pub polygon_ms: f64, pub track_ms: f64, pub grid_line_ms: f64,
     pub track_lod_ms: f64,
@@ -391,14 +393,71 @@ fn append_line_commands(commands: &mut String, points: &[Point], pixel: impl Fn(
     segments
 }
 
-// S3.9: simplified line-only scene at a fixed, oversampled reference
-// scale. LOD is applied once to whole parts, never independently per tile.
+// Clip only the polygon fill in f64. The clip boundary is outside the
+// displayed tile. The outline uses the original ring, not artificial edges.
+fn clip_polygon_fill(mut points: Vec<Point>, v: Viewport) -> Vec<Point> {
+    for (axis, limit, lower) in [(0,0.0,true),(0,v.w,false),(1,0.0,true),(1,v.h,false)] {
+        let coord = |p: Point| if axis == 0 { p.0 } else { p.1 };
+        let inside = |p: Point| if lower { coord(p) >= limit } else { coord(p) <= limit };
+        let Some(mut a) = points.last().copied() else { break; };
+        let mut output = Vec::new();
+        for b in points {
+            let (ai,bi) = (inside(a),inside(b));
+            if ai != bi {
+                let t = (limit-coord(a))/(coord(b)-coord(a));
+                output.push(if axis == 0 { (limit,a.1+(b.1-a.1)*t) }
+                            else { (a.0+(b.0-a.0)*t,limit) });
+            }
+            if bi { output.push(b); }
+            a = b;
+        }
+        points = output;
+    }
+    points
+}
+fn closed_path(points: &[Point]) -> Option<tiny_skia::Path> {
+    if points.len() < 3 { return None; }
+    let mut b = PathBuilder::new();
+    b.move_to(points[0].0 as f32,points[0].1 as f32);
+    for &(x,y) in &points[1..] { b.line_to(x as f32,y as f32); }
+    b.close();
+    b.finish()
+}
+fn polygon_outline(points: &[Point], v: Viewport) -> Option<tiny_skia::Path> {
+    // Rotate to an offscreen vertex when clipping is needed. A real join
+    // inside the tile should not become two caps at the start/end of a ring.
+    let outside = |(x,y): Point| x < -GRID_CLIP_PAD || x > v.w+GRID_CLIP_PAD
+        || y < -GRID_CLIP_PAD || y > v.h+GRID_CLIP_PAD;
+    let Some(start) = points.iter().position(|&p| outside(p)) else { return closed_path(points); };
+    let mut b = PathBuilder::new();
+    let mut join = false;
+    for i in 0..points.len() {
+        let a = points[(start+i)%points.len()];
+        let z = points[(start+i+1)%points.len()];
+        let Some((a,z,starts,ends)) = clip_grid_edge(a,z,v) else { join=false; continue; };
+        if !join || !starts { b.move_to(a.0 as f32,a.1 as f32); }
+        b.line_to(z.0 as f32,z.1 as f32);
+        join = ends;
+    }
+    b.finish()
+}
+
+// S3.9/S3.11/S3.17: cached geometry and static grid symbols at a fixed,
+// oversampled reference scale. LOD is applied once to whole parts, never
+// independently per tile.
 struct TileLine { points: Vec<Point>, bounds: Bounds, style: Style }
-pub struct LineTileScene { lines: Vec<TileLine>, scale: f64, dpi: f64, counts: DrawStats }
+pub struct LineTileScene { lines: Vec<TileLine>, grid_markers: Vec<Marker>, scale: f64, dpi: f64, counts: DrawStats }
 impl LineTileScene {
+    // Approximate owned heap storage, excluding allocator and Vec headers.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.lines.capacity() * std::mem::size_of::<TileLine>()
+            + self.lines.iter().map(|line| line.points.capacity() * std::mem::size_of::<Point>()).sum::<usize>()
+            + self.grid_markers.capacity() * std::mem::size_of::<Marker>()
+    }
     pub fn add_stats(&self, stats: &mut DrawStats) {
         // Counts refer to the whole cached input scene, not visible tiles.
         stats.parts += self.counts.parts;
+        stats.polygon_parts += self.counts.polygon_parts;
         stats.vertices += self.counts.vertices;
         stats.track_source_vertices += self.counts.track_source_vertices;
         stats.track_drawn_vertices += self.counts.track_drawn_vertices;
@@ -415,6 +474,24 @@ impl LineTileScene {
         let v = Viewport { w:f64::from(dim),h:f64::from(dim),dpi:1.0 };
         let mut pixmap = None;
         for line in self.lines.iter().filter(|l| l.bounds.intersects(bounds)) {
+            if line.style.closed {
+                let mut points: Vec<_> = line.points.iter().copied().map(|p| pixel(p)).collect();
+                if points.len() > 1 && points.first() == points.last() { points.pop(); }
+                if points.len() < 3 { continue; }
+                if let Some(fill) = line.style.fill {
+                    if let Some(path) = closed_path(&clip_polygon_fill(points.clone(),v)) {
+                        if pixmap.is_none() { pixmap=Some(Pixmap::new(dim,dim).ok_or("polygon tile allocation failed")?); }
+                        pixmap.as_mut().expect("tile pixels").fill_path(&path,&paint(fill,64),
+                            FillRule::EvenOdd,Transform::identity(),None);
+                    }
+                }
+                if let Some(path) = polygon_outline(&points,v) {
+                    if pixmap.is_none() { pixmap=Some(Pixmap::new(dim,dim).ok_or("polygon tile allocation failed")?); }
+                    pixmap.as_mut().expect("tile pixels").stroke_path(&path,&paint(line.style.color,255),
+                        &stroke((line.style.width*self.dpi as f32).max(0.5)),Transform::identity(),None);
+                }
+                continue;
+            }
             let mut path = PathBuilder::new();
             let mut join = false;
             let mut any = false;
@@ -432,6 +509,15 @@ impl LineTileScene {
                     &stroke((line.style.width*self.dpi as f32).max(0.5)),Transform::identity(),None);
             }
         }
+        // S3.11: optional static grid symbols share the same tile and padding
+        // as the lines. Paint the whole symbol on either side of a tile edge,
+        // then crop, so nodes on tile boundaries are not clipped or doubled.
+        for marker in self.grid_markers.iter().filter(|m| bounds.contains(m.position)) {
+            let (x,y) = pixel(marker.position);
+            if pixmap.is_none() { pixmap=Some(Pixmap::new(dim,dim).ok_or("line tile allocation failed")?); }
+            draw_marker(&mut pixmap.as_mut().expect("tile pixels").as_mut(), marker,
+                x as f32, y as f32, self.dpi as f32);
+        }
         let Some(pixmap) = pixmap else { return Ok(None); };
         let mut bytes = Vec::with_capacity(side as usize*side as usize*4);
         for y in pad..pad+side {
@@ -443,31 +529,40 @@ impl LineTileScene {
 }
 
 impl Geometry {
-    pub fn line_tile_scene(&self, scale: f64, dpi: f64, lod: bool) -> LineTileScene {
+    pub fn line_tile_scene(&self, scale: f64, dpi: f64, lod: bool, tiled_grid_markers: bool) -> LineTileScene {
         let mut lines = Vec::new();
         let mut counts = DrawStats::default();
-        // Match native-grid/native-track stacking: grid first, then tracks
-        // in source order. Markers stay in their independent native model.
-        for grid in [true,false] {
-            for part in self.parts.iter().filter(|p| p.grid==grid && !p.style.closed) {
+        // Polygons first in source order, then grid lines and open tracks.
+        // Optionally add static grid nodes above the lines;
+        // ordinary waypoints remain in their independent native model, above
+        // the cached grid nodes in this experimental mode.
+        for (closed,grid) in [(true,false),(false,true),(false,false)] {
+            for part in self.parts.iter().filter(|p| p.grid==grid && p.style.closed==closed) {
                 let mut points = Vec::new();
-                if lod && !grid { simplify_track(&part.points,TRACK_LOD_PX/scale,&mut points); }
+                if lod && !grid && !closed { simplify_track(&part.points,TRACK_LOD_PX/scale,&mut points); }
                 else { points.extend_from_slice(&part.points); }
                 counts.parts += 1;
                 counts.vertices += part.points.len();
-                if !grid {
+                if closed { counts.polygon_parts += 1; }
+                if !grid && !closed {
                     counts.track_source_vertices += part.points.len();
                     counts.track_drawn_vertices += points.len();
                 }
                 lines.push(TileLine { points,bounds:part.bounds,style:part.style });
             }
         }
-        LineTileScene { lines,scale,dpi,counts }
+        let grid_markers = if tiled_grid_markers {
+            self.markers.iter().copied().filter(|m| m.grid).collect()
+        } else { Vec::new() };
+        LineTileScene { lines,grid_markers,scale,dpi,counts }
     }
-    /// Skip the full-size raster only when every other layer is already
-    /// native. The existing native-track checks protect polygon ordering.
-    pub fn native_markers_blocker(&self, native_tracks: bool) -> Option<&'static str> {
-        if !native_tracks { return Some("native tracks are required"); }
+    pub fn has_polygon_parts(&self) -> bool {
+        self.parts.iter().any(|p| p.style.closed)
+    }
+    /// Skip the full-size raster only when native paths or geometry tiles
+    /// already draw all other layers.
+    pub fn native_markers_blocker(&self, other_layers_ready: bool) -> Option<&'static str> {
+        if !other_layers_ready { return Some("native tracks or geometry tiles are required"); }
         if self.markers.len() > MAX_NATIVE_MARKERS {
             return Some("native marker count limit exceeded");
         }
@@ -482,6 +577,13 @@ impl Geometry {
     /// Same padded viewport, source order, pixel snapping and virtual raster
     /// scaling as the sprite raster mode. No full-size image is allocated.
     pub fn native_markers(&self, v: Viewport, c: Camera, r: Raster, stats: &mut DrawStats) -> Vec<NativeMarker> {
+        self.native_markers_filtered(v,c,r,stats,false)
+    }
+
+    /// In tiled-grid mode count all visible source markers, but submit only
+    /// the ordinary waypoints as individual Slint Image items.
+    pub fn native_markers_filtered(&self, v: Viewport, c: Camera, r: Raster, stats: &mut DrawStats,
+                                  grid_in_tiles: bool) -> Vec<NativeMarker> {
         let (cx, cy) = c.world_position();
         let size = c.world_size();
         let pad = 12.0;
@@ -490,6 +592,9 @@ impl Geometry {
         let dpi = r.sprite_dpi();
         let mut rows = Vec::new();
         for (id, m) in self.markers.iter().enumerate().filter(|(_,m)| bounds.contains(m.position)) {
+            stats.markers += 1;
+            if m.grid { stats.grid_markers += 1; } else { stats.waypoint_markers += 1; }
+            if grid_in_tiles && m.grid { continue; }
             let (x,y) = m.position;
             let x = ((x-cx)*size+v.w/2.0)*r.sx;
             let y = ((y-cy)*size+v.h/2.0)*r.sy;
@@ -500,8 +605,6 @@ impl Geometry {
                 top: ((y.round()-pad)/r.sy) as f32,
                 width: (f64::from(side)/r.sx) as f32,
                 height: (f64::from(side)/r.sy) as f32 });
-            stats.markers += 1;
-            if m.grid { stats.grid_markers += 1; } else { stats.waypoint_markers += 1; }
         }
         rows
     }
@@ -756,6 +859,14 @@ impl Geometry {
         }
         Ok(())
     }
+    /// Diagnostic-only filter, applied once to the loaded in-memory scene.
+    /// Keep all line parts and ordinary markers, including their source order.
+    pub fn remove_grid_markers(&mut self) -> usize {
+        let before = self.markers.len();
+        self.markers.retain(|marker| !marker.grid);
+        self.grid_nodes = 0;
+        before - self.markers.len()
+    }
     pub fn available(&self) -> bool { !self.parts.is_empty() || !self.markers.is_empty() }
     pub fn report(&self) {
         println!("[slint-s3] files={} tracks={} polygons={} waypoints={} grid_parts={} grid_nodes={} parts={} vertices={} markers={} skipped={} projected_mib={:.2}",
@@ -813,6 +924,7 @@ impl Geometry {
                     if let Some(fill) = part.style.fill { pixmap.fill_path(&path, &paint(fill, 64), FillRule::EvenOdd, tx, None); }
                     pixmap.stroke_path(&path, &paint(part.style.color, 255), &stroke((part.style.width*dpi).max(0.5)), tx, None);
                     stats.parts += 1; stats.vertices += part.points.len();
+                    if closed { stats.polygon_parts += 1; }
                 }
                 let ms = part_start.elapsed().as_secs_f64() * 1000.0;
                 if part.grid { stats.grid_line_ms += ms; }
@@ -854,7 +966,7 @@ mod tests {
         let points = vec![(0.0,0.25),(1.0,0.25)];
         g.parts.push(Part { bounds:Bounds::of(&points).unwrap(),points,
             style:Style { color:[220,20,20],fill:None,width:3.0,closed:false },grid:false });
-        let scene = g.line_tile_scene(1024.0,1.0,true);
+        let scene = g.line_tile_scene(1024.0,1.0,true,false);
         let a = scene.render(0.0,0.0,512).unwrap().unwrap();
         let b = scene.render(512.0,0.0,512).unwrap().unwrap();
         for y in 250..262 {
@@ -863,6 +975,75 @@ mod tests {
         assert!(a[(256*512+511)*4+3]>0);
         assert!(b[256*512*4+3]>0);
         assert!(scene.render(0.0,512.0,512).unwrap().is_none());
+    }
+    #[test]
+    fn polygon_tiles_keep_fill_and_real_outline() {
+        let mut g = Geometry::default();
+        let points = vec![(0.125,0.125),(0.875,0.125),(0.875,0.875),(0.125,0.875)];
+        g.parts.push(Part { bounds:Bounds::of(&points).unwrap(),points,
+            style:Style { color:[220,20,20],fill:Some([10,120,200]),width:4.0,closed:true },grid:false });
+        assert!(g.has_polygon_parts());
+        let scene = g.line_tile_scene(1024.0,1.0,true,false);
+        let mut stats = DrawStats::default();
+        scene.add_stats(&mut stats);
+        assert_eq!((stats.parts,stats.polygon_parts,stats.vertices,stats.track_source_vertices),(1,1,4,0));
+        let interior = scene.render(384.0,384.0,256).unwrap().unwrap();
+        assert!(interior.chunks_exact(4).all(|p| p[3]==64)); // no artificial border
+        let edge = scene.render(0.0,384.0,256).unwrap().unwrap();
+        assert_eq!(edge[(128*256+64)*4+3],0);
+        assert_eq!(edge[(128*256+128)*4+3],255); // closing edge
+        assert_eq!(edge[(128*256+200)*4+3],64);
+        assert!(scene.render(0.0,0.0,64).unwrap().is_none());
+        g.parts[0].style.fill=None;
+        let hollow=g.line_tile_scene(1024.0,1.0,true,false);
+        assert!(hollow.render(384.0,384.0,256).unwrap().is_none());
+    }
+    #[test]
+    fn concave_polygon_fill_and_outline_cross_tile_edges() {
+        let mut g=Geometry::default();
+        let points=vec![(0.125,0.125),(0.875,0.125),(0.875,0.375),(0.375,0.375),
+                        (0.375,0.875),(0.125,0.875),(0.125,0.125)];
+        g.parts.push(Part {bounds:Bounds::of(&points).unwrap(),points,
+            style:Style {color:[220,20,20],fill:Some([10,120,200]),width:4.0,closed:true},grid:false});
+        let scene=g.line_tile_scene(1024.0,1.0,true,false);
+        let whole=scene.render(0.0,0.0,1024).unwrap().unwrap();
+        for ty in 0..4usize { for tx in 0..4usize {
+            let part=scene.render((tx*256) as f64,(ty*256) as f64,256).unwrap();
+            let part=part.unwrap_or_else(||vec![0;256*256*4]);
+            for y in 0..256usize {
+                let a=((ty*256+y)*1024+tx*256)*4;
+                assert_eq!(&part[y*256*4..(y+1)*256*4],&whole[a..a+256*4]);
+            }
+        }}
+    }
+    #[test]
+    fn tiled_grid_nodes_cross_tile_edges_and_waypoints_stay_native() {
+        let mut g = Geometry::default();
+        g.markers.push(Marker { position:(0.5,0.5),color:[70,95,95],grid:true });
+        g.markers.push(Marker { position:(0.25,0.25),color:[220,20,20],grid:false });
+        let old = g.line_tile_scene(1024.0,1.25,false,false);
+        assert!(old.render(0.0,0.0,512).unwrap().is_none());
+        let scene = g.line_tile_scene(1024.0,1.25,false,true);
+        // The grid node is exactly at the intersection of four tiles.
+        let whole = scene.render(0.0,0.0,1024).unwrap().unwrap();
+        for ty in 0..2usize { for tx in 0..2usize {
+            let part = scene.render((tx*512) as f64,(ty*512) as f64,512).unwrap().unwrap();
+            assert!(part.chunks_exact(4).any(|p| p[3] != 0));
+            for y in 0..512usize {
+                let a = ((ty*512+y)*1024+tx*512)*4;
+                assert_eq!(&part[y*512*4..(y+1)*512*4],&whole[a..a+512*4]);
+            }
+        }}
+        assert_eq!(whole[(256*1024+256)*4+3],0); // waypoint not baked
+        assert!(scene.render(1024.0,0.0,512).unwrap().is_none());
+        let c = Camera::from_lat_lon(0.0,0.0,0.0).unwrap();
+        let v = Viewport::new(300.0,300.0,1.25).unwrap();
+        let r = Raster::new(v);
+        let mut stats = DrawStats::default();
+        let rows = g.native_markers_filtered(v,c,r,&mut stats,true);
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].id,1);
+        assert_eq!((stats.markers,stats.grid_markers,stats.waypoint_markers),(2,1,1));
     }
     #[test]
     fn preserves_segments_and_rejects_dateline_chord() {
@@ -1033,6 +1214,29 @@ mod tests {
         assert!(g.native_grid_supported());
         g.parts[0].points.resize(MAX_NATIVE_GRID_VERTICES+1, (0.5,0.5));
         assert!(!g.native_grid_supported());
+    }
+    #[test]
+    fn diagnostic_grid_marker_filter_preserves_lines_and_waypoints() {
+        let c = Camera::from_lat_lon(54.0,83.0,13.0).unwrap();
+        let v = Viewport::new(200.0,200.0,1.25).unwrap();
+        let r = Raster::new(v);
+        let mut g = load_gpx("<gpx><wpt lat='54' lon='83'/></gpx>");
+        let grid = geoio::gpx::read(b"<gpx><trk><trkseg><trkpt lat='54' lon='83'/><trkpt lat='54.001' lon='83.001'/></trkseg></trk><wpt lat='54' lon='83'/></gpx>").unwrap();
+        g.add(grid, true).unwrap();
+        let commands = g.native_grid(v,c).commands;
+        let mut before = DrawStats::default();
+        assert_eq!(g.native_markers(v,c,r,&mut before).len(), 2);
+        assert_eq!((before.waypoint_markers,before.grid_markers), (1,1));
+        assert_eq!(g.remove_grid_markers(), 1);
+        assert_eq!(g.remove_grid_markers(), 0);
+        assert_eq!(g.native_grid(v,c).commands, commands);
+        assert_eq!((g.parts.len(),g.grid_parts,g.vertices,g.waypoints,g.grid_nodes), (1,1,2,1,0));
+        let mut after = DrawStats::default();
+        assert_eq!(g.native_markers(v,c,r,&mut after).len(), 1);
+        assert_eq!((after.waypoint_markers,after.grid_markers), (1,0));
+        let mut bytes = vec![0; r.width as usize*r.height as usize*4];
+        let raster = g.draw(&mut bytes,r,v,c,None,false,false,false);
+        assert_eq!((raster.parts,raster.vertices,raster.waypoint_markers,raster.grid_markers), (1,2,1,0));
     }
     #[test]
     fn native_track_paths_keep_styles_parts_and_markers() {

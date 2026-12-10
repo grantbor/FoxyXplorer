@@ -512,3 +512,249 @@ presentation. Compare overall replay throughput as well as CPU timing, and
 inspect the actual output. This remains a linear-scene experiment, without
 polygon migration or labels/selection/editing. S1 and the production app
 remain unchanged. No lockfile update needed.
+
+## S3.13: compact transparent line tiles (optional)
+
+Use the S3.11 tiled-grid-markers mode and S3.12 `--frame-probe`. Compare
+identical full-size replays with and without `--compact-line-tiles`. The
+new option removes only fully transparent outer margins of cached 512px
+line images, preserving all nonzero-alpha pixels and a two-pixel clear
+margin where available. Tile IDs, world scale, LOD and rasterization are
+unchanged. The cropped image is placed using the original tile transform.
+Check the alignment, antialiasing and tile boundaries during pan/zoom.
+
+`[perf] slint-s3 line_tile_quads` reports the estimated sum of visible
+line-image rectangle areas in physical megapixels per published update,
+with and without cropping. This is a geometric estimate, not GPU work or
+an alpha-coverage measurement. `max_cache_mib` counts cached image pixel
+bytes, not GPU memory or temporary rasterization buffers. Compare those
+numbers with `rendered_fps` and `render_wall_*` from the frame probe.
+
+## S3.14: variable line tile size (optional)
+
+Keep `--tiled-lines --tiled-grid-markers --compact-line-tiles --frame-probe`
+(and the usual native grid/track/marker options). Compare `--line-tile-size 512`,
+`--line-tile-size 256` and `--line-tile-size 128` at the same maximized size,
+DPI, camera, backend and data. Omit the new option to retain the 512px default.
+The smaller tiles use exactly the same reference raster scale, zoom band,
+LOD and marker sizes; only the world-aligned partition changes. Inspect tile
+edges, thin lines, and node symbols during pan and zoom. This experiment
+trades potentially less transparent area for more image instances and tile
+builds; neither an FPS improvement nor pixel-identical filtered output at
+fractional zoom is guaranteed.
+
+The cache's conservative entry limits are 128, 512 and 2048 respectively,
+including empty tiles, so the worst-case cached source RGBA pixel budget
+remains 128 MiB at every size (excluding transient buffers, model items and
+GPU resources). Coverage for each size is warmed outside the measured replay.
+`line_tile_coverage` reports the tile side, capacity and preparation time.
+Compare `line_tile_quads` (`side`, `mean_images`, `shown_mean_mpix`),
+`line_tiles` (`max_images`, `max_entries`, `max_cache_mib`, `builds`) and
+`slint-frame-probe`. Require 240 measured samples and zero line tile builds
+in every warmed run. Compare absolute shown area across sizes: the percentage
+reduction is relative to that size's own nonempty full-tile rectangles.
+Smaller tiles may increase cold build cost; measure coverage preparation
+separately. Basemap tile size and cache, production app, dependencies and
+replay timing are unchanged.
+
+## S3.14.1: compact replay log (optional)
+
+Add `--perf-summary` to the same experiment command. It automatically enables
+`--frame-probe`, suppresses the periodic application `[perf] slint-s2 update`
+lines and replaces the normal successful replay report with one
+`[perf] slint-summary` line. Startup, cache coverage, warnings and cancellation
+messages remain available. The Slint library's own performance output is not
+controlled here; unset `SLINT_DEBUG_PERFORMANCE` if not needed (use the same
+setting for every compared run). The summary records the *requested* backend,
+not a detection of the actual renderer. `status=unavailable` means the frame
+notifier could not be installed; `status=no-frames` means no completed renderer
+callbacks were observed. Neither is a measurement of displayed FPS.
+
+For warm comparisons, share only the summary of the second replay for each
+configuration. To investigate cold-cache costs, also share `line_tile_coverage`
+and `slint-cache coverage`. If a replay fails, include the cancellation or
+error instead. Omit `--perf-summary` for the previous full diagnostic report.
+Rendering, caching, replay motion, dependencies and the default tile size
+are unchanged.
+
+## S3.15: precomposited XYZ tiles (optional)
+
+Keep the S3.14 flags (including `--perf-summary` for one-line reports) and
+add `--composited-tiles`. This requires `--tiled-lines --tiled-grid-markers`
+and the supported native linear-scene modes. For every loaded 256px XYZ
+base tile, rasterize static tracks, grid lines and grid nodes at a 512px
+reference size aligned to that XYZ level. Where there is ink, resize the
+opaque base image to 512px, blend the premultiplied overlay over it once,
+and cache the result. Unaffected tiles keep the original image handle.
+Ordinary waypoints are still native marker images. Hiding geometry returns
+to the original base images. No production cache files are changed.
+
+This is a fixed-resolution comparison, not a production tile pipeline.
+The 512px raster is tied to the integer XYZ zoom rather than the previous
+line-tile reference scale; LOD, filtering, stroke/marker appearance and
+seams at fractional zoom can differ slightly. The old `--line-tile-size`
+and `--compact-line-tiles` settings apply only to the separate fallback.
+Use an integer starting zoom, a single XYZ level throughout the replay,
+complete opaque base coverage and a DPI/zoom combination that does not
+magnify beyond 512px. If these conditions fail, the interactive view falls
+back to separate layers; the experimental replay is cancelled instead of
+reporting mixed modes. Linear scenes only, as before.
+
+The composite cache is RAM-only, at most 128 entries including empty ones
+(up to 128 MiB of composed source pixels), separate from the original base
+cache and the possible fallback line cache. A new base decode invalidates
+the corresponding entry; a new XYZ level replaces the active composite
+cache. Rasterizing/resizing/blending is synchronous in this experiment,
+including when first visiting new tiles. It can therefore cause stalls;
+the replay prewarms its full coverage outside the measured interval.
+Do not treat this mode as the default or as a mobile memory optimization.
+
+Compare the same window, camera, data, backend and compact line-tile size
+with and without `--composited-tiles`. Inspect alignment, text/imagery
+filtering, tile seams, grid nodes and geometry visibility toggling. The
+summary should show `mode=xyz-composited`, `composite_updates=240` and
+`composite_builds=0` for a warmed run. `composite_mean_baked` is the mean
+number of replaced map images, `composite_mean_images` is the mean total
+number of base/composed images (excluding independent waypoints).
+`composite_cache_mib` is only the peak composed pixel cache during prewarm
+and replay, not process or GPU memory. `composite_warm_ms` measures the
+prewarm step; `composite_lifetime_builds` and `composite_lifetime_build_ms`
+include successful tile builds since launch, including the initial view.
+`composite_prepare_mean_ms` is inside `cpu_base_mean_ms` and the total
+CPU measurement; do not add it again. `max_track_drawn` helps compare the
+LOD of the separate and composed modes. Run once with a fresh process and
+again after warming if assessing cold cost. Use the same Slint debugging
+settings across runs. No new dependencies or changes to the Iced app.
+
+
+## S3.16: cold geometry cache replay (optional)
+
+Use the separate line-tile renderer with `--perf-summary` and optionally
+`--cold-line-cache` (requires `--tiled-lines`, conflicts with
+`--composited-tiles`). Keep geometry visible for this comparison. With the
+new option, the XYZ base coverage is still preloaded from disk, but the
+line-tile replay prewarm is skipped. At the first measured update, discard
+the in-memory line cache and construct its reference scene at the replay
+base zoom. Generate only the requested visible tiles synchronously as the
+unchanged replay proceeds. This measures the cost of a new geometry scene
+and subsequently encountered tiles; it does not measure a cold disk cache,
+network loading, import, or a zoom-band crossing. It does not delete any
+files. Interactive behavior outside the replay is unchanged.
+
+Run at the same camera, window, DPI and tile size with and without the new
+flag. Repeat the test to check variability; every cold replay clears the
+line cache again. Prefer an ordinary working window as well as a large
+stress-test window. Share the `[perf] slint-summary` line. New fields for
+separate line tiles: `line_cache=warm|cold`, `line_first_ms`,
+`line_prepare_p95_ms`, `line_prepare_max_ms`, `line_build_updates`,
+`line_max_builds_per_update` and `cpu_over_16ms`. Build counts include empty
+entries, and line preparation includes scene construction and model
+publication. `cpu_over_16ms` counts measured total CPU updates exceeding the
+16 ms timer interval; it is not the number of missed displayed frames.
+`line_first_ms` includes the initial cold scene construction when enabled.
+No new dependencies, rendering algorithm or change to the Iced app.
+
+## S3.17: mixed geometry in transparent tiles
+
+The existing `--tiled-lines` mode now accepts closed polygon parts as well
+as grid lines and open tracks. No additional switch is needed. Mixed
+scenes use the same transparent tile cache, optional compact images and
+LOD for open tracks only. The polygon fill uses the existing raster
+renderer conventions (EvenOdd, alpha 64); the original closed outline
+keeps its color and width. Fill and outline are clipped separately in
+expanded tiles, then cropped, so a tile boundary must not become an
+outline. The order is polygons, grid lines, open tracks, cached grid nodes,
+then independent markers. This retains the existing grid-before-tracks
+convention for the tiled renderer; the old full raster draws open parts
+in source order. Existing import limitations (including separate rings,
+no new hole grouping or hatching) remain unchanged.
+
+Mixed scenes use a full raster fallback if tiles cannot be prepared.
+The experimental `--composited-tiles` remains restricted to linear scenes.
+The native marker limits still apply. The linear tile renderer and other
+launch modes remain available without new dependencies.
+
+For a deterministic mixed scene, replace ALL `--data` and `--grid`
+arguments with `--stress 10000`, retaining the same map source, cache,
+center and zoom. This fixture has 12 polygon parts, 10 tracks, grid
+lines and markers. Use `--perf-summary` and compare the ordinary full
+raster (remove all native/tile/cache flags including `--cold-line-cache`,
+keep `--marker-sprites --track-lod`) against the existing tiled flags.
+Use an ordinary working window and the same camera. Check the fill,
+closed outlines, tile edges, zooming and the geometry visibility button.
+The summary field `max_polygon_parts` counts the maximum submitted
+polygon parts (whole reference scene for tile mode, visible parts for
+raster mode); it does not count polygons intersecting the viewport in
+all modes. Expect 12 in the tiled fixture and `rasterized_updates=0`.
+The new tests check a filled and unfilled ring, the real closing edge,
+no artificial borders in an interior tile, and a concave ring across
+multiple tile boundaries. The Iced application is unchanged.
+
+## S3.18: wide zoom replay (optional)
+
+Keep the normal separate line-tile flags, for example `--marker-sprites
+--track-lod --native-grid --native-tracks --native-markers --tiled-lines
+--tiled-grid-markers --compact-line-tiles --line-tile-size 256 --perf-summary`,
+and add `--wide-zoom-replay`. Use the real geodata or the mixed fixture.
+The 240-step replay now holds the map centre fixed, zooms in by 1.25
+levels and smoothly returns to the start (zooms out first if the initial
+zoom is above 17.75). At base zoom 13 this exercises XYZ levels 13 and 14
+and multiple geometry reference bands. It implies `--cold-line-cache`,
+requires `--tiled-lines`, and conflicts with `--composited-tiles`.
+Without the flag the original trajectory and cache behavior are unchanged.
+
+Use the same viewport, source, camera and data for each run. Start with an
+ordinary window: the union of all XYZ coverage must still fit in the
+existing 256-entry base cache. The existing offline preflight and gap-view
+button follow the selected trajectory; there is no automatic downloading.
+If preparation reports gaps, use a region with both levels cached or
+preload the needed levels in the ordinary FoxyXplorer app. If coverage
+exceeds capacity, reduce the window. Do not use incomplete coverage to
+compare rendering FPS. Each run resets only the in-memory line cache,
+then measures normal band replacement and new tile generation; it does
+not alter interactive navigation or any on-disk files.
+
+The compact summary adds `replay_path`, `zoom_min`, `zoom_max`,
+`xyz_level_switches` (transitions between measured updates),
+`line_band_switches` (reference-band changes after the first tile sample),
+and `line_band_switch_max_ms` (largest measured line preparation on such
+a change, zero if none). `line_first_ms` remains separate. These times
+include scene selection, tile generation and publication, not just
+rasterization. `reference_zoom` still describes the first sample, not the
+whole trajectory. The original verbose report also includes the new
+fields. This is a diagnostic only, without new dependencies, rendering
+optimizations or changes to the Iced application.
+
+## S3.19: optional recent zoom-band cache
+
+Add `--multi-band-cache` to the separate tile renderer. The original
+single-band cache remains the default; the new flag also works during
+ordinary navigation. Keep an accepting active band. On a crossing, reuse
+an accepting recent band (closest reference zoom, most recent on a tie),
+or construct one using the original raster DPI and LOD rules. Geometry is
+immutable in this prototype; DPI and LOD changes invalidate all bands.
+Every cold replay still clears all cached bands before the first update.
+
+At most five bands (one active and four inactive) are held after a
+successful frame. All share the original size-dependent entry limit
+(including empty entries), hence at most 128 MiB of cached full tile
+pixels in total, not per band. When room is needed, discard whole inactive
+bands oldest first; the active view keeps the existing eviction policy.
+Retained prepared scenes are additionally limited to 32 MiB of estimated
+owned vector heap storage, excluding the active scene. These budgets do
+not include original geodata, allocator/model overhead or GPU resources.
+There is no background rendering or prewarming of additional zoom bands.
+New bands or missing tiles can still stall the UI.
+
+Compare the S3.18 wide zoom replay with and without `--multi-band-cache`,
+using the same ordinary window, camera, inputs, backend and tile size 256.
+Keep `--wide-zoom-replay --perf-summary` and all existing tile flags; do
+not use `--composited-tiles`. The base map remains preloaded. Send the two
+`[perf] slint-summary` lines. `line_band_cache=single|multi` identifies the
+mode; `line_band_reuses` counts selections of retained bands during the
+measured pass; `line_peak_bands` is the maximum active plus retained count;
+`line_total_cache_mib` is the peak sum of cached pixel payloads over all
+bands. The previous `max_cache_mib` still describes the active band only.
+`line_band_switches` now includes both new and reused bands. Look for fewer
+builds, fewer CPU updates over 16 ms and smaller frame stalls; FPS and
+memory are also relevant. No change to the base cache or Iced application.

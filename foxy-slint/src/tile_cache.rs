@@ -174,7 +174,7 @@ impl Network {
     }
 }
 
-struct Entry { image: Option<Image>, touched: u64, network_tried: bool }
+struct Entry { image: Option<Image>, touched: u64, revision: u64, network_tried: bool }
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stats { pub reads: u64, pub loaded: u64, pub missing: u64, pub invalid: u64, pub worker_ms: f64,
     pub net_attempts: u64, pub net_loaded: u64 }
@@ -293,7 +293,7 @@ impl Cache {
                 }
             };
             self.clock += 1;
-            self.entries.insert(response.id, Entry { image, touched: self.clock, network_tried: response.network_tried });
+            self.entries.insert(response.id, Entry { image, touched: self.clock, revision: self.clock, network_tried: response.network_tried });
             changed = true;
         }
         changed
@@ -301,6 +301,11 @@ impl Cache {
 
     pub fn image(&self, id: TileId) -> Option<Image> {
         self.entries.get(&id).and_then(|e| e.image.clone())
+    }
+    // A revision changes only on a fresh decode, not on LRU touches.
+    pub fn image_with_revision(&self, id: TileId) -> Option<(Image,u64)> {
+        let entry = self.entries.get(&id)?;
+        Some((entry.image.clone()?,entry.revision))
     }
     pub fn forget_missing(&mut self) {
         // Recheck local holes when beginning a new preparation, including
