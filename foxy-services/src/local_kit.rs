@@ -302,6 +302,20 @@ mod tests {
         let pixels = layer.ozf.borrow_mut().tile_rgba(1, 0, 0).unwrap();
         assert_eq!(pixels.len(), 64 * 64 * 4);
         assert!(pixels.chunks_exact(4).all(|p| p == [10, 20, 30, 255]));
+        // Exercise the new GUI-independent OZF viewport and block decoder
+        // against the same calibrated on-disk fixture, not just mock pixels.
+        use crate::local_raster::{RasterInfo, decode_block};
+        use foxy_core::map::xyz::Viewport;
+        let info = RasterInfo::from_layer(layer).unwrap();
+        let v = Viewport::new(640.0,480.0,1.25).unwrap();
+        let camera = info.fit_camera(v).unwrap();
+        let plan = info.plan(0,v,camera);
+        assert_eq!(plan.level,Some(1));
+        assert!(!plan.limited);
+        assert_eq!(plan.placements.len(),1);
+        let block = decode_block(layer,plan.placements[0].id).unwrap();
+        assert_eq!((block.width,block.height,block.failed_tiles),(64,64,0));
+        assert_eq!(block.rgba,pixels);
         assert!(matches!(&kit.notes[..], [KitNote::NoGrid { .. }]));
         assert!(!root.join("10-Tracks").exists());
         assert_eq!(std::fs::read(&source).unwrap(), raster);

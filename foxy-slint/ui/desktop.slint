@@ -1,5 +1,5 @@
-// D4.1b: desktop shell. The S1/S2/S3 benchmark windows remain separate.
-import { Button, LineEdit, ListView, Palette } from "std-widgets.slint";
+// D4.2b: desktop shell. The S1/S2/S3 benchmark windows remain separate.
+import { Button, ComboBox, LineEdit, ListView, Palette } from "std-widgets.slint";
 
 export struct DesktopTile {
     left: float,
@@ -104,7 +104,7 @@ component ObjectList inherits Rectangle {
 }
 
 export component DesktopWindow inherits Window {
-    title: "FoxyXplorer — Desktop / D4.1b";
+    title: "FoxyXplorer — Desktop / D4.2b";
     preferred-width: 1200px;
     preferred-height: 800px;
     min-width: 860px;
@@ -146,6 +146,12 @@ export component DesktopWindow inherits Window {
     in property <int> tile-failed;
     in property <bool> provider-pause;
     in property <string> attribution;
+    in property <string> kit-name;
+    in property <string> kit-error;
+    in property <[string]> local-maps;
+    in-out property <int> local-index: -1;
+    in-out property <bool> local-active: false;
+    in property <bool> local-limited: false;
     out property <float> viewport-width: viewport.width / 1px;
     out property <float> viewport-height: viewport.height / 1px;
 
@@ -154,6 +160,8 @@ export component DesktopWindow inherits Window {
     callback reset-view();
     callback refresh-tiles();
     callback open-session();
+    callback open-kit();
+    callback fit-local-map();
     callback center-object(bool, int);
     callback filter-objects(bool, string);
     callback toggle-object(bool, int);
@@ -171,7 +179,7 @@ export component DesktopWindow inherits Window {
         spacing: 4px;
         HorizontalLayout {
             spacing: 5px;
-            Button { text: root.english ? "Map kit" : "Комплект"; enabled: false; }
+            Button { text: root.english ? "Map kit" : "Комплект"; clicked => { root.open-kit(); } }
             Button { text: root.english ? "Import" : "Импорт"; enabled: false; }
             Button { text: root.english ? "Open session" : "Открыть сессию"; clicked => { root.open-session(); } }
             Button { text: root.english ? "Refresh map" : "Обновить карту"; clicked => { root.refresh-tiles(); } }
@@ -227,7 +235,7 @@ export component DesktopWindow inherits Window {
                     x: 8px;
                     y: 8px;
                     color: root.dark-mode ? #e4e9e4 : #35433d;
-                    text: root.provider-pause ? (root.english ? "OpenTopoMap: provider cooldown" : "OpenTopoMap: пауза сервера") : root.tile-pending > 0 ? (root.network-enabled ? (root.english ? "Loading map…" : "Загрузка карты…") : (root.english ? "Reading local tiles…" : "Чтение локальных тайлов…")) : (root.network-enabled ? (root.english ? "Tiles unavailable · retry or refresh" : "Тайлы недоступны · ожидание или обновление") : (root.english ? "No local tiles · enable network in Maps" : "Нет локальных тайлов · включите сеть в разделе Карты"));
+                    text: root.local-active ? (root.local-limited ? (root.english ? "Too many local blocks · zoom in" : "Слишком много блоков · увеличьте масштаб") : root.tile-pending > 0 ? (root.english ? "Reading OZF2…" : "Чтение OZF2…") : root.tile-failed > 0 ? (root.english ? "Cannot decode OZF2 blocks" : "Не удалось прочитать блоки OZF2") : (root.english ? "No local raster at this view" : "Нет локального растра в этой области")) : root.provider-pause ? (root.english ? "OpenTopoMap: provider cooldown" : "OpenTopoMap: пауза сервера") : root.tile-pending > 0 ? (root.network-enabled ? (root.english ? "Loading map…" : "Загрузка карты…") : (root.english ? "Reading local tiles…" : "Чтение локальных тайлов…")) : (root.network-enabled ? (root.english ? "Tiles unavailable · retry or refresh" : "Тайлы недоступны · ожидание или обновление") : (root.english ? "No local tiles · enable network in Maps" : "Нет локальных тайлов · включите сеть в разделе Карты"));
                     wrap: word-wrap;
                 }
                 for tile in root.geometry-tiles : Image {
@@ -320,17 +328,38 @@ export component DesktopWindow inherits Window {
                             Text { text: root.english ? "Maps" : "Карты"; font-weight: 600; color: Palette.alternate-foreground; }
                             HorizontalLayout {
                                 spacing: 3px;
-                                Button { text: (root.basemap-index == 0 ? "● " : "") + "OSM HOT"; clicked => { root.basemap-index = 0; } }
-                                Button { text: (root.basemap-index == 3 ? "● " : "") + "OTM.cz"; clicked => { root.basemap-index = 3; } }
+                                Button { text: (!root.local-active && root.basemap-index == 0 ? "● " : "") + "OSM HOT"; clicked => { root.local-active = false; root.basemap-index = 0; } }
+                                Button { text: (!root.local-active && root.basemap-index == 3 ? "● " : "") + "OTM.cz"; clicked => { root.local-active = false; root.basemap-index = 3; } }
                             }
                             HorizontalLayout {
                                 spacing: 3px;
-                                Button { text: (root.basemap-index == 1 ? "● " : "") + "Sentinel-2"; clicked => { root.basemap-index = 1; } }
-                                Button { text: (root.basemap-index == 2 ? "● " : "") + "ESRI"; clicked => { root.basemap-index = 2; } }
+                                Button { text: (!root.local-active && root.basemap-index == 1 ? "● " : "") + "Sentinel-2"; clicked => { root.local-active = false; root.basemap-index = 1; } }
+                                Button { text: (!root.local-active && root.basemap-index == 2 ? "● " : "") + "ESRI"; clicked => { root.local-active = false; root.basemap-index = 2; } }
                             }
                             Button {
                                 text: root.network-enabled ? (root.english ? "Network: on" : "Сеть: вкл") : (root.english ? "Network: off" : "Сеть: выкл");
+                                enabled: !root.local-active;
                                 clicked => { root.network-enabled = !root.network-enabled; }
+                            }
+                            if root.kit-name != "" : Text {
+                                text: root.kit-name + (root.local-maps.length == 0 ? (root.english ? " · no rasters" : " · без растров") : "");
+                                color: Palette.alternate-foreground; font-size: 12px; overflow: elide;
+                            }
+                            if root.local-maps.length > 0 : ComboBox {
+                                model: root.local-maps;
+                                current-index <=> root.local-index;
+                                selected(value) => { root.local-active = true; root.network-enabled = false; }
+                            }
+                            if root.local-maps.length > 0 : HorizontalLayout {
+                                spacing: 3px;
+                                Button {
+                                    text: root.local-active ? "● OZF2" : "OZF2";
+                                    clicked => { root.local-active = true; root.network-enabled = false; }
+                                }
+                                Button {
+                                    text: root.english ? "Fit map" : "К карте";
+                                    clicked => { root.local-active = true; root.network-enabled = false; root.fit-local-map(); }
+                                }
                             }
                             if root.provider-pause : Text { text: root.english ? "Provider cooldown" : "Пауза сервера"; color: Palette.alternate-foreground; font-size: 12px; }
                         }
@@ -372,7 +401,13 @@ export component DesktopWindow inherits Window {
         }
         Text {
             color: Palette.foreground;
-            text: root.session-name == "" ? (root.english ? "D4.1b · empty session · Open session to preview geometry" : "D4.1b · пустая сессия · Открыть сессию для просмотра геометрии") : (root.english ? "Session preview (no writes): " : "Просмотр сессии (без записи): ") + root.session-name + (root.session-camera ? "" : (root.english ? " · default camera (outside XYZ range)" : " · исходная камера (вне диапазона XYZ)"));
+            text: root.session-name == "" ? (root.english ? "D4.2b · empty session · Open session to preview geometry" : "D4.2b · пустая сессия · Открыть сессию для просмотра геометрии") : (root.english ? "Session preview (no writes): " : "Просмотр сессии (без записи): ") + root.session-name + (root.session-camera ? "" : (root.english ? " · default camera (outside XYZ range)" : " · исходная камера (вне диапазона XYZ)"));
+            overflow: elide;
+            font-size: 12px;
+        }
+        if root.kit-error != "" : Text {
+            color: Palette.foreground;
+            text: (root.english ? "Cannot open map kit: " : "Не удалось открыть комплект: ") + root.kit-error;
             overflow: elide;
             font-size: 12px;
         }
@@ -386,7 +421,7 @@ export component DesktopWindow inherits Window {
             spacing: 8px;
             Text { text: root.camera-info; color: Palette.foreground; overflow: elide; horizontal-stretch: 1; font-size: 12px; }
             Text {
-                text: (root.network-enabled ? (root.english ? "Online · " : "Сеть · ") : (root.english ? "Offline · " : "Офлайн · ")) + (root.english ? "Tiles " : "Тайлы ") + root.tile-ready + "/" + root.tile-total + " · " + (root.english ? "pending " : "ожидание ") + root.tile-pending + (root.tile-failed > 0 ? (root.english ? " · unavailable " : " · нет ") + root.tile-failed : "");
+                text: (root.local-active ? (root.english ? "OZF blocks " : "Блоки OZF ") : (root.network-enabled ? (root.english ? "Online · " : "Сеть · ") : (root.english ? "Offline · " : "Офлайн · ")) + (root.english ? "Tiles " : "Тайлы ")) + root.tile-ready + "/" + root.tile-total + " · " + (root.english ? "pending " : "ожидание ") + root.tile-pending + (root.tile-failed > 0 ? (root.english ? " · unavailable " : " · нет ") + root.tile-failed : "");
                 color: Palette.foreground;
                 font-size: 12px;
             }
@@ -394,7 +429,7 @@ export component DesktopWindow inherits Window {
                 text: (root.geometry-raster ? (root.english ? "Raster · " : "Растр · ") : (root.english ? "Geometry · " : "Гео · ")) + root.geometry-info + (root.geometry-waiting ? " · …" : "");
                 color: Palette.foreground; font-size: 12px;
             }
-            Text { text: "FoxyXplorer · D4.1b"; color: Palette.foreground; font-size: 12px; }
+            Text { text: "FoxyXplorer · D4.2b"; color: Palette.foreground; font-size: 12px; }
         }
         Text { text: root.attribution; color: Palette.foreground; font-size: 11px; wrap: word-wrap; }
     }

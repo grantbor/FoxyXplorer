@@ -1,4 +1,4 @@
-//! D4.1b desktop shell. Shared online tile service; read-only session preview.
+//! D4.2b desktop shell. Online XYZ and local OZF2 kit preview.
 
 // Keep the read-only supplemental cache fallback from the experiment.
 #[allow(dead_code)]
@@ -6,6 +6,10 @@
 mod tile_cache;
 #[path = "../desktop_tiles.rs"]
 mod desktop_tiles;
+#[path = "../desktop_ozf.rs"]
+mod desktop_ozf;
+#[path = "../desktop_view.rs"]
+mod desktop_view;
 #[allow(dead_code, unused_imports)]
 #[path = "../map.rs"]
 mod map;
@@ -28,7 +32,8 @@ use foxy_core::{
 use slint::{CloseRequestResponse, ComponentHandle, LogicalSize, Model, Timer, TimerMode, VecModel};
 use std::{cell::{Cell, RefCell}, ffi::OsString, io::{self, Write}, path::{Path, PathBuf}, rc::Rc, sync::Arc, time::{Duration, Instant}};
 use desktop_tiles::DesktopCache;
-use foxy_services::online_tiles::BasemapSource;
+use foxy_services::{local_kit, online_tiles::BasemapSource};
+use desktop_ozf::LocalCache;
 
 slint::include_modules!();
 
@@ -216,6 +221,7 @@ fn publish_rows(model: &VecModel<DesktopObject>, rows: Vec<DesktopObject>) {
 #[derive(Default)]
 struct PreviewState {
     overlay: Option<desktop_overlay::Overlay>,
+    pending_overlay: Option<desktop_overlay::Overlay>,
     tracks: Vec<Arc<Track>>,
     waypoints: Vec<Arc<Waypoint>>,
     track_centers: Vec<Option<(f64, f64)>>,
@@ -280,8 +286,17 @@ impl PreviewState {
 
     fn replace_overlay(&mut self, ui: &DesktopWindow, geometry: io::Result<geometry::Geometry>) {
         self.overlay = None;
+        self.pending_overlay = None;
+        self.rebuild_after = None;
         match geometry {
-            Ok(g) => self.overlay = Some(desktop_overlay::Overlay::new(ui,g)),
+            Ok(g) => {
+                let overlay = desktop_overlay::Overlay::new(g);
+                overlay.attach(ui);
+                ui.set_geometry_info("".into());
+                ui.set_geometry_waiting(false);
+                ui.set_geometry_raster(false);
+                self.overlay = Some(overlay);
+            }
             Err(e) => {
                 // Large sessions can still be inspected in the list and centered.
                 ui.set_geometry_tiles(Rc::new(VecModel::<DesktopTile>::default()).into());
@@ -295,29 +310,40 @@ impl PreviewState {
     }
 
     fn invalidate_geometry(&mut self, ui: &DesktopWindow) {
-        if self.rebuild_after.is_none() {
-            // Old geometry may contain newly hidden objects. Unlike a camera
-            // change it must never be shown as a fallback preview.
-            if let Some(overlay) = self.overlay.as_mut() { overlay.retire(); }
-            ui.set_geometry_tiles(Rc::new(VecModel::<DesktopTile>::default()).into());
-            ui.set_waypoint_images(Rc::new(VecModel::<DesktopTile>::default()).into());
-            ui.set_geometry_raster(false);
-            ui.set_geometry_info("0 / 0".into());
-            ui.set_geometry_waiting(true);
-        }
-        // Coalesce consecutive visibility clicks and wait for the retired job.
-        self.rebuild_after = Some(Instant::now() + Duration::from_millis(100));
+        // Keep the published geometry, including the old visibility of the
+        // changed objects, until the replacement covers the current view.
+        // Do not publish an intermediate empty or partially built model.
+        if let Some(overlay) = self.overlay.as_mut() { overlay.retire(); }
+        if let Some(pending) = self.pending_overlay.as_mut() { pending.retire(); }
+        ui.set_geometry_waiting(true);
+        // Coalesce rapid clicks; no new job before obsolete work has drained.
+        self.rebuild_after = Some(Instant::now() + Duration::from_millis(32));
     }
 
     fn update_geometry(&mut self, ui: &DesktopWindow, v: Viewport, c: Camera) {
-        if let Some(deadline) = self.rebuild_after {
-            let idle = self.overlay.as_mut().is_none_or(|overlay| overlay.retired());
-            if !idle || Instant::now() < deadline { return; }
-            self.rebuild_after = None;
-            let geometry = geometry::Geometry::from_session_objects(&self.tracks,&self.waypoints);
-            self.replace_overlay(ui, geometry);
+        if self.rebuild_after.is_some() || self.pending_overlay.is_some() {
+            if let Some(overlay) = self.overlay.as_mut() { overlay.reproject_held(v,c); }
+            if let Some(deadline) = self.rebuild_after {
+                let idle = self.overlay.as_mut().is_none_or(|overlay| overlay.retired());
+                let pending_idle = self.pending_overlay.as_mut().is_none_or(|overlay| overlay.retired());
+                if !idle || !pending_idle || Instant::now() < deadline { return; }
+                self.rebuild_after = None;
+                self.pending_overlay = None;
+                match geometry::Geometry::from_session_objects(&self.tracks,&self.waypoints) {
+                    Ok(g) => self.pending_overlay = Some(desktop_overlay::Overlay::new(g)),
+                    Err(e) => { self.replace_overlay(ui, Err(e)); return; }
+                }
+            }
+            if self.pending_overlay.as_mut().is_some_and(|pending| pending.update(ui,v,c,false)) {
+                let next = self.pending_overlay.take().expect("ready overlay");
+                // Both models are replaced in one UI callback. The old
+                // displayed images live until this complete replacement.
+                next.attach(ui);
+                self.overlay = Some(next);
+            }
+            return;
         }
-        if let Some(overlay) = self.overlay.as_mut() { overlay.update(ui,v,c); }
+        if let Some(overlay) = self.overlay.as_mut() { overlay.update(ui,v,c,true); }
     }
 }
 
@@ -362,7 +388,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D4.1b\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE read-only .foxy session geometry, lists and initial camera\nNetwork is off at startup. No session writes or editing.");
+        println!("FoxyXplorer Desktop D4.2b\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE read-only .foxy session geometry, lists and initial camera\nNetwork is off at startup. No session writes or editing.");
         return Ok(());
     }
     let profile = dirs::config_dir().ok_or_else(|| io::Error::other("no system config directory"))?.join("foxy-slint-dev");
@@ -391,11 +417,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => default_camera(),
     };
     let initial = Rc::new(Cell::new(initial));
-    println!("[desktop] D4.1b profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
+    println!("[desktop] D4.2b profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
     let mut cache = DesktopCache::new(root, extra)?;
     ui.set_attribution(desktop_tiles::attribution(BasemapSource::Osm).into());
     let camera = Rc::new(Cell::new(initial.get()));
     let refresh = Rc::new(Cell::new(false));
+    let local_cache = Rc::new(RefCell::new(None::<LocalCache>));
     let rows = Rc::new(VecModel::<DesktopTile>::default());
     ui.set_tiles(rows.clone().into());
     {
@@ -456,6 +483,80 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let camera = camera.clone();
+        let initial = initial.clone();
+        let local_cache = local_cache.clone();
+        let weak = ui.as_weak();
+        let last_dir = RefCell::new(None::<PathBuf>);
+        ui.on_open_kit(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let parent = ui.window().window_handle();
+            let mut dialog = rfd::FileDialog::new().set_parent(&parent)
+                .set_title(if ui.get_english() { "Open map kit (read-only)" } else { "Открыть комплект (только чтение)" });
+            if let Some(dir) = last_dir.borrow().as_ref() { dialog = dialog.set_directory(dir); }
+            let Some(path) = dialog.pick_folder() else { return };
+            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+            if !local_kit::looks_like_map_kit(&path) {
+                eprintln!("[desktop-ozf] not a map kit: {}",path.display());
+                ui.set_kit_error(name.as_ref().into());
+                return;
+            }
+            let kit = match local_kit::read_kit(&path) {
+                Ok(kit) => kit,
+                Err(error) => {
+                    eprintln!("[desktop-ozf] cannot open {}: {error:?}",path.display());
+                    ui.set_kit_error(name.as_ref().into());
+                    return;
+                }
+            };
+            for note in &kit.notes { eprintln!("[desktop-ozf] {note:?}"); }
+            if let Some((grid,_)) = kit.grid.as_ref() {
+                println!("[desktop-ozf] kit has {} grid nodes (display deferred to D4.4)",grid.nodes.len());
+            }
+            let (next,names) = if kit.layers.is_empty() { (None,Vec::new()) } else {
+                match LocalCache::new(kit.layers) {
+                    Ok((cache,names)) => (Some(cache),names),
+                    Err(e) => {
+                        eprintln!("[desktop-ozf] cannot prepare {}: {e}",path.display());
+                        ui.set_kit_error(name.as_ref().into());
+                        return;
+                    }
+                }
+            };
+            // Commit only after the new kit has been fully validated. The
+            // previous worker's replies cannot reach this replacement cache.
+            let has_maps = next.is_some();
+            let fit = next.as_ref().and_then(|cache| viewport(&ui).and_then(|v| cache.fit_camera(0,v)));
+            *local_cache.borrow_mut() = next;
+            let map_rows = Rc::new(VecModel::<slint::SharedString>::default());
+            map_rows.set_vec(names.iter().map(|name| name.as_str().into()).collect::<Vec<slint::SharedString>>());
+            ui.set_local_maps(map_rows.into());
+            ui.set_local_index(if has_maps { 0 } else { -1 });
+            ui.set_local_active(has_maps);
+            ui.set_local_limited(false);
+            ui.set_kit_name(name.as_ref().into());
+            ui.set_kit_error("".into());
+            if has_maps { ui.set_network_enabled(false); }
+            if let Some(next) = fit { initial.set(next);camera.set(next); }
+            *last_dir.borrow_mut() = path.parent().map(Path::to_path_buf);
+            println!("[desktop-ozf] read-only kit opened: {}",path.display());
+        });
+    }
+    {
+        let camera = camera.clone();
+        let initial = initial.clone();
+        let local_cache = local_cache.clone();
+        let weak = ui.as_weak();
+        ui.on_fit_local_map(move || {
+            let Some(ui)=weak.upgrade() else { return };
+            let Some(v)=viewport(&ui) else { return };
+            let cache=local_cache.borrow();
+            let Some(cache)=cache.as_ref() else { return };
+            let Some(index)=cache.valid_index(ui.get_local_index()) else { return };
+            if let Some(next)=cache.fit_camera(index,v) { initial.set(next);camera.set(next); }
+        });
+    }
+    {
+        let camera = camera.clone();
         let preview_state = preview_state.clone();
         ui.on_center_object(move |track,index| {
             if let Some(next) = preview_state.borrow().center(track,index,camera.get()) { camera.set(next); }
@@ -509,10 +610,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let Some(v) = viewport(&ui) else { return };
         let c = camera.get();
         let source = usize::try_from(ui.get_basemap_index()).ok().and_then(BasemapSource::from_index).unwrap_or(BasemapSource::Osm);
-        let online = ui.get_network_enabled();
-        let key = (v, c, source, online);
         preview_state.borrow_mut().update_geometry(&ui,v,c);
         let reload = refresh.replace(false);
+        // Local maps are an alternative basemap, not a second network layer.
+        // Suspend online scheduling and invalidate any old online model key.
+        if ui.get_local_active() {
+            let mut local = local_cache.borrow_mut();
+            if let Some(local) = local.as_mut() {
+                if let Some(index) = local.valid_index(ui.get_local_index()) {
+                    cache.update(source,false,&[],false);
+                    ui.set_provider_pause(false);
+                    ui.set_network_enabled(false);
+                    previous=None;
+                    keys.clear();
+                    ui.set_attribution(ui.get_local_maps().row_data(index).unwrap_or_default());
+                    local.update(&ui,&rows,index,v,c,reload);
+                    return;
+                }
+            }
+            // A transient invalid combo-box index must never retain stale rows.
+            ui.set_local_active(false);
+        }
+        if let Some(local)=local_cache.borrow_mut().as_mut() { local.suspend(); }
+        ui.set_local_limited(false);
+        let online = ui.get_network_enabled();
+        let key = (v, c, source, online);
         let (min_z, max_z) = source.zoom_bounds();
         let (z, tiles) = visible(c, v, min_z, max_z);
         // Request the center of the displayed view first. No prefetch.
@@ -529,6 +651,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_tile_failed(cache.failed() as i32);
         ui.set_provider_pause(cache.cooling_down());
         if previous == Some(key) && !changed && !reload { return; }
+        let had_online_view = previous.is_some();
         if previous.is_none_or(|(_, _, old_source, _)| old_source != source) {
             ui.set_attribution(desktop_tiles::attribution(source).into());
         }
@@ -543,7 +666,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         ui.set_tile_ready(next_rows.len() as i32);
         ui.set_tile_total(tiles.len() as i32);
-        if keys == next_keys {
+        if had_online_view && keys == next_keys {
             for (i, row) in next_rows.into_iter().enumerate() { rows.set_row_data(i, row); }
         } else {
             rows.set_vec(next_rows);

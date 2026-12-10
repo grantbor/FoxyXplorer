@@ -920,12 +920,18 @@ still centers the camera without changing zoom or visibility. Reopening the
 session restores its saved visibility and clears both filters. No session
 writes, undo history, editing or synchronization are enabled.
 
-A visibility change retires and clears old geometry immediately. Consecutive
-clicks are coalesced for 100 ms; the retired worker's outstanding job is
-polled to completion before creating a new overlay. Initial projection is
-still synchronous and changing visibility rebuilds the geometry cache; the
-map can briefly show no overlay during this process. Camera-only navigation
-continues using the existing background cache and is not delayed by filters.
+D4.2b.2 changes visibility publication to a double-buffered preview. The
+old geometry stays displayed while a detached replacement builds complete
+coverage for the current camera. Rapid clicks are coalesced for 32 ms and
+obsolete jobs drain before replacement; only the latest visibility state
+is published. While waiting, the previous display follows the camera, with
+unchanged marker sizes, and the status shows an ellipsis. Newly hidden
+objects can remain visible until the swap, and newly exposed map areas may
+lack geometry during fast navigation. Opening a different session still
+clears the previous session immediately. The old raster pixels can briefly
+remain referenced beyond the normal cache budget. Initial projection is
+still synchronous; the geometry cache still rebuilds on visibility changes.
+Camera-only navigation uses the existing background cache.
 No dependencies or session format changes. Iced uses a compatibility facade
 for its existing name matcher; the Android and S3 prototypes are unchanged.
 
@@ -970,6 +976,59 @@ opening a session still does not select embedded/local map layers or write
 session data. The Iced adapter still calls the original unpaced service API.
 S3 and Android prototypes retain their existing cache behavior. CI and the
 workspace layout are unchanged.
+
+```sh
+cargo test --release --manifest-path foxy-services/Cargo.toml --target-dir foxy/target
+cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+```
+
+### D4.2b — local OZF2 map kits
+
+Use **Map kit** / **Комплект** to select the kit directory (not the OZF file).
+The shared read-only `foxy-services::local_kit` loader discovers calibrated
+Mercator `.map`/`.ozf2` pairs, including nested Maps folders. A mapless work
+kit with `10-Tracks` is also accepted. An invalid kit leaves the old view
+unchanged; details are logged as `[desktop-ozf]`. Headers and grid discovery
+are read in the chooser callback, but raster blocks are decoded off-thread.
+
+The first usable raster is selected and fitted to the map area. The combo
+box lists the maps of the current kit; switching maps preserves the camera.
+**Fit map** / **К карте** fits the selected raster. OZF2 and the four XYZ
+providers are mutually exclusive basemaps. Network scheduling stops when
+OZF2 is selected (a write already running may complete); network stays off
+until explicitly enabled again. **Refresh map** resets the decoded OZF cache.
+Existing session geometry and object lists are retained when opening a kit.
+The selected kit and map are not restored automatically yet; no session,
+kit, source raster, grid or production preference is modified. Grid and Wiki
+rendering are deferred to D4.4/D4.6, and the camera is still limited to XYZ
+zoom 0–19. Mapless kits do not replace the camera or load tracks automatically.
+
+The shared `local_raster` service uses the original Iced 0.97 level-selection
+threshold and the calibrated Web Mercator transform. Native 64×64 tiles are
+assembled into blocks up to 256×256 for near-north-up rasters, with cropped
+edge dimensions and shared physical-pixel rounding. Rotated/skewed rasters
+retain 64×64 tiles and the Iced-style axis-aligned rectangle approximation;
+this is not full affine reprojection. For normal north-up maps the placement
+is derived from the calibrated raster coordinates. Failed native tiles are
+transparent, so other tiles in a block are retained. The status shows ready,
+waiting and failed **blocks** (a partially corrupt block counts as both ready
+and failed). The viewport uses at most 512 blocks, falling back to a coarser
+level if necessary. If even the coarsest level exceeds the limit, zoom in.
+
+As of D4.2b.2 one decoder thread per opened kit owns the OZF handles and
+reads at most 32 blocks per batch. Only one batch is outstanding. The UI
+publishes the entire resolved visible viewport at once, not individual
+center-first batches. Failed blocks are terminal and do not hold the swap.
+While waiting, the previous completed view of the same map follows camera
+movement and zoom; new territory may be blank until the full swap. A new
+kit, map or provider never shows the old map as a preview. Ready counts show
+decoded blocks, not necessarily already displayed blocks. The memory cache
+retains its 128 MiB / 2048 entry target, with visible blocks protected. The
+last published view can temporarily hold extra images beyond this budget.
+Slint images remain UI-thread-only. This is a viewport-level swap, not a
+full-file decode; the first cold view may take longer to appear.
+No external Cargo dependency, Iced behavior, CI or workspace change.
 
 ```sh
 cargo test --release --manifest-path foxy-services/Cargo.toml --target-dir foxy/target
