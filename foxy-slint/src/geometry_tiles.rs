@@ -128,7 +128,18 @@ impl PixelRect {
         row
     }
 }
-struct CachedTile { rect: PixelRect, picture: Image }
+// Only the pixel representation differs between synchronous and worker caches.
+// All band selection, geometry, cropping and eviction rules are shared.
+pub trait TilePixels: Clone {
+    fn from_buffer(pixels: SharedPixelBuffer<Rgba8Pixel>) -> Self;
+}
+impl TilePixels for Image {
+    fn from_buffer(pixels: SharedPixelBuffer<Rgba8Pixel>) -> Self {
+        Image::from_rgba8_premultiplied(pixels)
+    }
+}
+#[derive(Clone)]
+struct CachedTile<P> { rect: PixelRect, picture: P }
 fn visible_pixels(row: &TileView, v: Viewport) -> f64 {
     let x = f64::from(row.left);
     let y = f64::from(row.top);
@@ -136,12 +147,11 @@ fn visible_pixels(row: &TileView, v: Viewport) -> f64 {
     let h = ((y+f64::from(row.tile_height)).min(v.h)-y.max(0.0)).max(0.0);
     w*h*v.dpi*v.dpi
 }
-struct Active { band: Band, scene: LineTileScene, entries: HashMap<Id, Option<CachedTile>>, compact: bool, lod: bool, scene_bytes: usize }
-#[derive(Default)]
-pub struct LineTiles {
-    active: Option<Active>,
+struct Active<P> { band: Band, scene: LineTileScene, entries: HashMap<Id, Option<CachedTile<P>>>, compact: bool, lod: bool, scene_bytes: usize }
+pub struct TileCache<P> {
+    active: Option<Active<P>>,
     // Oldest first. The most recently deactivated band is last.
-    retained: Vec<Active>,
+    retained: Vec<Active<P>>,
     multi_band: bool,
     // Optional soft target for actual cached RGBA bytes (not process RAM).
     // Protect the complete active band; trim only inactive bands.
@@ -149,6 +159,14 @@ pub struct LineTiles {
     raster_dpi_cap: Option<f64>,
     block_culling: bool,
     tiled_grid_markers: bool, compact: bool, tile_size: TileSize,
+}
+pub type LineTiles = TileCache<Image>;
+impl<P> Default for TileCache<P> {
+    fn default() -> Self {
+        Self { active: None, retained: Vec::new(), multi_band: false,
+            pixel_target: None, raster_dpi_cap: None, block_culling: false,
+            tiled_grid_markers: false, compact: false, tile_size: TileSize::default() }
+    }
 }
 #[derive(Default, Debug, Clone, Copy)]
 pub struct FrameStats {
@@ -159,7 +177,7 @@ pub struct FrameStats {
     pub budget_evictions: usize,
     pub block_culling: bool, pub tested_edges: u64, pub skipped_edges: u64, pub ensure_ms: f64,
 }
-impl Active {
+impl<P: TilePixels> Active<P> {
     fn ensure(&mut self, ids: &[Id]) -> Result<(usize,usize,TileWork), &'static str> {
         let missing = ids.iter().filter(|id| !self.entries.contains_key(*id)).count();
         // Never evict a requested tile. Retain all other tiles until pressure.
@@ -178,7 +196,7 @@ impl Active {
                 let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(rect.w,rect.h);
                 if rect == PixelRect::full(side) { pixels.make_mut_bytes().copy_from_slice(&bytes); }
                 else { rect.copy_pixels(&bytes,pixels.make_mut_bytes(),side); }
-                Some(CachedTile { rect, picture: Image::from_rgba8_premultiplied(pixels) })
+                Some(CachedTile { rect, picture: P::from_buffer(pixels) })
             });
             self.entries.insert(id,image);
             builds += 1;
@@ -187,7 +205,7 @@ impl Active {
     }
     fn bytes(&self) -> usize { self.entries.values().filter_map(|i| i.as_ref()).map(|i| i.rect.bytes()).sum() }
 }
-impl LineTiles {
+impl<P: TilePixels> TileCache<P> {
     pub fn new(tiled_grid_markers: bool, compact: bool, tile_size: TileSize) -> Self {
         Self { tiled_grid_markers, compact, tile_size, ..Self::default() }
     }
@@ -224,7 +242,7 @@ impl LineTiles {
             self.active = None;
             self.retained.clear();
         }
-        let accepts = |a: &Active| a.band.accepts(v,c) && (!exact || a.band.zoom == c.zoom);
+        let accepts = |a: &Active<P>| a.band.accepts(v,c) && (!exact || a.band.zoom == c.zoom);
         if self.active.as_ref().is_some_and(accepts) { return false; }
         let previous = self.active.take();
         let found = if self.multi_band {
@@ -299,8 +317,8 @@ impl LineTiles {
             a.band.tile_size.pixels(),a.band.tile_size.capacity());
         Ok(())
     }
-    pub fn frame(&mut self, g: &Geometry, v: Viewport, c: Camera, lod: bool, stats: &mut DrawStats)
-        -> Result<(Vec<Id>, Vec<TileView>, FrameStats), &'static str> {
+    fn prepare(&mut self, g: &Geometry, v: Viewport, c: Camera, lod: bool, stats: &mut DrawStats)
+        -> Result<(Vec<Id>, FrameStats), &'static str> {
         let start = Instant::now();
         let band_reused = self.select(g,v,c,lod,false);
         let ids = self.active.as_ref().expect("line tile band").band.ids(v,c)?;
@@ -313,30 +331,44 @@ impl LineTiles {
         let (retained_bytes,budget_evictions) = self.trim_pixel_target(bytes);
         let bands = 1 + self.retained.len();
         let a = self.active.as_ref().expect("line tile band");
+        a.scene.add_stats(stats);
+        let sample = FrameStats { hits, builds, entries: a.entries.len(), bytes,
+            reference_zoom: a.band.zoom, prepare_ms: start.elapsed().as_secs_f64()*1000.0, raster_dpi: a.band.raster_dpi,
+            compact: a.compact, side: a.band.tile_size.pixels(),
+            multi_band: self.multi_band, band_reused, bands, total_bytes: bytes + retained_bytes,
+            budget_evictions, block_culling: self.block_culling, tested_edges: work.tested_edges,
+            skipped_edges: work.skipped_edges, ensure_ms, ..FrameStats::default() };
+        Ok((ids,sample))
+    }
+}
+impl TileCache<Image> {
+    pub fn frame(&mut self, g: &Geometry, v: Viewport, c: Camera, lod: bool, stats: &mut DrawStats)
+        -> Result<(Vec<Id>, Vec<TileView>, FrameStats), &'static str> {
+        let start = Instant::now();
+        let (ids,mut sample)=self.prepare(g,v,c,lod,stats)?;
+        let a=self.active.as_ref().expect("line tile band");
         let mut keys = Vec::new();
         let mut rows = Vec::new();
-        let (mut full_quad_pixels, mut shown_quad_pixels) = (0.0,0.0);
         for id in ids {
             if let Some(Some(image)) = a.entries.get(&id) {
                 let full = a.band.placement(id,v,c,image.picture.clone());
-                full_quad_pixels += visible_pixels(&full,v);
+                sample.full_quad_pixels += visible_pixels(&full,v);
                 let row = image.rect.place(full,a.band.tile_size.pixels());
-                shown_quad_pixels += visible_pixels(&row,v);
+                sample.shown_quad_pixels += visible_pixels(&row,v);
                 keys.push(id);
                 rows.push(row);
             }
         }
-        a.scene.add_stats(stats);
-        let sample = FrameStats { hits, builds, rows: rows.len(), entries: a.entries.len(), bytes,
-            reference_zoom: a.band.zoom, prepare_ms: start.elapsed().as_secs_f64()*1000.0, raster_dpi: a.band.raster_dpi,
-            compact: a.compact, full_quad_pixels, shown_quad_pixels, side: a.band.tile_size.pixels(),
-            multi_band: self.multi_band, band_reused, bands, total_bytes: bytes + retained_bytes,
-            budget_evictions,
-            block_culling: self.block_culling, tested_edges: work.tested_edges,
-            skipped_edges: work.skipped_edges, ensure_ms };
+        sample.rows=rows.len();
+        sample.prepare_ms=start.elapsed().as_secs_f64()*1000.0;
         Ok((keys,rows,sample))
     }
+
 }
+
+#[cfg(any(target_os = "android", test))]
+#[path = "geometry_tiles_background.rs"]
+pub mod background;
 
 #[cfg(test)]
 mod tests {

@@ -43,7 +43,7 @@ slint::slint! {
     }
 
     export component AndroidWindow inherits Window {
-        title: "FoxyXplorer - Android A4.2";
+        title: "FoxyXplorer - Android A4.4";
         in property <string> dataset-info: "Загрузка…";
         in property <[TileView]> geometry-tiles;
         in property <[TileView]> waypoint-images;
@@ -68,7 +68,8 @@ slint::slint! {
         callback reset-view();
         callback fetch-visible();
         in-out property <bool> small-cache: false;
-        in-out property <bool> reduced-geometry-dpi: false;
+        in-out property <bool> reduced-geometry-dpi: true;
+        in-out property <bool> background-geometry: true;
         in property <bool> replay-running: false;
         in property <string> replay-info: "Автотест готов";
         callback run-replay(bool);
@@ -81,7 +82,7 @@ slint::slint! {
             padding-right: 6px + root.safe-area-insets.right;
             spacing: 5px;
             Text {
-                text: "FoxyXplorer · A4.2 · " + root.dataset-info;
+                text: "FoxyXplorer · A4.4 · " + root.dataset-info;
                 font-size: 15px;
                 font-weight: 600;
                 overflow: elide;
@@ -115,6 +116,11 @@ slint::slint! {
                     text: root.geometry-enabled ? "Гео: вкл" : "Гео: выкл";
                     enabled: !root.replay-running;
                     clicked => { root.geometry-enabled = !root.geometry-enabled; }
+                }
+                Button {
+                    text: root.background-geometry ? "Фон" : "Синхр";
+                    enabled: !root.replay-running;
+                    clicked => { root.background-geometry = !root.background-geometry; }
                 }
                 Text {
                     text: root.geometry-info;
@@ -423,7 +429,7 @@ fn android_main(app: slint::android::AndroidApp) {
         let target_mib = if ui.get_small_cache() { 64 } else { 128 };
         let raster_dpi_cap = if ui.get_reduced_geometry_dpi() { Some(2.5) } else { None };
         if preparing.is_none() && replay.is_none() {
-            overlay.set_cache_policy(&ui,target_mib,raster_dpi_cap);
+            overlay.set_cache_policy(&ui,target_mib,raster_dpi_cap,ui.get_background_geometry());
         }
         if let Some(Command::Start(motion))=command {
             if preparing.is_none() && replay.is_none() {
@@ -440,7 +446,7 @@ fn android_main(app: slint::android::AndroidApp) {
                 pinch.set(None);
                 ui.set_replay_running(true);
                 ui.set_replay_info("Подготовка подложки…".into());
-                preparing=Some(Preparation { motion,base,original:camera.get(),viewport:v,ids,started:Instant::now(),geometry:ui.get_geometry_enabled(),target_mib,raster_dpi_cap });
+                preparing=Some(Preparation { motion,base,original:camera.get(),viewport:v,ids,started:Instant::now(),geometry:ui.get_geometry_enabled(),target_mib,raster_dpi_cap,background:ui.get_background_geometry() && motion==Motion::Wide && ui.get_geometry_enabled() });
             }
         }
         if let Some(p)=&preparing {
@@ -569,7 +575,7 @@ fn android_main(app: slint::android::AndroidApp) {
         if let Some(r)=replay.as_mut() {
             if let Some(f)=probe.borrow_mut().as_mut() { f.published=r.step; }
             r.record(measured_start.elapsed().as_secs_f64()*1000.0,overlay_ms,
-                overlay.last_frame(),overlay.raster_active(),loaded!=tiles.len());
+                overlay.last_frame(),overlay.last_background(),overlay.raster_active(),loaded!=tiles.len());
             if r.step>=map::REPLAY_STEPS {
                 let r=replay.take().expect("active replay");
                 let frames=probe.borrow_mut().take();

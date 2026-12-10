@@ -1,9 +1,9 @@
 //! Android UI adapter only. Geometry, simplification, marker drawing and
 //! transparent tile caching are the existing desktop implementations.
 use crate::{AndroidWindow, TileView, geometry::{self, DrawStats, Geometry, MarkerKey, MarkerSprites, Raster},
-    geometry_tiles::{self, LineTiles, TileSize}, map::{Camera, Viewport}};
+    geometry_tiles::{self, LineTiles, TileSize, background::{Background, BackgroundStats}}, map::{Camera, Viewport}};
 use slint::{Image, Model, Rgba8Pixel, SharedPixelBuffer, VecModel};
-use std::{collections::HashMap, io, path::Path, rc::Rc};
+use std::{collections::HashMap, io, path::Path, rc::Rc, sync::Arc};
 
 // The desktop marker math returns logical placements and small raster sprites.
 // Share each style's Image across all waypoints, not a fresh texture per row.
@@ -58,7 +58,12 @@ fn line_cache(target_mib: usize, raster_dpi_cap: Option<f64>) -> LineTiles {
 }
 
 pub(crate) struct Overlay {
-    geometry: Geometry,
+    geometry: Arc<Geometry>,
+    background: Background,
+    background_enabled: bool,
+    async_active: bool,
+    sync_replay: bool,
+    last_background: BackgroundStats,
     cache: LineTiles,
     target_mib: usize,
     raster_dpi_cap: Option<f64>,
@@ -94,8 +99,10 @@ impl Overlay {
         let markers = Rc::new(VecModel::default());
         ui.set_geometry_tiles(tiles.clone().into());
         ui.set_waypoint_images(markers.clone().into());
-        Ok(Self { geometry,
-            cache: line_cache(128,None), target_mib:128, raster_dpi_cap:None,
+        let geometry=Arc::new(geometry);
+        let background=Background::new(geometry.clone())?;
+        Ok(Self { geometry, background, background_enabled:true, async_active:true, sync_replay:false, last_background:BackgroundStats::default(),
+            cache: line_cache(128,Some(2.5)), target_mib:128, raster_dpi_cap:Some(2.5),
             tiles, markers, tile_ids:Vec::new(), marker_ids:Vec::new(),
             waypoint_images:WaypointImages::default(), fallback_sprites:MarkerSprites::default(),
             previous:None, info:String::new(), mode:"initial", last_band:None, dataset:source, last_frame:None })
@@ -109,25 +116,32 @@ impl Overlay {
     }
     pub(crate) fn invalidate(&mut self, ui: &AndroidWindow) {
         if self.previous.take().is_none() { return; }
+        self.background.reset();
         self.clear_rows();
         ui.set_geometry_raster_active(false);
         ui.set_geometry_raster(Image::default());
         self.mode="initial";
         self.last_band=None;
     }
-    pub(crate) fn set_cache_policy(&mut self, ui: &AndroidWindow, target_mib: usize, raster_dpi_cap: Option<f64>) {
-        if self.target_mib == target_mib && self.raster_dpi_cap == raster_dpi_cap { return; }
+    pub(crate) fn set_cache_policy(&mut self, ui: &AndroidWindow, target_mib: usize, raster_dpi_cap: Option<f64>, background_enabled: bool) {
+        if self.target_mib == target_mib && self.raster_dpi_cap == raster_dpi_cap && self.background_enabled==background_enabled { return; }
+        self.background_enabled=background_enabled;
+        self.background.reset();
         self.target_mib=target_mib;
         self.raster_dpi_cap=raster_dpi_cap;
         self.cache=line_cache(target_mib,raster_dpi_cap);
         self.invalidate(ui);
         self.last_frame=None;
-        println!("[android-a4.2] line_cache_target_mib={target_mib} line_dpi_cap={raster_dpi_cap:?}");
+        println!("[android-a4.3] line_cache_target_mib={target_mib} line_dpi_cap={raster_dpi_cap:?} background={background_enabled}");
     }
     pub(crate) fn dataset(&self) -> &'static str { self.dataset }
     pub(crate) fn last_frame(&self) -> Option<geometry_tiles::FrameStats> { self.last_frame }
+    pub(crate) fn last_background(&self) -> BackgroundStats { self.last_background }
     pub(crate) fn raster_active(&self) -> bool { self.mode == "raster" }
     pub(crate) fn prepare_benchmark(&mut self, v:Viewport, base:Camera, warm:bool) -> Result<(), &'static str> {
+        self.background.reset();
+        self.sync_replay=warm;
+        self.async_active=self.background_enabled && !warm;
         self.cache=line_cache(self.target_mib,self.raster_dpi_cap);
         self.previous=None;
         self.last_band=None;
@@ -137,8 +151,24 @@ impl Overlay {
     }
     pub(crate) fn update(&mut self, ui: &AndroidWindow, v: Viewport, c: Camera, quiet:bool) {
         self.last_frame=None;
+        self.last_background=BackgroundStats::default();
+        let use_async=self.background_enabled && !(quiet && self.sync_replay);
+        if self.async_active!=use_async {
+            self.async_active=use_async;
+            self.previous=None;
+            if use_async { self.cache=line_cache(self.target_mib,self.raster_dpi_cap); }
+            else { self.background.reset(); }
+        }
         let enabled = ui.get_geometry_enabled();
-        if self.previous == Some((c,v,enabled)) { return; }
+        if !use_async || !enabled { self.background.discard_finished(); }
+        let unchanged=self.previous==Some((c,v,enabled));
+        if unchanged && (!use_async || !enabled || self.mode=="raster" || self.mode=="empty") { return; }
+        // A successful background frame either has full accepting coverage
+        // or has a job in flight. Once the view is unchanged and that job
+        // is finished, there is no need to rebuild rows on every idle tick.
+        // Keep polling while a job is pending, including its completion.
+        // During replays keep the existing sampling path unchanged.
+        if unchanged && !quiet && use_async && self.mode=="tiles" && !self.background.job_pending() { return; }
         self.previous=Some((c,v,enabled));
         if !enabled {
             // Release displayed rows, retain the bounded cache for a quick
@@ -161,30 +191,47 @@ impl Overlay {
         }
         let r = Raster::new(v);
         let mut stats = DrawStats::default();
-        let result = if let Some(reason) = self.geometry.native_markers_blocker(true) { Err(reason) }
-            else { self.cache.frame(&self.geometry,v,c,true,&mut stats).and_then(|(keys,rows,sample)| {
+        let tiles_result = if let Some(reason) = self.geometry.native_markers_blocker(true) { Err(reason) }
+            else if use_async {
+                self.background.frame(v,c,self.target_mib,self.raster_dpi_cap).map(|(keys,rows,sample,bg)| {
+                    self.last_background=bg;
+                    (keys,rows,sample)
+                })
+            } else {
+                self.cache.frame(&self.geometry,v,c,true,&mut stats).map(|(keys,rows,sample)|(keys,rows,Some(sample)))
+            };
+        if unchanged && self.mode=="tiles" && use_async && tiles_result.as_ref().is_ok_and(|(_,_,sample)|sample.is_none()) {
+            // Poll the worker but don't notify Slint of unchanged rows.
+            return;
+        }
+        let result=tiles_result.and_then(|(keys,rows,sample)| {
                 let (marker_keys,marker_rows) = self.waypoint_images.rows(&self.geometry,v,c,r,&mut stats)
                     .ok_or("waypoint sprite allocation failed")?;
                 Ok((keys,rows,sample,marker_keys,marker_rows))
-            }) };
+            });
         match result {
             Ok((keys,rows,sample,marker_keys,marker_rows)) => {
-                self.last_frame=Some(sample);
+                self.last_frame=sample;
                 let count = marker_rows.len();
+                let row_count=rows.len();
                 publish(&self.tiles,&mut self.tile_ids,keys,rows);
                 publish(&self.markers,&mut self.marker_ids,marker_keys,marker_rows);
-                if self.mode != "tiles" || self.last_band != Some(sample.reference_zoom) {
-                    if !quiet { println!("[android-a3] mode=tiles side={} zoom={:.3} reference={:.3} bands={} reused={} rows={} waypoint_images={count} visible_grid_nodes={} scene_polygon_parts={} builds={} prepare_ms={:.3} cache_mib={:.2}",
-                        sample.side,c.zoom,sample.reference_zoom,sample.bands,sample.band_reused,
-                        sample.rows,stats.grid_markers,stats.polygon_parts,sample.builds,sample.prepare_ms,sample.total_bytes as f64/1048576.0); }
-                    self.last_band=Some(sample.reference_zoom);
+                if let Some(sample)=sample {
+                    if self.mode != "tiles" || self.last_band != Some(sample.reference_zoom) {
+                        if !quiet { println!("[android-a4.3] mode=tiles background={use_async} side={} zoom={:.3} reference={:.3} bands={} reused={} rows={} waypoint_images={count} builds={} prepare_ms={:.3} cache_mib={:.2}",
+                            sample.side,c.zoom,sample.reference_zoom,sample.bands,sample.band_reused,
+                            row_count,sample.builds,sample.prepare_ms,sample.total_bytes as f64/1048576.0); }
+                        self.last_band=Some(sample.reference_zoom);
+                    }
                 }
                 if self.mode != "tiles" {
                     ui.set_geometry_raster_active(false);
                     ui.set_geometry_raster(Image::default());
                     self.mode="tiles";
                 }
-                self.set_info(ui,format!("{} тайл. · {} точ. · {:.1} МиБ",sample.rows,count,sample.total_bytes as f64/1048576.0));
+                let bytes=if use_async { self.background.cache_bytes() } else { sample.map_or(0,|s|s.total_bytes) };
+                let waiting=if use_async && self.last_background.waiting { " · …" } else { "" };
+                self.set_info(ui,format!("{} тайл. · {} точ. · {:.1} МиБ{waiting}",row_count,count,bytes as f64/1048576.0));
             }
             Err(reason) => {
                 // No partial layers: use the same full raster fallback as

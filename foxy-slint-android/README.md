@@ -297,3 +297,67 @@ CPU and frame interval peaks. Also compare fine track outlines and grid
 nodes visually, at both ends of the zoom range. No disk files or map cache
 are changed. This experiment reduces work but still builds synchronously;
 it does not guarantee a maximum UI latency. Desktop defaults are unchanged.
+
+## A4.3: experimental background geometry cache
+
+2.5x is now the initial geometry density; HD remains selectable. The new
+**Синхр / Фон** button toggles synchronous (initial) and background geometry.
+With Geo on, cache 128 and density 2.5x, compare **Зум-тест** in both modes
+in the same orientation. The ordinary **Тест** deliberately continues to
+use synchronous prewarming and rendering in either mode, so the existing
+warm-cache baseline is preserved. Interactive navigation uses the selected
+mode. Switching policy resets only RAM geometry caches, not map files.
+
+A single worker owns a cache of shared premultiplied pixel buffers, using
+exactly the same scene preparation, LOD, tile placement, cropping and cache
+policy as the synchronous cache. It never creates Slint Images. The UI
+thread converts shared buffers to Images and reuses them by identity. No
+more than one raster job is submitted at a time; when it completes the
+next request uses the latest camera, not a backlog of intermediate views.
+A policy reset invalidates the old generation; the running job is allowed
+to finish but its result cannot enter the new generation.
+
+During a miss the previous completed band is reprojected to the actual
+camera using its own world lattice. Some tiles may be absent on a newly
+visited area, and a previous band may temporarily be blurred or have a
+slightly different stroke width. No old screen coordinates are reused.
+The cold replay starts without a displayed snapshot. A failed worker job
+is reported and uses the existing full-raster fallback. The last displayed
+snapshot and one completed-but-not-yet-consumed result can retain pixel
+buffers beyond the worker cache's reported budget. GPU resources, scratch
+allocations, original geodata and snapshots are not process RAM accounting.
+
+Summary: `line_background`, `line_waiting_updates` (no complete accepting
+band), `line_preview_updates` (old reference band), `line_incomplete_updates`
+(some requested tile IDs not known, including empty-start cases),
+`line_no_snapshot_updates` (no usable snapshot), `line_jobs_done`,
+`line_worker_ms` (sum of completed job durations), `line_waiting_final`,
+`line_job_pending_final`, `line_max_wait_streak`. The build/eviction counts
+and peak cache bytes in async mode describe completed jobs received during
+the measured interval, not work still in flight. `incomplete_updates`
+continues to mean missing map tiles. Compare the FPS and CPU/interval peaks
+alongside coverage metrics, not FPS alone. Check that the geometry settles
+and aligns with the map after each gesture. If the experiment misbehaves,
+switch to Синхр; there is no need to uninstall or reimport data.
+
+
+## A4.4: accepted Android defaults and idle overlay
+
+The initial Android settings are now **Фон**, **2.5x**, **Кеш 128**.
+The synchronous mode, HD density and 64 MiB soft target remain selectable.
+The ordinary warm **Тест** still uses synchronous preparation/rendering as
+an experimental baseline, and **Зум-тест** uses the selected mode.
+
+When interactive navigation stops and the background facade has no
+outstanding job or unconsumed result, the unchanged overlay skips per-tick
+row preparation. The 16 ms UI timer and map cache polling are unchanged;
+while a geometry job is outstanding, its result is still polled even if
+the camera stops. Viewport, camera, visibility and policy changes still
+trigger updates. This is not a measured battery-life improvement.
+
+After a fresh launch check the default labels, pan/zoom and let the view
+settle; the pending ellipsis should disappear. Switch Geo off/on, rotate,
+and toggle Synch/Background to verify that results are still delivered.
+Repeat the background zoom replay once; compare with A4.3. No new fields,
+assets, dependencies or file migrations are needed. Desktop rendering and
+cache defaults are unchanged.
