@@ -876,36 +876,7 @@ impl Geometry {
             };
             if !grid { if closed { self.polygons += 1; } else { self.tracks += 1; } }
             for segment in t.segments {
-                // No phantom line between the two sides of the Mercator
-                // world, or across an unprojectable vertex. Broken polygons
-                // are drawn only as open lines in this experiment.
-                let mut run: Vec<Point> = Vec::new();
-                let mut runs = Vec::new();
-                let mut broken = false;
-                for p in segment {
-                    match project(p.lat, p.lon) {
-                        Some(q) => {
-                            if run.last().is_some_and(|last| (last.0 - q.0).abs() > 0.5) {
-                                runs.push(std::mem::take(&mut run)); broken = true;
-                            }
-                            run.push(q);
-                        }
-                        None => { self.skipped += 1; broken = true; if !run.is_empty() { runs.push(std::mem::take(&mut run)); } }
-                    }
-                }
-                if !run.is_empty() { runs.push(run); }
-                for points in runs {
-                    if points.len() == 1 {
-                        self.markers.push(Marker { position: points[0], color: style.color, grid });
-                        continue;
-                    }
-                    let Some(bounds) = Bounds::of(&points) else { continue; };
-                    let closed = style.closed && !broken && points.len() >= 3
-                        && (points[0].0 - points[points.len()-1].0).abs() <= 0.5;
-                    self.vertices += points.len();
-                    if grid { self.grid_parts += 1; }
-                    self.parts.push(Part { points, bounds, style: Style { closed, fill: if closed { style.fill } else { None }, ..style }, grid });
-                }
+                self.add_segment(segment.into_iter().map(|p| (p.lat, p.lon)), style, grid);
             }
         }
         for w in data.waypoints {
@@ -916,6 +887,78 @@ impl Geometry {
         }
         Ok(())
     }
+    /// Read the already decoded session objects, not their original file paths.
+    /// Preview only: visibility and line/fill colors are respected, while dash
+    /// patterns, hatching, labels, grid and rich waypoint symbols are deferred.
+    #[allow(dead_code)] // Used by the desktop shell, not the benchmark binaries.
+    pub fn from_session_objects(
+        tracks: &[std::sync::Arc<foxy_core::domain::Track>],
+        waypoints: &[std::sync::Arc<foxy_core::domain::Waypoint>],
+    ) -> io::Result<Self> {
+        use foxy_core::domain::{FillType, PolyType};
+        let incoming = tracks.iter().filter(|t| t.visible)
+            .flat_map(|t| t.segments.iter())
+            .fold(waypoints.iter().filter(|w| w.visible).count(),
+                |n, segment| n.saturating_add(segment.points.len()));
+        if incoming > MAX_VERTICES {
+            return Err(io::Error::other("geometry exceeds 5,000,000 vertices/markers"));
+        }
+        let mut out = Self::default();
+        for t in tracks.iter().filter(|t| t.visible) {
+            let closed = t.area.is_some() || t.props.poly_type == PolyType::Polygon;
+            let style = Style {
+                color: t.props.line_color,
+                fill: (closed && t.props.fill_type != FillType::None).then_some(t.props.fill_color),
+                width: t.props.line_width.max(1.0).min(8.0),
+                closed,
+            };
+            if closed { out.polygons += 1; } else { out.tracks += 1; }
+            for segment in t.segments.iter() {
+                out.add_segment(segment.points.iter().map(|p| (p.lat, p.lon)), style, false);
+            }
+        }
+        for w in waypoints.iter().filter(|w| w.visible) {
+            if let Some(position) = project(w.lat, w.lon) {
+                out.markers.push(Marker { position, color: w.bg_color, grid: false });
+                out.waypoints += 1;
+            } else { out.skipped += 1; }
+        }
+        Ok(out)
+    }
+
+    fn add_segment(&mut self, segment: impl IntoIterator<Item = (f64, f64)>, style: Style, grid: bool) {
+        // No phantom line between the two sides of the Mercator
+        // world, or across an unprojectable vertex. Broken polygons
+        // are drawn only as open lines in this experiment.
+        let mut run: Vec<Point> = Vec::new();
+        let mut runs = Vec::new();
+        let mut broken = false;
+        for (lat, lon) in segment {
+            match project(lat, lon) {
+                Some(q) => {
+                    if run.last().is_some_and(|last| (last.0 - q.0).abs() > 0.5) {
+                        runs.push(std::mem::take(&mut run)); broken = true;
+                    }
+                    run.push(q);
+                }
+                None => { self.skipped += 1; broken = true; if !run.is_empty() { runs.push(std::mem::take(&mut run)); } }
+            }
+        }
+        if !run.is_empty() { runs.push(run); }
+        for points in runs {
+            if points.len() == 1 {
+                self.markers.push(Marker { position: points[0], color: style.color, grid });
+                continue;
+            }
+            let Some(bounds) = Bounds::of(&points) else { continue; };
+            let closed = style.closed && !broken && points.len() >= 3
+                && (points[0].0 - points[points.len()-1].0).abs() <= 0.5;
+            self.vertices += points.len();
+            if grid { self.grid_parts += 1; }
+            self.parts.push(Part { points, bounds, style: Style { closed, fill: if closed { style.fill } else { None }, ..style }, grid });
+        }
+    }
+
     /// Diagnostic-only filter, applied once to the loaded in-memory scene.
     /// Keep all line parts and ordinary markers, including their source order.
     pub fn remove_grid_markers(&mut self) -> usize {

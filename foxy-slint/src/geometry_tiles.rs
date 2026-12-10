@@ -366,7 +366,8 @@ impl TileCache<Image> {
 
 }
 
-#[cfg(any(target_os = "android", test))]
+// Also used by the desktop shell. The S3 benchmark keeps its synchronous path.
+#[allow(dead_code)]
 #[path = "geometry_tiles_background.rs"]
 pub mod background;
 

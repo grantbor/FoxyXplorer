@@ -799,3 +799,107 @@ The Cargo workspace and session format remain unchanged. After the path
 dependency is added, allow Cargo to update the existing lockfile before
 running locked builds. Camera unit tests now run in `foxy-core`; replay
 tests remain in the `slint-map` binary.
+
+## D3.1 — desktop shell (separate entrypoint)
+
+The new desktop shell does not replace S1 (`foxy-slint`, still the default)
+or S2/S3 (`slint-map`). Android and Iced remain unchanged. The shell follows
+Iced's layout: top toolbar, left tools, map, resizable right sidebar with maps,
+tracks/areas and waypoints, and bottom status/attribution. Use the `EN/RU`
+and dark/light buttons, drag the separator, and toggle the sidebar. The
+language, theme, sidebar visibility and width are saved only after a normal
+window close if changed, in `dirs::config_dir()/foxy-slint-dev/desktop-prefs.txt`
+(on Linux normally `~/.config/foxy-slint-dev/desktop-prefs.txt`). No production
+settings, autosave, keyring or service startup is involved.
+
+From the repository root:
+
+```sh
+cargo test --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop -- --session "/path/to/copy.foxy"
+```
+
+D3.1 reads only OSM HOT tiles from the existing `dirs::cache_dir()/foxy` cache
+(and unexpired experimental `foxy-slint` supplemental tiles); no writes or HTTP.
+`--cache DIR` changes the primary read-only cache root, expected to contain
+`osm/Z/X/Y.png`. Default view is the earlier test center (55.518843,59.587983,
+zoom 13). The shared XYZ camera pans with LMB and zooms at the mouse cursor;
+`+/-` use the center, Reset restores the initial camera, Refresh map retries
+missing tiles. Missing coverage remains blank. D4 replaces this temporary
+reader with the production map/cache subsystem; it is not the final map API.
+
+Optional `--session FILE` explicitly reads the file via `foxy-core` and displays
+its names and visibility flags in virtualized read-only lists. It restores
+its camera if representable by the bounded XYZ model; otherwise a notice
+identifies the fallback camera. This does not restore layers, kit, geometry,
+selection or services, and no session files are created or modified. Use a copy
+of a real session for testing. A bad session file returns an error rather than
+silently starting from an empty session. At D3.1 the import/session UI and
+editing buttons were intentionally disabled. D3.1.1 enables read-only session
+opening. The full session lifecycle,
+geometry and editing remain in D5/D6.
+
+D3.1.1 enables the native Open session button (same read-only reader as
+`--session`). Cancelling preserves the current preview; a bad file leaves the
+previous lists and camera intact and reports the error in the status area.
+Reset returns to the last successfully opened session's camera (or the default
+if outside the supported XYZ range). No session write or startup restore is
+performed. The modal chooser uses `rfd` 0.14, XDG portal on Linux (KDE/GNOME
+portal backend required), and system dialogs on Windows/macOS. Its Linux
+async-std feature is intentional for the standalone Slint executable; align
+runtime features with Iced when merging the workspace. The file selection
+and session decode are synchronous for this initial preview.
+
+The splitter now permits 180 logical pixels up to the available width minus
+320 logical pixels (including 200 for the map); shrinking the main window
+constrains the effective sidebar width without losing the desired width.
+Window preferences also store the last normal client size in logical pixels
+and the maximized flag. They are captured before a normal window close; old
+preferences without these fields retain the previous default 1200 x 800.
+Restoring size/maximized state is subject to window-manager constraints;
+window position is not saved. Commit the regenerated lockfile after testing.
+
+Check window resizing, splitter, sidebar hiding, RU/EN, both themes, restart
+persistence, offline navigation and the read-only lists/camera. The standalone
+`.github/workflows/slint-desktop-ci.yml` checks the core and all desktop binaries
+on Linux, Windows and macOS, and runs desktop unit tests and the `--help`
+entrypoint. It runs on relevant pushes to `experiment-slint` and supports manual
+triggering when GitHub makes the workflow available. It does not publish
+releases or open a GUI; actual window/rendering smoke tests on each OS remain
+necessary. Commit updated lockfiles after local Cargo verification.
+
+### D3.2a — read-only desktop geometry preview
+
+Opening a session (CLI or native chooser) now projects its embedded visible
+tracks, areas and waypoints directly into the S3 geometry engine; original
+source paths are never followed. Hidden objects remain in the lists but do not
+render. Click a list row to center at its valid projected bounds (or point),
+without changing zoom, visibility, selection or the session file. Reset still
+restores the original session camera. A missing/invalid object has no center.
+Antimeridian-crossing tracks use the first valid longitude rather than the
+opposite side of the world; the single-world camera is unchanged.
+
+The A4.3 background worker builds compact 256px tiles with multi-band cache,
+LOD and 128 MiB cache budget, at desktop display density (no 2.5 mobile cap).
+While a job is pending the previous snapshot is reprojected. The status shows
+line tiles / marker images, pixel-cache MiB and an ellipsis during preparation.
+The timer polls the worker even when the camera and base tiles are unchanged.
+A worker or sprite-limit failure uses the existing bounded synchronous raster
+fallback for that session. Loading another session drops its predecessor's
+worker and displayed rows; one old in-flight job may finish but its result is
+never displayed. Session decode and initial geometry projection still run in
+the UI callback. Sessions exceeding the experimental 5M visible vertex/marker
+limit retain lists and navigation, with a geometry-unavailable message.
+
+Preview styles: RGB line color, widths limited to 1–8 logical px, polygons
+and stored area contours with simple translucent fill, and basic waypoint
+sprites. Dash patterns, hatching, rich symbols, labels, reference grids, Wiki
+and other map layers are deferred to D4–D6. The OSM cache stays offline and
+read-only, and session files and production profile are not written. S3 replay
+and Android rendering paths are unchanged. No new dependencies.
+
+```sh
+cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+```

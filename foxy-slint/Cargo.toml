@@ -9,11 +9,14 @@ default-run = "foxy-slint"
 
 [dependencies]
 slint = { version = "=1.19.1", default-features = false, features = [
-    "std", "compat-1-18", "backend-winit", "renderer-femtovg", "renderer-software",
+    "std", "compat-1-18", "backend-winit", "renderer-femtovg", "renderer-software", "raw-window-handle-06",
 ] }
 tiny-skia = "=0.11.4"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 dirs = "5"
+# Native desktop file chooser; portal with its own async-std executor,
+# since this Slint shell has no Tokio application runtime.
+rfd = { version = "0.14", default-features = false, features = ["xdg-portal", "async-std"] }
 # Explicit, interactive OSM HOT loading for the isolated experiment only.
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 tempfile = "3"
