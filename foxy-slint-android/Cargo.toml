@@ -1,0 +1,54 @@
+[package]
+name = "foxy-slint-android"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "foxy_slint_android"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { version = "=1.19.1", default-features = false, features = [
+    "std", "compat-1-18", "backend-android-activity-06",
+] }
+
+# Reuse the desktop XYZ reader and bounded worker/cache unchanged. A2.2
+# allows explicitly requested network loading for the current viewport.
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+tempfile = "3"
+httpdate = "1"
+# A3: reuse the desktop geometry importer/rasterizer and line tile cache.
+tiny-skia = "=0.11.4"
+geoio = { path = "../geoio" }
+
+[package.metadata.android]
+package = "org.foxyxplorer.slint.androidtest"
+build_targets = ["aarch64-linux-android"]
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+[package.metadata.android.sdk]
+min_sdk_version = 24
+target_sdk_version = 36
+
+[package.metadata.android.application]
+label = "FoxyXplorer Slint A4"
+debuggable = true
+
+[[package.metadata.android.application.activity]]
+name = "android.app.NativeActivity"
+exported = true
+config_changes = "orientation|keyboardHidden|screenSize"
+
+[[package.metadata.android.application.activity.meta_data]]
+name = "android.app.lib_name"
+value = "foxy_slint_android"
+
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.MAIN"]
+categories = ["android.intent.category.LAUNCHER"]

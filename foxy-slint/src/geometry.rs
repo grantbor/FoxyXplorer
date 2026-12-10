@@ -581,6 +581,12 @@ impl LineTileScene {
 
 impl Geometry {
     pub fn line_tile_scene(&self, scale: f64, dpi: f64, lod: bool, tiled_grid_markers: bool) -> LineTileScene {
+        self.line_tile_scene_with_lod_scale(scale,dpi,scale,lod,tiled_grid_markers)
+    }
+    // A4.2: mobile tiles may use a lower raster sampling density while
+    // retaining exactly the original full-density track simplification.
+    pub(crate) fn line_tile_scene_with_lod_scale(&self, scale: f64, dpi: f64, lod_scale: f64,
+        lod: bool, tiled_grid_markers: bool) -> LineTileScene {
         let mut lines = Vec::new();
         let mut counts = DrawStats::default();
         // Polygons first in source order, then grid lines and open tracks.
@@ -590,7 +596,7 @@ impl Geometry {
         for (closed,grid) in [(true,false),(false,true),(false,false)] {
             for part in self.parts.iter().filter(|p| p.grid==grid && p.style.closed==closed) {
                 let mut points = Vec::new();
-                if lod && !grid && !closed { simplify_track(&part.points,TRACK_LOD_PX/scale,&mut points); }
+                if lod && !grid && !closed { simplify_track(&part.points,TRACK_LOD_PX/lod_scale,&mut points); }
                 else { points.extend_from_slice(&part.points); }
                 counts.parts += 1;
                 counts.vertices += part.points.len();

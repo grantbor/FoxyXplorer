@@ -52,6 +52,18 @@ impl Camera {
         self.y = (self.y - dy / size).clamp(0.0, 1.0);
     }
 
+    /// Move the world point under `from` to `to` while setting an absolute zoom.
+    /// Both positions are viewport-local logical pixels, not physical pixels.
+    /// This also handles a moving two-finger centroid and pure two-finger pan.
+    pub fn zoom_to_between(&mut self, v: Viewport, from: (f64, f64), to: (f64, f64), zoom: f64) {
+        if ![from.0, from.1, to.0, to.1, zoom].iter().all(|n| n.is_finite()) { return; }
+        let (wx, wy) = self.world_at(v, from.0, from.1);
+        self.zoom = zoom.clamp(0.0, 19.0);
+        let size = self.world_size();
+        self.x = (wx - (to.0 - v.w / 2.0) / size).clamp(0.0, 1.0);
+        self.y = (wy - (to.1 - v.h / 2.0) / size).clamp(0.0, 1.0);
+    }
+
     pub fn zoom_at(&mut self, v: Viewport, px: f64, py: f64, delta: f64) {
         if !px.is_finite() || !py.is_finite() || !delta.is_finite() { return; }
         let (px, py) = (px.clamp(0.0, v.w), py.clamp(0.0, v.h));
@@ -266,6 +278,28 @@ mod tests {
                 assert!((pair[0].x + pair[0].w - pair[1].x).abs() < 0.001);
             }
         }
+    }
+
+    #[test]
+    fn moving_zoom_anchor_and_limits() {
+        let v = Viewport::new(351.4, 570.0, 3.5).unwrap();
+        let mut c = Camera::from_lat_lon(55.518843, 59.587983, 13.0).unwrap();
+        let from = (110.0, 220.0);
+        let to = (164.0, 287.0);
+        let anchor = c.world_at(v, from.0, from.1);
+        c.zoom_to_between(v, from, to, 14.0);
+        assert_eq!(c.zoom, 14.0);
+        let now = c.world_at(v, to.0, to.1);
+        assert!((now.0 - anchor.0).abs() < 1e-12 && (now.1 - anchor.1).abs() < 1e-12);
+        // Translation still works at a fixed zoom, including a zoom limit.
+        c.zoom_to_between(v, to, from, 14.0);
+        let now = c.world_at(v, from.0, from.1);
+        assert!((now.0 - anchor.0).abs() < 1e-12 && (now.1 - anchor.1).abs() < 1e-12);
+        let before = c;
+        c.zoom_to_between(v, from, to, f64::NAN);
+        assert_eq!(c, before);
+        c.zoom_to_between(v, from, to, 100.0);
+        assert_eq!(c.zoom, 19.0);
     }
 
     #[test]

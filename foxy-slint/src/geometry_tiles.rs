@@ -30,11 +30,22 @@ const RETAINED_SCENE_BYTES: usize = 32 * 1024 * 1024;
 pub type Id = (i64, i64);
 
 #[derive(Clone, Copy, Debug)]
-struct Band { zoom: f64, dpi: f64, scale: f64, raster_dpi: f64, tile_size: TileSize }
+struct Band { zoom: f64, dpi: f64, scale: f64, lod_scale: f64, raster_dpi: f64, tile_size: TileSize }
 impl Band {
     fn new(v: Viewport, c: Camera, tile_size: TileSize) -> Self {
         let raster_dpi = v.dpi * RADIUS.exp2();
-        Self { zoom: c.zoom, dpi: v.dpi, scale: c.world_size() * raster_dpi, raster_dpi, tile_size }
+        let scale = c.world_size() * raster_dpi;
+        Self { zoom: c.zoom, dpi: v.dpi, scale, lod_scale: scale, raster_dpi, tile_size }
+    }
+    // Preserve the actual viewport DPI for placement/invalidations and the
+    // full-density scale for LOD. Cap only the static layer's sampling density
+    // before applying the existing reference-band oversampling factor.
+    fn with_dpi_cap(mut self, c: Camera, cap: Option<f64>) -> Self {
+        if let Some(cap) = cap.filter(|&cap| cap < self.dpi) {
+            self.raster_dpi = cap * RADIUS.exp2();
+            self.scale = c.world_size() * self.raster_dpi;
+        }
+        self
     }
     fn accepts(self, v: Viewport, c: Camera) -> bool {
         self.dpi == v.dpi && (self.zoom-c.zoom).abs() <= RADIUS + 1e-10
@@ -132,15 +143,20 @@ pub struct LineTiles {
     // Oldest first. The most recently deactivated band is last.
     retained: Vec<Active>,
     multi_band: bool,
+    // Optional soft target for actual cached RGBA bytes (not process RAM).
+    // Protect the complete active band; trim only inactive bands.
+    pixel_target: Option<usize>,
+    raster_dpi_cap: Option<f64>,
     block_culling: bool,
     tiled_grid_markers: bool, compact: bool, tile_size: TileSize,
 }
 #[derive(Default, Debug, Clone, Copy)]
 pub struct FrameStats {
     pub hits: usize, pub builds: usize, pub rows: usize, pub entries: usize, pub bytes: usize,
-    pub reference_zoom: f64, pub prepare_ms: f64,
+    pub reference_zoom: f64, pub prepare_ms: f64, pub raster_dpi: f64,
     pub compact: bool, pub full_quad_pixels: f64, pub shown_quad_pixels: f64, pub side: u32,
     pub multi_band: bool, pub band_reused: bool, pub bands: usize, pub total_bytes: usize,
+    pub budget_evictions: usize,
     pub block_culling: bool, pub tested_edges: u64, pub skipped_edges: u64, pub ensure_ms: f64,
 }
 impl Active {
@@ -179,6 +195,21 @@ impl LineTiles {
         self.multi_band = enabled;
         self
     }
+    /// An additional soft byte target; the original shared entry cap still applies.
+    pub fn with_pixel_target(mut self, bytes: usize) -> Self {
+        self.pixel_target = Some(bytes);
+        self
+    }
+    /// Optional cap on reference sampling DPI before band oversampling.
+    /// A new cache must be constructed when changing this policy.
+    pub fn with_raster_dpi_cap(mut self, cap: f64) -> Self {
+        assert!(cap.is_finite() && cap >= 1.0);
+        self.raster_dpi_cap = Some(cap);
+        // Also safe if called on an already populated cache.
+        self.active = None;
+        self.retained.clear();
+        self
+    }
     pub fn with_block_culling(mut self, enabled: bool) -> Self {
         self.block_culling = enabled;
         self
@@ -204,8 +235,8 @@ impl LineTiles {
         let reused = found.is_some();
         self.active = Some(if let Some(i) = found { self.retained.remove(i) }
             else {
-                let band = Band::new(v,c,self.tile_size);
-                let mut scene = g.line_tile_scene(band.scale,band.raster_dpi,lod,self.tiled_grid_markers);
+                let band = Band::new(v,c,self.tile_size).with_dpi_cap(c,self.raster_dpi_cap);
+                let mut scene = g.line_tile_scene_with_lod_scale(band.scale,band.raster_dpi,band.lod_scale,lod,self.tiled_grid_markers);
                 if self.block_culling { scene.build_edge_blocks(); }
                 let scene_bytes = if self.multi_band { scene.heap_bytes() } else { 0 };
                 Active { band, scene, entries: HashMap::new(), compact: self.compact, lod, scene_bytes }
@@ -230,6 +261,22 @@ impl LineTiles {
             self.retained.remove(0);
         }
     }
+    // Use actual compact image sizes after construction, not the maximum
+    // untrimmed tile size. The active band is never evicted by this policy.
+    // The target may be exceeded by the active band alone or transiently
+    // during construction; the original hard entry cap is unchanged.
+    fn trim_pixel_target(&mut self, active_bytes: usize) -> (usize,usize) {
+        let mut retained_bytes: usize = self.retained.iter().map(|a| a.bytes()).sum();
+        let mut evictions = 0;
+        if let Some(target) = self.pixel_target {
+            while !self.retained.is_empty() && active_bytes + retained_bytes > target {
+                let old = self.retained.remove(0);
+                retained_bytes -= old.bytes();
+                evictions += 1;
+            }
+        }
+        (retained_bytes,evictions)
+    }
     /// Start a measured pass with a fresh scene and empty tile cache, at
     /// exactly the same reference scale used by the warmed replay.
     pub fn begin_cold_replay(&mut self, g: &Geometry, v: Viewport, c: Camera, lod: bool) {
@@ -244,6 +291,9 @@ impl LineTiles {
         self.trim_retained(&ids);
         let a = self.active.as_mut().expect("line tile band");
         let (hits,builds,_) = a.ensure(&ids)?;
+        let bytes = a.bytes();
+        self.trim_pixel_target(bytes);
+        let a = self.active.as_ref().expect("line tile band");
         println!("[slint-s3] line_tile_coverage required={} ready={} hits={hits} builds={builds} cached_nonempty={} cache_mib={:.2} reference_zoom={:.3} prepare_ms={:.3} side={} capacity={}",
             ids.len(),ids.len(),a.entries.values().filter(|i|i.is_some()).count(),a.bytes() as f64/1048576.0,a.band.zoom,start.elapsed().as_secs_f64()*1000.0,
             a.band.tile_size.pixels(),a.band.tile_size.capacity());
@@ -255,12 +305,14 @@ impl LineTiles {
         let band_reused = self.select(g,v,c,lod,false);
         let ids = self.active.as_ref().expect("line tile band").band.ids(v,c)?;
         self.trim_retained(&ids);
-        let retained_bytes = self.retained.iter().map(|a| a.bytes()).sum::<usize>();
-        let bands = 1 + self.retained.len();
         let a = self.active.as_mut().expect("line tile band");
         let ensure_start = Instant::now();
         let (hits,builds,work) = a.ensure(&ids)?;
         let ensure_ms = ensure_start.elapsed().as_secs_f64()*1000.0;
+        let bytes = a.bytes();
+        let (retained_bytes,budget_evictions) = self.trim_pixel_target(bytes);
+        let bands = 1 + self.retained.len();
+        let a = self.active.as_ref().expect("line tile band");
         let mut keys = Vec::new();
         let mut rows = Vec::new();
         let (mut full_quad_pixels, mut shown_quad_pixels) = (0.0,0.0);
@@ -275,11 +327,11 @@ impl LineTiles {
             }
         }
         a.scene.add_stats(stats);
-        let bytes = a.bytes();
         let sample = FrameStats { hits, builds, rows: rows.len(), entries: a.entries.len(), bytes,
-            reference_zoom: a.band.zoom, prepare_ms: start.elapsed().as_secs_f64()*1000.0,
+            reference_zoom: a.band.zoom, prepare_ms: start.elapsed().as_secs_f64()*1000.0, raster_dpi: a.band.raster_dpi,
             compact: a.compact, full_quad_pixels, shown_quad_pixels, side: a.band.tile_size.pixels(),
             multi_band: self.multi_band, band_reused, bands, total_bytes: bytes + retained_bytes,
+            budget_evictions,
             block_culling: self.block_culling, tested_edges: work.tested_edges,
             skipped_edges: work.skipped_edges, ensure_ms };
         Ok((keys,rows,sample))
@@ -318,6 +370,54 @@ mod tests {
             assert_eq!(b.scale,Band::new(v,c,TileSize::S512).scale);
             assert_eq!(b.raster_dpi,Band::new(v,c,TileSize::S512).raster_dpi);
         }
+    }
+    #[test]
+    fn mobile_sampling_cap_preserves_lod_and_physical_placement() {
+        let c = Camera::from_lat_lon(55.518843,59.587983,13.0).unwrap();
+        let v = Viewport::new(351.4,465.7,3.5).unwrap();
+        let full = Band::new(v,c,TileSize::S256);
+        let reduced = full.with_dpi_cap(c,Some(2.5));
+        assert_eq!(reduced.dpi,v.dpi);
+        assert_eq!(reduced.lod_scale,full.lod_scale);
+        assert!((reduced.scale/full.scale-2.5/3.5).abs()<1e-12);
+        assert!(reduced.ids(v,c).unwrap().len()<full.ids(v,c).unwrap().len());
+        assert_eq!(full.with_dpi_cap(c,Some(4.0)).scale,full.scale);
+        for id in reduced.ids(v,c).unwrap() {
+            let row=reduced.placement(id,v,c,Image::default());
+            let right=reduced.placement((id.0+1,id.1),v,c,Image::default());
+            let below=reduced.placement((id.0,id.1+1),v,c,Image::default());
+            assert!((row.left+row.tile_width-right.left).abs()<0.001);
+            assert!((row.top+row.tile_height-below.top).abs()<0.001);
+            let (cx,cy)=c.world_position();
+            let expected_x=(id.0 as f64*256.0/reduced.scale-cx)*c.world_size()+v.w/2.0;
+            let expected_y=(id.1 as f64*256.0/reduced.scale-cy)*c.world_size()+v.h/2.0;
+            assert!((f64::from(row.left)-expected_x).abs()<=0.5/v.dpi+0.001);
+            assert!((f64::from(row.top)-expected_y).abs()<=0.5/v.dpi+0.001);
+        }
+        let g=Geometry::stress(c,10000).unwrap();
+        let mut original=DrawStats::default();
+        let mut capped=DrawStats::default();
+        g.line_tile_scene(full.scale,full.raster_dpi,true,true).add_stats(&mut original);
+        g.line_tile_scene_with_lod_scale(reduced.scale,reduced.raster_dpi,reduced.lod_scale,true,true).add_stats(&mut capped);
+        assert!(original.track_drawn_vertices>0);
+        assert_eq!(original.track_drawn_vertices,capped.track_drawn_vertices);
+        assert_eq!(original.track_source_vertices,capped.track_source_vertices);
+    }
+    #[test]
+    fn mobile_sampling_cap_resets_existing_cache_and_warms_selected_density() {
+        let c = Camera::from_lat_lon(55.518843,59.587983,13.0).unwrap();
+        let v = Viewport::new(351.4,465.7,3.5).unwrap();
+        let g = Geometry::default();
+        let mut cache=LineTiles::new(true,true,TileSize::S256).with_multi_band(true);
+        cache.warm_replay(&g,v,c,true).unwrap();
+        let before=cache.active.as_ref().unwrap().entries.len();
+        cache=cache.with_raster_dpi_cap(2.5);
+        assert!(cache.active.is_none() && cache.retained.is_empty());
+        cache.warm_replay(&g,v,c,true).unwrap();
+        assert!(cache.active.as_ref().unwrap().entries.len()<before);
+        let (_,_,frame)=cache.frame(&g,v,c,true,&mut DrawStats::default()).unwrap();
+        assert_eq!(frame.builds,0);
+        assert_eq!(frame.raster_dpi,2.5*RADIUS.exp2());
     }
     #[test]
     fn warm_replay_caches_empty_tiles_too() {
@@ -431,6 +531,31 @@ mod tests {
         }
         let (_,_,sample) = cache.frame(&g,v,Camera::from_lat_lon(55.518843,59.587983,10.0).unwrap(),true,&mut DrawStats::default()).unwrap();
         assert!(!sample.band_reused && sample.builds > 0);
+    }
+    #[test]
+    fn soft_pixel_target_evicts_old_bands_first_and_protects_active() {
+        let v = Viewport::new(1200.0,800.0,1.25).unwrap();
+        let g = Geometry::default();
+        let rect = PixelRect::full(256);
+        let bytes = rect.bytes();
+        let mut cache = LineTiles::new(false,true,TileSize::S256)
+            .with_multi_band(true).with_pixel_target(2*bytes);
+        // Synthetic cache entries: only metadata is needed for accounting.
+        for zoom in [10.0,11.0,12.0] {
+            let c = Camera::from_lat_lon(55.518843,59.587983,zoom).unwrap();
+            assert!(!cache.select(&g,v,c,true,false));
+            cache.active.as_mut().unwrap().entries.insert((0,0),Some(CachedTile { rect, picture: Image::default() }));
+        }
+        assert_eq!(cache.trim_pixel_target(bytes),(bytes,1));
+        assert_eq!(cache.retained.len(),1);
+        assert_eq!(cache.retained[0].band.zoom,11.0);
+        assert_eq!(cache.active.as_ref().unwrap().band.zoom,12.0);
+        // If the active band itself exceeds the target, keep it intact.
+        cache.pixel_target = Some(bytes/2);
+        assert_eq!(cache.trim_pixel_target(bytes),(0,1));
+        assert_eq!(cache.active.as_ref().unwrap().entries.len(),1);
+        assert_eq!(cache.active.as_ref().unwrap().bytes(),bytes);
+        assert_eq!(cache.trim_pixel_target(bytes),(0,0));
     }
     #[test]
     fn crop_keeps_every_nontransparent_pixel_and_guard() {
