@@ -758,3 +758,31 @@ bands. The previous `max_cache_mib` still describes the active band only.
 `line_band_switches` now includes both new and reused bands. Look for fewer
 builds, fewer CPU updates over 16 ms and smaller frame stalls; FPS and
 memory are also relevant. No change to the base cache or Iced application.
+
+## S3.20: optional spatial blocks for open paths
+
+Add `--line-block-culling` to the separate tile renderer. After the existing
+LOD step, split long open paths into consecutive blocks of at most 128 edges
+with shared endpoints and conservative world bounds. During generation of
+an individual tile, reject blocks wholly outside its padded clipping area.
+The surviving edges still go through the original clipping and stroke path
+in their original order, preserving joins across blocks. A rejected block
+resets the join flag just as the rejected edges would have. Polygon fills and
+outlines, marker drawing, tile size, raster DPI, LOD, band selection and
+cache limits are unchanged; the extra block storage counts towards the
+retained scene budget. No new dependencies or Iced changes.
+
+Compare two cold wide-zoom replays in the SAME ordinary window with the
+existing 256-pixel compact tiles, `--multi-band-cache --wide-zoom-replay
+--perf-summary`, without/with `--line-block-culling`. The summary reports
+`line_block_culling=off|on`, `line_edges_tested` (open-path edges sent through
+fine clipping) and `line_edges_skipped` (edges rejected by the new coarse
+bounds, not whole-part culling). These counts sum work over generated tiles
+only, and exclude polygon edges. `line_build_work_ms` sums the time in the
+tile ensure routine for measured updates with builds, excluding scene
+selection/preparation and model publication. Use these together with
+`line_first_ms`, `line_band_switch_max_ms`, `cpu_over_16ms` and frame
+intervals to assess whether the optimization helps. The new unit test
+compares the exact raster bytes and fine/coarse edge counts for long
+paths with and without LOD at several tile sizes. Check visual continuity
+of real tracks during zooming and panning as usual.

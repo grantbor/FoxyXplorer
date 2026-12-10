@@ -19,7 +19,7 @@ use std::{cell::{Cell, RefCell}, collections::HashMap, path::PathBuf, rc::Rc, ti
 
 slint::include_modules!();
 
-struct Options { root: PathBuf, source: Source, camera: Camera, perf: bool, perf_summary: bool, frame_probe: bool, data: Vec<PathBuf>, grids: Vec<PathBuf>, stress: Option<usize>, marker_sprites: bool, track_lod: bool, native_grid: bool, native_tracks: bool, cached_tracks: bool, native_markers: bool, tiled_lines: bool, tiled_grid_markers: bool, compact_line_tiles: bool, composited_tiles: bool, cold_line_cache: bool, multi_band_cache: bool, replay_motion: ReplayMotion, line_tile_size: geometry_tiles::TileSize, no_grid_markers: bool, fetch_missing: bool, allow_incomplete: bool }
+struct Options { root: PathBuf, source: Source, camera: Camera, perf: bool, perf_summary: bool, frame_probe: bool, data: Vec<PathBuf>, grids: Vec<PathBuf>, stress: Option<usize>, marker_sprites: bool, track_lod: bool, native_grid: bool, native_tracks: bool, cached_tracks: bool, native_markers: bool, tiled_lines: bool, tiled_grid_markers: bool, compact_line_tiles: bool, composited_tiles: bool, cold_line_cache: bool, multi_band_cache: bool, line_block_culling: bool, replay_motion: ReplayMotion, line_tile_size: geometry_tiles::TileSize, no_grid_markers: bool, fetch_missing: bool, allow_incomplete: bool }
 fn options() -> Result<Option<Options>, String> {
     let mut root = dirs::cache_dir().map(|p| p.join("foxy"));
     let mut source = Source::Osm;
@@ -42,6 +42,7 @@ fn options() -> Result<Option<Options>, String> {
     let mut composited_tiles = false;
     let mut cold_line_cache = false;
     let mut multi_band_cache = false;
+    let mut line_block_culling = false;
     let mut replay_motion = ReplayMotion::Standard;
     let mut line_tile_size = None;
     let mut no_grid_markers = false;
@@ -54,7 +55,7 @@ fn options() -> Result<Option<Options>, String> {
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => {
-                println!("slint-map [--cache FOXY_CACHE_ROOT] [--source osm|otm|s2|esri] [--center LAT LON] [--zoom 0..19] [--data FILE_OR_DIR]... [--grid FILE]... [--stress TRACK_VERTICES] [--marker-sprites] [--track-lod] [--native-grid] [--native-tracks] [--cached-tracks] [--native-markers] [--tiled-lines] [--tiled-grid-markers] [--compact-line-tiles] [--composited-tiles] [--cold-line-cache] [--wide-zoom-replay] [--multi-band-cache] [--line-tile-size 512|256|128] [--no-grid-markers] [--fetch-missing] [--allow-incomplete] [--perf] [--frame-probe] [--perf-summary]");
+                println!("slint-map [--cache FOXY_CACHE_ROOT] [--source osm|otm|s2|esri] [--center LAT LON] [--zoom 0..19] [--data FILE_OR_DIR]... [--grid FILE]... [--stress TRACK_VERTICES] [--marker-sprites] [--track-lod] [--native-grid] [--native-tracks] [--cached-tracks] [--native-markers] [--tiled-lines] [--tiled-grid-markers] [--compact-line-tiles] [--composited-tiles] [--cold-line-cache] [--wide-zoom-replay] [--multi-band-cache] [--line-block-culling] [--line-tile-size 512|256|128] [--no-grid-markers] [--fetch-missing] [--allow-incomplete] [--perf] [--frame-probe] [--perf-summary]");
                 return Ok(None);
             }
             Some("--cache") => root = Some(args.next().map(PathBuf::from).ok_or("missing cache path")?),
@@ -83,6 +84,7 @@ fn options() -> Result<Option<Options>, String> {
             Some("--cold-line-cache") => cold_line_cache = true,
             Some("--wide-zoom-replay") => replay_motion = ReplayMotion::WideZoom,
             Some("--multi-band-cache") => multi_band_cache = true,
+            Some("--line-block-culling") => line_block_culling = true,
             Some("--line-tile-size") => {
                 line_tile_size = Some(args.next().and_then(|s| s.to_str().and_then(geometry_tiles::TileSize::parse))
                     .ok_or("--line-tile-size expects 512, 256 or 128")?);
@@ -115,6 +117,9 @@ fn options() -> Result<Option<Options>, String> {
     if cold_line_cache && (!tiled_lines || composited_tiles) {
         return Err("--cold-line-cache requires --tiled-lines and conflicts with --composited-tiles".into());
     }
+    if line_block_culling && (!tiled_lines || composited_tiles) {
+        return Err("--line-block-culling requires --tiled-lines and conflicts with --composited-tiles".into());
+    }
     if multi_band_cache && (!tiled_lines || composited_tiles) {
         return Err("--multi-band-cache requires --tiled-lines and conflicts with --composited-tiles".into());
     }
@@ -131,7 +136,7 @@ fn options() -> Result<Option<Options>, String> {
         return Err("--fetch-missing is limited to OSM HOT in this experiment".into());
     }
     Ok(Some(Options { root, source, camera, perf, perf_summary, frame_probe, data, grids, stress, marker_sprites, track_lod,
-        native_grid, native_tracks, cached_tracks, native_markers, tiled_lines, tiled_grid_markers, compact_line_tiles, composited_tiles, cold_line_cache, multi_band_cache, replay_motion, line_tile_size, no_grid_markers, fetch_missing, allow_incomplete }))
+        native_grid, native_tracks, cached_tracks, native_markers, tiled_lines, tiled_grid_markers, compact_line_tiles, composited_tiles, cold_line_cache, multi_band_cache, line_block_culling, replay_motion, line_tile_size, no_grid_markers, fetch_missing, allow_incomplete }))
 }
 
 /// Only small premultiplied images, shared by all markers of a given style.
@@ -316,7 +321,7 @@ impl Replay {
         let (band_switches, band_switch_max_ms) = samples.windows(2)
             .filter(|pair| pair[0].reference_zoom != pair[1].reference_zoom)
             .fold((0usize, 0.0_f64), |(count, peak), pair| (count+1, peak.max(pair[1].prepare_ms)));
-        Some(format!("line_cache={} line_first_ms={:.3} line_prepare_p95_ms={p95:.3} line_prepare_max_ms={max:.3} line_build_updates={} line_max_builds_per_update={} cpu_over_16ms={} line_band_switches={band_switches} line_band_switch_max_ms={band_switch_max_ms:.3} line_band_cache={} line_band_reuses={} line_peak_bands={} line_total_cache_mib={:.2}",
+        Some(format!("line_cache={} line_first_ms={:.3} line_prepare_p95_ms={p95:.3} line_prepare_max_ms={max:.3} line_build_updates={} line_max_builds_per_update={} cpu_over_16ms={} line_band_switches={band_switches} line_band_switch_max_ms={band_switch_max_ms:.3} line_band_cache={} line_band_reuses={} line_peak_bands={} line_total_cache_mib={:.2} line_block_culling={} line_edges_tested={} line_edges_skipped={} line_build_work_ms={:.3}",
             if self.cold_line_cache { "cold" } else { "warm" }, first.prepare_ms,
             samples.iter().filter(|s| s.builds > 0).count(),
             samples.iter().map(|s| s.builds).max().unwrap_or(0),
@@ -324,7 +329,11 @@ impl Replay {
             if first.multi_band { "multi" } else { "single" },
             samples.iter().filter(|s| s.band_reused).count(),
             samples.iter().map(|s| s.bands).max().unwrap_or(0),
-            samples.iter().map(|s| s.total_bytes).max().unwrap_or(0) as f64 / 1048576.0))
+            samples.iter().map(|s| s.total_bytes).max().unwrap_or(0) as f64 / 1048576.0,
+            if first.block_culling { "on" } else { "off" },
+            samples.iter().map(|s| s.tested_edges).sum::<u64>(),
+            samples.iter().map(|s| s.skipped_edges).sum::<u64>(),
+            samples.iter().filter(|s| s.builds>0).map(|s| s.ensure_ms).sum::<f64>()))
     }
     fn motion_fields(&self) -> String {
         format!("replay_path={} zoom_min={:.3} zoom_max={:.3} xyz_level_switches={}",
@@ -669,7 +678,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let line_model = Rc::new(VecModel::<TileView>::default());
     ui.set_line_tiles(line_model.clone().into());
     let mut line_cache = geometry_tiles::LineTiles::new(tiled_grid_markers, opts.compact_line_tiles, opts.line_tile_size)
-        .with_multi_band(opts.multi_band_cache);
+        .with_multi_band(opts.multi_band_cache)
+        .with_block_culling(opts.line_block_culling);
     let mut shown_line_ids = Vec::<geometry_tiles::Id>::new();
     let mut showing_line_tiles = false;
     let mut composite_cache = composite_tiles::CompositeTiles::default();

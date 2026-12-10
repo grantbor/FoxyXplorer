@@ -1,7 +1,7 @@
 //! S3.9: a bounded RAM-only cache of transparent line tiles. One reference
 //! scale by default; optionally retain recent reference bands (S3.19).
 //! No I/O, no full-screen raster and no Path items in the measured tile mode.
-use crate::{TileView, geometry::{Geometry, DrawStats, LineTileScene}, map::{Camera, Viewport, REPLAY_STEPS, replay_camera}};
+use crate::{TileView, geometry::{Geometry, DrawStats, LineTileScene, TileWork}, map::{Camera, Viewport, REPLAY_STEPS, replay_camera}};
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::{collections::{BTreeSet, HashMap}, time::Instant};
 
@@ -132,6 +132,7 @@ pub struct LineTiles {
     // Oldest first. The most recently deactivated band is last.
     retained: Vec<Active>,
     multi_band: bool,
+    block_culling: bool,
     tiled_grid_markers: bool, compact: bool, tile_size: TileSize,
 }
 #[derive(Default, Debug, Clone, Copy)]
@@ -140,9 +141,10 @@ pub struct FrameStats {
     pub reference_zoom: f64, pub prepare_ms: f64,
     pub compact: bool, pub full_quad_pixels: f64, pub shown_quad_pixels: f64, pub side: u32,
     pub multi_band: bool, pub band_reused: bool, pub bands: usize, pub total_bytes: usize,
+    pub block_culling: bool, pub tested_edges: u64, pub skipped_edges: u64, pub ensure_ms: f64,
 }
 impl Active {
-    fn ensure(&mut self, ids: &[Id]) -> Result<(usize,usize), &'static str> {
+    fn ensure(&mut self, ids: &[Id]) -> Result<(usize,usize,TileWork), &'static str> {
         let missing = ids.iter().filter(|id| !self.entries.contains_key(*id)).count();
         // Never evict a requested tile. Retain all other tiles until pressure.
         if self.entries.len()+missing > self.band.tile_size.capacity() {
@@ -151,9 +153,10 @@ impl Active {
         }
         let side = self.band.tile_size.pixels();
         let mut builds = 0;
+        let mut work = TileWork::default();
         for &id in ids {
             if self.entries.contains_key(&id) { continue; }
-            let rgba = self.scene.render(id.0 as f64*f64::from(side),id.1 as f64*f64::from(side),side)?;
+            let rgba = self.scene.render_counted(id.0 as f64*f64::from(side),id.1 as f64*f64::from(side),side,&mut work)?;
             let image = rgba.and_then(|bytes| {
                 let rect = if self.compact { PixelRect::bounds(&bytes,side)? } else { PixelRect::full(side) };
                 let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(rect.w,rect.h);
@@ -164,7 +167,7 @@ impl Active {
             self.entries.insert(id,image);
             builds += 1;
         }
-        Ok((ids.len()-builds, builds))
+        Ok((ids.len()-builds, builds, work))
     }
     fn bytes(&self) -> usize { self.entries.values().filter_map(|i| i.as_ref()).map(|i| i.rect.bytes()).sum() }
 }
@@ -174,6 +177,10 @@ impl LineTiles {
     }
     pub fn with_multi_band(mut self, enabled: bool) -> Self {
         self.multi_band = enabled;
+        self
+    }
+    pub fn with_block_culling(mut self, enabled: bool) -> Self {
+        self.block_culling = enabled;
         self
     }
     // Keep an accepting active band to avoid churn. On a crossing, reuse
@@ -198,7 +205,8 @@ impl LineTiles {
         self.active = Some(if let Some(i) = found { self.retained.remove(i) }
             else {
                 let band = Band::new(v,c,self.tile_size);
-                let scene = g.line_tile_scene(band.scale,band.raster_dpi,lod,self.tiled_grid_markers);
+                let mut scene = g.line_tile_scene(band.scale,band.raster_dpi,lod,self.tiled_grid_markers);
+                if self.block_culling { scene.build_edge_blocks(); }
                 let scene_bytes = if self.multi_band { scene.heap_bytes() } else { 0 };
                 Active { band, scene, entries: HashMap::new(), compact: self.compact, lod, scene_bytes }
             });
@@ -235,7 +243,7 @@ impl LineTiles {
         let ids = self.active.as_ref().expect("line tile band").band.replay_ids(v,c)?;
         self.trim_retained(&ids);
         let a = self.active.as_mut().expect("line tile band");
-        let (hits,builds) = a.ensure(&ids)?;
+        let (hits,builds,_) = a.ensure(&ids)?;
         println!("[slint-s3] line_tile_coverage required={} ready={} hits={hits} builds={builds} cached_nonempty={} cache_mib={:.2} reference_zoom={:.3} prepare_ms={:.3} side={} capacity={}",
             ids.len(),ids.len(),a.entries.values().filter(|i|i.is_some()).count(),a.bytes() as f64/1048576.0,a.band.zoom,start.elapsed().as_secs_f64()*1000.0,
             a.band.tile_size.pixels(),a.band.tile_size.capacity());
@@ -250,7 +258,9 @@ impl LineTiles {
         let retained_bytes = self.retained.iter().map(|a| a.bytes()).sum::<usize>();
         let bands = 1 + self.retained.len();
         let a = self.active.as_mut().expect("line tile band");
-        let (hits,builds) = a.ensure(&ids)?;
+        let ensure_start = Instant::now();
+        let (hits,builds,work) = a.ensure(&ids)?;
+        let ensure_ms = ensure_start.elapsed().as_secs_f64()*1000.0;
         let mut keys = Vec::new();
         let mut rows = Vec::new();
         let (mut full_quad_pixels, mut shown_quad_pixels) = (0.0,0.0);
@@ -269,7 +279,9 @@ impl LineTiles {
         let sample = FrameStats { hits, builds, rows: rows.len(), entries: a.entries.len(), bytes,
             reference_zoom: a.band.zoom, prepare_ms: start.elapsed().as_secs_f64()*1000.0,
             compact: a.compact, full_quad_pixels, shown_quad_pixels, side: a.band.tile_size.pixels(),
-            multi_band: self.multi_band, band_reused, bands, total_bytes: bytes + retained_bytes };
+            multi_band: self.multi_band, band_reused, bands, total_bytes: bytes + retained_bytes,
+            block_culling: self.block_culling, tested_edges: work.tested_edges,
+            skipped_edges: work.skipped_edges, ensure_ms };
         Ok((keys,rows,sample))
     }
 }

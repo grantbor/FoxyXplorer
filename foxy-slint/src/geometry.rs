@@ -445,14 +445,45 @@ fn polygon_outline(points: &[Point], v: Viewport) -> Option<tiny_skia::Path> {
 // S3.9/S3.11/S3.17: cached geometry and static grid symbols at a fixed,
 // oversampled reference scale. LOD is applied once to whole parts, never
 // independently per tile.
-struct TileLine { points: Vec<Point>, bounds: Bounds, style: Style }
+// S3.20: conservative bounds for consecutive open-path edges, built once
+// after LOD. Blocks share their boundary vertex; they are not draw paths.
+const TILE_BLOCK_EDGES: usize = 128;
+struct EdgeBlock { start: usize, end: usize, bounds: Bounds }
+struct TileLine { points: Vec<Point>, bounds: Bounds, style: Style, blocks: Vec<EdgeBlock> }
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct TileWork { pub tested_edges: u64, pub skipped_edges: u64 }
+
+fn append_tile_edges(path: &mut PathBuilder, points: &[Point], pixel: &impl Fn(Point) -> Point,
+                     v: Viewport, join: &mut bool, any: &mut bool) {
+    for edge in points.windows(2) {
+        let Some((a,b,starts,ends)) = clip_grid_edge(pixel(edge[0]),pixel(edge[1]),v) else { *join=false; continue; };
+        if !*join || !starts { path.move_to(a.0 as f32,a.1 as f32); }
+        path.line_to(b.0 as f32,b.1 as f32);
+        *any = true;
+        *join = ends;
+    }
+}
 pub struct LineTileScene { lines: Vec<TileLine>, grid_markers: Vec<Marker>, scale: f64, dpi: f64, counts: DrawStats }
 impl LineTileScene {
     // Approximate owned heap storage, excluding allocator and Vec headers.
     pub(crate) fn heap_bytes(&self) -> usize {
         self.lines.capacity() * std::mem::size_of::<TileLine>()
             + self.lines.iter().map(|line| line.points.capacity() * std::mem::size_of::<Point>()).sum::<usize>()
+            + self.lines.iter().map(|line| line.blocks.capacity() * std::mem::size_of::<EdgeBlock>()).sum::<usize>()
             + self.grid_markers.capacity() * std::mem::size_of::<Marker>()
+    }
+    pub(crate) fn build_edge_blocks(&mut self) {
+        for line in &mut self.lines {
+            // Polygon fill and outline must keep the original ring intact.
+            if line.style.closed || line.points.len() <= TILE_BLOCK_EDGES + 1 { continue; }
+            line.blocks.clear();
+            let edges = line.points.len()-1;
+            for start in (0..edges).step_by(TILE_BLOCK_EDGES) {
+                let end = (start+TILE_BLOCK_EDGES).min(edges);
+                let bounds = Bounds::of(&line.points[start..=end]).expect("nonempty edge block");
+                line.blocks.push(EdgeBlock { start,end,bounds });
+            }
+        }
     }
     pub fn add_stats(&self, stats: &mut DrawStats) {
         // Counts refer to the whole cached input scene, not visible tiles.
@@ -463,6 +494,10 @@ impl LineTileScene {
         stats.track_drawn_vertices += self.counts.track_drawn_vertices;
     }
     pub fn render(&self, left: f64, top: f64, side: u32) -> Result<Option<Vec<u8>>, &'static str> {
+        self.render_counted(left,top,side,&mut TileWork::default())
+    }
+    pub(crate) fn render_counted(&self, left: f64, top: f64, side: u32, work: &mut TileWork)
+        -> Result<Option<Vec<u8>>, &'static str> {
         // Render into an expanded tile and crop the inner pixels. A cap or
         // join created by clipping cannot intrude into the displayed tile.
         let pad = (4.0*self.dpi).ceil() as u32+4;
@@ -495,12 +530,28 @@ impl LineTileScene {
             let mut path = PathBuilder::new();
             let mut join = false;
             let mut any = false;
-            for edge in line.points.windows(2) {
-                let Some((a,b,starts,ends)) = clip_grid_edge(pixel(edge[0]),pixel(edge[1]),v) else { join=false; continue; };
-                if !join || !starts { path.move_to(a.0 as f32,a.1 as f32); }
-                path.line_to(b.0 as f32,b.1 as f32);
-                any = true;
-                join = ends;
+            if line.blocks.is_empty() {
+                work.tested_edges += line.points.len().saturating_sub(1) as u64;
+                append_tile_edges(&mut path,&line.points,&pixel,v,&mut join,&mut any);
+            } else {
+                // Match the exact pixel transform and clip_grid_edge's extra
+                // margin, not just the visible tile. One extra pixel makes
+                // the coarse test conservative at floating-point boundaries.
+                let margin = GRID_CLIP_PAD+1.0;
+                for block in &line.blocks {
+                    let b = block.bounds;
+                    let (left,top) = pixel((b.min_x,b.min_y));
+                    let (right,bottom) = pixel((b.max_x,b.max_y));
+                    let edges = (block.end-block.start) as u64;
+                    if right < -margin || bottom < -margin || left > v.w+margin || top > v.h+margin {
+                        work.skipped_edges += edges;
+                        // Every skipped edge would have reset this flag.
+                        join = false;
+                        continue;
+                    }
+                    work.tested_edges += edges;
+                    append_tile_edges(&mut path,&line.points[block.start..=block.end],&pixel,v,&mut join,&mut any);
+                }
             }
             if !any { continue; }
             if let Some(path) = path.finish() {
@@ -548,7 +599,7 @@ impl Geometry {
                     counts.track_source_vertices += part.points.len();
                     counts.track_drawn_vertices += points.len();
                 }
-                lines.push(TileLine { points,bounds:part.bounds,style:part.style });
+                lines.push(TileLine { points,bounds:part.bounds,style:part.style,blocks:Vec::new() });
             }
         }
         let grid_markers = if tiled_grid_markers {
@@ -959,6 +1010,38 @@ mod tests {
     use super::*;
     fn load_gpx(text: &str) -> Geometry {
         let mut g = Geometry::default(); g.add(geoio::gpx::read(text.as_bytes()).unwrap(), false).unwrap(); g
+    }
+    #[test]
+    fn tile_edge_blocks_preserve_pixels_and_skip_only_rejected_edges() {
+        let mut g = Geometry::default();
+        // Long, winding line with excursions and a return over its own bounds.
+        // Some real joins lie on the shared vertices of adjacent blocks.
+        let mut points: Vec<Point> = (0..=1024).map(|i| {
+            let t = i as f64/1024.0;
+            (0.05+0.9*t,0.5+0.3*(t*30.0).sin())
+        }).collect();
+        points.extend((0..=1024).rev().map(|i| {
+            let t = i as f64/1024.0;
+            (0.05+0.9*t,0.4+0.2*(t*33.0).cos())
+        }));
+        g.parts.push(Part { bounds:Bounds::of(&points).unwrap(),points,
+            style:Style { color:[220,20,20],fill:None,width:3.0,closed:false },grid:false });
+        for lod in [false,true] {
+            let reference = g.line_tile_scene(4096.0,1.25,lod,false);
+            let mut indexed = g.line_tile_scene(4096.0,1.25,lod,false);
+            indexed.build_edge_blocks();
+            let (mut original,mut optimized) = (TileWork::default(),TileWork::default());
+            for (x,y) in [(0.0,1024.0),(512.0,512.0),(1024.0,2048.0),
+                          (1792.0,1536.0),(3072.0,2560.0),(3584.0,1536.0)] {
+                for side in [128,256,512] {
+                    let a = reference.render_counted(x,y,side,&mut original).unwrap();
+                    let b = indexed.render_counted(x,y,side,&mut optimized).unwrap();
+                    assert_eq!(a,b,"lod={lod}, tile=({x},{y},{side})");
+                }
+            }
+            assert_eq!(original.tested_edges,optimized.tested_edges+optimized.skipped_edges);
+            if !lod { assert!(optimized.skipped_edges>0 && optimized.tested_edges>0); }
+        }
     }
     #[test]
     fn line_tiles_keep_crossing_and_skip_empty_tiles() {
