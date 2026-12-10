@@ -108,7 +108,7 @@ fn typical_node_spacing(nodes: &[(f64, f64)]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::geo::merc_of;
+    use foxy_core::map::merc_of;
 
     #[test]
     fn known_nodes_bend_a_straight_chord() {

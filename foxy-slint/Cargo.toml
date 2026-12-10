@@ -23,6 +23,8 @@ tempfile = "3"
 httpdate = "1"
 geoio = { path = "../geoio" }
 foxy-core = { path = "../foxy-core" }
+foxy-services = { path = "../foxy-services" }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
 
 [build-dependencies]
 slint-build = "=1.19.1"

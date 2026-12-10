@@ -1302,11 +1302,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "foxy-services"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "image",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "foxy-slint"
 version = "0.1.0"
 dependencies = [
  "dirs",
  "foxy-core",
+ "foxy-services",
  "geoio",
  "httpdate",
  "image",
@@ -1316,6 +1329,7 @@ dependencies = [
  "slint-build",
  "tempfile",
  "tiny-skia 0.11.4",
+ "tokio",
 ]
 
 [[package]]

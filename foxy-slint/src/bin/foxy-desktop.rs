@@ -1,9 +1,11 @@
-//! D3.2a desktop shell. Read-only map cache/session preview; separate UI preferences.
+//! D4.1b desktop shell. Shared online tile service; read-only session preview.
 
-// Keep the existing, offline-capable experiment reader unchanged until D4.
+// Keep the read-only supplemental cache fallback from the experiment.
 #[allow(dead_code)]
 #[path = "../tile_cache.rs"]
 mod tile_cache;
+#[path = "../desktop_tiles.rs"]
+mod desktop_tiles;
 #[allow(dead_code, unused_imports)]
 #[path = "../map.rs"]
 mod map;
@@ -16,10 +18,17 @@ mod geometry_tiles;
 #[path = "../desktop_overlay.rs"]
 mod desktop_overlay;
 
-use foxy_core::{map::{MercatorView, XyzView, xyz::{Camera, TileId, Viewport, visible}}, session::load_session_from};
+use foxy_core::{
+    commands::{VisibilityCommand, apply_track_visibility, apply_waypoint_visibility},
+    domain::{Track, Waypoint},
+    map::{MercatorView, XyzView, xyz::{Camera, TileId, Viewport, visible}},
+    search_text::NameQuery,
+    session::load_session_from,
+};
 use slint::{CloseRequestResponse, ComponentHandle, LogicalSize, Model, Timer, TimerMode, VecModel};
-use std::{cell::{Cell, RefCell}, ffi::OsString, io::{self, Write}, path::{Path, PathBuf}, rc::Rc, time::Duration};
-use tile_cache::{Cache, Source};
+use std::{cell::{Cell, RefCell}, ffi::OsString, io::{self, Write}, path::{Path, PathBuf}, rc::Rc, sync::Arc, time::{Duration, Instant}};
+use desktop_tiles::DesktopCache;
+use foxy_services::online_tiles::BasemapSource;
 
 slint::include_modules!();
 
@@ -158,8 +167,8 @@ fn viewport(ui: &DesktopWindow) -> Option<Viewport> {
 struct SessionPreview {
     camera: Option<Camera>,
     name: String,
-    tracks: Vec<DesktopObject>,
-    waypoints: Vec<DesktopObject>,
+    tracks: Vec<Arc<Track>>,
+    waypoints: Vec<Arc<Waypoint>>,
     track_centers: Vec<Option<(f64, f64)>>,
     waypoint_centers: Vec<Option<(f64, f64)>>,
     geometry: io::Result<geometry::Geometry>,
@@ -180,11 +189,42 @@ fn center_of(points: impl IntoIterator<Item = (f64,f64)>) -> Option<(f64,f64)> {
     Some((cx,(min_y+max_y)*0.5))
 }
 
+// Keep the full list and its centers in session order. Filtered rows carry
+// the original index; a search must never change a map command's target.
+fn filtered_rows<'a>(items: impl Iterator<Item = (&'a str, bool)>, query: &str) -> Vec<DesktopObject> {
+    let query = NameQuery::new(query);
+    items.enumerate().filter_map(|(index, (name, visible))| {
+        if !query.matches(name) { return None; }
+        Some(DesktopObject { name: name.into(), visible, source_index: i32::try_from(index).ok()? })
+    }).collect()
+}
+
+// Visibility clicks update rows in place, keeping the virtualized list and
+// its scroll position. A different filter replaces the set of row indices.
+fn publish_rows(model: &VecModel<DesktopObject>, rows: Vec<DesktopObject>) {
+    let same_indices = model.row_count() == rows.len() && rows.iter().enumerate().all(|(i,row)|
+        model.row_data(i).is_some_and(|old| old.source_index == row.source_index));
+    if same_indices {
+        for (i,row) in rows.into_iter().enumerate() {
+            if model.row_data(i).is_none_or(|old| old.name != row.name || old.visible != row.visible) {
+                model.set_row_data(i,row);
+            }
+        }
+    } else { model.set_vec(rows); }
+}
+
 #[derive(Default)]
 struct PreviewState {
     overlay: Option<desktop_overlay::Overlay>,
+    tracks: Vec<Arc<Track>>,
+    waypoints: Vec<Arc<Waypoint>>,
     track_centers: Vec<Option<(f64, f64)>>,
     waypoint_centers: Vec<Option<(f64, f64)>>,
+    tracks_query: String,
+    waypoints_query: String,
+    track_rows: Rc<VecModel<DesktopObject>>,
+    waypoint_rows: Rc<VecModel<DesktopObject>>,
+    rebuild_after: Option<Instant>,
 }
 
 impl PreviewState {
@@ -192,6 +232,92 @@ impl PreviewState {
         let rows = if track { &self.track_centers } else { &self.waypoint_centers };
         let (x,y) = rows.get(usize::try_from(index).ok()?).copied().flatten()?;
         Camera::from_xyz(XyzView { x,y,zoom:current.zoom })
+    }
+
+    fn publish_list(&self, ui: &DesktopWindow, track: bool) {
+        if track {
+            let rows = filtered_rows(self.tracks.iter().map(|t| (t.name.as_str(), t.visible)), &self.tracks_query);
+            ui.set_tracks_count(i32::try_from(self.tracks.len()).unwrap_or(i32::MAX));
+            ui.set_tracks_all_visible(self.tracks.iter().all(|t| t.visible));
+            publish_rows(&self.track_rows,rows);
+        } else {
+            let rows = filtered_rows(self.waypoints.iter().map(|w| (w.name.as_str(), w.visible)), &self.waypoints_query);
+            ui.set_waypoints_count(i32::try_from(self.waypoints.len()).unwrap_or(i32::MAX));
+            ui.set_waypoints_all_visible(self.waypoints.iter().all(|w| w.visible));
+            publish_rows(&self.waypoint_rows,rows);
+        }
+    }
+
+    fn filter(&mut self, ui: &DesktopWindow, track: bool, query: String) {
+        if track { self.tracks_query = query; } else { self.waypoints_query = query; }
+        self.publish_list(ui, track);
+    }
+
+    // Preview-only commands. The source session is not retained as a writable
+    // path. -1 means all objects of this kind, including filtered-out rows.
+    fn toggle(&mut self, track: bool, index: i32) -> bool {
+        if track {
+            let command = if index == -1 {
+                if self.tracks.is_empty() { return false; }
+                VisibilityCommand::ToggleAll
+            } else {
+                let Some(t) = usize::try_from(index).ok().and_then(|i| self.tracks.get(i)) else { return false; };
+                VisibilityCommand::Set { id: t.id, visible: !t.visible }
+            };
+            apply_track_visibility(&mut self.tracks, command);
+        } else {
+            let command = if index == -1 {
+                if self.waypoints.is_empty() { return false; }
+                VisibilityCommand::ToggleAll
+            } else {
+                let Some(w) = usize::try_from(index).ok().and_then(|i| self.waypoints.get(i)) else { return false; };
+                VisibilityCommand::Set { id: w.id, visible: !w.visible }
+            };
+            apply_waypoint_visibility(&mut self.waypoints, command);
+        }
+        true
+    }
+
+    fn replace_overlay(&mut self, ui: &DesktopWindow, geometry: io::Result<geometry::Geometry>) {
+        self.overlay = None;
+        match geometry {
+            Ok(g) => self.overlay = Some(desktop_overlay::Overlay::new(ui,g)),
+            Err(e) => {
+                // Large sessions can still be inspected in the list and centered.
+                ui.set_geometry_tiles(Rc::new(VecModel::<DesktopTile>::default()).into());
+                ui.set_waypoint_images(Rc::new(VecModel::<DesktopTile>::default()).into());
+                ui.set_geometry_waiting(false);
+                ui.set_geometry_raster(false);
+                ui.set_geometry_info(e.to_string().into());
+                eprintln!("[desktop] geometry preview unavailable: {e}");
+            }
+        }
+    }
+
+    fn invalidate_geometry(&mut self, ui: &DesktopWindow) {
+        if self.rebuild_after.is_none() {
+            // Old geometry may contain newly hidden objects. Unlike a camera
+            // change it must never be shown as a fallback preview.
+            if let Some(overlay) = self.overlay.as_mut() { overlay.retire(); }
+            ui.set_geometry_tiles(Rc::new(VecModel::<DesktopTile>::default()).into());
+            ui.set_waypoint_images(Rc::new(VecModel::<DesktopTile>::default()).into());
+            ui.set_geometry_raster(false);
+            ui.set_geometry_info("0 / 0".into());
+            ui.set_geometry_waiting(true);
+        }
+        // Coalesce consecutive visibility clicks and wait for the retired job.
+        self.rebuild_after = Some(Instant::now() + Duration::from_millis(100));
+    }
+
+    fn update_geometry(&mut self, ui: &DesktopWindow, v: Viewport, c: Camera) {
+        if let Some(deadline) = self.rebuild_after {
+            let idle = self.overlay.as_mut().is_none_or(|overlay| overlay.retired());
+            if !idle || Instant::now() < deadline { return; }
+            self.rebuild_after = None;
+            let geometry = geometry::Geometry::from_session_objects(&self.tracks,&self.waypoints);
+            self.replace_overlay(ui, geometry);
+        }
+        if let Some(overlay) = self.overlay.as_mut() { overlay.update(ui,v,c); }
     }
 }
 
@@ -203,45 +329,40 @@ fn read_preview(path: &Path) -> io::Result<SessionPreview> {
             cx: session.view.cx, cy: session.view.cy, scale: session.view.scale,
         }),
         name: path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
-        tracks: session.tracks.iter().map(|t| DesktopObject { name: t.name.as_str().into(), visible: t.visible }).collect(),
-        waypoints: session.waypoints.iter().map(|w| DesktopObject { name: w.name.as_str().into(), visible: w.visible }).collect(),
         track_centers: session.tracks.iter().map(|t| center_of(t.segments.iter()
             .flat_map(|seg| seg.points.iter()).map(|p| (p.lat,p.lon)))).collect(),
         waypoint_centers: session.waypoints.iter().map(|w| center_of([(w.lat,w.lon)])).collect(),
         geometry: geometry::Geometry::from_session_objects(&session.tracks,&session.waypoints),
+        tracks: session.tracks,
+        waypoints: session.waypoints,
     })
 }
 
 fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut PreviewState) -> Camera {
     ui.set_session_camera(preview.camera.is_some());
     ui.set_session_name(preview.name.as_str().into());
-    ui.set_tracks(Rc::new(VecModel::from(preview.tracks)).into());
-    ui.set_waypoints(Rc::new(VecModel::from(preview.waypoints)).into());
     ui.set_session_error("".into());
-    // Drop the previous worker and rows before publishing the new session.
-    // The old worker may finish its current job, but cannot publish to us.
-    state.overlay = None;
+    // Reset both filters only on a successful new session load. No edits to
+    // the previous session or its in-flight result may reach the new one.
+    state.tracks = preview.tracks;
+    state.waypoints = preview.waypoints;
     state.track_centers = preview.track_centers;
     state.waypoint_centers = preview.waypoint_centers;
-    match preview.geometry {
-        Ok(g) => state.overlay = Some(desktop_overlay::Overlay::new(ui,g)),
-        Err(e) => {
-            // Large sessions can still be inspected in the list and centered.
-            ui.set_geometry_tiles(Rc::new(VecModel::<DesktopTile>::default()).into());
-            ui.set_waypoint_images(Rc::new(VecModel::<DesktopTile>::default()).into());
-            ui.set_geometry_waiting(false);
-            ui.set_geometry_raster(false);
-            ui.set_geometry_info(e.to_string().into());
-            eprintln!("[desktop] geometry preview unavailable: {e}");
-        }
-    }
+    state.tracks_query.clear();
+    state.waypoints_query.clear();
+    state.rebuild_after = None;
+    ui.set_tracks_query("".into());
+    ui.set_waypoints_query("".into());
+    state.publish_list(ui, true);
+    state.publish_list(ui, false);
+    state.replace_overlay(ui, preview.geometry);
     preview.camera.unwrap_or_else(default_camera)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D3.2a\n--cache DIR    read-only XYZ cache (default: system cache/foxy)\n--session FILE read-only .foxy session geometry, lists and initial camera\nNo network, session writes, or editing.");
+        println!("FoxyXplorer Desktop D4.1b\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE read-only .foxy session geometry, lists and initial camera\nNetwork is off at startup. No session writes or editing.");
         return Ok(());
     }
     let profile = dirs::config_dir().ok_or_else(|| io::Error::other("no system config directory"))?.join("foxy-slint-dev");
@@ -260,16 +381,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Do not call SessionPaths::load_session(), which has startup migration/
     // recovery semantics. Do not read paths embedded in the preview session.
     let preview_state = Rc::new(RefCell::new(PreviewState::default()));
+    {
+        let state = preview_state.borrow();
+        ui.set_tracks(state.track_rows.clone().into());
+        ui.set_waypoints(state.waypoint_rows.clone().into());
+    }
     let initial = match opts.session.as_deref() {
         Some(path) => install_preview(&ui, read_preview(path)?, &mut preview_state.borrow_mut()),
         None => default_camera(),
     };
     let initial = Rc::new(Cell::new(initial));
-    println!("[desktop] D3.2a profile={} cache={} (read-only, offline)", profile.display(), root.display());
-    let source = Source::Osm;
-    let mut cache = Cache::new(root, extra, source, false)?;
-    ui.set_attribution(source.attribution().into());
-    let (min_z, max_z) = source.zoom_bounds();
+    println!("[desktop] D4.1b profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
+    let mut cache = DesktopCache::new(root, extra)?;
+    ui.set_attribution(desktop_tiles::attribution(BasemapSource::Osm).into());
     let camera = Rc::new(Cell::new(initial.get()));
     let refresh = Rc::new(Cell::new(false));
     let rows = Rc::new(VecModel::<DesktopTile>::default());
@@ -337,6 +461,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(next) = preview_state.borrow().center(track,index,camera.get()) { camera.set(next); }
         });
     }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        ui.on_filter_objects(move |track,query| {
+            let Some(ui) = weak.upgrade() else { return };
+            state.borrow_mut().filter(&ui, track, query.to_string());
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        ui.on_toggle_object(move |track,index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = state.borrow_mut();
+            if state.toggle(track,index) {
+                state.publish_list(&ui,track);
+                state.invalidate_geometry(&ui);
+            }
+        });
+    }
     ui.on_refresh_tiles({ let refresh = refresh.clone(); move || refresh.set(true) });
 
     // Save the real geometry while the window still exists, not after hide().
@@ -364,17 +508,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         remember_normal_size(&ui, &sampled_size);
         let Some(v) = viewport(&ui) else { return };
         let c = camera.get();
-        let key = (v, c);
-        if let Some(overlay) = preview_state.borrow_mut().overlay.as_mut() { overlay.update(&ui,v,c); }
-        let changed = cache.poll();
+        let source = usize::try_from(ui.get_basemap_index()).ok().and_then(BasemapSource::from_index).unwrap_or(BasemapSource::Osm);
+        let online = ui.get_network_enabled();
+        let key = (v, c, source, online);
+        preview_state.borrow_mut().update_geometry(&ui,v,c);
         let reload = refresh.replace(false);
-        if reload { cache.forget_missing(); }
-        if previous == Some(key) && !changed && !reload { return; }
-        previous = Some(key);
+        let (min_z, max_z) = source.zoom_bounds();
         let (z, tiles) = visible(c, v, min_z, max_z);
-        let ids: Vec<_> = tiles.iter().map(|p| p.id).collect();
-        // Network disabled in both constructor and update.
-        cache.update(&ids, false);
+        // Request the center of the displayed view first. No prefetch.
+        let mut prioritized: Vec<_> = tiles.iter().collect();
+        prioritized.sort_by(|a,b| {
+            let distance = |p: &foxy_core::map::xyz::Placement| {
+                (f64::from(p.x + p.w / 2.0) - v.w / 2.0).powi(2) + (f64::from(p.y + p.h / 2.0) - v.h / 2.0).powi(2)
+            };
+            distance(a).total_cmp(&distance(b))
+        });
+        let ids: Vec<_> = prioritized.iter().map(|p| p.id).collect();
+        let changed = cache.update(source, online, &ids, reload);
+        ui.set_tile_pending(cache.pending() as i32);
+        ui.set_tile_failed(cache.failed() as i32);
+        ui.set_provider_pause(cache.cooling_down());
+        if previous == Some(key) && !changed && !reload { return; }
+        if previous.is_none_or(|(_, _, old_source, _)| old_source != source) {
+            ui.set_attribution(desktop_tiles::attribution(source).into());
+        }
+        previous = Some(key);
         let mut next_keys = Vec::new();
         let mut next_rows = Vec::new();
         for p in &tiles {
@@ -385,8 +543,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         ui.set_tile_ready(next_rows.len() as i32);
         ui.set_tile_total(tiles.len() as i32);
-        ui.set_tile_pending(cache.pending() as i32);
-        ui.set_cache_error(cache.disconnected);
         if keys == next_keys {
             for (i, row) in next_rows.into_iter().enumerate() { rows.set_row_data(i, row); }
         } else {
@@ -509,8 +665,9 @@ mod tests {
         assert_eq!((g.tracks,g.polygons,g.vertices,g.waypoints), (1,1,5,1));
         assert!(g.has_polygon_parts());
         assert!(preview.track_centers[0].is_none());
-        let state = PreviewState { track_centers: preview.track_centers,
-            waypoint_centers: preview.waypoint_centers, ..Default::default() };
+        let mut state = PreviewState { track_centers: preview.track_centers,
+            waypoint_centers: preview.waypoint_centers, tracks: preview.tracks,
+            waypoints: preview.waypoints, ..Default::default() };
         let center = state.center(false,0,default_camera()).unwrap();
         let (lat,lon) = center.lat_lon();
         assert!((lat-55.0).abs()<1e-10 && (lon-59.0).abs()<1e-10);
@@ -518,6 +675,20 @@ mod tests {
         assert!(state.center(true,-1,default_camera()).is_none());
         assert!(state.center(true,0,default_camera()).is_none());
         assert!(state.center(true,1,default_camera()).is_some());
+        // Toggle a hidden track and point, then all points (including those
+        // filtered out). Read-only view changes never write the session.
+        assert!(state.toggle(true, 2));
+        assert!(state.tracks[2].visible);
+        assert!(!state.tracks[0].visible);
+        assert!(state.toggle(false, 1));
+        let g = geometry::Geometry::from_session_objects(&state.tracks,&state.waypoints).unwrap();
+        assert_eq!((g.tracks,g.polygons,g.vertices,g.waypoints), (2,1,7,2));
+        assert!(state.toggle(false, -1));
+        assert!(state.waypoints.iter().all(|w| !w.visible));
+        assert!(state.toggle(false, -1));
+        assert!(state.waypoints.iter().all(|w| w.visible));
+        assert!(!state.toggle(true, -2));
+        assert!(!state.toggle(true, 9));
         let restored = preview.camera.unwrap().to_mercator().unwrap();
         assert!((restored.cx - view.cx).abs() < 1e-7);
         assert!((restored.cy - view.cy).abs() < 1e-7);
@@ -525,6 +696,35 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert!(!temp.path().join("absent-kit").exists());
         assert!(!temp.path().join("absent.wpt").exists());
+    }
+
+    #[test]
+    fn filtered_rows_preserve_source_indices_and_visibility() {
+        let items = [("Other", true), ("Фантом", false), ("North", true), ("2026_Fantom", true)];
+        let rows = filtered_rows(items.into_iter(), "FANTOM");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].source_index, 1);
+        assert_eq!(rows[0].name.as_str(), "Фантом");
+        assert!(!rows[0].visible);
+        assert_eq!(rows[1].source_index, 3);
+        assert!(rows[1].visible);
+        assert_eq!(filtered_rows(items.into_iter(), "").len(), 4);
+        assert!(filtered_rows(items.into_iter(), "absent").is_empty());
+    }
+
+    #[test]
+    fn row_models_keep_original_indices_when_visibility_changes() {
+        let model = VecModel::<DesktopObject>::default();
+        publish_rows(&model, filtered_rows([("A", true), ("B", false)].into_iter(), "B"));
+        assert_eq!(model.row_count(), 1);
+        assert_eq!(model.row_data(0).unwrap().source_index, 1);
+        publish_rows(&model, filtered_rows([("A", true), ("B", true)].into_iter(), "B"));
+        let row = model.row_data(0).unwrap();
+        assert_eq!(row.source_index, 1);
+        assert!(row.visible);
+        publish_rows(&model, filtered_rows([("A", true), ("B", true)].into_iter(), ""));
+        assert_eq!(model.row_count(), 2);
+        assert_eq!(model.row_data(0).unwrap().source_index, 0);
     }
 
     #[test]

@@ -903,3 +903,76 @@ and Android rendering paths are unchanged. No new dependencies.
 cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
 cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
 ```
+
+### D3.2b — desktop list filtering and visibility preview
+
+Both virtualized lists now have independent name filters. The matcher is the
+same as in Iced (moved unchanged into `foxy-core::search_text`), including
+case-insensitive Cyrillic/Latin transliteration. A filtered row retains its
+original session index, so centering and visibility always target the actual
+object. The heading shows matching/total counts; clearing a filter restores
+all rows. Filtering only changes the lists, not the map.
+
+Click the circle in a row to show/hide that object; the All button toggles
+all objects of that kind, not only filtered rows. These use the existing core
+visibility commands and only affect the in-memory preview. Clicking the name
+still centers the camera without changing zoom or visibility. Reopening the
+session restores its saved visibility and clears both filters. No session
+writes, undo history, editing or synchronization are enabled.
+
+A visibility change retires and clears old geometry immediately. Consecutive
+clicks are coalesced for 100 ms; the retired worker's outstanding job is
+polled to completion before creating a new overlay. Initial projection is
+still synchronous and changing visibility rebuilds the geometry cache; the
+map can briefly show no overlay during this process. Camera-only navigation
+continues using the existing background cache and is not delayed by filters.
+No dependencies or session format changes. Iced uses a compatibility facade
+for its existing name matcher; the Android and S3 prototypes are unchanged.
+
+```sh
+cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+```
+
+### D4.1b — production XYZ tile service in the desktop shell
+
+Select OSM HOT, OpenTopoMap.cz, Sentinel-2 or ESRI in Maps. Network is off
+at every startup; offline preview reads the existing primary cache, with
+fresh supplemental experiment tiles as fallback, without writing or deleting
+any files. Enable Network to use `foxy-services::online_tiles` including its
+HTTP freshness/validators, 304 handling, decoding and error policy. Only the
+current viewport is requested; the center is prioritized. Up to four jobs
+(two for OTM) can run at once. HOT requests are paced at 500 ms intervals at
+the HTTP dispatch point (fresh disk hits do not wait). OTM cooldown survives
+layer switches. Failed tiles are retried after a delay; Refresh map resets
+in-memory entries/retries but respects HTTP freshness and OTM cooldown.
+
+The normal cache root is the same as Iced (`dirs::cache_dir()/foxy`), with
+identical provider subdirectories and metadata. **When Network is on it can
+write, replace, or remove tile/validator pairs in that cache. Do not run
+Iced and the online Slint shell against the same root concurrently.** For
+an isolated test use `--cache /path/to/another-cache` (no need to create it
+in advance). Automatic disk cache cleanup is deliberately not yet run by
+the Slint shell. The online service does not use experimental supplemental
+files for HTTP cache lookups. Offline preview is not an HTTP freshness check;
+when online, stale/invalid files follow the production HTTP policy.
+
+Disk I/O, network and decoding run on a Tokio worker pool. Slint images stay
+on the UI thread. Obsolete jobs are cancelled and keep a slot until finished;
+results from a previous provider/mode cannot enter the new layer. A synchronous
+file write already in progress may complete after disabling network. When
+leaving a tile, images that are no longer reusable according to HTTP policy
+are evicted. The decoded/display memory cache has soft limits of 256 entries
+and 128 MiB estimated bytes; visible images are protected from LRU eviction.
+Provider changes and network toggles clear the old image cache; brief gaps are
+expected. Basemap selection and Network state are not stored in preferences;
+opening a session still does not select embedded/local map layers or write
+session data. The Iced adapter still calls the original unpaced service API.
+S3 and Android prototypes retain their existing cache behavior. CI and the
+workspace layout are unchanged.
+
+```sh
+cargo test --release --manifest-path foxy-services/Cargo.toml --target-dir foxy/target
+cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+```

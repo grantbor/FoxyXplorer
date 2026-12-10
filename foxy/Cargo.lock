@@ -1589,6 +1589,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "foxy-services"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "foxy-core",
+ "geoio",
+ "grid",
+ "image",
+ "ozf",
+ "ozmap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "foxyXplorer"
 version = "0.6.1"
 dependencies = [
@@ -1599,6 +1616,7 @@ dependencies = [
  "declination",
  "dirs",
  "foxy-core",
+ "foxy-services",
  "garminimg",
  "geoio",
  "grid",

@@ -1,5 +1,5 @@
-// D3.2a: desktop shell. The S1/S2/S3 benchmark windows remain separate.
-import { Button, ListView, Palette } from "std-widgets.slint";
+// D4.1b: desktop shell. The S1/S2/S3 benchmark windows remain separate.
+import { Button, LineEdit, ListView, Palette } from "std-widgets.slint";
 
 export struct DesktopTile {
     left: float,
@@ -12,58 +12,91 @@ export struct DesktopTile {
 export struct DesktopObject {
     name: string,
     visible: bool,
+    source-index: int,
 }
 
 component ObjectList inherits Rectangle {
     in property <string> heading;
     in property <string> empty-text;
+    in property <bool> english;
+    in property <int> total-count;
+    in property <bool> all-visible;
     in property <[DesktopObject]> items;
+    in-out property <string> query;
     callback center-item(int);
+    callback toggle-item(int);
+    callback filter-changed(string);
     background: Palette.alternate-background;
     border-width: 1px;
     border-color: Palette.border;
-    min-height: 100px;
+    min-height: 120px;
     VerticalLayout {
         padding: 6px;
         spacing: 4px;
         Text {
-            text: root.heading;
+            text: root.heading + root.items.length + (root.items.length == root.total-count ? "" : "/" + root.total-count);
             color: Palette.alternate-foreground;
             font-weight: 600;
             overflow: elide;
         }
+        HorizontalLayout {
+            spacing: 4px;
+            Button {
+                text: (root.all-visible ? "● " : "○ ") + (root.english ? "All" : "Все");
+                enabled: root.total-count > 0;
+                clicked => { root.toggle-item(-1); }
+            }
+            LineEdit {
+                horizontal-stretch: 1;
+                min-width: 36px;
+                placeholder-text: root.english ? "Find…" : "Поиск…";
+                text <=> root.query;
+                edited(value) => { root.filter-changed(value); }
+            }
+            Button {
+                width: 28px;
+                text: "×";
+                enabled: root.query != "";
+                clicked => { root.query = ""; root.filter-changed(""); }
+            }
+        }
         if root.items.length == 0 : Text {
-            text: root.empty-text;
+            text: root.query == "" ? root.empty-text : (root.english ? "No matches" : "Нет совпадений");
             color: Palette.alternate-foreground;
             font-size: 12px;
             overflow: elide;
         }
         ListView {
             vertical-stretch: 1;
-            for item[index] in root.items : Rectangle {
-                height: 26px;
-                background: row-touch.has-hover ? #80808030 : transparent;
+            for item in root.items : Rectangle {
+                height: 30px;
                 HorizontalLayout {
-                    padding-left: 4px;
+                    padding-left: 2px;
                     padding-right: 4px;
                     spacing: 6px;
-                    Text {
+                    Button {
+                        width: 28px;
                         text: item.visible ? "●" : "○";
-                        color: Palette.alternate-foreground;
-                        vertical-alignment: center;
+                        clicked => { root.toggle-item(item.source-index); }
                     }
-                    Text {
-                        text: item.name;
-                        color: Palette.alternate-foreground;
-                        vertical-alignment: center;
-                        overflow: elide;
+                    Rectangle {
                         horizontal-stretch: 1;
+                        min-width: 0px;
+                        background: row-touch.has-hover ? #80808030 : transparent;
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: item.name;
+                            color: Palette.alternate-foreground;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        row-touch := TouchArea {
+                            x: 0px; y: 0px;
+                            width: parent.width; height: parent.height;
+                            clicked => { root.center-item(item.source-index); }
+                        }
                     }
-                }
-                row-touch := TouchArea {
-                    x: 0px; y: 0px;
-                    width: parent.width; height: parent.height;
-                    clicked => { root.center-item(index); }
                 }
             }
         }
@@ -71,7 +104,7 @@ component ObjectList inherits Rectangle {
 }
 
 export component DesktopWindow inherits Window {
-    title: "FoxyXplorer — Desktop / D3.2a";
+    title: "FoxyXplorer — Desktop / D4.1b";
     preferred-width: 1200px;
     preferred-height: 800px;
     min-width: 860px;
@@ -95,6 +128,12 @@ export component DesktopWindow inherits Window {
     in property <string> geometry-info;
     in property <[DesktopObject]> tracks;
     in property <[DesktopObject]> waypoints;
+    in-out property <string> tracks-query;
+    in-out property <string> waypoints-query;
+    in property <int> tracks-count;
+    in property <int> waypoints-count;
+    in property <bool> tracks-all-visible: true;
+    in property <bool> waypoints-all-visible: true;
     in property <string> session-name;
     in property <string> session-error;
     in property <bool> session-camera: false;
@@ -102,7 +141,10 @@ export component DesktopWindow inherits Window {
     in property <int> tile-ready;
     in property <int> tile-total;
     in property <int> tile-pending;
-    in property <bool> cache-error;
+    in-out property <int> basemap-index: 0;
+    in-out property <bool> network-enabled: false;
+    in property <int> tile-failed;
+    in property <bool> provider-pause;
     in property <string> attribution;
     out property <float> viewport-width: viewport.width / 1px;
     out property <float> viewport-height: viewport.height / 1px;
@@ -113,6 +155,8 @@ export component DesktopWindow inherits Window {
     callback refresh-tiles();
     callback open-session();
     callback center-object(bool, int);
+    callback filter-objects(bool, string);
+    callback toggle-object(bool, int);
     init => { Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light; }
     changed dark-mode => { Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light; }
 
@@ -183,7 +227,7 @@ export component DesktopWindow inherits Window {
                     x: 8px;
                     y: 8px;
                     color: root.dark-mode ? #e4e9e4 : #35433d;
-                    text: root.tile-pending > 0 ? (root.english ? "Reading local tiles…" : "Чтение локальных тайлов…") : (root.english ? "No local OSM tiles here. Network loading is disabled in this preview." : "Здесь нет локальных тайлов OSM. Сетевая загрузка пока отключена.");
+                    text: root.provider-pause ? (root.english ? "OpenTopoMap: provider cooldown" : "OpenTopoMap: пауза сервера") : root.tile-pending > 0 ? (root.network-enabled ? (root.english ? "Loading map…" : "Загрузка карты…") : (root.english ? "Reading local tiles…" : "Чтение локальных тайлов…")) : (root.network-enabled ? (root.english ? "Tiles unavailable · retry or refresh" : "Тайлы недоступны · ожидание или обновление") : (root.english ? "No local tiles · enable network in Maps" : "Нет локальных тайлов · включите сеть в разделе Карты"));
                     wrap: word-wrap;
                 }
                 for tile in root.geometry-tiles : Image {
@@ -274,36 +318,61 @@ export component DesktopWindow inherits Window {
                             padding: 6px;
                             spacing: 3px;
                             Text { text: root.english ? "Maps" : "Карты"; font-weight: 600; color: Palette.alternate-foreground; }
-                            Text { text: root.english ? "OSM HOT · local cache only" : "OSM HOT · локальный кеш"; color: Palette.alternate-foreground; overflow: elide; }
-                            Text { text: root.english ? "Other layers: D4" : "Другие слои: D4"; color: Palette.alternate-foreground; font-size: 12px; }
+                            HorizontalLayout {
+                                spacing: 3px;
+                                Button { text: (root.basemap-index == 0 ? "● " : "") + "OSM HOT"; clicked => { root.basemap-index = 0; } }
+                                Button { text: (root.basemap-index == 3 ? "● " : "") + "OTM.cz"; clicked => { root.basemap-index = 3; } }
+                            }
+                            HorizontalLayout {
+                                spacing: 3px;
+                                Button { text: (root.basemap-index == 1 ? "● " : "") + "Sentinel-2"; clicked => { root.basemap-index = 1; } }
+                                Button { text: (root.basemap-index == 2 ? "● " : "") + "ESRI"; clicked => { root.basemap-index = 2; } }
+                            }
+                            Button {
+                                text: root.network-enabled ? (root.english ? "Network: on" : "Сеть: вкл") : (root.english ? "Network: off" : "Сеть: выкл");
+                                clicked => { root.network-enabled = !root.network-enabled; }
+                            }
+                            if root.provider-pause : Text { text: root.english ? "Provider cooldown" : "Пауза сервера"; color: Palette.alternate-foreground; font-size: 12px; }
                         }
                     }
                     Text {
-                        text: root.english ? "Preview · click a row to center" : "Просмотр · щелчок по строке центрирует карту";
+                        text: root.english ? "Preview · click name to center" : "Просмотр · щелчок по имени центрирует карту";
                         color: Palette.foreground;
                         font-size: 12px;
                         overflow: elide;
                     }
                     ObjectList {
                         vertical-stretch: 1;
-                        heading: (root.english ? "Tracks / areas: " : "Треки / области: ") + root.tracks.length;
+                        heading: root.english ? "Tracks / areas: " : "Треки / области: ";
+                        english: root.english;
+                        total-count: root.tracks-count;
+                        all-visible: root.tracks-all-visible;
+                        query <=> root.tracks-query;
                         empty-text: root.english ? "No tracks" : "Нет треков";
                         items: root.tracks;
                         center-item(index) => { root.center-object(true, index); }
+                        toggle-item(index) => { root.toggle-object(true, index); }
+                        filter-changed(value) => { root.filter-objects(true, value); }
                     }
                     ObjectList {
                         vertical-stretch: 1;
-                        heading: (root.english ? "Waypoints: " : "Путевые точки: ") + root.waypoints.length;
+                        heading: root.english ? "Waypoints: " : "Путевые точки: ";
+                        english: root.english;
+                        total-count: root.waypoints-count;
+                        all-visible: root.waypoints-all-visible;
+                        query <=> root.waypoints-query;
                         empty-text: root.english ? "No waypoints" : "Нет путевых точек";
                         items: root.waypoints;
                         center-item(index) => { root.center-object(false, index); }
+                        toggle-item(index) => { root.toggle-object(false, index); }
+                        filter-changed(value) => { root.filter-objects(false, value); }
                     }
                 }
             }
         }
         Text {
             color: Palette.foreground;
-            text: root.session-name == "" ? (root.english ? "D3.2a · empty session · Open session to preview geometry" : "D3.2a · пустая сессия · Открыть сессию для просмотра геометрии") : (root.english ? "Read-only session: " : "Сессия только для чтения: ") + root.session-name + (root.session-camera ? "" : (root.english ? " · default camera (outside XYZ range)" : " · исходная камера (вне диапазона XYZ)"));
+            text: root.session-name == "" ? (root.english ? "D4.1b · empty session · Open session to preview geometry" : "D4.1b · пустая сессия · Открыть сессию для просмотра геометрии") : (root.english ? "Session preview (no writes): " : "Просмотр сессии (без записи): ") + root.session-name + (root.session-camera ? "" : (root.english ? " · default camera (outside XYZ range)" : " · исходная камера (вне диапазона XYZ)"));
             overflow: elide;
             font-size: 12px;
         }
@@ -317,7 +386,7 @@ export component DesktopWindow inherits Window {
             spacing: 8px;
             Text { text: root.camera-info; color: Palette.foreground; overflow: elide; horizontal-stretch: 1; font-size: 12px; }
             Text {
-                text: root.cache-error ? (root.english ? "Cache reader unavailable" : "Ошибка чтения кеша") : (root.english ? "Tiles " : "Тайлы ") + root.tile-ready + "/" + root.tile-total + " · " + (root.english ? "pending " : "ожидание ") + root.tile-pending;
+                text: (root.network-enabled ? (root.english ? "Online · " : "Сеть · ") : (root.english ? "Offline · " : "Офлайн · ")) + (root.english ? "Tiles " : "Тайлы ") + root.tile-ready + "/" + root.tile-total + " · " + (root.english ? "pending " : "ожидание ") + root.tile-pending + (root.tile-failed > 0 ? (root.english ? " · unavailable " : " · нет ") + root.tile-failed : "");
                 color: Palette.foreground;
                 font-size: 12px;
             }
@@ -325,8 +394,8 @@ export component DesktopWindow inherits Window {
                 text: (root.geometry-raster ? (root.english ? "Raster · " : "Растр · ") : (root.english ? "Geometry · " : "Гео · ")) + root.geometry-info + (root.geometry-waiting ? " · …" : "");
                 color: Palette.foreground; font-size: 12px;
             }
-            Text { text: "FoxyXplorer · D3.2a"; color: Palette.foreground; font-size: 12px; }
+            Text { text: "FoxyXplorer · D4.1b"; color: Palette.foreground; font-size: 12px; }
         }
-        Text { text: root.attribution; color: Palette.foreground; font-size: 11px; overflow: elide; }
+        Text { text: root.attribution; color: Palette.foreground; font-size: 11px; wrap: word-wrap; }
     }
 }

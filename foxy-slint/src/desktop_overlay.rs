@@ -52,6 +52,23 @@ impl Overlay {
             sprite_dpi: None, sprites: HashMap::new(), raster_sprites: MarkerSprites::default(), previous: None }
     }
 
+    /// Immediately remove old visibility data. A retired worker is polled
+    /// without publishing results until its one outstanding job has ended.
+    pub(crate) fn retire(&mut self) {
+        self.tiles.set_vec(Vec::new());
+        self.markers.set_vec(Vec::new());
+        self.sprites.clear();
+        self.raster_sprites = MarkerSprites::default();
+        if let Some(worker) = self.background.as_mut() { worker.reset(); }
+    }
+
+    pub(crate) fn retired(&mut self) -> bool {
+        if let Some(worker) = self.background.as_mut() {
+            worker.discard_finished();
+            !worker.job_pending()
+        } else { true }
+    }
+
     fn marker_rows(&mut self, v: Viewport, c: Camera, r: Raster) -> Option<(Vec<usize>, Vec<DesktopTile>)> {
         let dpi = r.sprite_dpi();
         if self.sprite_dpi != Some(dpi.to_bits()) {

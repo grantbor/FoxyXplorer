@@ -115,13 +115,7 @@ impl ContextMenuState {
     }
 }
 
-pub(crate) struct Layer {
-    pub(crate) name: String,
-    pub(crate) kit_name: String,
-    pub(crate) ozf: RefCell<ozf::Ozf>,
-    pub(crate) georef: ozmap::Georef,
-    pub(crate) levels: Vec<(usize, f64, f64)>,
-}
+pub(crate) use foxy_services::local_kit::Layer;
 
 pub(crate) use foxy_core::session::GridData;
 
@@ -439,25 +433,7 @@ pub(crate) struct SettingsDraft {
     pub wikimapia_use_app_key: bool,
 }
 
-/// Recognize ordinary map kits and mapless work kits with a 10-Tracks folder.
-/// Do not treat an arbitrary geodata directory as a kit.
-pub(crate) fn looks_like_map_kit(root: &Path) -> bool {
-    if !root.is_dir() { return false; }
-    let has_map = |dir: &Path| -> bool {
-        std::fs::read_dir(dir).ok().is_some_and(|items| {
-            items.flatten().any(|entry| entry.path().is_file()
-                && entry.path().extension().and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("map")))
-        })
-    };
-    // An empty field kit is a working directory with 10-Tracks but no maps.
-    if root.join("10-Tracks").is_dir() { return true; }
-    if has_map(root) || has_map(&root.join("Maps")) { return true; }
-    std::fs::read_dir(root).ok().is_some_and(|items| {
-        items.flatten().any(|entry| entry.path().is_dir()
-            && has_map(&entry.path().join("Maps")))
-    })
-}
+pub(crate) use foxy_services::local_kit::looks_like_map_kit;
 
 /// Initial directory for the FoxyDrop folder picker when no folder is set.
 /// Do not write this suggestion into settings until the user picks a folder.
@@ -466,154 +442,34 @@ pub(crate) fn suggested_foxydrop_dir(kit: Option<&Path>) -> Option<PathBuf> {
     tracks.is_dir().then_some(tracks)
 }
 
+fn kit_directories(dirs: &[PathBuf]) -> String {
+    dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+}
+
+fn kit_note(note: foxy_services::local_kit::KitNote) -> String {
+    use foxy_services::local_kit::KitNote;
+    match note {
+        KitNote::Detail(text) => text,
+        KitNote::UnsupportedProjection { stem, projection } =>
+            crate::tf!("msg_0397", stem = stem, projection = projection),
+        KitNote::EmptyRaster { stem, file } =>
+            crate::tf!("msg_0398", stem = stem, file = file),
+        KitNote::NoGrid { directories } =>
+            crate::tf!("msg_0399", directories = kit_directories(&directories)),
+    }
+}
+
 pub(crate) fn load_kit(root: &Path) -> Result<(Vec<Layer>, Option<GridData>, Vec<wiki::WikiPoint>, Vec<String>), String> {
-    let mut notes = Vec::new();
-
-    let mut map_dirs: Vec<PathBuf> = Vec::new();
-    let mut data_dirs: Vec<PathBuf> = Vec::new();
-
-    if root.join("Maps").is_dir() {
-        map_dirs.push(root.join("Maps"));
-    }
-    if root.join("Data").is_dir() {
-        data_dirs.push(root.join("Data"));
-    }
-
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if !p.is_dir() { continue; }
-            if p.join("Maps").is_dir() { map_dirs.push(p.join("Maps")); }
-            if p.join("Data").is_dir() { data_dirs.push(p.join("Data")); }
-        }
-    }
-
-    if map_dirs.is_empty() { map_dirs.push(root.to_path_buf()); }
-    if data_dirs.is_empty() { data_dirs.push(root.to_path_buf()); }
-
-    let mut maps: Vec<PathBuf> = Vec::new();
-    for d in &map_dirs {
-        if let Ok(entries) = std::fs::read_dir(d) {
-            for e in entries.flatten() {
-                let p = e.path();
-                let ext = p.extension().and_then(|s| s.to_str()).map(|s| s.to_lowercase());
-                if ext.as_deref() == Some("map") { maps.push(p); }
-            }
-        }
-    }
-    maps.sort();
-
-    // A mapless kit is valid only when its 10-Tracks directory exists.
-    // Do not silently accept a kit whose existing map files failed to load.
-    let empty_kit = maps.is_empty() && root.join("10-Tracks").is_dir();
-    if empty_kit { data_dirs.push(root.join("10-Tracks")); }
-
-    let mut layers = Vec::new();
-    let kit_name = root.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-
-    for p in &maps {
-        let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            
-        let map = match ozmap::MapFile::open(p) {
-            Ok(m) => m,
-            Err(e) => { notes.push(format!("{stem}: {e}")); continue; }
-        };
-        if !map.projection.to_lowercase().contains("mercator") {
-            notes.push(crate::tf!("msg_0397", stem = stem, projection = map.projection));
-            continue;
-        }
-        let georef = match map.georef() {
-            Ok(g) => g,
-            Err(e) => { notes.push(format!("{stem}: {e}")); continue; }
-        };
-
-        let parent = p.parent().unwrap_or(root);
-        let raster = parent.join(&map.image_file);
-        let ozf = match ozf::Ozf::open(&raster) {
-            Ok(o) => o,
-            Err(e) => { notes.push(format!("{stem}: {} — {e}", map.image_file)); continue; }
-        };
-        if ozf.levels.is_empty() {
-            notes.push(crate::tf!("msg_0398", stem = stem, file = map.image_file));
-            continue;
-        }
-        let bw = ozf.levels.iter().map(|l| l.width).max().unwrap_or(1) as f64;
-        let bh = ozf.levels.iter().map(|l| l.height).max().unwrap_or(1) as f64;
-        let mut levels: Vec<(usize, f64, f64)> = ozf
-            .levels.iter().enumerate()
-            .map(|(i, l)| (i, l.width as f64 / bw, l.height as f64 / bh))
-            .collect();
-        levels.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-        let mut short = stem.strip_suffix("_ozf").unwrap_or(&stem).to_string();
-
-        if !kit_name.is_empty() && short.starts_with(&kit_name) {
-            short = short[kit_name.len()..].trim_start_matches('_').to_string();
-        } else if short.len() > 11 && short.chars().nth(4) == Some('-') && short.chars().nth(7) == Some('-') {
-            short = short.chars().skip(11).collect::<String>();
-            if let Some(idx) = short.find('_') { short = short[idx + 1..].to_string(); }
-        }
-
-        layers.push(Layer {
-            name: short,
-            kit_name: kit_name.clone(),
-            ozf: RefCell::new(ozf),
-            georef,
-            levels,
-        });
-    }
-
-    if layers.is_empty() && !empty_kit {
-        return Err(format!(
+    let kit = foxy_services::local_kit::read_kit(root).map_err(|error| {
+        format!(
             "{} (.map + .ozf2).\n{} {}.\n{}",
-            t!("msg_0222"), t!("msg_0223"), map_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "),
-            notes.join("; ")
-        ));
-    }
-
-    let mut gpxs: Vec<PathBuf> = Vec::new();
-    for d in &data_dirs {
-        if let Ok(entries) = std::fs::read_dir(d) {
-            for e in entries.flatten() {
-                let p = e.path();
-                let ext = p.extension().and_then(|s| s.to_str()).map(|s| s.to_lowercase());
-                if ext.as_deref() == Some("gpx") { gpxs.push(p); }
-            }
-        }
-    }
-
-    let mut best: Option<GridData> = None;
-    let mut best_source: Option<PathBuf> = None;
-    for p in &gpxs {
-        let Ok(bytes) = std::fs::read(p) else { continue };
-        let Ok(g) = grid::Grid::from_gpx(&geoio::text::decode(&bytes)) else { continue; };
-        if best.as_ref().map_or(true, |(b, _)| g.nodes.len() > b.nodes.len()) {
-            let mut lines: Vec<Vec<(f64, f64)>> = Vec::new();
-            if let Ok(data) = geoio::gpx::read(&bytes) {
-                for t in &data.tracks {
-                    for seg in &t.segments {
-                        lines.push(seg.iter().map(|pt| merc_of(pt.lon, pt.lat)).collect());
-                    }
-                }
-            }
-            // GPX grid-line segments are often straight in UTM, not Web
-            // Mercator. Their named waypoint nodes specify the actual
-            // crossings; make both drawn lines pass through these nodes.
-            // This changes only cached drawing geometry, never the GPX.
-            let grid_nodes: Vec<(f64, f64)> = g.nodes.iter()
-                .map(|node| merc_of(node.lon, node.lat))
-                .collect();
-            util::grid_geometry::align_grid_lines_to_nodes(&mut lines, &grid_nodes);
-            best = Some((g, lines));
-            best_source = Some(p.clone());
-        }
-    }
-    if best.is_none() && !empty_kit {
-        notes.push(crate::tf!("msg_0399", directories = data_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")));
-    }
-
+            t!("msg_0222"), t!("msg_0223"), kit_directories(&error.map_dirs),
+            error.notes.into_iter().map(kit_note).collect::<Vec<_>>().join("; ")
+        )
+    })?;
+    let mut notes: Vec<String> = kit.notes.into_iter().map(kit_note).collect();
     let mut wiki_points = Vec::new();
-    if let Some(source) = best_source {
+    if let Some(source) = kit.grid_source {
         match wiki::load_for_grid(&source) {
             Ok(points) => wiki_points = points,
             Err(e) => notes.push(format!("Wiki-WPT: {e}")),
@@ -623,7 +479,7 @@ pub(crate) fn load_kit(root: &Path) -> Result<(Vec<Layer>, Option<GridData>, Vec
             notes.push(format!("{}: {e}", t!("msg_0251")));
         }
     }
-    Ok((layers, best, wiki_points, notes))
+    Ok((kit.layers, kit.grid, wiki_points, notes))
 }
 
 // Keep the original grid GPX alongside the kit tracks, without overwriting
@@ -903,61 +759,7 @@ pub(crate) enum Tool {
     Polygon,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BasemapSource {
-    Osm,
-    Sentinel2,
-    Esri,
-    OpenTopoMap,
-}
-
-impl BasemapSource {
-    // Preserve existing numeric layer IDs; menu ordering is independent.
-    pub(crate) const MENU: [Self; 4] = [Self::Osm, Self::OpenTopoMap, Self::Sentinel2, Self::Esri];
-
-    pub(crate) const fn index(self) -> usize {
-        match self { Self::Osm => 0, Self::Sentinel2 => 1, Self::Esri => 2, Self::OpenTopoMap => 3 }
-    }
-
-    pub(crate) fn from_index(index: usize) -> Option<Self> {
-        Self::MENU.into_iter().find(|source| source.index() == index)
-    }
-
-    pub(crate) const fn menu_name(self) -> &'static str {
-        match self {
-            Self::Osm => "Openstreetmap (HOT)",
-            Self::OpenTopoMap => "OpenTopoMap.cz",
-            Self::Sentinel2 => "Sentinel-2 cloudless",
-            Self::Esri => "ESRI World Imagery",
-        }
-    }
-
-    pub(crate) const fn zoom_bounds(self) -> (u8, u8) {
-        match self {
-            Self::Osm | Self::Esri => (0, 19),
-            Self::Sentinel2 => (0, 14),
-            Self::OpenTopoMap => (1, 18),
-        }
-    }
-
-    pub(crate) const fn request_limit(self) -> usize {
-        match self { Self::OpenTopoMap => 2, _ => osm::MAX_IN_FLIGHT }
-    }
-
-    fn tile_url(self, id: osm::TileId) -> String {
-        let (z, x, y) = id;
-        match self {
-            Self::Osm => format!("https://tile-a.openstreetmap.fr/hot/{z}/{x}/{y}.png"),
-            Self::OpenTopoMap => {
-                // Leaflet's default a/b/c sharding; a single shared request budget.
-                let subdomain = ['a', 'b', 'c'][((u64::from(x) + u64::from(y)) % 3) as usize];
-                format!("https://tile-{subdomain}.opentopomap.cz/{z}/{x}/{y}.png")
-            }
-            Self::Sentinel2 => format!("https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/{z}/{y}/{x}.jpg"),
-            Self::Esri => format!("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}.jpg"),
-        }
-    }
-}
+pub(crate) use foxy_services::online_tiles::BasemapSource;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AppTheme {

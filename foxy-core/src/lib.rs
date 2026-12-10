@@ -7,3 +7,4 @@ pub mod dismissed;
 pub mod session;
 pub mod map;
 pub mod commands;
+pub mod search_text;

@@ -112,6 +112,15 @@ fn read_supplemental(root: &Path, source: Source, id: TileId) -> Decoded {
     read_tile(root, source, id)
 }
 
+// Reuse the read-only experimental fallback in the desktop shell.
+#[allow(dead_code)]
+pub(crate) fn read_supplemental_rgba(root: &Path, source: Source, id: TileId) -> Option<Vec<u8>> {
+    match read_supplemental(root, source, id) {
+        Decoded::Ready(bytes) => Some(bytes),
+        _ => None,
+    }
+}
+
 // A fresh cached response can be reused for our offline comparison, but
 // no-store/no-cache, expired responses and Vary:* cannot. No revalidation
 // is attempted in this experiment; expired supplemental tiles are fetched
