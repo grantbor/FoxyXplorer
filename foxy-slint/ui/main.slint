@@ -1,0 +1,333 @@
+import { Button, LineEdit } from "std-widgets.slint";
+
+export component MainWindow inherits Window {
+    title: "FoxyXplorer — эксперимент Slint S1";
+    preferred-width: 1000px;
+    preferred-height: 700px;
+    min-width: 520px;
+    min-height: 340px;
+
+    in property <image> raster-image;
+    in property <string> frame-info: "Подготовка первого кадра…";
+    out property <float> viewport-width: viewport.width / 1px;
+    out property <float> viewport-height: viewport.height / 1px;
+    callback pan-by(float, float);
+    callback zoom-at(float, float, float);
+    callback reset-view();
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+        Text {
+            text: "S1 • Синтетическая сцена (не географическая карта)";
+            font-size: 15px;
+            font-weight: 600;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            LineEdit {
+                horizontal-stretch: 1;
+                placeholder-text: "Проверка кириллицы и буфера обмена";
+            }
+            Button {
+                text: "−";
+                clicked => { root.zoom-at(root.viewport-width / 2, root.viewport-height / 2, -40); }
+            }
+            Button {
+                text: "+";
+                clicked => { root.zoom-at(root.viewport-width / 2, root.viewport-height / 2, 40); }
+            }
+            Button {
+                text: "Сброс";
+                clicked => { root.reset-view(); }
+            }
+        }
+        viewport := Rectangle {
+            background: #e8ebdf;
+            min-height: 120px;
+            preferred-width: 320px;
+            preferred-height: 240px;
+            horizontal-stretch: 1;
+            vertical-stretch: 1;
+            clip: true;
+            Image {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                image-fit: fill;
+                source: root.raster-image;
+            }
+            TouchArea {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                property <float> last-x;
+                property <float> last-y;
+                pointer-event(event) => {
+                    if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                        self.last-x = self.mouse-x / 1px;
+                        self.last-y = self.mouse-y / 1px;
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        root.pan-by(self.mouse-x / 1px - self.last-x, self.mouse-y / 1px - self.last-y);
+                        self.last-x = self.mouse-x / 1px;
+                        self.last-y = self.mouse-y / 1px;
+                    }
+                }
+                scroll-event(event) => {
+                    root.zoom-at(self.mouse-x / 1px, self.mouse-y / 1px, event.delta-y / 1px);
+                    return accept;
+                }
+            }
+        }
+        Text {
+            text: "ЛКМ — перемещение · Колесо — масштаб вокруг курсора";
+            font-size: 12px;
+            overflow: elide;
+        }
+        Text {
+            text: root.frame-info;
+            font-size: 12px;
+            overflow: elide;
+        }
+    }
+}
+
+// A second independent window, so S1 remains a usable comparison baseline.
+export struct TileView {
+    left: float,
+    top: float,
+    tile-width: float,
+    tile-height: float,
+    picture: image,
+}
+
+export struct TrackPathView {
+    commands: string,
+    stroke-color: color,
+    line-width: float,
+}
+
+export struct MarkerImageView {
+    left: float,
+    top: float,
+    marker-width: float,
+    marker-height: float,
+    picture: image,
+}
+
+export component TileWindow inherits Window {
+    title: root.geometry-available ? "FoxyXplorer — эксперимент Slint S3.9" : "FoxyXplorer — эксперимент Slint S2.1";
+    preferred-width: 1000px;
+    preferred-height: 700px;
+    min-width: 520px;
+    min-height: 340px;
+    in property <[TileView]> tiles;
+    in property <[TileView]> line-tiles;
+    in property <bool> tiled-lines;
+    in property <bool> geometry-available;
+    in-out property <bool> geometry-visible: true;
+    in property <image> geometry-image;
+    in property <bool> native-grid;
+    in property <string> grid-commands;
+    in property <[TrackPathView]> track-paths;
+    in property <bool> native-tracks;
+    in property <bool> cached-tracks;
+    in property <float> track-left;
+    in property <float> track-top;
+    in property <float> track-fit-width;
+    in property <float> track-fit-height;
+    in property <float> track-reference-width;
+    in property <float> track-reference-height;
+    in property <bool> native-markers;
+    in property <[MarkerImageView]> marker-images;
+    in property <string> frame-info: "Чтение тайлов…";
+    in property <string> source-info;
+    in property <string> attribution;
+    in property <bool> replay-running;
+    in property <bool> preparing;
+    in property <bool> gap-available;
+    out property <float> viewport-width: viewport.width / 1px;
+    out property <float> viewport-height: viewport.height / 1px;
+    callback pan-by(float, float);
+    callback zoom-at(float, float, float);
+    callback reset-view();
+    callback run-replay();
+    callback show-gap();
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+        Text {
+            text: root.geometry-available ? (root.tiled-lines ? "S3.9 • Кеш линий 512px + нативные метки" : (root.native-markers ? "S3.9 • Тайлы, линии и метки Slint" : (root.native-tracks ? "S3.9 • Тайлы и треки Slint + растровые метки" : "S3.9 • Тайлы Slint + геометрия Tiny-skia"))) : "S2.1 • Web Mercator · локальный кеш XYZ · нативные Image Slint";
+            font-size: 15px;
+            font-weight: 600;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: root.source-info;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Button {
+                text: "−";
+                enabled: !root.replay-running;
+                clicked => { root.zoom-at(root.viewport-width / 2, root.viewport-height / 2, -40); }
+            }
+            Button {
+                text: "+";
+                enabled: !root.replay-running;
+                clicked => { root.zoom-at(root.viewport-width / 2, root.viewport-height / 2, 40); }
+            }
+            if root.geometry-available : Button {
+                text: root.geometry-visible ? "Скрыть геоданные" : "Показать геоданные";
+                enabled: !root.replay-running;
+                clicked => { root.geometry-visible = !root.geometry-visible; }
+            }
+            Button {
+                text: "Сброс";
+                enabled: !root.replay-running;
+                clicked => { root.reset-view(); }
+            }
+            Button {
+                text: "К пробелу";
+                enabled: !root.replay-running && root.gap-available;
+                clicked => { root.show-gap(); }
+            }
+            Button {
+                text: root.preparing ? "Кеш…" : root.replay-running ? "Тест…" : "Автотест";
+                enabled: !root.replay-running;
+                clicked => { root.run-replay(); }
+            }
+        }
+        viewport := Rectangle {
+            background: #d7d9d7;
+            min-height: 120px;
+            preferred-width: 320px;
+            preferred-height: 240px;
+            horizontal-stretch: 1;
+            vertical-stretch: 1;
+            clip: true;
+            for tile in root.tiles : Image {
+                x: tile.left * 1px;
+                y: tile.top * 1px;
+                width: tile.tile-width * 1px;
+                height: tile.tile-height * 1px;
+                image-fit: fill;
+                source: tile.picture;
+            }
+            // Cached transparent line tiles replace grid/track Path items.
+            // Marker images and the ordinary raster fallback remain above.
+            for tile in root.line-tiles : Image {
+                x: tile.left * 1px;
+                y: tile.top * 1px;
+                width: tile.tile-width * 1px;
+                height: tile.tile-height * 1px;
+                image-fit: fill;
+                source: tile.picture;
+                visible: root.geometry-visible && root.tiled-lines;
+            }
+            // The optional native grid is below tracks, polygons and markers.
+            // Preserve bypasses fitting and the half-stroke inset in Slint 1.19.1.
+            if root.geometry-available && root.geometry-visible && root.native-grid && !root.tiled-lines : Path {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                fit: preserve;
+                clip: true;
+                commands: root.grid-commands;
+                fill: transparent;
+                stroke: #465f5f;
+                stroke-width: 1px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+            }
+            // The model is empty in raster mode or when geometry is hidden.
+            // Every part keeps its own style and source drawing order.
+            for track in root.track-paths : Path {
+                // Slint 1.19.1 fits inside width/height minus stroke-width,
+                // then adds a half-stroke offset. Compensate for both so
+                // cached geometry aligns with tiles and native markers.
+                x: root.cached-tracks ? (root.track-left - track.line-width / 2) * 1px : 0px;
+                y: root.cached-tracks ? (root.track-top - track.line-width / 2) * 1px : 0px;
+                width: root.cached-tracks ? (root.track-fit-width + track.line-width) * 1px : parent.width;
+                height: root.cached-tracks ? (root.track-fit-height + track.line-width) * 1px : parent.height;
+                viewbox-width: root.cached-tracks ? root.track-reference-width : 0;
+                viewbox-height: root.cached-tracks ? root.track-reference-height : 0;
+                fit: root.cached-tracks ? ImageFit.fill : ImageFit.preserve;
+                // Outer viewport still clips both modes.
+                clip: !root.cached-tracks;
+                commands: track.commands;
+                fill: transparent;
+                stroke: track.stroke-color;
+                stroke-width: track.line-width * 1px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+            }
+            if root.geometry-available && root.geometry-visible && !root.native-markers : Image {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                image-fit: fill;
+                source: root.geometry-image;
+            }
+            // Marker rows are kept in source order and empty while hidden.
+            // Every image shares the same small cached sprite for its style.
+            for marker in root.marker-images : Image {
+                x: marker.left * 1px;
+                y: marker.top * 1px;
+                width: marker.marker-width * 1px;
+                height: marker.marker-height * 1px;
+                image-fit: fill;
+                source: marker.picture;
+                visible: root.geometry-visible && root.native-markers;
+            }
+            TouchArea {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                enabled: !root.replay-running;
+                property <float> last-x;
+                property <float> last-y;
+                pointer-event(event) => {
+                    if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                        self.last-x = self.mouse-x / 1px;
+                        self.last-y = self.mouse-y / 1px;
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        root.pan-by(self.mouse-x / 1px - self.last-x, self.mouse-y / 1px - self.last-y);
+                        self.last-x = self.mouse-x / 1px;
+                        self.last-y = self.mouse-y / 1px;
+                    }
+                }
+                scroll-event(event) => {
+                    root.zoom-at(self.mouse-x / 1px, self.mouse-y / 1px, event.delta-y / 1px);
+                    return accept;
+                }
+            }
+        }
+        Text {
+            text: root.frame-info;
+            font-size: 12px;
+            overflow: elide;
+        }
+        Text {
+            text: root.attribution;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+    }
+}

@@ -1,0 +1,514 @@
+# FoxyXplorer — эксперимент Slint, S1
+
+Изолированное настольное приложение. Не изменяет исходники `foxy`, не читает
+его настройки и не загружает карты или сессии. Сцена синтетическая, а не
+географическая карта. Android и iOS на этом этапе не собираем.
+
+## Сборка
+
+Требуется Rust 1.95 или новее (MSRV Slint 1.19.1). Уже имеющийся Cargo подходит
+при соответствующей версии компилятора. Slint и tiny-skia загружаются Cargo;
+отдельная установка Qt, Slint SDK или Android SDK не нужна. На Linux нужны
+обычные системные библиотеки Winit/X11/Wayland, шрифты и OpenGL для FemtoVG.
+См. [требования Winit](https://docs.slint.dev/latest/docs/slint/guide/backends-and-renderers/backend_winit/).
+
+Из каталога `foxy-slint`:
+
+```sh
+rustc --version
+cargo generate-lockfile
+cargo test --locked
+cargo run --release --locked -- --perf
+```
+
+`cargo generate-lockfile` требуется один раз после первого наложения патча;
+добавьте полученный `Cargo.lock` в Git. Он независим от `foxy/Cargo.lock`.
+
+Для сравнения двух рендереров отдельно (Linux/macOS):
+
+```sh
+env SLINT_BACKEND=winit-femtovg cargo run --release --locked -- --perf
+env SLINT_BACKEND=winit-software cargo run --release --locked -- --perf
+```
+
+Это запрос выбора рендерера, а не измерение фактически выбранного GPU/API.
+FemtoVG требует OpenGL. Если запуск не удался, сохраните вывод терминала.
+
+## Проверка
+
+- Запускается окно, отображаются кириллица, сетка, кривая, полупрозрачная
+  область и четыре маркера. Поле ввода проверяет клавиатуру и буфер обмена.
+- ЛКМ перемещает сцену, колесо масштабирует вокруг курсора, +/- масштабируют
+  вокруг центра, «Сброс» возвращает исходное состояние.
+- При изменении размера окна буфер следует за областью сцены; при HiDPI
+  логические координаты не смешиваются с физическими пикселями.
+- При сворачивании и восстановлении окно должно продолжать работать.
+- Счётчик кадров при неподвижной сцене не увеличивается. В S1 таймер проверяет
+  состояние каждые 16 мс; постоянной перерисовки нет. Это простой способ
+  объединения событий, а не окончательная модель энергопотребления.
+- С `--perf` консоль печатает первый кадр и далее каждый 30-й подготовленный
+  кадр. `cpu_ms` включает выделение/заполнение буфера и передачу Image в UI;
+  не включает GPU-загрузку, композицию или вывод на экран. Это не FPS.
+- Максимум на один RGBA-буфер — 32 МиБ и 4096 пикселей по стороне. Если окно
+  больше, сцена масштабируется при показе; общий расход памяти может быть
+  выше из-за предыдущего изображения и внутренних ресурсов рендерера.
+
+## Дальше
+
+S2 — настоящие тайлы и картографические проекции, S3 — треки, точки, области и
+сетки, S4 — сборки Linux/Windows/macOS, S5 — Android APK. Не переносим
+продукционный интерфейс и не меняем основные библиотеки до проверки подхода.
+
+## S2.1 — native Slint images and real cached tiles
+
+The second binary `slint-map` is independent of the S1 synthetic scene. It
+reads already downloaded 256×256 XYZ images from the existing FoxyXplorer
+cache, with the same directory layout and source-specific attribution:
+`<cache>/foxy/{osm,otm,s2,esri}/{z}/{x}/{y}.{png,jpg}`. With `--cache`, pass
+**the `foxy` directory itself**, i.e. the parent of the provider directories.
+This experiment never writes to the production cache or makes HTTP requests.
+Existing cache expiry is intentionally ignored in the offline experiment.
+
+```sh
+# In foxy-slint: the first command updates Cargo.lock for the new dependencies.
+cargo test
+cargo test --locked
+
+env SLINT_BACKEND=winit-femtovg cargo run --release --locked --bin slint-map -- \
+  --source osm --center 54.888521 83.065862 --zoom 13 --perf
+
+env SLINT_BACKEND=winit-software cargo run --release --locked --bin slint-map -- \
+  --source osm --center 54.888521 83.065862 --zoom 13 --perf
+```
+
+If tiles are absent (gray rectangles), open the same region and provider in
+ordinary FoxyXplorer first, or select a region/level already cached. Use
+`--source otm`, `--source s2` or `--source esri` for the other three providers.
+The default cache root is the same system cache path as in FoxyXplorer, and
+`--cache PATH` overrides it. Missing tiles are cached as negative entries;
+restart the experiment after downloading more tiles in the ordinary app.
+S2.1 has no parent-tile fallback, online downloading or provider switching
+within the window; these are intentionally outside this first experiment.
+The world is shown once, without antimeridian wrapping, as in the desktop app.
+
+Each loaded tile is a separate Slint `Image` positioned in logical pixels.
+Shared tile edges are rounded consistently in physical pixels, at the
+current DPI. There is no full-window RGBA rasterization in S2.1. A single
+worker reads/decodes at most eight outstanding requests; old queued jobs
+are bounded but not cancelled. A read-only LRU cache holds at most 256
+positive/negative entries, i.e. up to 64 MiB retained RGBA pixels. At most
+192 tile placements are requested for one view (extremely large views can
+select a coarser tile level). These are not limits on total RSS or VRAM:
+Slint/renderers can retain their own additional resources.
+
+### Repeatable performance test
+
+With the same source, centre, zoom, window size and DPI for both backends:
+
+1. Wait until the initial tile count settles. Prefer a completely cached view.
+2. Press «Сброс», then «Автотест». This performs 240 deterministic camera
+   updates (pan and fractional zoom at the same integer tile level, except
+   when starting near a level boundary) on a 16 ms timer. Mouse interaction
+   is disabled during the replay; resizing cancels it.
+3. Press «Автотест» a second time for a warm-cache measurement. Send the
+   `[perf] slint-s2 replay` lines from both runs. For direct comparison,
+   prefer runs with `incomplete_updates=0` and `disk_reads=0`.
+4. Check for visible seams, flicker, artifacts on fractional zoom, and
+   responsiveness in normal and maximized windows.
+
+`cpu_ms` and `cpu_mean/p95/max_ms` measure UI-side tile preparation (including
+conversion of newly read pixels into Slint Image, visibility, model updates).
+`worker_ms` is cumulative file read/decode time on the background worker.
+`updates_per_s` counts timer-driven camera updates; it is **not displayed FPS**.
+Texture transfer, composition and presentation may occur later. We will need
+separate renderer/frame measurements for the Iced/Slint comparison in S3.
+
+The original S1 `cargo run --release --locked -- --perf` still launches the
+synthetic scene. No production crate is modified by this experiment.
+
+## S3.1 — first geodata overlay measurement
+
+The same `slint-map` binary accepts repeated `--data FILE_OR_DIR` and
+`--grid GPX` options. A data directory is scanned non-recursively, in sorted
+order, for GPX/PLT/WPT/KML/KLM/FIT/TRK/MS files. Prefer a dedicated directory
+with only the tracks and waypoints exported from the chosen real session;
+do not include both original and exported copies. A separate grid GPX is
+rendered with muted line and marker styles, not included in the track count.
+No `.foxy` session reader, labels, selection, editing, exact grid-line/node
+alignment, UTM grid generation, production style reproduction or online tile
+fetching yet. PLT polygons (flags 10/20) are drawn with a translucent fill if
+one is requested, rather than Ozi hatch styles. A circle exported as a polygon
+is drawn as that polygon. The original source files and tile cache stay
+untouched. No GPS recorder or other production functionality is added.
+
+```sh
+# In foxy-slint (the existing local geoio crate is a new path dependency)
+cargo test
+cargo test --locked
+# Substitute an actual directory and, if desired, an actual grid GPX path.
+env SLINT_BACKEND=winit-femtovg cargo run --release --locked --bin slint-map -- \
+  --source osm --center 54.888521 83.065862 --zoom 13 --perf \
+  --data /path/to/exported-geodata
+# The same command with SLINT_BACKEND=winit-software for the software renderer.
+# Optional: append --grid /path/to/grid.gpx (not also in the data directory).
+```
+
+S3.1 retains independent native Slint tile images from S2.1. It projects
+geodata to f64 Web Mercator at startup and retains separate source segments.
+It skips unprojectable vertices and breaks tracks at the antimeridian (no
+wrapping). One transparent premultiplied RGBA overlay is rebuilt with Tiny-skia
+on camera changes, bounded to 4096 pixels per side and 8,388,608 pixels total.
+Whole offscreen parts are culled, but all vertices of intersecting parts are
+processed. This is intentionally a simple **unoptimized reference**; there is
+no simplification, spatial indexing, tile-level geometry cache or GPU geometry
+renderer yet. Limits: 256 MiB encoded per input file, 5 million retained
+vertices/markers total. Slint and the renderer can retain additional memory.
+
+For **each backend**, keep the window size, initial center, zoom, source and
+input data identical. Click Reset, hide geodata and run Autotest twice to warm
+up the tiles. Then show geodata and run Autotest twice, without moving the
+camera manually between runs. The same 240 camera updates are used in each
+case. Compare the second run of each pair. The initial `[slint-s3] files=...`
+line reports the dataset size. The two `[perf] slint-s2 replay` / `[perf]
+slint-s3 replay` lines report the tile baseline and geometry workload:
+
+- `overlay_mean/p95/max_ms`: CPU time to allocate, draw and hand off the
+  transparent buffer, excluding actual texture upload and presentation.
+- `total_mean/p95/max_ms`: combined tile and overlay preparation.
+- `max_parts`, `max_vertices`, `max_markers`: maximum submitted per update;
+  vertices include offscreen vertices belonging to an intersecting part.
+- `rasterized_updates`: should be 240 when geometry is on, 0 when off.
+- `updates_per_s`: timer/update throughput, NOT actual displayed FPS.
+- `buffer`, `limited`: physical raster resolution and whether it was capped.
+
+Choose a view with real tracks/points visible; otherwise the measurement
+only exercises a nearly empty overlay. Report the two replay lines for both
+states on both backends. The old S1 binary and the S2.1 run with no data
+arguments remain available for comparison. Production source files unchanged.
+
+
+## S3.2 — split timings and deterministic stress workload
+
+No rendering algorithm or dependency changes. The additional
+`[perf] slint-s3 phases` line splits the overlay preparation time into
+allocation (including initialization), explicit clear, geometry drawing
+(including projection to pixels, culling, path construction and rasterization),
+and publishing the `Image` property to Slint. Each phase reports mean, P95
+and maximum. `publish` is not GPU texture transfer or presentation timing.
+Measurements include small timer overhead; the sum of phase means need not
+exactly equal `overlay_mean_ms`.
+
+A standalone `--stress N` mode generates N track vertices (1000 per track,
+1000..1000000, multiple of 1000), 12 polygons, 200 waypoints, 14 grid lines
+and 48 grid nodes. No RNG or external data is used. It is a synthetic workload,
+not a replacement for real-session benchmarks. Do not mix with `--data` or
+`--grid`. It is centered on the initial camera, with geometry sized in
+logical pixels at the initial zoom (clamped inside the Mercator world).
+
+```sh
+env SLINT_BACKEND=winit-femtovg cargo run --release --locked --bin slint-map -- \
+  --source osm --center 54.888521 83.065862 --zoom 13 --perf --stress 100000
+# Repeat with winit-software and the exact same camera and viewport/DPI.
+```
+
+Start with 10000 and 100000 track vertices; only try 500000 if those tests
+remain usable. Use the same window size and DPI (compare `logical`, `buffer`
+and `dpi`), click Reset before replays, and take the second replay after
+the cache is warm. The synthetic fixture is deliberately not optimized.
+If the replay is too slow, close the experiment rather than running the
+larger fixture. Also repeat a real session with the actual grid GPX and
+waypoint/polygon files if available. Compare `max_vertices` and `max_markers`
+as well as the timings; offscreen parts are culled.
+
+
+## S3.3 — grid classification and marker sprite A/B test
+
+A real search grid exported as GPX/WPT/PLT can contain hundreds of nodes.
+It must not be interpreted as hundreds of operational waypoints. Explicitly
+pass each grid file with `--grid FILE` (repeat if needed). The same file in
+`--data DIR` is skipped as normal data; it is loaded once with grid styles.
+Canonical paths are deduplicated. There is deliberately no heuristic based
+on the name or number of points. Other supported geodata file extensions are
+also accepted by `--grid`. This is still only the experimental grid drawing,
+without production grid labels or alignment.
+
+The default marker mode is unchanged (`paths`). `--marker-sprites` renders
+each distinct marker color/radius once per effective raster DPI, then draws
+the small premultiplied RGBA sprite on the overlay. At most 256 sprites / 4 MiB
+of pixel storage are retained; other styles fall back to the original paths.
+Sprites snap their centers to the nearest physical pixel (maximum 0.5 px
+error per axis). Track and polygon paths, geometry, draw order, full-size
+buffer and tile placement are unchanged. No new dependency.
+
+For a controlled A/B test, first use the **exact same data and viewport**
+as the S3.2 test, without changing classification. Run the same command
+with and without `--marker-sprites` and compare the warm second replay.
+Then specify the grid file(s) in both variants, for a more realistic workload:
+
+```sh
+env SLINT_BACKEND=winit-femtovg cargo run --release --locked --bin slint-map -- \
+  --source osm --center 55.518843 59.587983 --zoom 13 --perf \
+  --data /path/to/data --grid /path/to/data/grid.gpx --marker-sprites
+```
+
+Remove `--marker-sprites` for the path baseline. Repeat `--grid` if lines
+and nodes are separate files. The explicit grid option changes rendering
+styles and counts; do not compare this changed workload as a pure speedup
+from marker sprites. Use the same backend, camera, DPI and maximized size.
+
+The additional `[perf] slint-s3 layers` report gives separate CPU timings
+(mean/P95/max) for open track paths, polygons, grid lines, waypoint markers
+and grid markers. Timers are taken around individual visible objects, so the
+sum may be slightly below the overall `draw` time; culling and timer overhead
+are not assigned to a category. Broken polygon parts count as track paths;
+singleton track segments count as markers. Counts include submitted objects,
+not only visible pixels. The sprite counters cover the whole replay; a warm
+cache should have mainly hits and no builds. `max_sprite_bytes` is retained
+sprite pixel storage, not total process RSS or VRAM. All prior limitations
+of the benchmark (no GPU timing, timer updates are not actual FPS, missing
+cached tiles) still apply.
+
+## S3.4 — display-only track LOD A/B test
+
+Keep the same real dataset, correctly classified grid file(s), source,
+viewport/DPI, center and zoom as in S3.3. Enable `--marker-sprites` for both
+runs. First run without `--track-lod` (full geometry), then with `--track-lod`:
+
+```sh
+env SLINT_BACKEND=winit-femtovg cargo run --release --locked --bin slint-map -- \
+  --source osm --center 55.518843 59.587983 --zoom 13 --perf \
+  --data /path/to/data --grid /path/to/data/grid.gpx --marker-sprites --track-lod
+```
+
+Remove only `--track-lod` for the control. Use Reset and two Autotest runs
+per configuration, and compare the warm second replay. No new dependency.
+
+The optional mode uses bounded Douglas-Peucker simplification of open
+non-grid track parts in projected f64 coordinates. The maximum distance
+from each source vertex to its corresponding retained chord is 0.75
+physical screen pixels at the current camera scale (including DPI, even
+if the raster resolution is capped). The source geometry, endpoints and
+separate track parts are preserved. No simplified line is stored in place
+of the source. Detail is recalculated at each zoom, and small screen-space
+excursions can disappear in the display only. Each simplification chunk
+has at most 255 edges and shares its endpoint with the next; there is still
+one path per original part, not multiple separately stroked chunks.
+Polygons, grid lines, markers, antialiasing and stroke styles are unchanged.
+There is no LOD cache yet: simplification work is included in track time.
+
+`[perf] slint-s3 track_lod` reports mode, tolerance, source and submitted
+track vertices summed over all rasterized updates, retained percentage,
+maximum counts and mean/P95/max simplification time. The count excludes
+polygons, grid lines and singleton track markers, and includes the offscreen
+vertices of visible parts, just as the old full-path renderer did. The old
+`max_vertices` continues to refer to source vertices of submitted parts.
+`tracks_*_ms` in `layers` includes simplification, path building and drawing;
+`lod_*_ms` is a subset, not an additional charge. Compare `replay`, `phases`,
+`layers` and `track_lod` together. Check the appearance of tightly curved
+tracks, small loops and endpoints by zooming in manually after the replay.
+If simplification does not reduce total CPU time enough, further raster
+work (grid simplification, clipping, spatial caches or a GPU path) must be
+measured separately. Timer throughput still is not presentation FPS.
+
+
+## S3.5 — native Slint grid path A/B test
+
+Keep the same viewport, center, zoom, source, correctly classified data
+and grid, and `--marker-sprites --track-lod`. Compare two warm replays
+with and without `--native-grid`:
+
+```sh
+env SLINT_BACKEND=winit-femtovg cargo run --release --locked --bin slint-map -- \
+  --source osm --center 55.518843 59.587983 --zoom 13 --perf \
+  --data /path/to/data --grid /path/to/data/grid.gpx \
+  --marker-sprites --track-lod --native-grid
+```
+
+This mode submits only the grid lines to a Slint Path, below the raster
+layer (tracks, polygons and all markers). Thus grid/track intersection
+stacking differs intentionally from the old raster-only mode. Grid
+coordinates are not simplified. Visible line segments are clipped to an
+8 logical pixel padded viewport and separate parts/offscreen excursions
+remain separate subpaths. Coordinates are expressed in logical pixels,
+rounded to four decimal places; `fit: preserve` bypasses Slint
+scaling and the half-stroke inset. The stroke is 1 logical px, with
+round caps and joins. At
+capped raster sizes the native grid can be sharper than the old grid.
+No other raster styles change. Grids exceeding 50,000 source vertices
+fall back to the original raster path; see startup `grid_mode`.
+
+`[perf] slint-s3 native_grid` reports the actual mode, peak submitted
+segment and command-byte counts, and time for creating and publishing the
+command string. This is included in `overlay`/`total` but not `draw` or
+`publish` in `phases` (those are raster-only). `grid_lines_*_ms` in
+`layers` is the raster grid time and should be zero in native mode.
+`max_parts` and `max_vertices` include native grid parts that submitted at
+least one segment. Native rendering and SVG parsing performed later by
+Slint are NOT measured by `prepare_*_ms`. Compare replay elapsed time and
+update rate as well as CPU times, and inspect grid alignment, line width,
+intersections and panning visually. Update rate is not presentation FPS.
+Try the software backend separately to check Path rendering support.
+If the tile cache is incomplete, use the same fixed viewport/cache for
+both runs; missing tiles are not a geometry error. No new dependency.
+
+## S3.6 - native Slint track paths A/B test
+
+Keep the same real linear dataset, grid, backend, source, full-screen
+viewport, DPI, camera and the previous `--marker-sprites --track-lod
+--native-grid` options. Add only `--native-tracks` for the experiment:
+
+```sh
+env SLINT_BACKEND=winit-femtovg cargo run --release --locked --bin slint-map -- \
+  --source osm --center 55.518843 59.587983 --zoom 13 --perf \
+  --data /path/to/data --grid /path/to/data/grid.gpx \
+  --marker-sprites --track-lod --native-grid --native-tracks
+```
+
+Maximize, press Reset, then run Autotest twice without touching the map.
+Use the second replay for comparison. Check that the logged center, zoom,
+viewport, grid mode, marker mode and source vertex counts agree. Do not
+compare a cold pass with a warm pass. Missing tiles are still a limitation
+of the read-only cache, not a geometry error.
+
+Each open non-grid part becomes a separately styled Slint Path, above
+native grid lines and below the raster markers. Coordinates are clipped
+in logical pixels with the same padded-viewport routine as the grid.
+Source order, round caps/joins, original colors, logical line widths and
+track LOD are preserved. No connecting chords across clipped excursions
+or imported segment boundaries. At capped raster sizes, the native path
+stroke may be sharper than the old raster stroke. The model updates rows
+in place when visible part IDs are unchanged. The full-screen raster still
+exists for markers; do not interpret this as an all-native renderer.
+
+This isolated linear-scene experiment falls back to raster tracks if there
+are polygon parts, if a raster grid would change layer ordering, or if
+there are more than 100,000 track vertices or 2,048 track parts. Thus the
+mixed `--stress` fixture is not suitable for this mode yet. Check startup
+`track_mode=slint-path`; a fallback is reported explicitly with a reason.
+The default mode and S1 are unchanged. No new dependencies.
+
+`[perf] slint-s3 native_tracks` reports actual mode, peak submitted paths,
+clipped segments, SVG command bytes, and mean/P95/max CPU preparation and
+model publication time. It includes LOD work in native mode, and is part
+of overlay/total time, but not the raster draw phase. `tracks_*_ms` in
+`layers` is the raster track time, zero in native mode. Source/drawn vertex
+counts in `track_lod` are still before segment clipping, so can be compared
+with the previous raster LOD. `max_parts` and `max_vertices` include only
+native parts with submitted segments. Native SVG parsing/rasterization
+performed later by Slint, GPU transfer and presentation are not measured
+by `prepare_*_ms`. Compare update throughput and inspect actual rendered
+tracks, joins, colors, intersections, alignment and hide/show behavior.
+
+## S3.6.1 - complete tile coverage before measuring
+
+The production cache remains read-only. Slint and the desktop app can choose
+neighbouring integer XYZ zoom levels for the same geographic viewport: the
+existing desktop zoom formula includes a latitude cosine, while Slint uses
+Mercator logical pixels. A wider Slint window also needs more tiles. Seeing a
+map in the desktop app is therefore not proof of coverage at the Slint zoom.
+Do not change either zoom formula as part of this performance experiment.
+
+New optional `--fetch-missing` is restricted to OSM HOT, the same provider as
+`--source osm` in the desktop app. It loads only missing, actually displayed
+views, on one worker, at most two HTTP requests per second, with identification,
+bounded image decoding and request timeouts. Any HTTP/decode/save failure
+stops online requests for that process; do not repeatedly restart after a
+rate-limit or refusal. No automatic sweep or download of an entire region or
+stack of zoom levels. Respect provider usage conditions:
+https://www.openstreetmap.fr/usage/.
+
+Newly downloaded tiles are saved in the separate system cache `foxy-slint`
+(e.g. `~/.cache/foxy-slint/osm/z/x/y.png`), with a freshness sidecar. The
+ordinary `foxy` cache remains the preferred read-only source. Supplemental
+files are used only while fresh when loaded from disk; explicit no-store,
+no-cache and expired HTTP responses are refused. This is an experimental
+snapshot cache, not a production HTTP revalidation or cleanup implementation.
+Already decoded images are retained for the short test session. Closing the
+window cancels further network dispatch; one bounded in-flight request may
+finish. No new network activity is initiated during preparation or replay.
+
+```sh
+# New HTTP dependencies: update the lockfile once.
+cargo test
+cargo test --locked
+# Substitute your actual data and grid paths.
+env SLINT_BACKEND=winit-femtovg cargo run --release --locked --bin slint-map -- \
+  --source osm --center 55.518843 59.587983 --zoom 13 --perf \
+  --data /path/to/data --grid /path/to/grid.gpx \
+  --marker-sprites --track-lod --native-grid --native-tracks --fetch-missing
+```
+
+1. Maximize and Reset, let the displayed tiles finish loading.
+2. Autotest first computes the exact union of XYZ keys for the base view and
+   all 240 replay steps. It warms those keys from disk only, outside measured
+   time, and waits for outstanding work to finish. If more than 256 distinct
+   keys are needed, reduce window size or choose another zoom (the decoded
+   tile cache is intentionally bounded).
+3. If any tile is absent/invalid, the test does not run by default. The console
+   lists exact `gap` paths and the toolbar displays the number of gaps. Click
+   `К пробелу` (Show gap) to display one view covering as many gaps as possible.
+   Let its downloads settle; repeat only as needed. The button does not itself
+   initiate a sweep. With no `--fetch-missing`, it just displays the area.
+4. Autotest returns to the original replay base after Show gap (unless the
+   viewport changed), checks coverage again, and runs if all keys are ready.
+   Run twice after coverage is complete, optionally restart without
+   `--fetch-missing` for an entirely offline comparison.
+
+Expected diagnostics: `[slint-cache] coverage required=N ready=N missing=0`,
+`[perf] slint-cache replay network_attempts=0 network_loaded=0`, and in the
+ordinary replay `incomplete_updates=0 disk_reads=0`. Preparation is excluded
+from elapsed and CPU timings. For an intentionally blank or partial basemap
+comparison only, `--allow-incomplete` restores permission to benchmark with
+missing tiles; do not use that flag for the full-map comparison. No changes to
+geometry rendering, LOD, replay trajectory or production application.
+
+## S3.7 - native marker images without a full-size overlay
+
+Add `--native-markers` to the successful S3.6.1 linear-scene command:
+
+```sh
+env SLINT_BACKEND=winit-femtovg cargo run --release --locked --bin slint-map -- \
+  --source osm --center 55.518843 59.587983 --zoom 13 --perf \
+  --data /path/to/data --grid /path/to/grid.gpx \
+  --marker-sprites --track-lod --native-grid --native-tracks --native-markers
+```
+
+Remove only `--native-markers` for the control. Use the same backend,
+maximized viewport/DPI, Reset and two Autotest runs. Use the already populated
+supplemental tile cache (read without network); if needed, follow S3.6.1's
+interactive coverage preparation before measuring. Require zero missing tiles,
+disk reads and network attempts in both measured runs.
+
+Each visible marker becomes one positioned Slint Image above the lines. The
+small premultiplied RGBA image is cached by color and marker kind, at the same
+effective DPI as the old sprite mode. Markers preserve input order, padded
+culling, size and reference pixel snapping. The same image handle is reused
+by every marker with that style; changing effective DPI invalidates the image
+cache. When visible IDs match, model rows update in place. The viewport clips
+the images; verify alignment, appearance and overlapping markers visually.
+
+This mode requires working native tracks (and a native grid if grid lines
+exist). It does not allocate or publish a full-viewport geometry raster. The
+Raster value is only a reference size for LOD and sprite placement, including
+the previous raster size cap. The scene must fit the existing native track
+limits, plus at most 4,096 markers and 256 marker styles. At the maximum
+accepted DPI 16, the cached source sprite pixels need less than 22 MiB.
+This bound excludes the toolkit's internal textures, UI items and model
+storage. If a limit is exceeded or a sprite cannot be prepared, use the
+existing raster path with a console explanation, not a partially drawn scene.
+No change to the tile cache, replay motion, Slint version or dependencies.
+
+Expected diagnostics with native markers active:
+- `slint-s3 replay`: `rasterized_updates=0 buffer=0x0`;
+- `slint-s3 phases`: zero allocate/clear/draw/publish for the full raster;
+- `slint-s3 native_markers`: `mode=slint-image native_updates=240`, maximum
+  submitted image count, cached source sprite bytes and CPU preparation
+  mean/P95/max. Reference dimensions describe the virtual raster only.
+  A runtime fallback within a measured pass reports `mixed-fallback`.
+
+CPU preparation time includes marker placement and model publication but
+not Slint's deferred image rendering, native Path rendering, GPU work or
+presentation. Compare overall replay throughput as well as CPU timing, and
+inspect the actual output. This remains a linear-scene experiment, without
+polygon migration or labels/selection/editing. S1 and the production app
+remain unchanged. No lockfile update needed.
