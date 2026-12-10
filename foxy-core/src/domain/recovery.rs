@@ -15,17 +15,6 @@ use super::{haversine_m, recompute_track_stats, quality, Track, TrackPoint, Trac
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MovementMode { Foot, Vehicle, Unknown }
 
-impl std::fmt::Display for MovementMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = match self {
-            Self::Foot => crate::t!("msg_0467"),
-            Self::Vehicle => crate::t!("msg_0468"),
-            Self::Unknown => crate::t!("msg_0469"),
-        };
-        write!(f, "{name}")
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Thresholds {
     jump_m: f64,
@@ -173,7 +162,6 @@ fn length_and_max(segments: &[TrackSegment]) -> (f64, f64) {
 }
 
 /// Stable, per-segment sort. Never merges segments or invents timestamps.
-#[cfg(test)]
 pub fn chronological_segments(track: &Track) -> Option<Vec<TrackSegment>> {
     let mut segments = track.segments.to_vec();
     for segment in &mut segments {

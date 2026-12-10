@@ -1578,6 +1578,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "foxy-core"
+version = "0.1.0"
+dependencies = [
+ "rmp-serde",
+ "serde",
+]
+
+[[package]]
 name = "foxyXplorer"
 version = "0.6.1"
 dependencies = [
@@ -1587,6 +1595,7 @@ dependencies = [
  "coord",
  "declination",
  "dirs",
+ "foxy-core",
  "garminimg",
  "geoio",
  "grid",

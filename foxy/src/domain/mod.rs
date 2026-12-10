@@ -1,9 +1,4 @@
-pub mod track;
-pub mod waypoint;
-pub mod simplify;
-pub mod recovery;
-pub mod quality;
-pub mod profile;
+//! Compatibility facade for the Iced application during the Slint migration.
+//! The domain types and algorithms have a single implementation in foxy-core.
 
-pub use track::*;
-pub use waypoint::*;
+pub use foxy_core::domain::*;

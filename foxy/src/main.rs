@@ -29,6 +29,9 @@ mod wikimapia;
 mod update_check;
 mod session;
 mod undo;
+use foxy_core::selection::Selection;
+use foxy_core::undo::UndoState;
+pub(crate) use foxy_core::undo::waypoints_before_creation;
 mod ui;
 mod util;
 mod widgets;
@@ -87,13 +90,6 @@ pub(crate) const DEFAULT_CENTER_LON: f64 = 82.945971;
 pub(crate) const DEFAULT_CENTER_LAT: f64 = 55.016359;
 pub(crate) const DEFAULT_SCALE: f64 = 20.0;
 
-#[derive(Default)]
-pub(crate) struct Selection {
-    pub(crate) tracks: HashSet<u64>,
-    pub(crate) waypoints: HashSet<u64>,
-    pub(crate) points: HashSet<(u64, usize, usize)>,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) enum ContextMenuItem {
     Action(String, Message),
@@ -128,14 +124,6 @@ pub(crate) struct Layer {
 }
 
 pub(crate) type GridData = (grid::Grid, Vec<Vec<(f64, f64)>>);
-
-#[derive(Clone)]
-pub(crate) struct UndoState {
-    pub tracks: Vec<Arc<domain::Track>>,
-    pub waypoints: Vec<Arc<domain::Waypoint>>,
-    pub next_id: u64,
-    pub label: String,
-}
 
 pub(crate) struct TrackRowData {
     pub pid: usize,
@@ -996,17 +984,6 @@ pub(crate) struct DrawingTrack {
     pub points: Vec<(f64, f64)>, // (lon, lat)
     pub target_track_id: Option<u64>,
     pub color: [u8; 3],
-}
-
-// A newly created waypoint is only committed when its properties are accepted.
-pub(crate) fn waypoints_before_creation(waypoints: &[Arc<domain::Waypoint>], id: u64)
-    -> Option<Vec<Arc<domain::Waypoint>>>
-{
-    let index = waypoints.iter().position(|w| w.id == id
-        && matches!(&w.source, domain::FileSource::New))?;
-    let mut before = waypoints.to_vec();
-    before.remove(index);
-    Some(before)
 }
 
 // Property previews are displayed on the map, but are not committed edits.

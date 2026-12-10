@@ -8,6 +8,7 @@ license = "GPL-3.0-or-later"
 [build-dependencies]
 winresource = "0.1"
 [dependencies]
+foxy-core = { version = "0.1.0", path = "../foxy-core" }
 coord = { version = "0.1.0", path = "../coord" }
 declination = { version = "0.1.0", path = "../declination" }
 garminimg = { version = "0.1.0", path = "../garminimg" }

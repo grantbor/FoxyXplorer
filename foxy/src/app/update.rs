@@ -18,6 +18,8 @@ use crate::{load_kit, save_session};
 use std::sync::Arc;
 use crate::UndoState;
 use crate::undo::{self, HistoryEntry};
+use foxy_core::selection::{selection_for_visible_objects, select_search_object, apply_marquee_selection};
+use foxy_core::undo::{track_properties_before, waypoint_properties_before};
 use crate::{AppTheme, theme_for};
 
 use std::collections::HashSet; 
@@ -51,38 +53,6 @@ fn independent_track_copy(source: &domain::Track, id: u64, name: String) -> doma
     track.source = domain::FileSource::New;
     domain::recompute_track_stats(&mut track);
     track
-}
-
-// Property dialogs update the live object for preview. Build the Undo state
-// at commit time, substituting only the original object. This keeps changes
-// to other objects (e.g. background imports) and avoids empty/cancelled steps.
-fn track_properties_before(tracks: &[Arc<domain::Track>], backup: domain::Track)
-    -> Option<Vec<Arc<domain::Track>>>
-{
-    let index = tracks.iter().position(|t| t.id == backup.id)?;
-    let live = &tracks[index];
-    if matches!(&live.source, domain::FileSource::Synced { .. })
-        || (live.props == backup.props && live.name == backup.name
-            && live.color == backup.color && live.source == backup.source)
-    {
-        return None;
-    }
-    let mut before = tracks.to_vec();
-    before[index] = Arc::new(backup);
-    Some(before)
-}
-
-fn waypoint_properties_before(waypoints: &[Arc<domain::Waypoint>], backup: domain::Waypoint)
-    -> Option<Vec<Arc<domain::Waypoint>>>
-{
-    let index = waypoints.iter().position(|w| w.id == backup.id)?;
-    let live = &waypoints[index];
-    if matches!(&live.source, domain::FileSource::Synced { .. }) || live.as_ref() == &backup {
-        return None;
-    }
-    let mut before = waypoints.to_vec();
-    before[index] = Arc::new(backup);
-    Some(before)
 }
 
 fn is_session_removal_message(message: &Message) -> bool {
@@ -224,39 +194,6 @@ pub(crate) fn is_map_object_shortcut(key: &iced::keyboard::Key) -> bool {
         || track_processing_shortcut(key).is_some()
 }
 
-/// Visibility here is the object's eye toggle, not the current viewport or
-/// sidebar search filter. Areas are stored with tracks. Never select vertices.
-fn selection_for_visible_objects(
-    tracks: &[Arc<domain::Track>], waypoints: &[Arc<domain::Waypoint>],
-) -> Selection {
-    Selection {
-        tracks: tracks.iter().filter(|t| t.visible).map(|t| t.id).collect(),
-        waypoints: waypoints.iter().filter(|w| w.visible).map(|w| w.id).collect(),
-        points: HashSet::new(),
-    }
-}
-
-/// Selecting a search hit is a display action, just like enabling an eye
-/// toggle and clicking an object on the map. Validate before mutating; Shift
-/// extends the selection by one object, never by a range of sidebar rows.
-fn select_search_object(
-    selection: &mut Selection, tracks: &mut [Arc<domain::Track>],
-    waypoints: &mut [Arc<domain::Waypoint>], is_waypoint: bool, id: u64, append: bool,
-) -> bool {
-    if is_waypoint {
-        let Some(waypoint) = waypoints.iter_mut().find(|w| w.id == id) else { return false; };
-        if !waypoint.visible { Arc::make_mut(waypoint).visible = true; }
-    } else {
-        // Areas share the track list and its visibility/selection state.
-        let Some(track) = tracks.iter_mut().find(|t| t.id == id) else { return false; };
-        if !track.visible { Arc::make_mut(track).visible = true; }
-    }
-    if !append { *selection = Selection::default(); }
-    if is_waypoint { selection.waypoints.insert(id); }
-    else { selection.tracks.insert(id); }
-    true
-}
-
 /// Split one segment, preserving the chosen recorded fix as the common
 /// endpoint of both resulting segments. The neighbouring segments are untouched.
 /// Like the previous Tracklist command, this only accepts interior points.
@@ -297,19 +234,6 @@ fn new_user_waypoint(id: u64, name: String, lon: f64, lat: f64) -> domain::Waypo
         azimuth: None,
         timezone_id: None,
         utc_offset_minutes: None,
-    }
-}
-
-/// Apply an additive or subtractive marquee selection without toggling items.
-fn apply_marquee_selection<T: Eq + std::hash::Hash>(
-    selected: &mut HashSet<T>,
-    item: T,
-    subtract: bool,
-) {
-    if subtract {
-        selected.remove(&item);
-    } else {
-        selected.insert(item);
     }
 }
 
@@ -1290,12 +1214,7 @@ impl App {
     /// Undo may remove imported objects or change the vertex indices. Keep
     /// object selections only when the objects still exist.
     fn prune_selection_after_history_restore(&mut self) {
-        let track_ids: HashSet<u64> = self.tracks.iter().map(|track| track.id).collect();
-        let waypoint_ids: HashSet<u64> = self.waypoints.iter().map(|waypoint| waypoint.id).collect();
-        self.selection.tracks.retain(|id| track_ids.contains(id));
-        self.selection.waypoints.retain(|id| waypoint_ids.contains(id));
-        // An in-range vertex index can now designate a different vertex.
-        self.selection.points.clear();
+        self.selection.prune_after_history_restore(&self.tracks, &self.waypoints);
         self.reset_selection_anchors();
         self.last_track_click = None;
         self.last_waypoint_click = None;
@@ -1306,28 +1225,6 @@ impl App {
             &mut self.undo_stack, &mut self.redo_stack,
             &mut self.undo_storage, &self.tracks, &self.waypoints,
         );
-    }
-
-    fn restore_protected_sync_objects(&mut self,
-        tracks: Vec<Arc<domain::Track>>, waypoints: Vec<Arc<domain::Waypoint>>) {
-        self.tracks.retain(|t| !matches!(&t.source, domain::FileSource::Synced { .. }));
-        self.waypoints.retain(|w| !matches!(&w.source, domain::FileSource::Synced { .. }));
-        let mut occupied_tracks: std::collections::HashSet<u64> = self.tracks.iter().map(|t| t.id).collect();
-        for track in tracks {
-            let mut item = track.as_ref().clone();
-            if occupied_tracks.contains(&item.id) { item.id = self.next_id; self.next_id += 1; }
-            occupied_tracks.insert(item.id);
-            self.next_id = self.next_id.max(item.id.saturating_add(1));
-            self.tracks.push(Arc::new(item));
-        }
-        let mut occupied_waypoints: std::collections::HashSet<u64> = self.waypoints.iter().map(|w| w.id).collect();
-        for wp in waypoints {
-            let mut item = wp.as_ref().clone();
-            if occupied_waypoints.contains(&item.id) { item.id = self.next_id; self.next_id += 1; }
-            occupied_waypoints.insert(item.id);
-            self.next_id = self.next_id.max(item.id.saturating_add(1));
-            self.waypoints.push(Arc::new(item));
-        }
     }
 
     fn perform_undo(&mut self) {
@@ -1350,18 +1247,10 @@ impl App {
             next_id: self.next_id,
             label: prev.label.clone(),
         }));
-        let protected_tracks: Vec<_> = self.tracks.iter().filter(|t|
-            matches!(&t.source, domain::FileSource::Synced { .. })).cloned().collect();
-        let protected_wps: Vec<_> = self.waypoints.iter().filter(|w|
-            matches!(&w.source, domain::FileSource::Synced { .. })).cloned().collect();
-        self.tracks = prev.tracks;
-        self.waypoints = prev.waypoints;
-        // Do not recycle IDs while asynchronous consumers may still refer to them.
-        self.next_id = self.next_id.max(prev.next_id);
-        self.restore_protected_sync_objects(protected_tracks, protected_wps);
+        let label = undo::restore_snapshot(&mut self.tracks, &mut self.waypoints, &mut self.next_id, prev);
         self.prune_selection_after_history_restore();
         self.tracks_cache.clear();
-        self.status = format!("{}: {}", t!("msg_0249"), prev.label);
+        self.status = format!("{}: {}", t!("msg_0249"), label);
         self.undo_dirty = true;
     }
 
@@ -1382,17 +1271,10 @@ impl App {
             next_id: self.next_id,
             label: next.label.clone(),
         }));
-        let protected_tracks: Vec<_> = self.tracks.iter().filter(|t|
-            matches!(&t.source, domain::FileSource::Synced { .. })).cloned().collect();
-        let protected_wps: Vec<_> = self.waypoints.iter().filter(|w|
-            matches!(&w.source, domain::FileSource::Synced { .. })).cloned().collect();
-        self.tracks = next.tracks;
-        self.waypoints = next.waypoints;
-        self.next_id = self.next_id.max(next.next_id);
-        self.restore_protected_sync_objects(protected_tracks, protected_wps);
+        let label = undo::restore_snapshot(&mut self.tracks, &mut self.waypoints, &mut self.next_id, next);
         self.prune_selection_after_history_restore();
         self.tracks_cache.clear();
-        self.status = format!("{}: {}", t!("msg_0250"), next.label);
+        self.status = format!("{}: {}", t!("msg_0250"), label);
         self.undo_dirty = true;
     }
 
@@ -1406,11 +1288,7 @@ impl App {
     }
 
     fn push_undo_state(&mut self, state: UndoState) {
-        if self.undo_stack.len() >= 50 {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(HistoryEntry::Memory(state));
-        self.redo_stack.clear();
+        undo::push_state(&mut self.undo_stack, &mut self.redo_stack, state);
         self.undo_dirty = true;
     }
 

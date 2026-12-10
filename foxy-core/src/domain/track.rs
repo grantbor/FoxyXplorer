@@ -69,13 +69,13 @@ impl<'a> IntoIterator for &'a mut SharedSegments {
 
 impl SharedSegments {
     /// Identity of the allocation, not the first vertex (also for empty tracks).
-    pub(crate) fn identity(&self) -> *const Vec<TrackSegment> { Arc::as_ptr(&self.0) }
+    pub fn identity(&self) -> *const Vec<TrackSegment> { Arc::as_ptr(&self.0) }
 
     /// A weak identity lets derived caches detect edits without retaining the
     /// geometry or forcing a deep copy when there are no other strong owners.
-    pub(crate) fn downgrade(&self) -> Weak<Vec<TrackSegment>> { Arc::downgrade(&self.0) }
+    pub fn downgrade(&self) -> Weak<Vec<TrackSegment>> { Arc::downgrade(&self.0) }
 
-    pub(crate) fn allocated_bytes(&self) -> usize {
+    pub fn allocated_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<Vec<TrackSegment>>()
             .saturating_add(self.capacity().saturating_mul(std::mem::size_of::<TrackSegment>()));
         for segment in self {
@@ -188,7 +188,7 @@ pub struct Track {
 
 
 /// Imported PLT is considered already prepared; locally created geometry is not marked.
-pub(crate) fn source_needs_simplification(source: &FileSource) -> bool {
+pub fn source_needs_simplification(source: &FileSource) -> bool {
     match source {
         FileSource::New => false,
         FileSource::File { path, .. } | FileSource::Synced { path } =>

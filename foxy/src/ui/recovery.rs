@@ -3,8 +3,24 @@ use iced::widget::{checkbox, column, container, pick_list, row, scrollable, text
 use iced::{Alignment, Element, Length};
 
 use crate::{App, Message};
-use crate::domain::recovery::Diagnosis;
+use crate::domain::recovery::{Diagnosis, MovementMode};
 use crate::domain::quality::{Verdict, ReviewReason};
+
+// Iced's pick_list uses Display for its labels. Keep translation in this
+// adapter, not in the shared domain enum or the application command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MovementModeChoice(MovementMode);
+
+impl std::fmt::Display for MovementModeChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self.0 {
+            MovementMode::Foot => crate::t!("msg_0467"),
+            MovementMode::Vehicle => crate::t!("msg_0468"),
+            MovementMode::Unknown => crate::t!("msg_0469"),
+        };
+        write!(f, "{name}")
+    }
+}
 
 // Keep short jumps readable: printing a 40 m displacement as 0.0 km
 // hides precisely the errors this mode is intended to detect.
@@ -56,11 +72,11 @@ impl App {
         content = content.push(text(crate::t!("msg_0466")).size(12));
         content = content.push(
             pick_list(
-                [crate::domain::recovery::MovementMode::Unknown,
-                 crate::domain::recovery::MovementMode::Foot,
-                 crate::domain::recovery::MovementMode::Vehicle],
-                Some(inspect.movement_mode),
-                Message::InspectionMovementChanged,
+                [MovementModeChoice(MovementMode::Unknown),
+                 MovementModeChoice(MovementMode::Foot),
+                 MovementModeChoice(MovementMode::Vehicle)],
+                Some(MovementModeChoice(inspect.movement_mode)),
+                |choice: MovementModeChoice| Message::InspectionMovementChanged(choice.0),
             ).width(Length::Fill)
         );
         content = content.push(text(crate::t!("msg_0477")).size(11));
