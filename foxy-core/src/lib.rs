@@ -1,5 +1,9 @@
-//! Shared FoxyXplorer domain model and operations, independent of the GUI.
+//! Shared FoxyXplorer model, operations and persistence, independent of the GUI.
 
 pub mod domain;
 pub mod selection;
 pub mod undo;
+pub mod dismissed;
+pub mod session;
+pub mod map;
+pub mod commands;

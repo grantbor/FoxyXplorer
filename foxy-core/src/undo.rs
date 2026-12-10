@@ -349,6 +349,22 @@ fn restore_protected_sync_objects(
     }
 }
 
+/// Execute one history transition in either direction. A failed disk read
+/// does not change the live state or the destination stack. Do not call
+/// push_state here: transferring a step must not clear the opposite branch.
+/// The adapter is responsible for selection/UI cleanup and history rebalancing.
+pub fn transfer_step(
+    from: &mut Vec<HistoryEntry>, to: &mut Vec<HistoryEntry>,
+    tracks: &mut Vec<Arc<Track>>, waypoints: &mut Vec<Arc<Waypoint>>, next_id: &mut u64,
+) -> io::Result<Option<String>> {
+    let Some(state) = pop(from)? else { return Ok(None); };
+    to.push(HistoryEntry::Memory(UndoState {
+        tracks: tracks.clone(), waypoints: waypoints.clone(),
+        next_id: *next_id, label: state.label.clone(),
+    }));
+    Ok(Some(restore_snapshot(tracks, waypoints, next_id, state)))
+}
+
 /// Record a committed edit; a new edit invalidates the redo branch.
 pub fn push_state(undo: &mut Vec<HistoryEntry>, redo: &mut Vec<HistoryEntry>, state: UndoState) {
     if undo.len() >= 50 {
@@ -427,6 +443,54 @@ mod tests {
             visible: true, source, text_color: [0, 0, 0], bg_color: [0, 255, 255],
             category_code: None, azimuth: None, timezone_id: None, utc_offset_minutes: None,
         })
+    }
+
+    #[test]
+    fn history_transfer_undo_redo_preserves_label_ids_and_synced_objects() {
+        let before = state(1);
+        let after = state(2);
+        let mut tracks = after.tracks;
+        let mut waypoints = vec![waypoint(90, FileSource::Synced { path: "live.wpt".into() })];
+        let mut next_id = 100;
+        let mut undo = vec![HistoryEntry::Memory(before)];
+        let mut redo = Vec::new();
+        assert_eq!(transfer_step(&mut undo, &mut redo, &mut tracks, &mut waypoints, &mut next_id).unwrap().as_deref(), Some("Step 1"));
+        assert!(undo.is_empty());
+        assert_eq!(redo.len(), 1);
+        assert_eq!(tracks[0].id, 1);
+        assert_eq!(waypoints[0].id, 90);
+        assert_eq!(next_id, 100);
+        assert_eq!(transfer_step(&mut redo, &mut undo, &mut tracks, &mut waypoints, &mut next_id).unwrap().as_deref(), Some("Step 1"));
+        assert!(redo.is_empty());
+        assert_eq!(undo.len(), 1);
+        assert_eq!(tracks[0].id, 2);
+        assert_eq!(waypoints[0].id, 90);
+        assert_eq!(next_id, 100);
+        assert!(transfer_step(&mut redo, &mut undo, &mut tracks, &mut waypoints, &mut next_id).unwrap().is_none());
+        assert_eq!(undo.len(), 1);
+        assert_eq!(tracks[0].id, 2);
+    }
+
+    #[test]
+    fn history_transfer_read_error_leaves_live_state_and_both_stacks_intact() {
+        let mut storage = UndoStorage::default();
+        let slot = storage.spill(&state(1)).unwrap();
+        fs::remove_file(&slot.path).unwrap();
+        let mut undo = vec![HistoryEntry::Disk(slot)];
+        let mut redo = vec![HistoryEntry::Memory(state(3))];
+        let mut tracks = state(2).tracks;
+        let original = tracks[0].clone();
+        let mut waypoints = vec![waypoint(90, FileSource::New)];
+        let original_waypoint = waypoints[0].clone();
+        let mut next_id = 100;
+        assert!(transfer_step(&mut undo, &mut redo, &mut tracks, &mut waypoints, &mut next_id).is_err());
+        assert_eq!(undo.len(), 1);
+        assert!(matches!(undo.first(), Some(HistoryEntry::Disk(_))));
+        assert_eq!(redo.len(), 1);
+        assert!(Arc::ptr_eq(&tracks[0], &original));
+        assert!(Arc::ptr_eq(&waypoints[0], &original_waypoint));
+        assert_eq!(next_id, 100);
+        assert_eq!(pop(&mut redo).unwrap().unwrap().label, "Step 3");
     }
 
     #[test]

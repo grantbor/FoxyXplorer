@@ -2,12 +2,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct WikiPoint {
-    pub name: String,
-    pub lat: f64,
-    pub lon: f64,
-}
+pub(crate) use foxy_core::session::WikiPoint;
 
 /// Ищем WPT рядом с GPX. Встречаются оба варианта префикса:
 /// `DATE_Kit_500m_Wiki_Topo.wpt` (полное имя GPX-сетки) и

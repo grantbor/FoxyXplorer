@@ -361,3 +361,11 @@ and toggle Synch/Background to verify that results are still delivered.
 Repeat the background zoom replay once; compare with A4.3. No new fields,
 assets, dependencies or file migrations are needed. Desktop rendering and
 cache defaults are unchanged.
+
+## D2.3b: shared XYZ camera
+
+Android now uses the same `foxy-core::map::xyz` camera as the desktop
+prototype via the existing map facade. Gesture handling, zoom limits,
+background geometry, caches, data paths and application ID are unchanged.
+The new local Cargo dependency is Android-only. Rebuild with the existing
+release signing command; no data import or cache migration is required.

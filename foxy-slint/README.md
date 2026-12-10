@@ -786,3 +786,16 @@ intervals to assess whether the optimization helps. The new unit test
 compares the exact raster bytes and fine/coarse edge counts for long
 paths with and without LOD at several tile sizes. Check visual continuity
 of real tracks during zooming and panning as usual.
+
+## D2.3b: shared XYZ camera
+
+The bounded XYZ camera, viewport, tile IDs and DPI-aware placement now live
+in `foxy-core::map::xyz`. The local `map.rs` is a compatibility facade plus
+the original replay trajectories. Pan, zoom, tile selection and replay
+policies are unchanged. The production Iced Mercator view remains unbounded
+according to its existing policy; `Camera::from_mercator` explicitly rejects
+views outside the prototype's supported range, rather than silently clipping.
+The Cargo workspace and session format remain unchanged. After the path
+dependency is added, allow Cargo to update the existing lockfile before
+running locked builds. Camera unit tests now run in `foxy-core`; replay
+tests remain in the `slint-map` binary.

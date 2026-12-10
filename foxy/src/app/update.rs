@@ -17,7 +17,12 @@ use crate::{load_kit, save_session};
 
 use std::sync::Arc;
 use crate::UndoState;
-use crate::undo::{self, HistoryEntry};
+use crate::undo;
+#[cfg(test)]
+use crate::undo::HistoryEntry;
+use foxy_core::map::MercatorView;
+use foxy_core::commands::{VisibilityCommand, apply_track_visibility, apply_waypoint_visibility,
+    move_to_index, unique_track_copy_name, independent_track_copy};
 use foxy_core::selection::{selection_for_visible_objects, select_search_object, apply_marquee_selection};
 use foxy_core::undo::{track_properties_before, waypoint_properties_before};
 use crate::{AppTheme, theme_for};
@@ -32,29 +37,6 @@ use crate::perf::{GarminJob, GarminOutcome};
 
 /// Removing an entire synced object is a session display action, not an edit
 /// of the geodata owned by the cartographer. Never delete its backing file.
-fn unique_track_copy_name<'a>(base: &str, names: impl IntoIterator<Item = &'a str>) -> String {
-    let used: HashSet<&str> = names.into_iter().collect();
-    let label = if crate::i18n::current_lang() == "en" { "copy" } else { "копия" };
-    let candidate = format!("{base} ({label})");
-    if !used.contains(candidate.as_str()) { return candidate; }
-    let mut number = 2u64;
-    loop {
-        let candidate = format!("{base} ({label} {number})");
-        if !used.contains(candidate.as_str()) { return candidate; }
-        number += 1;
-    }
-}
-
-fn independent_track_copy(source: &domain::Track, id: u64, name: String) -> domain::Track {
-    let mut track = source.clone();
-    track.id = id;
-    track.name = name.clone();
-    track.props.description = name;
-    track.source = domain::FileSource::New;
-    domain::recompute_track_stats(&mut track);
-    track
-}
-
 fn is_session_removal_message(message: &Message) -> bool {
     matches!(message,
         Message::DeleteTrackById(_) | Message::DeleteSelectedTracks
@@ -80,15 +62,6 @@ fn select_sidebar_range<'a>(
     let Some(end) = rows.iter().position(|&id| id == target) else { return; };
     let start = anchor.and_then(|a| rows.iter().position(|&id| id == a)).unwrap_or(end);
     selected.extend(rows[start.min(end)..=start.max(end)].iter().copied());
-}
-
-/// Reorder in place; source and destination refer to the current unfiltered list.
-/// IDs, object contents, and selection are unchanged; only ordering changes.
-fn move_to_index<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool {
-    if from >= items.len() || to >= items.len() || from == to { return false; }
-    let item = items.remove(from);
-    items.insert(to, item);
-    true
 }
 
 /// Fit multiple selected Tracklist points with a 100 px margin on *every*
@@ -1232,8 +1205,11 @@ impl App {
             self.cancel_area_draft();
             return;
         }
-        let prev = match undo::pop(&mut self.undo_stack) {
-            Ok(Some(prev)) => prev,
+        let label = match undo::transfer_step(
+            &mut self.undo_stack, &mut self.redo_stack,
+            &mut self.tracks, &mut self.waypoints, &mut self.next_id,
+        ) {
+            Ok(Some(label)) => label,
             Ok(None) => return,
             Err(error) => {
                 self.status = crate::tf!("msg_0389", error = error);
@@ -1241,13 +1217,6 @@ impl App {
             }
         };
         self.track_inspection = None;
-        self.redo_stack.push(HistoryEntry::Memory(UndoState {
-            tracks: self.tracks.clone(),
-            waypoints: self.waypoints.clone(),
-            next_id: self.next_id,
-            label: prev.label.clone(),
-        }));
-        let label = undo::restore_snapshot(&mut self.tracks, &mut self.waypoints, &mut self.next_id, prev);
         self.prune_selection_after_history_restore();
         self.tracks_cache.clear();
         self.status = format!("{}: {}", t!("msg_0249"), label);
@@ -1256,8 +1225,11 @@ impl App {
 
     fn perform_redo(&mut self) {
         if self.area_edit.is_some() { self.cancel_area_draft(); }
-        let next = match undo::pop(&mut self.redo_stack) {
-            Ok(Some(next)) => next,
+        let label = match undo::transfer_step(
+            &mut self.redo_stack, &mut self.undo_stack,
+            &mut self.tracks, &mut self.waypoints, &mut self.next_id,
+        ) {
+            Ok(Some(label)) => label,
             Ok(None) => return,
             Err(error) => {
                 self.status = crate::tf!("msg_0389", error = error);
@@ -1265,13 +1237,6 @@ impl App {
             }
         };
         self.track_inspection = None;
-        self.undo_stack.push(HistoryEntry::Memory(UndoState {
-            tracks: self.tracks.clone(),
-            waypoints: self.waypoints.clone(),
-            next_id: self.next_id,
-            label: next.label.clone(),
-        }));
-        let label = undo::restore_snapshot(&mut self.tracks, &mut self.waypoints, &mut self.next_id, next);
         self.prune_selection_after_history_restore();
         self.tracks_cache.clear();
         self.status = format!("{}: {}", t!("msg_0250"), label);
@@ -2485,8 +2450,9 @@ impl App {
                 self.map_cursor_inside = true;
                 if self.dragging || self.middle_panning {
                     if let Some(prev) = self.cursor {
-                        self.cx -= (p.x - prev.x) as f64 * self.scale;
-                        self.cy += (p.y - prev.y) as f64 * self.scale;
+                        let mut view = MercatorView { cx: self.cx, cy: self.cy, scale: self.scale };
+                        view.pan_by((p.x - prev.x) as f64, (p.y - prev.y) as f64);
+                        (self.cx, self.cy) = (view.cx, view.cy);
                         self.canvas_cache.clear();
                         self.grid_cache.clear(); self.wiki_cache.clear();
                         self.osm_canvas_cache.clear();
@@ -2623,14 +2589,9 @@ impl App {
                 };
                 let sz = self.last_bounds.get();
                 let p = self.cursor.unwrap_or(Point::new(sz.width / 2.0, sz.height / 2.0));
-                let (ox, oy) = (
-                    p.x as f64 - sz.width as f64 / 2.0,
-                    p.y as f64 - sz.height as f64 / 2.0,
-                );
-                let (mx, my) = (self.cx + ox * self.scale, self.cy - oy * self.scale);
-                self.scale = (self.scale * 0.8f64.powf(steps)).clamp(0.05, 2000.0);
-                self.cx = mx - ox * self.scale;
-                self.cy = my + oy * self.scale;
+                let mut view = MercatorView { cx: self.cx, cy: self.cy, scale: self.scale };
+                view.scroll_at((sz.width as f64, sz.height as f64), (p.x as f64, p.y as f64), steps);
+                (self.cx, self.cy, self.scale) = (view.cx, view.cy, view.scale);
                 self.canvas_cache.clear();
                 self.grid_cache.clear(); self.wiki_cache.clear();
                 self.osm_canvas_cache.clear();
@@ -4305,30 +4266,17 @@ impl App {
                 }
             }
             Message::ToggleTrackVisible(id, v) => {
-                if self.modifiers.alt() {
-                    // Solo-режим: показываем только кликнутый, остальные скрываем
+                let command = if self.modifiers.alt() {
                     self.push_undo(t!("msg_0043"));
-                    for t in &mut self.tracks {
-                        let should_be_visible = t.id == id;
-                        if t.visible != should_be_visible {
-                            Arc::make_mut(t).visible = should_be_visible;
-                        }
-                    }
+                    VisibilityCommand::Solo(id)
                 } else {
-                    // Обычное переключение
-                    if let Some(t) = self.tracks.iter_mut().find(|t| t.id == id) {
-                        if t.visible != v {
-                            Arc::make_mut(t).visible = v;
-                        }
-                    }
-                }
+                    VisibilityCommand::Set { id, visible: v }
+                };
+                apply_track_visibility(&mut self.tracks, command);
                 self.tracks_cache.clear();
             }
             Message::ToggleAllTracksVisible => {
-                let all_visible = self.tracks.iter().all(|t| t.visible);
-                for t in &mut self.tracks {
-                    Arc::make_mut(t).visible = !all_visible; 
-                }
+                apply_track_visibility(&mut self.tracks, VisibilityCommand::ToggleAll);
                 self.tracks_cache.clear();
             }
              Message::DeleteSelectedTracks => {
@@ -4651,8 +4599,9 @@ impl App {
             }
             Message::CopyTrackById(id) => {
                 let Some(original) = self.tracks.iter().find(|t| t.id == id).cloned() else { return; };
+                let copy_label = if crate::i18n::current_lang() == "en" { "copy" } else { "копия" };
                 let name = unique_track_copy_name(&original.name,
-                    self.tracks.iter().map(|t| t.name.as_str()));
+                    self.tracks.iter().map(|t| t.name.as_str()), copy_label);
                 self.push_undo(t!("msg_0648"));
                 let copy = independent_track_copy(original.as_ref(), self.next_id, name.clone());
                 self.next_id = self.next_id.saturating_add(1);
@@ -4906,30 +4855,17 @@ impl App {
                 }
             }
             Message::ToggleWaypointVisible(id, v) => {
-                if self.modifiers.alt() {
-                    // Solo-режим: показываем только кликнутую, остальные скрываем
+                let command = if self.modifiers.alt() {
                     self.push_undo(t!("msg_0055"));
-                    for w in &mut self.waypoints {
-                        let should_be_visible = w.id == id;
-                        if w.visible != should_be_visible {
-                            Arc::make_mut(w).visible = should_be_visible;
-                        }
-                    }
+                    VisibilityCommand::Solo(id)
                 } else {
-                    // Обычное переключение
-                    if let Some(w) = self.waypoints.iter_mut().find(|w| w.id == id) {
-                        if w.visible != v {
-                            Arc::make_mut(w).visible = v;
-                        }
-                    }
-                }
+                    VisibilityCommand::Set { id, visible: v }
+                };
+                apply_waypoint_visibility(&mut self.waypoints, command);
                 self.tracks_cache.clear();
             }
             Message::ToggleAllWaypointsVisible => {
-                let all_visible = self.waypoints.iter().all(|w| w.visible);
-                for w in &mut self.waypoints {
-                    Arc::make_mut(w).visible = !all_visible; 
-                }
+                apply_waypoint_visibility(&mut self.waypoints, VisibilityCommand::ToggleAll);
                 self.tracks_cache.clear();
             }
             Message::DeleteSelectedWaypoints => {
@@ -7030,29 +6966,6 @@ mod sidebar_range_selection_tests {
 }
 
 #[cfg(test)]
-mod sidebar_reorder_tests {
-    use super::move_to_index;
-
-    #[test]
-    fn move_forward_and_backward_without_data_loss() {
-        let mut ids = vec![11, 22, 33, 44];
-        assert!(move_to_index(&mut ids, 0, 3));
-        assert_eq!(ids, [22, 33, 44, 11]);
-        assert!(move_to_index(&mut ids, 3, 1));
-        assert_eq!(ids, [22, 11, 33, 44]);
-    }
-
-    #[test]
-    fn no_op_and_bad_indices_do_not_change_order() {
-        let mut ids = vec![5, 9];
-        assert!(!move_to_index(&mut ids, 0, 0));
-        assert!(!move_to_index(&mut ids, 5, 0));
-        assert!(!move_to_index(&mut ids, 0, 5));
-        assert_eq!(ids, [5, 9]);
-    }
-}
-
-#[cfg(test)]
 mod tracklist_center_tests {
     use super::viewport_for_selected_track_points;
     use crate::{util::geo::merc_of, TrackRowData};
@@ -7368,48 +7281,6 @@ mod foxysync_session_removal_tests {
     fn removing_track_points_is_still_an_edit() {
         assert!(!is_session_removal_message(&Message::DeleteSelectedPoints { leave_gap: false }));
         assert!(!is_session_removal_message(&Message::SplitTrackAt(42, 0, 0)));
-    }
-}
-
-#[cfg(test)]
-mod foxysync_copy_track_tests {
-    use super::{unique_track_copy_name, independent_track_copy};
-    use crate::domain::{self, FileSource};
-    use std::path::PathBuf;
-
-    #[test]
-    fn copies_are_independent_editable_tracks_with_unchanged_geometry() {
-        let source = domain::Track {
-            id: 8, name: "Route".into(), color: [12, 34, 56], visible: true,
-            segments: vec![domain::TrackSegment { points: vec![domain::TrackPoint {
-                lon: 82.3, lat: 55.1, ele: None, time: None, hdop: None, speed_m_s: None,
-            }] }].into(),
-            source: FileSource::Synced { path: PathBuf::from("/tmp/Route.gpx") },
-            props: domain::TrackProps::default(), area: None, needs_simplification: true, cached_points: 0, cached_distance_m: 0.0,
-        };
-        let mut copy = independent_track_copy(&source, 42, "Route (копия)".into());
-        assert_eq!(copy.id, 42);
-        assert_eq!(copy.name, "Route (копия)");
-        assert_eq!(copy.props.description, "Route (копия)");
-        assert!(matches!(copy.source, FileSource::New));
-        assert!(copy.needs_simplification);
-        assert_eq!(copy.segments[0].points[0].lon, source.segments[0].points[0].lon);
-        assert_eq!(copy.segments.identity(), source.segments.identity());
-        copy.segments[0].points[0].lon += 1.0;
-        assert_ne!(copy.segments.identity(), source.segments.identity());
-        assert_eq!(source.segments[0].points[0].lon, 82.3);
-        assert!(matches!(source.source, FileSource::Synced { .. }));
-    }
-
-    #[test]
-    fn creates_unique_names_even_when_existing_copies_have_the_same_name() {
-        let first = unique_track_copy_name("Route", ["Route"]);
-        assert_ne!(first, "Route");
-        let second = unique_track_copy_name("Route", ["Route", &first]);
-        assert_ne!(second, first);
-        let third = unique_track_copy_name("Route", ["Route", &first, &second]);
-        assert_ne!(third, first);
-        assert_ne!(third, second);
     }
 }
 

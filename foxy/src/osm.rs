@@ -15,7 +15,8 @@ use crate::BasemapSource;
 
 pub type TileId = (u8, u32, u32);
 
-pub const TILE_SIZE: f64 = 256.0;
+pub use foxy_core::map::{TILE_SIZE, zoom_for_scale};
+use foxy_core::map::{world_px, px_world};
 
 // Keep both downloaded bodies and on-disk tiles bounded. A normal XYZ tile is
 // 256x256; 2048 px allows higher-resolution variants without decode bombs.
@@ -880,30 +881,6 @@ pub fn client() -> Client {
         .https_only(true)
         .build()
         .expect("reqwest client")
-}
-
-/// Зум OSM под текущий масштаб (метров на пиксель экрана).
-pub fn zoom_for_scale(scale_m_per_px: f64, lat_deg: f64) -> u8 {
-    let coslat = lat_deg.to_radians().cos().abs().max(1e-6);
-    let ideal = (156543.03392 * coslat / scale_m_per_px).log2();
-    (ideal.round() as i32).clamp(0, 19) as u8
-}
-
-/// Мировые пиксели Web Mercator по (lon, lat, z).
-fn world_px(lon: f64, lat: f64, z: u8) -> (f64, f64) {
-    let n = TILE_SIZE * 2f64.powi(z as i32);
-    let x = (lon + 180.0) / 360.0 * n;
-    let lat_r = lat.to_radians();
-    let y = (1.0 - (lat_r.tan() + 1.0 / lat_r.cos()).ln() / std::f64::consts::PI) / 2.0 * n;
-    (x, y)
-}
-
-/// Обратное: мировые пиксели → (lon, lat).
-fn px_world(x: f64, y: f64, z: u8) -> (f64, f64) {
-    let n = TILE_SIZE * 2f64.powi(z as i32);
-    let lon = x / n * 360.0 - 180.0;
-    let lat_r = (std::f64::consts::PI * (1.0 - 2.0 * y / n)).sinh().atan();
-    (lon, lat_r.to_degrees())
 }
 
 pub fn visible_tiles(

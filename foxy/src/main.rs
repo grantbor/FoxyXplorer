@@ -54,7 +54,7 @@ use iced::Subscription;
 use iced::window::settings::PlatformSpecific;
  
 
-use util::geo::{merc_of, lonlat_of, affine};
+use util::geo::{merc_of, affine};
 use util::coords::today;
 use widgets::palette::load_palette;
 use util::icon::load_icon_from_svg;
@@ -123,7 +123,7 @@ pub(crate) struct Layer {
     pub(crate) levels: Vec<(usize, f64, f64)>,
 }
 
-pub(crate) type GridData = (grid::Grid, Vec<Vec<(f64, f64)>>);
+pub(crate) use foxy_core::session::GridData;
 
 pub(crate) struct TrackRowData {
     pub pid: usize,
@@ -1530,7 +1530,7 @@ impl App {
                     canvas_cache: Cache::default(), grid_cache: Cache::default(), wiki_cache: Cache::default(), osm_canvas_cache: Cache::default(),
                     tracks_cache: canvas::tracks::TrackRenderCache::default(), track_display_mode: track_display::Mode::default(),
                     tile_handles: RefCell::new(ozf_cache::TileCache::new()), dragging: false, middle_panning: false, cursor: None, map_cursor_inside: false,
-                    status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), perf, autosave: session::Autosave::default(), autosave_error: None, session_alert: None, last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
+                    status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), perf, autosave: session::new_autosave(), autosave_error: None, session_alert: None, last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
                     osm_cache: osm::OsmCache::new(&cache_cfg), osm_client: osm::client(), osm_z: 0,
                     tracks: session.tracks,
                     waypoints: session.waypoints,
@@ -1624,7 +1624,7 @@ impl App {
             cx: 0.0, cy: 0.0, scale: 1.0,
             canvas_cache: Cache::default(), grid_cache: Cache::default(), wiki_cache: Cache::default(), osm_canvas_cache: Cache::default(), tracks_cache: canvas::tracks::TrackRenderCache::default(), track_display_mode: track_display::Mode::default(),
             tile_handles: RefCell::new(ozf_cache::TileCache::new()), dragging: false, middle_panning: false, cursor: None, map_cursor_inside: false,
-            status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), perf, autosave: session::Autosave::default(), autosave_error: None, session_alert: None, last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
+            status: String::new(), cursor_status: String::new(), status_notice: None, last_geom_ms: Cell::new(0.0), perf, autosave: session::new_autosave(), autosave_error: None, session_alert: None, last_bounds: Cell::new(Size::new(VIEW_W, VIEW_H)),
             osm_cache: osm::OsmCache::new(&cache_cfg), osm_client: osm::client(), osm_z: 0,
             tracks: Vec::new(), waypoints: Vec::new(), next_id: 0,
             selection: Selection::default(),
@@ -1697,9 +1697,8 @@ impl App {
 
     fn screen_to_lonlat(&self, p: Point) -> (f64, f64) {
         let sz = self.last_bounds.get();
-        let mx = self.cx + (p.x as f64 - sz.width as f64 / 2.0) * self.scale;
-        let my = self.cy - (p.y as f64 - sz.height as f64 / 2.0) * self.scale;
-        lonlat_of(mx, my)
+        foxy_core::map::MercatorView { cx: self.cx, cy: self.cy, scale: self.scale }
+            .screen_to_lonlat((sz.width as f64, sz.height as f64), (p.x as f64, p.y as f64))
     }
     
     pub(crate) fn refresh_status(&mut self) {
@@ -2595,7 +2594,7 @@ fn main() -> iced::Result {
                     Ok(path) => format!("{detail}\n\n{}", crate::tf!("autosave_recovery_copy", path = path.display())),
                     Err(error) => {
                         let reason = crate::tf!("autosave_recovery_blocked", error = error);
-                        app.autosave = session::Autosave::blocked(reason.clone());
+                        app.autosave = session::blocked_autosave(reason.clone());
                         app.autosave_error = Some(reason.clone());
                         format!("{detail}\n\n{reason}")
                     }
