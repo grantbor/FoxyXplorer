@@ -17,6 +17,7 @@ struct Entry { image:Option<Image>, bytes:usize, failed:bool, touched:u64 }
 
 pub(crate) struct LocalCache {
     infos:Vec<RasterInfo>,
+    style_names:Vec<String>,
     tx:SyncSender<Request>,
     rx:Receiver<Reply>,
     pending:bool,
@@ -37,11 +38,13 @@ impl LocalCache {
         let mut valid=Vec::new();
         let mut infos=Vec::new();
         let mut names=Vec::new();
+        let mut style_names=Vec::new();
         for layer in layers {
             let Some(info)=RasterInfo::from_layer(&layer) else {
                 eprintln!("[desktop-ozf] invalid calibration: {}",layer.name);
                 continue;
             };
+            style_names.push(layer.name.clone());
             names.push(if layer.name.is_empty() { layer.kit_name.clone() } else { layer.name.clone() });
             infos.push(info);
             valid.push(layer);
@@ -60,7 +63,7 @@ impl LocalCache {
                 if replies.send((request.generation,pixels)).is_err() { break; }
             }
         })?;
-        Ok((Self { infos,tx,rx,pending:false,disconnected:false,generation:0,previous:None,
+        Ok((Self { infos,style_names,tx,rx,pending:false,disconnected:false,generation:0,previous:None,
             plan:RasterPlan::default(),entries:HashMap::new(),shown:None,clock:0 },names))
     }
 
@@ -70,6 +73,10 @@ impl LocalCache {
 
     pub(crate) fn valid_index(&self,index:i32) -> Option<usize> {
         usize::try_from(index).ok().filter(|&i| i<self.infos.len())
+    }
+
+    pub(crate) fn grid_name(&self,index:i32) -> Option<&str> {
+        self.valid_index(index).map(|i| self.style_names[i].as_str())
     }
 
     fn poll(&mut self) -> bool {

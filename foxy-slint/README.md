@@ -1063,8 +1063,8 @@ UI thread. The CPU render timing is logged as `[desktop-img] frame=...` and
 excludes that conversion and GPU upload. While a new frame is being built,
 new territory can briefly be blank and a previous zoom can look soft.
 
-A hover label in the lower-left of the viewport uses the same feature index
-as the Iced renderer. Hit testing uses the displayed image bounds, with the
+A hover label near the pointer, constrained to the viewport, uses the same
+feature index as the Iced renderer. Hit testing uses the displayed image bounds, with the
 original scale restriction; stale zoom labels are not interactive. The
 map's OpenStreetMap / LizaAlert style credits are retained when applicable.
 Use **Refresh map** to rebuild the IMG render caches. A failed view is not
@@ -1079,3 +1079,17 @@ layout are unchanged.
 cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
 cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
 ```
+
+### D4.3b.3 — event-driven Garmin camera by default
+
+The already-tested D4.3b.2 event-camera path is now the default for IMG.
+Mouse input repositions the displayed IMG and geometry immediately; the
+existing GUI timer still schedules and collects background render jobs.
+Other basemaps retain their previous behavior. No raster quality, cache
+policy, dependencies or workspace changes.
+
+Use `--img-perf` to inspect the existing diagnostic counters. The startup
+line reports `camera_mode=events`. For a timer-based comparison use
+`--img-perf --img-timer-camera`; the previous `--img-event-camera` flag
+remains accepted as an explicit selection of the default mode. If both
+camera flags are specified, the last one wins.

@@ -1,4 +1,4 @@
-// D4.3b: desktop shell. The S1/S2/S3 benchmark windows remain separate.
+// D4.4b: desktop shell. The S1/S2/S3 benchmark windows remain separate.
 import { Button, ComboBox, LineEdit, ListView, Palette } from "std-widgets.slint";
 
 export struct DesktopTile {
@@ -7,6 +7,14 @@ export struct DesktopTile {
     tile-width: float,
     tile-height: float,
     picture: image,
+}
+
+export struct DesktopGridLabel {
+    left: float,
+    top: float,
+    label-width: float,
+    label-height: float,
+    text: string,
 }
 
 export struct DesktopObject {
@@ -104,7 +112,7 @@ component ObjectList inherits Rectangle {
 }
 
 export component DesktopWindow inherits Window {
-    title: "FoxyXplorer — Desktop / D4.3b";
+    title: "FoxyXplorer — Desktop / D4.4b";
     preferred-width: 1200px;
     preferred-height: 800px;
     min-width: 860px;
@@ -123,6 +131,19 @@ export component DesktopWindow inherits Window {
     in property <[DesktopTile]> tiles;
     in property <[DesktopTile]> geometry-tiles;
     in property <[DesktopTile]> waypoint-images;
+    in-out property <bool> show-grid: true;
+    in-out property <bool> show-utm-grid: false;
+    in-out property <bool> show-grid-labels: true;
+    in property <bool> grid-available;
+    in-out property <int> grid-color-index: 0;
+    in property <color> grid-color: red;
+    in property <color> utm-color: #ff0000d9;
+    in property <string> gpx-lines;
+    in property <string> gpx-nodes;
+    in property <[DesktopGridLabel]> gpx-labels;
+    in property <string> utm-lines;
+    in property <string> utm-boundaries;
+    in property <[DesktopGridLabel]> utm-labels;
     in property <bool> geometry-waiting;
     in property <bool> geometry-raster;
     in property <string> geometry-info;
@@ -223,6 +244,25 @@ export component DesktopWindow inherits Window {
                     Button { text: root.english ? "Track" : "Трек"; enabled: false; }
                     Button { text: root.english ? "Point" : "Точка"; enabled: false; }
                     Button { text: root.english ? "Area" : "Область"; enabled: false; }
+                    Rectangle { height: 1px; background: Palette.border; }
+                    Button {
+                        text: (root.show-grid && root.grid-available ? "● " : "○ ") + "GPX";
+                        enabled: root.grid-available;
+                        clicked => { root.show-grid = !root.show-grid; }
+                    }
+                    Button {
+                        text: (root.show-grid-labels ? "● " : "○ ") + (root.english ? "Names" : "Подп.");
+                        enabled: root.grid-available && root.show-grid;
+                        clicked => { root.show-grid-labels = !root.show-grid-labels; }
+                    }
+                    Button {
+                        text: (root.show-utm-grid ? "● " : "○ ") + "UTM";
+                        clicked => { root.show-utm-grid = !root.show-utm-grid; }
+                    }
+                    ComboBox {
+                        model: root.english ? ["Auto", "Red", "White", "Yellow", "Cyan", "Black"] : ["Авто", "Красн.", "Белый", "Жёлт.", "Голуб.", "Чёрный"];
+                        current-index <=> root.grid-color-index;
+                    }
                     Rectangle { vertical-stretch: 1; }
                 }
             }
@@ -257,6 +297,55 @@ export component DesktopWindow inherits Window {
                     x: marker.left * 1px; y: marker.top * 1px;
                     width: marker.tile-width * 1px; height: marker.tile-height * 1px;
                     source: marker.picture; image-fit: fill;
+                }
+                // Separate vector overlays: visibility or color changes do
+                // not retire any session geometry or basemap worker.
+                if root.show-grid && root.grid-available && root.gpx-lines != "" : Path {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill;
+                    commands: root.gpx-lines;
+                    stroke: root.grid-color; stroke-width: 1.5px;
+                }
+                if root.show-grid && root.grid-available && root.gpx-nodes != "" : Path {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill;
+                    commands: root.gpx-nodes; fill: root.grid-color;
+                }
+                for label in root.gpx-labels : Rectangle {
+                    visible: root.show-grid && root.show-grid-labels && root.grid-available;
+                    x: label.left * 1px; y: label.top * 1px;
+                    width: label.label-width * 1px; height: label.label-height * 1px;
+                    background: #000000b3;
+                    Text {
+                        x: 3px; width: parent.width - 6px; height: parent.height;
+                        text: label.text; color: white; font-size: 13px;
+                        vertical-alignment: center;
+                    }
+                }
+                if root.show-utm-grid && root.utm-lines != "" : Path {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill;
+                    commands: root.utm-lines; stroke: root.utm-color; stroke-width: 1px;
+                }
+                if root.show-utm-grid && root.utm-boundaries != "" : Path {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill;
+                    commands: root.utm-boundaries; stroke: root.utm-color; stroke-width: 2px;
+                }
+                for label in root.utm-labels : Rectangle {
+                    visible: root.show-utm-grid;
+                    x: label.left * 1px; y: label.top * 1px;
+                    width: label.label-width * 1px; height: label.label-height * 1px;
+                    background: #000000c7;
+                    Text {
+                        width: parent.width; height: parent.height;
+                        text: label.text; color: white; font-size: 12px; font-family: "monospace";
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
                 }
                 if root.garmin-active && root.map-hover && root.garmin-hover-text != "" : Rectangle {
                     // Mouse coordinates are relative to the map, just like
@@ -456,7 +545,7 @@ export component DesktopWindow inherits Window {
         }
         Text {
             color: Palette.foreground;
-            text: root.session-name == "" ? (root.english ? "D4.3b · empty session · Open session to preview geometry" : "D4.3b · пустая сессия · Открыть сессию для просмотра геометрии") : (root.english ? "Session preview (no writes): " : "Просмотр сессии (без записи): ") + root.session-name + (root.session-camera ? "" : (root.english ? " · default camera (outside XYZ range)" : " · исходная камера (вне диапазона XYZ)"));
+            text: root.session-name == "" ? (root.english ? "D4.4b · empty session · Open session to preview geometry" : "D4.4b · пустая сессия · Открыть сессию для просмотра геометрии") : (root.english ? "Session preview (no writes): " : "Просмотр сессии (без записи): ") + root.session-name + (root.session-camera ? "" : (root.english ? " · default camera (outside XYZ range)" : " · исходная камера (вне диапазона XYZ)"));
             overflow: elide;
             font-size: 12px;
         }
@@ -490,7 +579,7 @@ export component DesktopWindow inherits Window {
                 text: (root.geometry-raster ? (root.english ? "Raster · " : "Растр · ") : (root.english ? "Geometry · " : "Гео · ")) + root.geometry-info + (root.geometry-waiting ? " · …" : "");
                 color: Palette.foreground; font-size: 12px;
             }
-            Text { text: "FoxyXplorer · D4.3b"; color: Palette.foreground; font-size: 12px; }
+            Text { text: "FoxyXplorer · D4.4b"; color: Palette.foreground; font-size: 12px; }
         }
         Text { text: root.attribution; color: Palette.foreground; font-size: 11px; wrap: word-wrap; }
     }

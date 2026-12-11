@@ -7,6 +7,7 @@
 //! selection and scroll policies separate from the continuous XYZ scale.
 
 pub mod xyz;
+pub mod utm;
 
 pub const R: f64 = 6_378_137.0;
 

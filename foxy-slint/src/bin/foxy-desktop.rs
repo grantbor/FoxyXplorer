@@ -1,4 +1,4 @@
-//! D4.3b desktop shell. Online XYZ, local OZF2 and Garmin IMG preview.
+//! D4.4b desktop shell. Online XYZ, local OZF2, Garmin IMG and reference grids.
 
 // Keep the read-only supplemental cache fallback from the experiment.
 #[allow(dead_code)]
@@ -25,13 +25,15 @@ mod geometry;
 mod geometry_tiles;
 #[path = "../desktop_overlay.rs"]
 mod desktop_overlay;
+#[path = "../desktop_grid.rs"]
+mod desktop_grid;
 
 use foxy_core::{
     commands::{VisibilityCommand, apply_track_visibility, apply_waypoint_visibility},
     domain::{Track, Waypoint},
     map::{MercatorView, XyzView, xyz::{Camera, TileId, Viewport, visible}},
     search_text::NameQuery,
-    session::load_session_from,
+    session::{KitOverlays, load_session_from},
 };
 use slint::{CloseRequestResponse, ComponentHandle, LogicalSize, Model, Timer, TimerMode, VecModel};
 use std::{cell::{Cell, RefCell}, ffi::OsString, io::{self, Write}, path::{Path, PathBuf}, rc::Rc, sync::Arc, time::{Duration, Instant}};
@@ -39,6 +41,7 @@ use desktop_tiles::DesktopCache;
 use foxy_services::{local_kit, online_tiles::BasemapSource};
 use desktop_ozf::LocalCache;
 use desktop_garmin::GarminCache;
+use desktop_grid::GridDisplay;
 
 slint::include_modules!();
 
@@ -145,7 +148,8 @@ struct Options {
     session: Option<PathBuf>,
     help: bool,
     img_perf: bool,
-    img_event_camera: bool,
+    // Event-driven IMG camera presentation is the default.
+    img_timer_camera: bool,
 }
 
 fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> {
@@ -155,7 +159,8 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
         match arg.to_str() {
             Some("--help" | "-h") => opts.help = true,
             Some("--img-perf") => opts.img_perf = true,
-            Some("--img-event-camera") => opts.img_event_camera = true,
+            Some("--img-event-camera") => opts.img_timer_camera = false,
+            Some("--img-timer-camera") => opts.img_timer_camera = true,
             Some("--cache") if opts.cache.is_none() => {
                 opts.cache = Some(args.next().filter(|x| !x.is_empty()).ok_or("--cache requires a directory")?.into());
             }
@@ -180,6 +185,10 @@ fn viewport(ui: &DesktopWindow) -> Option<Viewport> {
 // completely before replacing any existing lists or the camera.
 struct SessionPreview {
     camera: Option<Camera>,
+    kit_overlays: Option<KitOverlays>,
+    show_grid: bool,
+    show_utm_grid: bool,
+    show_grid_labels: bool,
     name: String,
     tracks: Vec<Arc<Track>>,
     waypoints: Vec<Arc<Waypoint>>,
@@ -364,6 +373,10 @@ fn read_preview(path: &Path) -> io::Result<SessionPreview> {
             cx: session.view.cx, cy: session.view.cy, scale: session.view.scale,
         }),
         name: path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
+        show_grid: session.view.show_grid,
+        show_utm_grid: session.view.show_utm_grid,
+        show_grid_labels: session.view.show_labels,
+        kit_overlays: session.kit_overlays,
         track_centers: session.tracks.iter().map(|t| center_of(t.segments.iter()
             .flat_map(|seg| seg.points.iter()).map(|p| (p.lat,p.lon)))).collect(),
         waypoint_centers: session.waypoints.iter().map(|w| center_of([(w.lat,w.lon)])).collect(),
@@ -373,7 +386,11 @@ fn read_preview(path: &Path) -> io::Result<SessionPreview> {
     })
 }
 
-fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut PreviewState) -> Camera {
+fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut PreviewState, grids: &mut GridDisplay) -> Camera {
+    grids.set_session(preview.kit_overlays);
+    ui.set_show_grid(preview.show_grid);
+    ui.set_show_utm_grid(preview.show_utm_grid);
+    ui.set_show_grid_labels(preview.show_grid_labels);
     ui.set_session_camera(preview.camera.is_some());
     ui.set_session_name(preview.name.as_str().into());
     ui.set_session_error("".into());
@@ -397,7 +414,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D4.3b\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE read-only .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    A/B experiment: present the cached IMG and geometry on camera input\nNetwork is off at startup. No session writes or editing.");
+        println!("FoxyXplorer Desktop D4.4b\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE read-only .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nNetwork is off at startup. No session writes or editing.");
         return Ok(());
     }
     let profile = dirs::config_dir().ok_or_else(|| io::Error::other("no system config directory"))?.join("foxy-slint-dev");
@@ -408,7 +425,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ui = DesktopWindow::new()?;
     let img_perf = opts.img_perf.then(|| Rc::new(RefCell::new(desktop_img_perf::ImgPerf::default())));
     if let Some(perf) = &img_perf {
-        println!("[desktop-img-perf] camera_mode={}", if opts.img_event_camera { "events" } else { "timer" });
+        println!("[desktop-img-perf] camera_mode={}", if opts.img_timer_camera { "timer" } else { "events" });
         let probe = perf.clone();
         match ui.window().set_rendering_notifier(move |state, _api| probe.borrow_mut().rendering(state)) {
             Ok(()) => perf.borrow_mut().notifier = true,
@@ -425,17 +442,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Do not call SessionPaths::load_session(), which has startup migration/
     // recovery semantics. Do not read paths embedded in the preview session.
     let preview_state = Rc::new(RefCell::new(PreviewState::default()));
+    let grids = Rc::new(RefCell::new(GridDisplay::default()));
+    grids.borrow().attach(&ui);
     {
         let state = preview_state.borrow();
         ui.set_tracks(state.track_rows.clone().into());
         ui.set_waypoints(state.waypoint_rows.clone().into());
     }
     let initial = match opts.session.as_deref() {
-        Some(path) => install_preview(&ui, read_preview(path)?, &mut preview_state.borrow_mut()),
+        Some(path) => install_preview(&ui, read_preview(path)?, &mut preview_state.borrow_mut(), &mut grids.borrow_mut()),
         None => default_camera(),
     };
     let initial = Rc::new(Cell::new(initial));
-    println!("[desktop] D4.3b profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
+    println!("[desktop] D4.4b profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
     let mut cache = DesktopCache::new(root, extra)?;
     ui.set_attribution(desktop_tiles::attribution(BasemapSource::Osm).into());
     let camera = Rc::new(Cell::new(initial.get()));
@@ -444,16 +463,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let garmin_cache = Rc::new(RefCell::new(GarminCache::default()));
     let rows = Rc::new(VecModel::<DesktopTile>::default());
     ui.set_tiles(rows.clone().into());
-    // A/B experiment: both modes observe effective mouse input. Only the
-    // event-camera mode presents an existing IMG immediately. The timer
-    // still owns IMG job scheduling and polling in both modes.
+    // Present existing IMG frames directly on camera input by default.
+    // The timer remains responsible for scheduling and polling IMG jobs.
+    // The timer-only presentation path is retained for comparison.
     let apply_camera_input = {
         let camera = camera.clone();
         let garmin_cache = garmin_cache.clone();
         let preview_state = preview_state.clone();
+        let grids = grids.clone();
         let rows = rows.clone();
         let img_perf = img_perf.clone();
-        let event_camera = opts.img_event_camera;
+        let event_camera = !opts.img_timer_camera;
         Rc::new(move |ui: &DesktopWindow, next: Camera, pan: bool| {
             if camera.get() == next { return; }
             camera.set(next);
@@ -468,6 +488,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // Reuse the normal geometry update path, including
                         // its background cache and pending visibility swap.
                         preview_state.borrow_mut().update_geometry(ui,v,next);
+                        // Reference grids must follow the same immediate camera.
+                        grids.borrow_mut().update(ui,v,next,None);
                     }
                 }
             }
@@ -511,6 +533,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Retain the last directory for this process only, without modifying
         // production preferences.
         let preview_state = preview_state.clone();
+        let grids = grids.clone();
         let last_dir = RefCell::new(opts.session.as_deref().and_then(Path::parent).map(Path::to_path_buf));
         ui.on_open_session(move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -523,7 +546,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(path) = dialog.pick_file() else { return };
             match read_preview(&path) {
                 Ok(preview) => {
-                    let next = install_preview(&ui, preview, &mut preview_state.borrow_mut());
+                    let next = install_preview(&ui, preview, &mut preview_state.borrow_mut(), &mut grids.borrow_mut());
                     initial.set(next);
                     camera.set(next);
                     *last_dir.borrow_mut() = path.parent().map(Path::to_path_buf);
@@ -540,6 +563,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let camera = camera.clone();
         let initial = initial.clone();
         let local_cache = local_cache.clone();
+        let grids = grids.clone();
         let weak = ui.as_weak();
         let last_dir = RefCell::new(None::<PathBuf>);
         ui.on_open_kit(move || {
@@ -565,7 +589,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             for note in &kit.notes { eprintln!("[desktop-ozf] {note:?}"); }
             if let Some((grid,_)) = kit.grid.as_ref() {
-                println!("[desktop-ozf] kit has {} grid nodes (display deferred to D4.4)",grid.nodes.len());
+                println!("[desktop-ozf] kit has {} grid nodes",grid.nodes.len());
             }
             let (next,names) = if kit.layers.is_empty() { (None,Vec::new()) } else {
                 match LocalCache::new(kit.layers) {
@@ -582,6 +606,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let has_maps = next.is_some();
             let fit = next.as_ref().and_then(|cache| viewport(&ui).and_then(|v| cache.fit_camera(0,v)));
             *local_cache.borrow_mut() = next;
+            grids.borrow_mut().set_kit(kit.grid);
             let map_rows = Rc::new(VecModel::<slint::SharedString>::default());
             map_rows.set_vec(names.iter().map(|name| name.as_str().into()).collect::<Vec<slint::SharedString>>());
             ui.set_local_maps(map_rows.into());
@@ -700,6 +725,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let c = camera.get();
         let source = usize::try_from(ui.get_basemap_index()).ok().and_then(BasemapSource::from_index).unwrap_or(BasemapSource::Osm);
         preview_state.borrow_mut().update_geometry(&ui,v,c);
+        grids.borrow_mut().update(&ui,v,c,local_cache.borrow().as_ref());
         let reload = refresh.replace(false);
         // Garmin uses the same basemap image model, never a network overlay.
         // Poll file-open jobs even when another map has been selected.
@@ -885,6 +911,8 @@ mod tests {
         let original = std::fs::read(&path).unwrap();
         let preview = read_preview(&path).unwrap();
         assert_eq!(preview.name, "preview.foxy");
+        assert!(preview.show_grid && !preview.show_utm_grid && preview.show_grid_labels);
+        assert!(preview.kit_overlays.is_none());
         assert_eq!(preview.tracks.len(), 4);
         assert_eq!(preview.tracks[0].name.as_str(), "Маршрут");
         assert!(!preview.tracks[0].visible);
@@ -986,8 +1014,17 @@ mod tests {
         assert!(options([OsString::from("--session")]).is_err());
         assert!(options([OsString::from("--online")]).is_err());
         assert!(options([OsString::from("--img-perf")]).unwrap().img_perf);
-        let opts = options([OsString::from("--img-perf"),OsString::from("--img-event-camera")]).unwrap();
-        assert!(opts.img_perf && opts.img_event_camera);
-        assert!(!options([]).unwrap().img_event_camera);
+    }
+
+    #[test]
+    fn img_camera_events_are_default_and_timer_is_opt_in() {
+        assert!(!options([]).unwrap().img_timer_camera);
+        let event = options(["--img-perf", "--img-event-camera"].map(OsString::from)).unwrap();
+        assert!(event.img_perf && !event.img_timer_camera);
+        let timer = options(["--img-perf", "--img-timer-camera"].map(OsString::from)).unwrap();
+        assert!(timer.img_perf && timer.img_timer_camera);
+        // Explicit camera flags are processed in argument order.
+        assert!(!options(["--img-timer-camera", "--img-event-camera"].map(OsString::from)).unwrap().img_timer_camera);
+        assert!(options(["--img-event-camera", "--img-timer-camera"].map(OsString::from)).unwrap().img_timer_camera);
     }
 }
