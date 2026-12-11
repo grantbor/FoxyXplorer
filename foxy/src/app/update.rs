@@ -2605,7 +2605,8 @@ impl App {
                     true
                 } else if self.garmin.active {
                     if let Some(map) = &self.garmin.map {
-                        (self.cx,self.cy,self.scale)=map.fit(self.last_bounds.get());
+                        let size=self.last_bounds.get();
+                        (self.cx,self.cy,self.scale)=map.fit(f64::from(size.width),f64::from(size.height));
                         true
                     } else { false }
                 } else if !self.osm_active() {
@@ -5632,7 +5633,7 @@ impl App {
         }
         if !self.garmin.active {return Task::none();}
         let Some(map)=self.garmin.map.clone() else {return Task::none();};
-        let Some(view)=crate::garmin_map::Viewport::new(self.cx,self.cy,self.scale,self.last_bounds.get()) else {return Task::none();};
+        let Some(view)=crate::garmin_map::viewport(self.cx,self.cy,self.scale,self.last_bounds.get()) else {return Task::none();};
         if !self.garmin.next_view(view) {return Task::none();}
         let cancel=self.garmin.begin_cpu_job();
         let generation=self.garmin.generation;

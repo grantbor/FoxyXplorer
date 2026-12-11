@@ -381,7 +381,7 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
                 let garminimg::Rgb(r,g,b)=garminimg::SEARCH_BACKGROUND;
                 frame.fill_rectangle(Point::ORIGIN,bounds.size(),Color::from_rgb8(r,g,b));
                 if let (Some(rendered),Some(view))=(&app.garmin.frame,
-                    crate::garmin_map::Viewport::new(app.cx,app.cy,app.scale,bounds.size())) {
+                    crate::garmin_map::viewport(app.cx,app.cy,app.scale,bounds.size())) {
                     if let Some(previous)=app.garmin.underlay(view) {
                         if let Some(rect)=previous.rect(view) {
                             frame.draw_image(rect,canvas::Image::new(previous.image.clone()));

@@ -5,7 +5,12 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
 
+[features]
+garmin-img = ["dep:garminimg", "dep:resvg"]
+
 [dependencies]
+garminimg = { path = "../garminimg", optional = true }
+resvg = { version = "0.48", optional = true }
 foxy-core = { path = "../foxy-core" }
 geoio = { path = "../geoio" }
 grid = { path = "../grid" }

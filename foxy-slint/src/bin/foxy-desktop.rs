@@ -1,4 +1,4 @@
-//! D4.2b desktop shell. Online XYZ and local OZF2 kit preview.
+//! D4.3b desktop shell. Online XYZ, local OZF2 and Garmin IMG preview.
 
 // Keep the read-only supplemental cache fallback from the experiment.
 #[allow(dead_code)]
@@ -8,6 +8,10 @@ mod tile_cache;
 mod desktop_tiles;
 #[path = "../desktop_ozf.rs"]
 mod desktop_ozf;
+#[path = "../desktop_garmin.rs"]
+mod desktop_garmin;
+#[path = "../desktop_img_perf.rs"]
+mod desktop_img_perf;
 #[path = "../desktop_view.rs"]
 mod desktop_view;
 #[allow(dead_code, unused_imports)]
@@ -34,6 +38,7 @@ use std::{cell::{Cell, RefCell}, ffi::OsString, io::{self, Write}, path::{Path, 
 use desktop_tiles::DesktopCache;
 use foxy_services::{local_kit, online_tiles::BasemapSource};
 use desktop_ozf::LocalCache;
+use desktop_garmin::GarminCache;
 
 slint::include_modules!();
 
@@ -139,6 +144,8 @@ struct Options {
     cache: Option<PathBuf>,
     session: Option<PathBuf>,
     help: bool,
+    img_perf: bool,
+    img_event_camera: bool,
 }
 
 fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> {
@@ -147,6 +154,8 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => opts.help = true,
+            Some("--img-perf") => opts.img_perf = true,
+            Some("--img-event-camera") => opts.img_event_camera = true,
             Some("--cache") if opts.cache.is_none() => {
                 opts.cache = Some(args.next().filter(|x| !x.is_empty()).ok_or("--cache requires a directory")?.into());
             }
@@ -388,7 +397,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D4.2b\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE read-only .foxy session geometry, lists and initial camera\nNetwork is off at startup. No session writes or editing.");
+        println!("FoxyXplorer Desktop D4.3b\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE read-only .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    A/B experiment: present the cached IMG and geometry on camera input\nNetwork is off at startup. No session writes or editing.");
         return Ok(());
     }
     let profile = dirs::config_dir().ok_or_else(|| io::Error::other("no system config directory"))?.join("foxy-slint-dev");
@@ -397,6 +406,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let extra = system_cache.join("foxy-slint");
     let prefs = Preferences::load(&profile);
     let ui = DesktopWindow::new()?;
+    let img_perf = opts.img_perf.then(|| Rc::new(RefCell::new(desktop_img_perf::ImgPerf::default())));
+    if let Some(perf) = &img_perf {
+        println!("[desktop-img-perf] camera_mode={}", if opts.img_event_camera { "events" } else { "timer" });
+        let probe = perf.clone();
+        match ui.window().set_rendering_notifier(move |state, _api| probe.borrow_mut().rendering(state)) {
+            Ok(()) => perf.borrow_mut().notifier = true,
+            Err(error) => eprintln!("[desktop-img-perf] render notifier unavailable: {error:?}; measuring GUI ticks only"),
+        }
+    }
     ui.set_english(prefs.english);
     ui.set_dark_mode(prefs.dark);
     ui.set_sidebar_visible(prefs.sidebar_visible);
@@ -417,31 +435,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => default_camera(),
     };
     let initial = Rc::new(Cell::new(initial));
-    println!("[desktop] D4.2b profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
+    println!("[desktop] D4.3b profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
     let mut cache = DesktopCache::new(root, extra)?;
     ui.set_attribution(desktop_tiles::attribution(BasemapSource::Osm).into());
     let camera = Rc::new(Cell::new(initial.get()));
     let refresh = Rc::new(Cell::new(false));
     let local_cache = Rc::new(RefCell::new(None::<LocalCache>));
+    let garmin_cache = Rc::new(RefCell::new(GarminCache::default()));
     let rows = Rc::new(VecModel::<DesktopTile>::default());
     ui.set_tiles(rows.clone().into());
+    // A/B experiment: both modes observe effective mouse input. Only the
+    // event-camera mode presents an existing IMG immediately. The timer
+    // still owns IMG job scheduling and polling in both modes.
+    let apply_camera_input = {
+        let camera = camera.clone();
+        let garmin_cache = garmin_cache.clone();
+        let preview_state = preview_state.clone();
+        let rows = rows.clone();
+        let img_perf = img_perf.clone();
+        let event_camera = opts.img_event_camera;
+        Rc::new(move |ui: &DesktopWindow, next: Camera, pan: bool| {
+            if camera.get() == next { return; }
+            camera.set(next);
+            if !ui.get_garmin_active() { return; }
+            let started = img_perf.is_some().then(Instant::now);
+            let mut presented = false;
+            if event_camera {
+                if let Some(v) = viewport(ui) {
+                    presented = garmin_cache.borrow_mut().present_camera(ui, &rows, v, next);
+                    if presented {
+                        // Both layers follow the same camera in one callback.
+                        // Reuse the normal geometry update path, including
+                        // its background cache and pending visibility swap.
+                        preview_state.borrow_mut().update_geometry(ui,v,next);
+                    }
+                }
+            }
+            if let (Some(perf), Some(started)) = (&img_perf, started) {
+                perf.borrow_mut().input(pan,presented,started);
+            }
+        })
+    };
     {
         let camera = camera.clone();
+        let weak = ui.as_weak();
+        let apply = apply_camera_input.clone();
         ui.on_pan_by(move |dx, dy| {
+            let Some(ui) = weak.upgrade() else { return };
             let mut c = camera.get();
             c.pan_by(f64::from(dx), f64::from(dy));
-            camera.set(c);
+            apply(&ui,c,true);
         });
     }
     {
         let camera = camera.clone();
         let weak = ui.as_weak();
+        let apply = apply_camera_input;
         ui.on_zoom_at(move |x, y, delta| {
             let Some(ui) = weak.upgrade() else { return };
             let Some(v) = viewport(&ui) else { return };
             let mut c = camera.get();
             c.zoom_at(v, f64::from(x), f64::from(y), f64::from(delta));
-            camera.set(c);
+            apply(&ui,c,false);
         });
     }
     {
@@ -532,6 +587,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ui.set_local_maps(map_rows.into());
             ui.set_local_index(if has_maps { 0 } else { -1 });
             ui.set_local_active(has_maps);
+            ui.set_garmin_active(false);
             ui.set_local_limited(false);
             ui.set_kit_name(name.as_ref().into());
             ui.set_kit_error("".into());
@@ -553,6 +609,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(cache)=cache.as_ref() else { return };
             let Some(index)=cache.valid_index(ui.get_local_index()) else { return };
             if let Some(next)=cache.fit_camera(index,v) { initial.set(next);camera.set(next); }
+        });
+    }
+    {
+        let garmin_cache=garmin_cache.clone();
+        let weak=ui.as_weak();
+        let last_dir=RefCell::new(None::<PathBuf>);
+        ui.on_open_garmin(move || {
+            let Some(ui)=weak.upgrade() else { return };
+            let parent=ui.window().window_handle();
+            let mut dialog=rfd::FileDialog::new().set_parent(&parent)
+                .set_title(if ui.get_english() { "Open Garmin IMG" } else { "Открыть карту Garmin IMG" })
+                .add_filter("Garmin IMG",&["img","IMG"]);
+            if let Some(dir)=last_dir.borrow().as_ref() { dialog=dialog.set_directory(dir); }
+            let Some(path)=dialog.pick_file() else { return };
+            *last_dir.borrow_mut()=path.parent().map(Path::to_path_buf);
+            garmin_cache.borrow_mut().request_open(path);
+            ui.set_garmin_error("".into());
+            ui.set_garmin_opening(true);
+            ui.set_garmin_active(true);
+            ui.set_local_active(false);
+            ui.set_network_enabled(false);
+        });
+    }
+    {
+        let camera=camera.clone();
+        let initial=initial.clone();
+        let garmin_cache=garmin_cache.clone();
+        let weak=ui.as_weak();
+        ui.on_fit_garmin_map(move || {
+            let Some(ui)=weak.upgrade() else { return };
+            let Some(v)=viewport(&ui) else { return };
+            if let Some(next)=garmin_cache.borrow().fit_camera(v) { initial.set(next); camera.set(next); }
         });
     }
     {
@@ -605,6 +693,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut previous = None;
     let mut keys: Vec<TileId> = Vec::new();
     timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+        let tick_started = img_perf.is_some().then(Instant::now);
         let Some(ui) = weak.upgrade() else { return };
         remember_normal_size(&ui, &sampled_size);
         let Some(v) = viewport(&ui) else { return };
@@ -612,6 +701,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let source = usize::try_from(ui.get_basemap_index()).ok().and_then(BasemapSource::from_index).unwrap_or(BasemapSource::Osm);
         preview_state.borrow_mut().update_geometry(&ui,v,c);
         let reload = refresh.replace(false);
+        // Garmin uses the same basemap image model, never a network overlay.
+        // Poll file-open jobs even when another map has been selected.
+        garmin_cache.borrow_mut().update(&ui,&rows,v,c,reload);
+        if ui.get_garmin_active() {
+            if let Some(local)=local_cache.borrow_mut().as_mut() { local.suspend(); }
+            cache.update(source,false,&[],false);
+            ui.set_local_active(false);
+            ui.set_local_limited(false);
+            ui.set_network_enabled(false);
+            ui.set_provider_pause(false);
+            previous=None;
+            keys.clear();
+            if let (Some(perf), Some(started)) = (&img_perf, tick_started) {
+                perf.borrow_mut().tick(v,c,started);
+            }
+            return;
+        }
+        if let Some(perf) = &img_perf { perf.borrow_mut().reset(); }
         // Local maps are an alternative basemap, not a second network layer.
         // Suspend online scheduling and invalidate any old online model key.
         if ui.get_local_active() {
@@ -878,5 +985,9 @@ mod tests {
         assert_eq!(opts.session, Some(PathBuf::from("a file.foxy")));
         assert!(options([OsString::from("--session")]).is_err());
         assert!(options([OsString::from("--online")]).is_err());
+        assert!(options([OsString::from("--img-perf")]).unwrap().img_perf);
+        let opts = options([OsString::from("--img-perf"),OsString::from("--img-event-camera")]).unwrap();
+        assert!(opts.img_perf && opts.img_event_camera);
+        assert!(!options([]).unwrap().img_event_camera);
     }
 }

@@ -14,7 +14,7 @@ struct Feature {
 }
 
 #[derive(Debug)]
-pub(crate) struct Index {
+pub struct Index {
     pub width: f64,
     pub height: f64,
     cols: usize,

@@ -80,7 +80,7 @@ impl canvas::Program<Message> for WikimapiaHoverProgram<'_> {
             hit_place(app,bounds,world).map(|p|p.name.as_str()).filter(|n|!n.trim().is_empty())
         } else {None};
         let name=wiki_name.or_else(|| {
-            let view=crate::garmin_map::Viewport::new(app.cx,app.cy,app.scale,bounds.size())?;
+            let view=crate::garmin_map::viewport(app.cx,app.cy,app.scale,bounds.size())?;
             app.garmin.feature_at(view,pt)
         });
         let Some(name)=name else {return vec![];};

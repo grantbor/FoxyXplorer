@@ -1035,3 +1035,47 @@ cargo test --release --manifest-path foxy-services/Cargo.toml --target-dir foxy/
 cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
 cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
 ```
+
+### D4.3b — Garmin IMG desktop preview
+
+In **Maps** / **Карты**, choose **IMG…** and select a Garmin `.img` file.
+The shared `foxy-services::garmin_render` reader opens the file in a worker.
+Like Iced, opening an IMG preserves the current camera and existing session
+objects; **Fit IMG** / **К IMG** centers and fits the map explicitly. The
+**IMG** button switches back to the last successfully opened map. The IMG,
+OZF2 and four XYZ providers are mutually exclusive. Selecting IMG disables
+network scheduling (already running disk/HTTP work may complete). Switching
+away cancels rendering, not an already requested file open, so the file may
+finish opening without automatically taking over the selected basemap.
+A newer file choice cancels the previous job and supersedes its result.
+If opening fails, the last valid IMG reader is retained; the error is shown
+in the status and console. No IMG file or search sidecar is written.
+
+The shared renderer retains its original tile/label caches and LOD policy.
+Slint only displays complete RGBA frames. The last completed frame follows
+camera motion; at most one older same-scale frame can fill exposed areas.
+The render pipeline uses a single cancellable CPU slot with no backlog of
+camera positions. As in Iced, the render uses logical rather than physical
+pixels, and includes the shared pan reserve where possible. Very wide
+viewports are rendered at reduced density to stay below the IMG size limit,
+while preserving their geographic extent. Slint constructs the image on the
+UI thread. The CPU render timing is logged as `[desktop-img] frame=...` and
+excludes that conversion and GPU upload. While a new frame is being built,
+new territory can briefly be blank and a previous zoom can look soft.
+
+A hover label in the lower-left of the viewport uses the same feature index
+as the Iced renderer. Hit testing uses the displayed image bounds, with the
+original scale restriction; stale zoom labels are not interactive. The
+map's OpenStreetMap / LizaAlert style credits are retained when applicable.
+Use **Refresh map** to rebuild the IMG render caches. A failed view is not
+retried continuously; moving, reselecting IMG or refreshing requests a new
+render. Global search/index sidecars, restoring the chosen IMG at startup,
+and settings integration are deferred to later steps. The camera remains
+bounded to XYZ zoom 0–19. The `garmin-img` feature is enabled in the desktop
+Slint manifest; the existing Iced and Android entrypoints, CI, and workspace
+layout are unchanged.
+
+```sh
+cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+```

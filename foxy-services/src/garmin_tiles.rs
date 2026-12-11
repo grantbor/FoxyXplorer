@@ -1,10 +1,10 @@
 //! Bounded, per-map raster cache for geometry only. Labels remain a single
 //! viewport-wide overlay. Tiles share the exact Mercator scale and TRE LOD.
 use std::{collections::{BTreeMap, BTreeSet}, sync::atomic::AtomicBool};
-use crate::garmin_map::check_cancelled;
+use crate::garmin_render::check_cancelled;
 use garminimg::{SEARCH_BACKGROUND, Rgb, render::{MapRenderer, Profile, View, MAX_RENDER_SIDE}};
 use resvg::tiny_skia::{Color, Pixmap};
-use crate::util::geo::{R, lonlat_of};
+use foxy_core::map::{R, lonlat_of};
 
 const SIDE: i64 = 512;
 // Larger than half of any supported u8 line width or icon dimension. A
@@ -47,7 +47,7 @@ impl Grid {
     }
 }
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct Stats {pub hits:usize,pub misses:usize,pub entries:usize,pub bytes:usize}
+pub struct Stats {pub hits:usize,pub misses:usize,pub entries:usize,pub bytes:usize}
 struct Entry {tile:Pixmap,used:u64}
 // All zoom levels share one LRU budget. The LOD signature prevents mixing
 // geometry selected at different Garmin levels, including across sections.

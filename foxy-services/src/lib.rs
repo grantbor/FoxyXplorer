@@ -6,3 +6,17 @@ mod grid_geometry;
 pub mod local_kit;
 
 pub mod local_raster;
+
+// The IMG pipeline is desktop-oriented and optional for lightweight clients.
+#[cfg(feature = "garmin-img")]
+pub mod garmin_render;
+#[cfg(feature = "garmin-img")]
+pub mod garmin_index;
+#[cfg(feature = "garmin-img")]
+mod garmin_hover;
+#[cfg(feature = "garmin-img")]
+mod garmin_raster;
+#[cfg(feature = "garmin-img")]
+mod garmin_text;
+#[cfg(feature = "garmin-img")]
+mod garmin_tiles;

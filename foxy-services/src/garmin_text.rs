@@ -20,7 +20,7 @@ struct Sprite { pixels: Pixmap, x: i32, y: i32 }
 struct Entry { sprite: Sprite, stamp: u64, bytes: usize }
 
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct Stats {
+pub struct Stats {
     pub hits: usize, pub misses: usize, pub entries: usize, pub bytes: usize,
 }
 #[derive(Default)]

@@ -9,7 +9,7 @@ license = "GPL-3.0-or-later"
 winresource = "0.1"
 [dependencies]
 foxy-core = { version = "0.1.0", path = "../foxy-core" }
-foxy-services = { version = "0.1.0", path = "../foxy-services" }
+foxy-services = { version = "0.1.0", path = "../foxy-services", features = ["garmin-img"] }
 coord = { version = "0.1.0", path = "../coord" }
 declination = { version = "0.1.0", path = "../declination" }
 garminimg = { version = "0.1.0", path = "../garminimg" }
