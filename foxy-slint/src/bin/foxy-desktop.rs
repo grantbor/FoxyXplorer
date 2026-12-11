@@ -1,4 +1,4 @@
-//! D5.1c desktop shell: maps and in-memory batch geodata import.
+//! D5.2 desktop shell: maps, batch geodata import and export.
 
 // Keep the read-only supplemental cache fallback from the experiment.
 #[allow(dead_code)]
@@ -33,6 +33,8 @@ mod desktop_dem;
 mod desktop_wiki;
 #[path = "../desktop_import.rs"]
 mod desktop_import;
+#[path = "../desktop_export.rs"]
+mod desktop_export;
 
 use foxy_core::{
     commands::{VisibilityCommand, apply_track_visibility, apply_waypoint_visibility},
@@ -51,6 +53,7 @@ use desktop_grid::GridDisplay;
 use desktop_dem::DemDisplay;
 use desktop_wiki::WikimapiaDisplay;
 use desktop_import::ImportDisplay;
+use desktop_export::ExportDisplay;
 use foxy_services::wpt_import::{Batch, Resolution, Stats};
 
 slint::include_modules!();
@@ -436,6 +439,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
     ui.set_session_name(preview.name.as_str().into());
     ui.set_session_error("".into());
     ui.set_import_status("".into());
+    ui.set_export_status("".into());
     ui.set_import_dirty(false);
     // Reset both filters only on a successful new session load. No edits to
     // the previous session or its in-flight result may reach the new one.
@@ -458,7 +462,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D5.1c\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE read-only .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Imported objects are in memory only. No session writes or editing.");
+        println!("FoxyXplorer Desktop D5.2\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE read-only .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Geodata export is available. Session writes and editing are not yet available.");
         return Ok(());
     }
     let profile = dirs::config_dir().ok_or_else(|| io::Error::other("no system config directory"))?.join("foxy-slint-dev");
@@ -488,6 +492,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let preview_state = Rc::new(RefCell::new(PreviewState::default()));
     let grids = Rc::new(RefCell::new(GridDisplay::default()));
     let importer = Rc::new(RefCell::new(ImportDisplay::default()));
+    let exporter = Rc::new(RefCell::new(ExportDisplay::default()));
+    let export_kit = Rc::new(RefCell::new(None::<PathBuf>));
     grids.borrow().attach(&ui);
     {
         let state = preview_state.borrow();
@@ -499,7 +505,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => default_camera(),
     };
     let initial = Rc::new(Cell::new(initial));
-    println!("[desktop] D5.1c profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
+    println!("[desktop] D5.2 profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
     let mut cache = DesktopCache::new(root, extra)?;
     ui.set_attribution(desktop_tiles::attribution(BasemapSource::Osm).into());
     let camera = Rc::new(Cell::new(initial.get()));
@@ -590,7 +596,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let last_dir = RefCell::new(opts.session.as_deref().and_then(Path::parent).map(Path::to_path_buf));
         ui.on_open_session(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_import_stage() != 0 { return; }
+            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new()
                 .set_parent(&parent)
@@ -621,9 +627,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let grids = grids.clone();
         let weak = ui.as_weak();
         let last_dir = RefCell::new(None::<PathBuf>);
+        let export_kit = export_kit.clone();
         ui.on_open_kit(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_import_stage() != 0 { return; }
+            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new().set_parent(&parent)
                 .set_title(if ui.get_english() { "Open map kit (read-only)" } else { "Открыть комплект (только чтение)" });
@@ -677,6 +684,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if has_maps { ui.set_network_enabled(false); }
             if let Some(next) = fit { initial.set(next);camera.set(next); }
             *last_dir.borrow_mut() = path.parent().map(Path::to_path_buf);
+            *export_kit.borrow_mut() = Some(path.clone());
             println!("[desktop-ozf] read-only kit opened: {}",path.display());
         });
     }
@@ -746,7 +754,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_toggle_object(move |track,index| {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_import_stage() != 0 { return; }
+            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
             let mut state = state.borrow_mut();
             if state.toggle(track,index) {
                 state.publish_list(&ui,track);
@@ -761,7 +769,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let last_dir = RefCell::new(None::<PathBuf>);
         ui.on_import_files(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_import_stage() != 0 { return; }
+            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new().set_parent(&parent)
                 .set_title(if ui.get_english() { "Import geodata" } else { "Импорт геоданных" })
@@ -781,6 +789,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_import_resolve(move |action| {
             if let Some(ui) = weak.upgrade() {
                 importer.borrow_mut().resolve(&ui, &mut state.borrow_mut(), action);
+            }
+        });
+    }
+    {
+        let exporter = exporter.clone();
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        ui.on_export_files(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
+            exporter.borrow_mut().open(&ui, &state.borrow());
+        });
+    }
+    {
+        let exporter = exporter.clone();
+        let weak = ui.as_weak();
+        ui.on_export_toggle(move |tracks, index| {
+            if let Some(ui) = weak.upgrade().filter(|ui| ui.get_export_stage() == 1) {
+                exporter.borrow().toggle(&ui, tracks, index);
+            }
+        });
+    }
+    {
+        let exporter = exporter.clone();
+        let weak = ui.as_weak();
+        ui.on_export_group(move |tracks, mode| {
+            if let Some(ui) = weak.upgrade().filter(|ui| ui.get_export_stage() == 1) {
+                exporter.borrow().select_group(&ui, tracks, mode);
+            }
+        });
+    }
+    {
+        let exporter = exporter.clone();
+        let weak = ui.as_weak();
+        ui.on_export_cancel(move || {
+            if let Some(ui) = weak.upgrade().filter(|ui| ui.get_export_stage() == 1) {
+                exporter.borrow_mut().cancel(&ui);
+            }
+        });
+    }
+    {
+        let exporter = exporter.clone();
+        let weak = ui.as_weak();
+        ui.on_export_write(move || {
+            let Some(ui) = weak.upgrade().filter(|ui| ui.get_export_stage() == 1) else { return };
+            let Some(plan) = exporter.borrow().plan(ui.get_export_format()) else { return };
+            // Prefer the kit's existing 10-Tracks directory, as in Iced.
+            // Never create a directory or change kit data automatically.
+            let directory = export_kit.borrow().as_ref().map(|kit| {
+                let tracks = kit.join("10-Tracks");
+                if tracks.is_dir() { tracks } else { kit.clone() }
+            }).or_else(|| exporter.borrow().directory());
+            // Do not hold an exporter borrow across a native modal dialog.
+            match desktop_export::choose_destination(&ui, &plan, directory.as_deref()) {
+                Ok(Some(path)) => exporter.borrow_mut().start(&ui, plan, path),
+                Ok(None) => {},
+                Err(error) => ui.set_export_error(error.into()),
             }
         });
     }
@@ -815,7 +880,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let importer = importer.clone();
         ui.window().on_close_requested(move || {
             if let Some(ui) = weak.upgrade() {
-                if ui.get_import_stage() != 0 { return CloseRequestResponse::KeepWindowShown; }
+                if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return CloseRequestResponse::KeepWindowShown; }
                 if !desktop_import::confirm_discard(&ui) { return CloseRequestResponse::KeepWindowShown; }
                 importer.borrow_mut().cancel();
                 remember_normal_size(&ui, &normal_size);
@@ -836,6 +901,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Poll imports even when a basemap has its own early return or the
         // viewport has not yet been laid out. Only this GUI thread installs data.
         importer.borrow_mut().poll(&ui, &mut preview_state.borrow_mut());
+        exporter.borrow_mut().poll(&ui);
         let Some(v) = viewport(&ui) else { return };
         let c = camera.get();
         let source = usize::try_from(ui.get_basemap_index()).ok().and_then(BasemapSource::from_index).unwrap_or(BasemapSource::Osm);

@@ -25,7 +25,7 @@ fn choose<'a>(english: bool, en: &'a str, ru: &'a str) -> &'a str {
     if english { en } else { ru }
 }
 
-// Imported objects remain in memory until the session/export stages. Never
+// Session changes remain in memory until the session-saving stage. Never
 // silently discard them on opening another session or closing the window.
 pub(crate) fn confirm_discard(ui: &DesktopWindow) -> bool {
     if !ui.get_import_dirty() { return true; }
@@ -35,8 +35,8 @@ pub(crate) fn confirm_discard(ui: &DesktopWindow) -> bool {
         .set_level(rfd::MessageLevel::Warning)
         .set_title(choose(english, "Discard imported data?", "Отбросить импортированные данные?"))
         .set_description(choose(english,
-            "Imported objects exist only in memory. Saving is not available in this preview. Discard them?",
-            "Импортированные объекты находятся только в памяти. Сохранение в этой версии пока недоступно. Отбросить их?"))
+            "The session has imported objects. Export does not save the session itself. Discard the unsaved session changes?",
+            "В сессии есть импортированные объекты. Экспорт не сохраняет саму сессию. Отбросить несохранённые изменения?"))
         .set_buttons(rfd::MessageButtons::OkCancel)
         .show() == rfd::MessageDialogResult::Ok
 }
