@@ -1,4 +1,4 @@
-//! D4.4b desktop shell. Online XYZ, local OZF2, Garmin IMG and reference grids.
+//! D4.5b desktop shell. XYZ, OZF2, IMG, reference grids and DEM.
 
 // Keep the read-only supplemental cache fallback from the experiment.
 #[allow(dead_code)]
@@ -27,6 +27,8 @@ mod geometry_tiles;
 mod desktop_overlay;
 #[path = "../desktop_grid.rs"]
 mod desktop_grid;
+#[path = "../desktop_dem.rs"]
+mod desktop_dem;
 
 use foxy_core::{
     commands::{VisibilityCommand, apply_track_visibility, apply_waypoint_visibility},
@@ -42,6 +44,7 @@ use foxy_services::{local_kit, online_tiles::BasemapSource};
 use desktop_ozf::LocalCache;
 use desktop_garmin::GarminCache;
 use desktop_grid::GridDisplay;
+use desktop_dem::DemDisplay;
 
 slint::include_modules!();
 
@@ -189,6 +192,7 @@ struct SessionPreview {
     show_grid: bool,
     show_utm_grid: bool,
     show_grid_labels: bool,
+    show_dem: bool,
     name: String,
     tracks: Vec<Arc<Track>>,
     waypoints: Vec<Arc<Waypoint>>,
@@ -376,6 +380,7 @@ fn read_preview(path: &Path) -> io::Result<SessionPreview> {
         show_grid: session.view.show_grid,
         show_utm_grid: session.view.show_utm_grid,
         show_grid_labels: session.view.show_labels,
+        show_dem: session.view.show_dem,
         kit_overlays: session.kit_overlays,
         track_centers: session.tracks.iter().map(|t| center_of(t.segments.iter()
             .flat_map(|seg| seg.points.iter()).map(|p| (p.lat,p.lon)))).collect(),
@@ -391,6 +396,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
     ui.set_show_grid(preview.show_grid);
     ui.set_show_utm_grid(preview.show_utm_grid);
     ui.set_show_grid_labels(preview.show_grid_labels);
+    ui.set_show_dem(preview.show_dem);
     ui.set_session_camera(preview.camera.is_some());
     ui.set_session_name(preview.name.as_str().into());
     ui.set_session_error("".into());
@@ -414,7 +420,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D4.4b\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE read-only .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nNetwork is off at startup. No session writes or editing.");
+        println!("FoxyXplorer Desktop D4.5b\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE read-only .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ and DEM network access are separately opt-in and off at startup. DEM uses the shared system DEM cache. No session writes or editing.");
         return Ok(());
     }
     let profile = dirs::config_dir().ok_or_else(|| io::Error::other("no system config directory"))?.join("foxy-slint-dev");
@@ -454,13 +460,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => default_camera(),
     };
     let initial = Rc::new(Cell::new(initial));
-    println!("[desktop] D4.4b profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
+    println!("[desktop] D4.5b profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
     let mut cache = DesktopCache::new(root, extra)?;
     ui.set_attribution(desktop_tiles::attribution(BasemapSource::Osm).into());
     let camera = Rc::new(Cell::new(initial.get()));
     let refresh = Rc::new(Cell::new(false));
     let local_cache = Rc::new(RefCell::new(None::<LocalCache>));
     let garmin_cache = Rc::new(RefCell::new(GarminCache::default()));
+    let dem = Rc::new(RefCell::new(DemDisplay::new(&ui)?));
     let rows = Rc::new(VecModel::<DesktopTile>::default());
     ui.set_tiles(rows.clone().into());
     // Present existing IMG frames directly on camera input by default.
@@ -471,6 +478,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let garmin_cache = garmin_cache.clone();
         let preview_state = preview_state.clone();
         let grids = grids.clone();
+        let dem = dem.clone();
         let rows = rows.clone();
         let img_perf = img_perf.clone();
         let event_camera = !opts.img_timer_camera;
@@ -482,6 +490,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut presented = false;
             if event_camera {
                 if let Some(v) = viewport(ui) {
+                    // DEM is viewport-specific: hide/cancel its old image in
+                    // the same callback that moves the cached IMG frame.
+                    if ui.get_show_dem() { dem.borrow_mut().observe(ui, v, next, false); }
                     presented = garmin_cache.borrow_mut().present_camera(ui, &rows, v, next);
                     if presented {
                         // Both layers follow the same camera in one callback.
@@ -727,6 +738,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         preview_state.borrow_mut().update_geometry(&ui,v,c);
         grids.borrow_mut().update(&ui,v,c,local_cache.borrow().as_ref());
         let reload = refresh.replace(false);
+        // Independent terrain overlay: poll before the IMG/OZF early returns.
+        dem.borrow_mut().update(&ui, v, c, reload);
         // Garmin uses the same basemap image model, never a network overlay.
         // Poll file-open jobs even when another map has been selected.
         garmin_cache.borrow_mut().update(&ui,&rows,v,c,reload);
@@ -861,7 +874,7 @@ mod tests {
             view: SessionView {
                 cx: view.cx, cy: view.cy, scale: view.scale, active: 0,
                 show_grid: true, show_utm_grid: false, show_labels: true,
-                show_wiki: true, show_area_labels: true, show_dem: false,
+                show_wiki: true, show_area_labels: true, show_dem: true,
                 format_str: "Decimal".into(), window_size: None, window_pos: None,
             },
             tracks: vec![Arc::new(Track {
@@ -912,6 +925,7 @@ mod tests {
         let preview = read_preview(&path).unwrap();
         assert_eq!(preview.name, "preview.foxy");
         assert!(preview.show_grid && !preview.show_utm_grid && preview.show_grid_labels);
+        assert!(preview.show_dem);
         assert!(preview.kit_overlays.is_none());
         assert_eq!(preview.tracks.len(), 4);
         assert_eq!(preview.tracks[0].name.as_str(), "Маршрут");

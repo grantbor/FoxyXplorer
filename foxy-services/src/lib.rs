@@ -21,3 +21,7 @@ mod garmin_raster;
 mod garmin_text;
 #[cfg(feature = "garmin-img")]
 mod garmin_tiles;
+
+// Copernicus DEM is optional for clients without terrain overlays.
+#[cfg(feature = "dem")]
+pub mod dem;

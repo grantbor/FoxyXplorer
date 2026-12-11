@@ -1,4 +1,4 @@
-// D4.4b: desktop shell. The S1/S2/S3 benchmark windows remain separate.
+// D4.5b: desktop shell. The S1/S2/S3 benchmark windows remain separate.
 import { Button, ComboBox, LineEdit, ListView, Palette } from "std-widgets.slint";
 
 export struct DesktopTile {
@@ -14,6 +14,11 @@ export struct DesktopGridLabel {
     top: float,
     label-width: float,
     label-height: float,
+    text: string,
+}
+
+export struct DesktopDemTick {
+    fraction: float,
     text: string,
 }
 
@@ -112,7 +117,7 @@ component ObjectList inherits Rectangle {
 }
 
 export component DesktopWindow inherits Window {
-    title: "FoxyXplorer — Desktop / D4.4b";
+    title: "FoxyXplorer — Desktop / D4.5b";
     preferred-width: 1200px;
     preferred-height: 800px;
     min-width: 860px;
@@ -131,6 +136,18 @@ export component DesktopWindow inherits Window {
     in property <[DesktopTile]> tiles;
     in property <[DesktopTile]> geometry-tiles;
     in property <[DesktopTile]> waypoint-images;
+    in-out property <bool> show-dem: false;
+    in-out property <bool> dem-online: false;
+    in property <bool> dem-ready;
+    in property <image> dem-image;
+    in property <image> dem-palette;
+    in property <[DesktopDemTick]> dem-ticks;
+    in property <float> dem-legend-height;
+    in property <float> dem-legend-top;
+    in property <float> dem-legend-width;
+    in property <float> dem-legend-bar-width;
+    in property <string> dem-status;
+    in property <string> dem-elevation;
     in-out property <bool> show-grid: true;
     in-out property <bool> show-utm-grid: false;
     in-out property <bool> show-grid-labels: true;
@@ -280,13 +297,19 @@ export component DesktopWindow inherits Window {
                     source: tile.picture;
                     image-fit: fill;
                 }
-                if root.tile-ready == 0 : Text {
+                if root.tile-ready == 0 && !(root.show-dem && root.dem-ready) : Text {
                     width: parent.width - 16px;
                     x: 8px;
                     y: 8px;
                     color: root.dark-mode ? #e4e9e4 : #35433d;
                     text: root.garmin-active ? (root.garmin-opening ? (root.english ? "Opening Garmin IMG…" : "Открытие Garmin IMG…") : root.tile-pending > 0 ? (root.english ? "Rendering IMG…" : "Отрисовка IMG…") : root.garmin-error != "" ? (root.english ? "Cannot display IMG · see status" : "Не удалось отобразить IMG · см. статус") : (root.english ? "No IMG at this view · Fit IMG" : "Нет IMG в этой области · К IMG")) : root.local-active ? (root.local-limited ? (root.english ? "Too many local blocks · zoom in" : "Слишком много блоков · увеличьте масштаб") : root.tile-pending > 0 ? (root.english ? "Reading OZF2…" : "Чтение OZF2…") : root.tile-failed > 0 ? (root.english ? "Cannot decode OZF2 blocks" : "Не удалось прочитать блоки OZF2") : (root.english ? "No local raster at this view" : "Нет локального растра в этой области")) : root.provider-pause ? (root.english ? "OpenTopoMap: provider cooldown" : "OpenTopoMap: пауза сервера") : root.tile-pending > 0 ? (root.network-enabled ? (root.english ? "Loading map…" : "Загрузка карты…") : (root.english ? "Reading local tiles…" : "Чтение локальных тайлов…")) : (root.network-enabled ? (root.english ? "Tiles unavailable · retry or refresh" : "Тайлы недоступны · ожидание или обновление") : (root.english ? "No local tiles · enable network in Maps" : "Нет локальных тайлов · включите сеть в разделе Карты"));
                     wrap: word-wrap;
+                }
+                // DEM colours are translucent, above the basemap but below
+                // all user geometry. Only a fully prepared viewport is shown.
+                if root.show-dem && root.dem-ready : Image {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    source: root.dem-image; image-fit: fill;
                 }
                 for tile in root.geometry-tiles : Image {
                     x: tile.left * 1px; y: tile.top * 1px;
@@ -345,6 +368,50 @@ export component DesktopWindow inherits Window {
                         width: parent.width; height: parent.height;
                         text: label.text; color: white; font-size: 12px; font-family: "monospace";
                         horizontal-alignment: center; vertical-alignment: center;
+                    }
+                }
+                if root.show-dem && root.dem-ready && root.dem-legend-height > 0 : Rectangle {
+                    width: root.dem-legend-width * 1px;
+                    height: root.dem-legend-height * 1px + 20px;
+                    x: max(0px, parent.width - self.width - 5px);
+                    y: root.dem-legend-top * 1px - 10px;
+                    background: #0d0f14c7;
+                    Image {
+                        x: 6px; y: 10px;
+                        width: root.dem-legend-bar-width * 1px;
+                        height: root.dem-legend-height * 1px;
+                        source: root.dem-palette; image-fit: fill;
+                    }
+                    for tick in root.dem-ticks : Rectangle {
+                        x: 6px + root.dem-legend-bar-width * 1px;
+                        y: 10px + tick.fraction * root.dem-legend-height * 1px - 8px;
+                        width: parent.width - self.x; height: 16px;
+                        Rectangle { x: 0px; y: 8px; width: 4px; height: 1px; background: white; }
+                        Text {
+                            x: 5px; width: parent.width - 5px; height: parent.height;
+                            text: tick.text; color: white; font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                if root.show-dem && root.dem-ready : Rectangle {
+                    width: min(parent.width - 8px, 360px); height: 20px;
+                    x: parent.width - self.width - 4px; y: parent.height - self.height - 4px;
+                    background: #00000099;
+                    Text {
+                        x: 4px; width: parent.width - 8px; height: parent.height;
+                        text: "Copernicus DEM GLO-30 © DLR / Airbus — EU / ESA";
+                        color: white; font-size: 11px; vertical-alignment: center; overflow: elide;
+                    }
+                }
+                if root.show-dem && (root.dem-status != "" || root.dem-elevation != "") : Rectangle {
+                    x: 4px; y: parent.height - self.height - 28px;
+                    width: min(parent.width - 8px, 380px); height: 24px;
+                    background: #0d0f14c7;
+                    Text {
+                        x: 5px; width: parent.width - 10px; height: parent.height;
+                        text: root.dem-elevation != "" ? root.dem-elevation : root.dem-status;
+                        color: white; font-size: 12px; vertical-alignment: center; overflow: elide;
                     }
                 }
                 if root.garmin-active && root.map-hover && root.garmin-hover-text != "" : Rectangle {
@@ -505,6 +572,18 @@ export component DesktopWindow inherits Window {
                                 text: root.garmin-opening ? (root.english ? "Opening IMG…" : "Открытие IMG…") : root.garmin-name;
                                 color: Palette.alternate-foreground; font-size: 12px; overflow: elide;
                             }
+                            HorizontalLayout {
+                                spacing: 3px;
+                                Button {
+                                    text: (root.show-dem ? "● " : "○ ") + "DEM";
+                                    clicked => { root.show-dem = !root.show-dem; }
+                                }
+                                Button {
+                                    text: (root.dem-online ? "● " : "○ ") + (root.english ? "DEM net" : "Сеть DEM");
+                                    enabled: root.show-dem;
+                                    clicked => { root.dem-online = !root.dem-online; }
+                                }
+                            }
                             if root.provider-pause : Text { text: root.english ? "Provider cooldown" : "Пауза сервера"; color: Palette.alternate-foreground; font-size: 12px; }
                         }
                     }
@@ -545,7 +624,7 @@ export component DesktopWindow inherits Window {
         }
         Text {
             color: Palette.foreground;
-            text: root.session-name == "" ? (root.english ? "D4.4b · empty session · Open session to preview geometry" : "D4.4b · пустая сессия · Открыть сессию для просмотра геометрии") : (root.english ? "Session preview (no writes): " : "Просмотр сессии (без записи): ") + root.session-name + (root.session-camera ? "" : (root.english ? " · default camera (outside XYZ range)" : " · исходная камера (вне диапазона XYZ)"));
+            text: root.session-name == "" ? (root.english ? "D4.5b · empty session · Open session to preview geometry" : "D4.5b · пустая сессия · Открыть сессию для просмотра геометрии") : (root.english ? "Session preview (no writes): " : "Просмотр сессии (без записи): ") + root.session-name + (root.session-camera ? "" : (root.english ? " · default camera (outside XYZ range)" : " · исходная камера (вне диапазона XYZ)"));
             overflow: elide;
             font-size: 12px;
         }
@@ -579,7 +658,7 @@ export component DesktopWindow inherits Window {
                 text: (root.geometry-raster ? (root.english ? "Raster · " : "Растр · ") : (root.english ? "Geometry · " : "Гео · ")) + root.geometry-info + (root.geometry-waiting ? " · …" : "");
                 color: Palette.foreground; font-size: 12px;
             }
-            Text { text: "FoxyXplorer · D4.4b"; color: Palette.foreground; font-size: 12px; }
+            Text { text: "FoxyXplorer · D4.5b"; color: Palette.foreground; font-size: 12px; }
         }
         Text { text: root.attribution; color: Palette.foreground; font-size: 11px; wrap: word-wrap; }
     }

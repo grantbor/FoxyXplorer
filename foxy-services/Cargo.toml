@@ -7,8 +7,11 @@ publish = false
 
 [features]
 garmin-img = ["dep:garminimg", "dep:resvg"]
+dem = ["dep:rusty_tiff", "dep:dirs", "tokio/fs", "tokio/rt", "tokio/macros"]
 
 [dependencies]
+rusty_tiff = { version = "=0.1.8", default-features = false, optional = true }
+dirs = { version = "5", optional = true }
 garminimg = { path = "../garminimg", optional = true }
 resvg = { version = "0.48", optional = true }
 foxy-core = { path = "../foxy-core" }
