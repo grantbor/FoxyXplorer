@@ -41,6 +41,12 @@ mod desktop_session;
 mod desktop_autosave;
 #[path = "../desktop_maps.rs"]
 mod desktop_maps;
+#[path = "../desktop_properties.rs"]
+mod desktop_properties;
+#[path = "../desktop_waypoint_properties.rs"]
+mod desktop_waypoint_properties;
+#[path = "../desktop_waypoint_labels.rs"]
+mod desktop_waypoint_labels;
 
 use foxy_core::{
     commands::{VisibilityCommand, apply_track_visibility, apply_waypoint_visibility},
@@ -281,6 +287,9 @@ struct PreviewState {
     track_rows: Rc<VecModel<DesktopObject>>,
     waypoint_rows: Rc<VecModel<DesktopObject>>,
     rebuild_after: Option<Instant>,
+    track_edit: Option<desktop_properties::TrackEdit>,
+    waypoint_edit: Option<desktop_waypoint_properties::WaypointEdit>,
+    waypoint_labels: desktop_waypoint_labels::LabelLayer,
 }
 
 impl PreviewState {
@@ -303,6 +312,7 @@ impl PreviewState {
         self.track_centers = self.tracks.iter().map(|t| center_of(t.segments.iter()
             .flat_map(|seg| seg.points.iter()).map(|p| (p.lat,p.lon)))).collect();
         self.waypoint_centers = self.waypoints.iter().map(|w| center_of([(w.lat,w.lon)])).collect();
+        self.waypoint_labels.invalidate();
         Ok(stats)
     }
 
@@ -352,6 +362,7 @@ impl PreviewState {
                 VisibilityCommand::Set { id: w.id, visible: !w.visible }
             };
             apply_waypoint_visibility(&mut self.waypoints, command);
+            self.waypoint_labels.invalidate();
         }
         true
     }
@@ -393,6 +404,8 @@ impl PreviewState {
     }
 
     fn update_geometry(&mut self, ui: &DesktopWindow, v: Viewport, c: Camera) {
+        // Labels follow the current camera even while line tiles are pending.
+        self.waypoint_labels.update(&self.waypoints, self.waypoint_edit.as_ref(), v, c);
         if self.rebuild_after.is_some() || self.pending_overlay.is_some() {
             if let Some(overlay) = self.overlay.as_mut() { overlay.reproject_held(v,c); }
             if let Some(deadline) = self.rebuild_after {
@@ -401,7 +414,14 @@ impl PreviewState {
                 if !idle || !pending_idle || Instant::now() < deadline { return; }
                 self.rebuild_after = None;
                 self.pending_overlay = None;
-                match geometry::Geometry::from_session_objects(&self.tracks,&self.waypoints) {
+                let geometry = if let Some(edit) = &self.track_edit {
+                    let mut tracks = self.tracks.clone();
+                    if let Some(track) = tracks.iter_mut().find(|t| t.id == edit.id()) {
+                        *track = edit.render_track().clone();
+                    }
+                    geometry::Geometry::from_session_objects(&tracks, &[])
+                } else { geometry::Geometry::from_session_objects(&self.tracks, &[]) };
+                match geometry {
                     Ok(g) => self.pending_overlay = Some(desktop_overlay::Overlay::new(g)),
                     Err(e) => { self.replace_overlay(ui, Err(e)); return; }
                 }
@@ -441,7 +461,8 @@ fn preview_from_session(path: &Path, mut session: Session) -> SessionPreview {
         track_centers: session.tracks.iter().map(|t| center_of(t.segments.iter()
             .flat_map(|seg| seg.points.iter()).map(|p| (p.lat,p.lon)))).collect(),
         waypoint_centers: session.waypoints.iter().map(|w| center_of([(w.lat,w.lon)])).collect(),
-        geometry: geometry::Geometry::from_session_objects(&session.tracks,&session.waypoints),
+        // The native label layer owns waypoint presentation, not raster geometry.
+        geometry: geometry::Geometry::from_session_objects(&session.tracks,&[]),
         tracks: std::mem::take(&mut session.tracks),
         waypoints: std::mem::take(&mut session.waypoints),
         metadata: session,
@@ -473,6 +494,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
     state.next_id = preview.next_id;
     state.tracks = preview.tracks;
     state.waypoints = preview.waypoints;
+    state.waypoint_labels.clear();
     state.track_centers = preview.track_centers;
     state.waypoint_centers = preview.waypoint_centers;
     state.tracks_query.clear();
@@ -489,7 +511,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D5.3c\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Editing is not yet available.");
+        println!("FoxyXplorer Desktop D5.4d.2b\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Track name and basic style editing are available; geometry editing is not yet available.");
         return Ok(());
     }
     let profile = dirs::config_dir().ok_or_else(|| io::Error::other("no system config directory"))?.join("foxy-slint-dev");
@@ -526,6 +548,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state = preview_state.borrow();
         ui.set_tracks(state.track_rows.clone().into());
         ui.set_waypoints(state.waypoint_rows.clone().into());
+        state.waypoint_labels.attach(&ui);
     }
     let (mut autosave, recovered, startup_notice) = desktop_autosave::DesktopAutosave::open(&profile, opts.autosave_test)?;
     let map_preferences = MapPreferences::load(&profile);
@@ -562,7 +585,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else { default_camera() };
     let autosave = Rc::new(RefCell::new(autosave));
     let initial = Rc::new(Cell::new(initial));
-    println!("[desktop] D5.3c profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
+    println!("[desktop] D5.4b.1 profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
     let mut cache = DesktopCache::new(root, extra)?;
     ui.set_attribution(desktop_tiles::attribution(BasemapSource::Osm).into());
     let camera = Rc::new(Cell::new(initial.get()));
@@ -688,7 +711,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let profile = profile.clone();
         ui.on_open_session(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
+            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new()
                 .set_parent(&parent)
@@ -731,7 +754,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let export_kit = export_kit.clone();
         ui.on_open_kit(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
+            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new().set_parent(&parent)
                 .set_title(if ui.get_english() { "Open map kit (read-only)" } else { "Открыть комплект (только чтение)" });
@@ -765,7 +788,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_save_session(move || {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
+            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let previous = state.borrow().session_path.clone();
             let kit_path = export_kit.borrow().clone();
             let result = (|| -> io::Result<Option<PathBuf>> {
@@ -863,13 +886,152 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_toggle_object(move |track,index| {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
+            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let mut state = state.borrow_mut();
             if state.toggle(track,index) {
                 state.publish_list(&ui,track);
-                state.invalidate_geometry(&ui);
+                if track { state.invalidate_geometry(&ui); }
                 ui.set_import_dirty(true);
             }
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        ui.on_open_track_properties(move |index| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            let mut state = state.borrow_mut();
+            let Some(track) = usize::try_from(index).ok().and_then(|i| state.tracks.get(i)).cloned() else { return; };
+            let edit = desktop_properties::TrackEdit::new(track);
+            edit.publish(&ui, None);
+            ui.set_prop_waypoint(false);
+            ui.set_prop_fill_page(false);
+            ui.set_prop_error("".into());
+            state.track_edit = Some(edit);
+            ui.set_prop_active(true);
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        ui.on_edit_track_property(move |field, value| {
+            let Some(ui) = weak.upgrade() else { return; };
+            let mut state = state.borrow_mut();
+            let Some(edit) = state.track_edit.as_mut() else { return; };
+            let old_style = edit.render_style();
+            let accepted = desktop_properties::input(field, value.as_str()).is_some_and(|input| edit.edit(input));
+            if accepted {
+                let redraw = old_style != edit.render_style();
+                edit.publish(&ui, (field == 6).then_some(value.as_str()));
+                ui.set_prop_error("".into());
+                if redraw { state.invalidate_geometry(&ui); }
+            } else {
+                ui.set_prop_error((if ui.get_english() { "Invalid value; correct it or cancel." } else { "Недопустимое значение; исправьте его или отмените изменения." }).into());
+            }
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        let autosave = autosave.clone();
+        ui.on_finish_track_properties(move |apply| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if apply && !ui.get_prop_error().is_empty() { return; }
+            let mut state = state.borrow_mut();
+            let Some(edit) = state.track_edit.take() else { return; };
+            let redraw_on_discard = edit.visual_change();
+            if apply && edit.commit(&mut state.tracks) {
+                state.publish_list(&ui, true);
+                ui.set_import_dirty(true);
+                ui.set_session_save_status("".into());
+                autosave.borrow_mut().request_soon();
+                // The pending preview already represents the committed style.
+            } else if redraw_on_discard {
+                // Retire any obsolete preview render jobs on cancellation.
+                state.invalidate_geometry(&ui);
+            }
+            ui.set_prop_active(false);
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        let camera = camera.clone();
+        ui.on_open_waypoint_properties(move |index| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            let mut state = state.borrow_mut();
+            let Some(waypoint) = usize::try_from(index).ok().and_then(|i| state.waypoints.get(i)).cloned() else { return; };
+            // The desktop Iced editor uses the magnetic declination at the
+            // map centre. Freeze it while the modal editor is open.
+            let (lat, lon) = camera.get().lat_lon();
+            let (year, ordinal) = foxy_services::calendar::local_today();
+            let declination = declination::declination_deg(lat, lon, year, ordinal).unwrap_or(f64::NAN);
+            let edit = desktop_waypoint_properties::WaypointEdit::new(waypoint, declination);
+            edit.publish(&ui);
+            state.waypoint_edit = Some(edit);
+            ui.set_prop_waypoint(true);
+            ui.set_prop_active(true);
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        let grids = grids.clone();
+        ui.on_edit_waypoint_property(move |field, value| {
+            let Some(ui) = weak.upgrade() else { return; };
+            let mut state = state.borrow_mut();
+            let Some(edit) = state.waypoint_edit.as_mut() else { return; };
+            let old = edit.render_style();
+            let accepted = if field == 2 {
+                edit.edit_coordinates(value.as_str(), grids.borrow().active_grid())
+            } else { edit.edit(field, value.as_str()) };
+            if accepted {
+                let next = edit.render_style();
+                if (old.0, old.1) != (next.0, next.1) { edit.publish_elevation(&ui); }
+                edit.publish_colors(&ui);
+                edit.publish_error(&ui);
+                if old != next { state.waypoint_labels.invalidate(); }
+            } else { edit.publish_error(&ui); }
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        ui.on_edit_waypoint_category(move |index| {
+            let Some(ui) = weak.upgrade() else { return; };
+            let mut state = state.borrow_mut();
+            let Some(edit) = state.waypoint_edit.as_mut() else { return; };
+            let old = edit.render_style();
+            if edit.category(index) {
+                let redraw = old != edit.render_style();
+                edit.publish_category(&ui);
+                if redraw { state.waypoint_labels.invalidate(); }
+            }
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        let autosave = autosave.clone();
+        ui.on_finish_waypoint_properties(move |apply| {
+            let Some(ui) = weak.upgrade() else { return; };
+            let mut state = state.borrow_mut();
+            if apply && state.waypoint_edit.as_ref().is_some_and(|edit| !edit.valid()) { return; }
+            let Some(edit) = state.waypoint_edit.take() else { return; };
+            let redraw_on_discard = edit.visual_change();
+            if apply && edit.commit(&mut state.waypoints) {
+                state.waypoint_centers = state.waypoints.iter().map(|w| center_of([(w.lat, w.lon)])).collect();
+                state.publish_list(&ui, false);
+                ui.set_import_dirty(true);
+                ui.set_session_save_status("".into());
+                autosave.borrow_mut().request_soon();
+            } else if redraw_on_discard {
+                state.waypoint_labels.invalidate();
+            }
+            ui.set_prop_active(false);
+            ui.set_prop_waypoint(false);
         });
     }
     {
@@ -879,7 +1041,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let last_dir = RefCell::new(None::<PathBuf>);
         ui.on_import_files(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
+            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new().set_parent(&parent)
                 .set_title(if ui.get_english() { "Import geodata" } else { "Импорт геоданных" })
@@ -908,7 +1070,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_export_files(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
+            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             exporter.borrow_mut().open(&ui, &state.borrow());
         });
     }
@@ -993,7 +1155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let garmin_cache = garmin_cache.clone();
         ui.window().on_close_requested(move || {
             if let Some(ui) = weak.upgrade() {
-                if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return CloseRequestResponse::KeepWindowShown; }
+                if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return CloseRequestResponse::KeepWindowShown; }
                 let maps = MapPreferences::capture(&ui, &garmin_cache.borrow());
                 let result = autosave.borrow_mut().flush(&ui, capture_session(&ui, true), maps);
                 if let Err(error) = result {
@@ -1245,7 +1407,7 @@ mod tests {
         assert_eq!(preview.waypoints[0].name.as_str(), "Точка");
         assert!(preview.waypoints[0].visible);
         let g = preview.geometry.unwrap();
-        assert_eq!((g.tracks,g.polygons,g.vertices,g.waypoints), (1,1,5,1));
+        assert_eq!((g.tracks,g.polygons,g.vertices,g.waypoints), (1,1,5,0));
         assert!(g.has_polygon_parts());
         assert!(preview.track_centers[0].is_none());
         let mut state = PreviewState { session_metadata: Some(preview.metadata), session_path: Some(preview.source_path),

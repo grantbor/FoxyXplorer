@@ -10,3 +10,10 @@ pub mod commands;
 pub mod search_text;
 
 pub mod track_style;
+
+pub mod properties;
+
+pub mod waypoint_categories;
+pub mod coordinates;
+
+pub mod waypoint_label;

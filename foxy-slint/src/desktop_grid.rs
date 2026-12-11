@@ -178,8 +178,12 @@ impl GridDisplay {
 
     // The FIT Locations importer must see the exact active reference nodes,
     // including a portable grid loaded from the session. Visibility is irrelevant.
+    pub(crate) fn active_grid(&self) -> Option<&grid::Grid> {
+        self.current().and_then(|g| g.source.as_ref())
+    }
+
     pub(crate) fn import_grid(&self) -> Option<grid::Grid> {
-        self.current().and_then(|g| g.source.clone())
+        self.active_grid().cloned()
     }
 
     pub(crate) fn set_session(&mut self, embedded:Option<KitOverlays>) {

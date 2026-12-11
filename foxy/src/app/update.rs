@@ -11,7 +11,8 @@ use crate::domain;
 use crate::io;
 use crate::wpt_import::{Batch, Resolution};
 use crate::session;
-use crate::util::coords::{build_template, date_offset, parse_coords};
+use crate::util::coords::{date_offset, parse_coords};
+use foxy_core::properties::{self, TrackPropertyEdit, WaypointPropertyEdit};
 use crate::util::geo::lonlat_of;
 use crate::{load_kit, save_session};
 
@@ -4306,17 +4307,8 @@ impl App {
                 if let Some(t) = self.tracks.iter().find(|t| t.id == id) {
                     // 1. Сначала извлекаем и клонируем всё, что нужно
                     let backup = t.as_ref().clone();
-                    let mut draft = backup.props.clone();
-                    // Importers may store the name without populating template fields.
-                    let recognized = crate::util::coords::parse_named_track(&draft.description);
-                    if let Some(named) = recognized {
-                        draft.date_str = named.date_str;
-                        draft.callsign = named.callsign;
-                        draft.num1 = named.num1;
-                        draft.num2 = named.num2;
-                        draft.suffix = named.suffix;
-                    }
-                    
+                    let draft = properties::track_draft(&backup);
+
                     // The preview is committed to history only when accepted.
                     self.track_backup = if self.readonly_track(id) { None } else { Some(backup) };
                     self.modal = Some(Modal::TrackProps { track_id: id, draft });
@@ -4684,131 +4676,46 @@ impl App {
             return;
         }
 
-        match m {
-            Message::DraftDescChanged(s) => {
-                let mut tid = None;
-                if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal {
-                    draft.description = s;
-                    // Synchronize fields when an entire valid name was typed/pasted.
-                    if let Some(named) = crate::util::coords::parse_named_track(&draft.description) {
-                        draft.date_str = named.date_str;
-                        draft.callsign = named.callsign;
-                        draft.num1 = named.num1;
-                        draft.num2 = named.num2;
-                        draft.suffix = named.suffix;
-                    }
-                    tid = Some(*track_id);
-                }
-                if let Some(id) = tid { self.update_track_preview(id); }
-            }
-            Message::DraftDateChanged(s) => {
-                let mut tid = None;
-                if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal {
-                    draft.date_str = s;
-                    draft.description = build_template(draft);
-                    tid = Some(*track_id);
-                }
-                if let Some(id) = tid { self.update_track_preview(id); }
-            }
-            Message::DraftCallsignChanged(cs) => {
-                let mut tid = None;
-                if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal {
-                    draft.callsign = cs.clone();
-                    crate::util::coords::apply_callsign_style(draft, &cs);
-                    draft.description = build_template(draft);
-                    tid = Some(*track_id);
-                }
-                if let Some(id) = tid { self.update_track_preview(id); }
-            }
-            Message::DraftNum1Changed(s) => {
-                let mut tid = None;
-                if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal {
-                    if let Ok(n) = s.parse::<u32>() { draft.num1 = n; draft.description = build_template(draft); tid = Some(*track_id); }
-                }
-                if let Some(id) = tid { self.update_track_preview(id); }
-            }
-            Message::DraftNum2Changed(s) => {
-                let mut tid = None;
-                if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal {
-                    draft.num2 = s.parse::<u32>().ok(); draft.description = build_template(draft); tid = Some(*track_id);
-                }
-                if let Some(id) = tid { self.update_track_preview(id); }
-            }
-            Message::DraftSuffixChanged(s) => {
-                let mut tid = None;
-                if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal {
-                    draft.suffix = s; draft.description = build_template(draft); tid = Some(*track_id);
-                }
-                if let Some(id) = tid { self.update_track_preview(id); }
-            }
-            Message::DraftDateToday => {
-                let mut tid = None;
-                if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal {
-                    draft.date_str = date_offset(0); draft.description = build_template(draft); tid = Some(*track_id);
-                }
-                if let Some(id) = tid { self.update_track_preview(id); }
-            }
-            Message::DraftDateYesterday => {
-                let mut tid = None;
-                if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal {
-                    draft.date_str = date_offset(-1); draft.description = build_template(draft); tid = Some(*track_id);
-                }
-                if let Some(id) = tid { self.update_track_preview(id); }
-            }
+        use TrackPropertyEdit as Edit;
+        let edit = match m {
+            Message::DraftDescChanged(s) => Edit::Description(s),
+            Message::DraftDateChanged(s) => Edit::Date(s),
+            Message::DraftCallsignChanged(s) => Edit::Callsign(s),
+            Message::DraftNum1Changed(s) => Edit::Num1(s),
+            Message::DraftNum2Changed(s) => Edit::Num2(s),
+            Message::DraftSuffixChanged(s) => Edit::Suffix(s),
+            Message::DraftDateToday => Edit::Date(date_offset(0)),
+            Message::DraftDateYesterday => Edit::Date(date_offset(-1)),
             Message::DraftColorChanged(c) => {
-                let mut tid = None;
-                if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal {
-                    // Check the actual name, not whether this track was renamed in Foxy.
-                    // A prohibited click on an ordinary callsign keeps its previous color.
-                    draft.line_color = crate::util::coords::requested_track_color(
-                        &draft.description, draft.line_color, c,
-                    );
-                    tid = Some(*track_id);
-                }
                 self.show_color_picker = None;
-                if let Some(id) = tid { self.update_track_preview(id); }
+                Edit::LineColor(c)
             }
-
             Message::DraftFillColorChanged(c) => {
-                let mut tid = None;
-                if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal {
-                    draft.fill_color = c;
-                    tid = Some(*track_id);
-                }
-                self.show_color_picker = None;   // ← ЭТО, скорее всего, отсутствует
-                if let Some(id) = tid { self.update_track_preview(id); }
+                self.show_color_picker = None;
+                Edit::FillColor(c)
             }
-            Message::DraftWidthChanged(s) => {
-                let mut tid = None;
-                if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal {
-                    if let Ok(w) = s.parse::<f32>() { draft.line_width = w; tid = Some(*track_id); }
-                }
-                if let Some(id) = tid { self.update_track_preview(id); }
-            }
-            Message::DraftStyleChanged(s) => {
-                let mut tid = None;
-                if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal { draft.line_style = s; tid = Some(*track_id); }
-                if let Some(id) = tid { self.update_track_preview(id); }
-            }
-            Message::DraftTypeChanged(t) => {
-                let mut tid = None;
-                if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal { draft.poly_type = t; tid = Some(*track_id); }
-                if let Some(id) = tid { self.update_track_preview(id); }
-            }
-            Message::DraftFillTypeChanged(t) => {
-                let mut tid = None;
-                if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal { draft.fill_type = t; tid = Some(*track_id); }
-                if let Some(id) = tid { self.update_track_preview(id); }
-            }
+            Message::DraftWidthChanged(s) => Edit::Width(s),
+            Message::DraftStyleChanged(s) => Edit::LineStyle(s),
+            Message::DraftTypeChanged(t) => Edit::PolyType(t),
+            Message::DraftFillTypeChanged(t) => Edit::FillType(t),
             Message::ToggleColorPicker(kind) => {
                 self.show_color_picker = if self.show_color_picker == Some(kind) {
                     None
                 } else {
                     Some(kind)
                 };
+                return;
             }
-            _ => {}
-        }
+            _ => return,
+        };
+        let id = match &mut self.modal {
+            Some(Modal::TrackProps { track_id, draft }) => {
+                if !properties::edit_track_draft(draft, edit) { return; }
+                *track_id
+            }
+            _ => return,
+        };
+        self.update_track_preview(id);
     }
 
     // =========================================================================
@@ -5156,100 +5063,50 @@ impl App {
             return;
         }
 
-        match m {
-            Message::DraftWpNameChanged(s) => {
-                let mut tid = None;
-                if let Some(Modal::WaypointProps { waypoint_id, draft, .. }) = &mut self.modal {
-                    draft.name = s; tid = Some(*waypoint_id);
-                }
-                if let Some(id) = tid { self.update_waypoint_preview(id); }
-            }
-            Message::DraftWpDescChanged(s) => {
-                let mut tid = None;
-                if let Some(Modal::WaypointProps { waypoint_id, draft, .. }) = &mut self.modal {
-                    draft.description = Some(s); tid = Some(*waypoint_id);
-                }
-                if let Some(id) = tid { self.update_waypoint_preview(id); }
-            }
-            Message::DraftWpEleChanged(s) => {
-                let mut tid = None;
-                if let Some(Modal::WaypointProps { waypoint_id, draft, .. }) = &mut self.modal {
-                    draft.ele = s.parse::<f64>().ok(); tid = Some(*waypoint_id);
-                }
-                if let Some(id) = tid { self.update_waypoint_preview(id); }
-            }
+        use WaypointPropertyEdit as Edit;
+        let edit = match m {
+            Message::DraftWpNameChanged(s) => Edit::Name(s),
+            Message::DraftWpDescChanged(s) => Edit::Description(s),
+            Message::DraftWpEleChanged(s) => Edit::Elevation(s),
             Message::DraftWpCategoryChanged(name) => {
-                let mut tid = None;
-                if let Some(Modal::WaypointProps { waypoint_id, draft, .. }) = &mut self.modal {
-                    let category = crate::util::waypoint_categories::all()
-                        .iter().find(|category| category.name == name);
-                    draft.category_code = category.map(|category| category.code.clone());
-                    // Категория задаёт цвет по умолчанию, но дальше его можно сменить вручную.
-                    if let Some(color) = category.and_then(|category| category.color) {
-                        draft.bg_color = color;
-                    }
-                    tid = Some(*waypoint_id);
+                let category = crate::util::waypoint_categories::all()
+                    .iter().find(|category| category.name == name);
+                Edit::Category {
+                    code: category.map(|category| category.code.clone()),
+                    color: category.and_then(|category| category.color),
                 }
-                if let Some(id) = tid { self.update_waypoint_preview(id); }
             }
-            Message::DraftWpAzimuthChanged(value) => {
-                let mut tid = None;
-                if let Some(Modal::WaypointProps { waypoint_id, draft, .. }) = &mut self.modal {
-                    let value = value.trim();
-                    if value.is_empty() {
-                        draft.azimuth = None;
-                        tid = Some(*waypoint_id);
-                    } else if let Some(azimuth) = value.parse::<u16>().ok().filter(|v| *v <= 359) {
-                        draft.azimuth = Some(azimuth);
-                        tid = Some(*waypoint_id);
-                    }
-                    // Недопустимый ввод отклоняем, не теряя прежнее значение.
-                }
-                if let Some(id) = tid { self.update_waypoint_preview(id); }
-            }
-
+            Message::DraftWpAzimuthChanged(value) => Edit::Azimuth(value),
             Message::DraftWpBgColorChanged(c) => {
-                let mut tid = None;
-                if let Some(Modal::WaypointProps { waypoint_id, draft, .. }) = &mut self.modal {
-                    draft.bg_color = c;
-                    tid = Some(*waypoint_id);
-                }
-                self.show_color_picker = None;   // ← добавить, если нет
-                if let Some(id) = tid { self.update_waypoint_preview(id); }
-            }
-            
-            Message::DraftWpTextColorChanged(c) => {
-                let mut tid = None;
-                if let Some(Modal::WaypointProps { waypoint_id, draft, .. }) = &mut self.modal {
-                    draft.text_color = c;    // ← вот здесь читается поле
-                    tid = Some(*waypoint_id);
-                }
                 self.show_color_picker = None;
-                if let Some(id) = tid { self.update_waypoint_preview(id); }
+                Edit::BackgroundColor(c)
+            }
+            Message::DraftWpTextColorChanged(c) => {
+                self.show_color_picker = None;
+                Edit::TextColor(c)
             }
             Message::DraftWpCoordsChanged(s) => {
-                let mut tid = None;
-                if let Some(Modal::WaypointProps { waypoint_id, draft, coord_input, .. }) = &mut self.modal {
+                if let Some(Modal::WaypointProps { coord_input, .. }) = &mut self.modal {
                     *coord_input = s.clone();
-                    if let Some((lat, lon)) = parse_coords(&s, self.grid.as_ref(), self.declination) {
-                        if lat.abs() <= 90.0 && lon.abs() <= 180.0 {
-                            if draft.lat != lat || draft.lon != lon {
-                                // A moved waypoint must use its new geographic time zone.
-                                draft.timezone_id = None;
-                                draft.utc_offset_minutes = None;
-                            }
-                            draft.lat = lat;
-                            draft.lon = lon;
-                            draft.ele = None;
-                            tid = Some(*waypoint_id);
-                        }
-                    }
+                } else {
+                    return;
                 }
-                if let Some(id) = tid { self.update_waypoint_preview(id); }
+                let Some((lat, lon)) = parse_coords(&s, self.grid.as_ref(), self.declination)
+                    else { return; };
+                Edit::Coordinates { lat, lon }
             }
-            _ => {}
-        }
+            _ => return,
+        };
+        let id = match &mut self.modal {
+            Some(Modal::WaypointProps { waypoint_id, draft, .. }) => {
+                if !properties::edit_waypoint_draft(draft, edit) { return; }
+                *waypoint_id
+            }
+            _ => return,
+        };
+        self.update_waypoint_preview(id);
     }
+
     // =========================================================================
     // 7. Сохранение файлов
     // =========================================================================
@@ -6667,15 +6524,8 @@ impl App {
     // 9. Вспомогательные методы
     // =========================================================================
     pub(crate) fn update_track_preview(&mut self, id: u64) {
-        if let Some(Modal::TrackProps { draft, .. }) = &mut self.modal {
-            if let Some(t) = self.tracks.iter_mut().find(|t| t.id == id) {
-                // Opening properties or changing unrelated fields must not migrate old tracks.
-                crate::util::coords::enforce_named_track_style_if_changed(draft, &t.props);
-                let t_mut = Arc::make_mut(t);
-                if t_mut.area.is_some() { draft.poly_type = domain::PolyType::Polygon; }
-                t_mut.props = draft.clone();
-                t_mut.name = draft.description.clone();
-                t_mut.color = draft.line_color;
+        if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal {
+            if *track_id == id && properties::preview_track(&mut self.tracks, id, draft) {
                 self.tracks_cache.clear();
             }
         }
@@ -6702,14 +6552,13 @@ impl App {
     }
 
     pub(crate) fn update_waypoint_preview(&mut self, id: u64) {
-        if let Some(Modal::WaypointProps { draft, .. }) = &self.modal {
-            if let Some(w) = self.waypoints.iter_mut().find(|w| w.id == id) {
-                *w = Arc::new(draft.clone());
+        if let Some(Modal::WaypointProps { waypoint_id, draft, .. }) = &self.modal {
+            if *waypoint_id == id && properties::preview_waypoint(&mut self.waypoints, id, draft) {
                 self.tracks_cache.clear();
             }
         }
     }
-    
+
     fn save_dialog_with_dir(
         &self,
         default_name: &str,

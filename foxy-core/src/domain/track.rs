@@ -88,6 +88,19 @@ impl SharedSegments {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum LineStyle { Solid, Dash, Dot, DashDot, DashDotDot }
+impl LineStyle {
+    /// Alternating dash and gap lengths in logical pixels, as in Iced.
+    /// Each original edge starts a new pattern; clipping must preserve its phase.
+    pub fn dash_pattern(&self) -> &'static [f32] {
+        match self {
+            Self::Solid => &[],
+            Self::Dash => &[10.0, 8.0],
+            Self::Dot => &[2.0, 6.0],
+            Self::DashDot => &[10.0, 6.0, 2.0, 6.0],
+            Self::DashDotDot => &[10.0, 6.0, 2.0, 6.0, 2.0, 6.0],
+        }
+    }
+}
 impl Default for LineStyle { fn default() -> Self { Self::Solid } }
 impl std::fmt::Display for LineStyle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{:?}", self) }
@@ -110,6 +123,25 @@ pub enum FillType {
     DiagCross,
     Horizontal,
     Vertical,
+}
+
+impl FillType {
+    /// Existing Foxy polygon rendering: hatch styles are stored unchanged,
+    /// but are displayed as a translucent solid color, not a hatch pattern.
+    pub fn opacity(&self) -> f32 {
+        match self { Self::None => 0.0, Self::Solid => 1.0, _ => 0.3 }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fill_opacity_matches_existing_display_policy() {
+    assert_eq!(FillType::None.opacity(), 0.0);
+    assert_eq!(FillType::Solid.opacity(), 1.0);
+    for style in [FillType::Diagonal1, FillType::Diagonal2, FillType::CrossHatch,
+        FillType::DiagCross, FillType::Horizontal, FillType::Vertical] {
+        assert_eq!(style.opacity(), 0.3);
+    }
 }
 
 impl Default for FillType { fn default() -> Self { Self::None } }

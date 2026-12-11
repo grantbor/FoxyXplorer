@@ -385,6 +385,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "coord"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -640,6 +647,7 @@ dependencies = [
 name = "foxy-core"
 version = "0.1.0"
 dependencies = [
+ "coord",
  "grid",
  "rmp-serde",
  "serde",

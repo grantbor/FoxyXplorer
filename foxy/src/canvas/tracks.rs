@@ -640,20 +640,6 @@ mod pending_segment_tests {
     }
 }
 
-// Вспомогательная функция для создания пунктирной линии
-/// Паттерн (dash/gap/dash/gap/...) для каждого стиля линии.
-/// Пустой слайс = сплошная линия.
-fn line_style_pattern(style: &crate::domain::LineStyle) -> &'static [f32] {
-    use crate::domain::LineStyle;
-    match style {
-        LineStyle::Solid      => &[],
-        LineStyle::Dash       => &[10.0, 8.0],
-        LineStyle::Dot        => &[2.0, 6.0],
-        LineStyle::DashDot    => &[10.0, 6.0, 2.0, 6.0],
-        LineStyle::DashDotDot => &[10.0, 6.0, 2.0, 6.0, 2.0, 6.0],
-    }
-}
-
 /// Рисует линию через точки по паттерну чередования [dash, gap, dash, gap, ...].
 /// Пустой паттерн = сплошная линия.
 fn create_patterned_path(points: &[Point], pattern: &[f32]) -> CanvasPath {
@@ -788,10 +774,10 @@ fn draw_edited_area(frame: &mut canvas::Frame, points: &[Point], props: &crate::
             for &pt in ring.iter().skip(1) { p.line_to(pt); }
             p.close();
         });
-        let alpha = if props.fill_type == crate::domain::FillType::Solid { 1.0 } else { 0.3 };
+        let alpha = props.fill_type.opacity();
         frame.fill(&path, Color::from_rgba8(props.fill_color[0], props.fill_color[1], props.fill_color[2], alpha));
     }
-    let path = create_patterned_path(&ring, line_style_pattern(&props.line_style));
+    let path = create_patterned_path(&ring, props.line_style.dash_pattern());
     let color = Color::from_rgb8(props.line_color[0], props.line_color[1], props.line_color[2]);
     frame.stroke(&path, canvas::Stroke::default().with_color(color).with_width(props.line_width.max(1.0)));
 }
@@ -898,7 +884,7 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                 let color = display_color(t);
                 let width = t.props.line_width.max(1.0);
                 let is_polygon = t.props.poly_type == crate::domain::PolyType::Polygon;
-                let line_pattern = line_style_pattern(&t.props.line_style);
+                let line_pattern = t.props.line_style.dash_pattern();
                 let selected_track = app.selection.tracks.contains(&t.id);
                 // Point markers and inspection refer to exact source vertices;
                 // keep those paths (and all selected tracks/areas) full detail.
@@ -957,7 +943,7 @@ impl<'a> canvas::Program<Message> for TrackProgram<'a> {
                             }
                             p.close();
                         });
-                        let alpha = if t.props.fill_type == crate::domain::FillType::Solid { 1.0 } else { 0.3 };
+                        let alpha = t.props.fill_type.opacity();
                         let [r, g, b] = display_colors.get(&t.id).copied().unwrap_or(t.props.fill_color);
                         let fill_c = Color::from_rgba8(r, g, b, alpha);
                         frame.fill(&path, fill_c);

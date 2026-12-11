@@ -1,0 +1,260 @@
+//! Transactional Slint track properties. Only the renderer sees the preview;
+//! the committed session, exports and recovery snapshots keep the original.
+use std::sync::Arc;
+use foxy_core::{domain::{AreaKind, FileSource, FillType, LineStyle, PolyType, Track, TrackProps}, properties::{self, TrackPropertyEdit}};
+use crate::DesktopWindow;
+
+pub(crate) const CALLSIGNS: [&str; 8] = ["Lisa", "Veter", "Kinolog", "BPLA", "Bort", "Zadacha", "Avtonom", "Pegas"];
+
+pub(crate) struct TrackEdit {
+    original: Arc<Track>,
+    preview: Arc<Track>,
+    draft: TrackProps,
+}
+
+impl TrackEdit {
+    pub(crate) fn new(track: Arc<Track>) -> Self {
+        let draft = properties::track_draft(&track);
+        Self { original: track.clone(), preview: track, draft }
+    }
+
+    pub(crate) fn id(&self) -> u64 { self.original.id }
+    pub(crate) fn readonly(&self) -> bool { matches!(&self.original.source, FileSource::Synced { .. }) }
+
+    pub(crate) fn edit(&mut self, edit: TrackPropertyEdit) -> bool {
+        if self.readonly() { return false; }
+        if self.original.area.is_some() && matches!(&edit, TrackPropertyEdit::PolyType(PolyType::Line)) {
+            return false;
+        }
+        // The current raster pipeline supports 1..=8 logical px. Never offer
+        // a new width that cannot be represented until the renderer is extended.
+        if let TrackPropertyEdit::Width(ref text) = edit {
+            if !text.parse::<f32>().is_ok_and(|v| (1.0..=8.0).contains(&v)) { return false; }
+        }
+        if !properties::edit_track_draft(&mut self.draft, edit) { return false; }
+        let id = self.id();
+        properties::preview_track(std::slice::from_mut(&mut self.preview), id, &mut self.draft)
+    }
+
+    pub(crate) fn render_track(&self) -> &Arc<Track> { &self.preview }
+    pub(crate) fn render_style(&self) -> ([u8; 3], f32, LineStyle, PolyType, Option<([u8; 3], u8)>) {
+        Self::style_of(&self.preview)
+    }
+    fn style_of(track: &Track) -> ([u8; 3], f32, LineStyle, PolyType, Option<([u8; 3], u8)>) {
+        let p = &track.props;
+        let poly_type = if track.area.is_some() { PolyType::Polygon } else { p.poly_type.clone() };
+        let fill = (poly_type == PolyType::Polygon && p.fill_type != FillType::None)
+            .then(|| (p.fill_color, (p.fill_type.opacity() * 255.0).round() as u8));
+        (p.line_color, p.line_width, p.line_style.clone(), poly_type, fill)
+    }
+    pub(crate) fn visual_change(&self) -> bool {
+        self.render_style() != Self::style_of(&self.original)
+    }
+
+    // Compare by identity as well as ID: never overwrite an object replaced
+    // while the editor was open. No edit / rejected edit is not a transaction.
+    pub(crate) fn commit(self, tracks: &mut [Arc<Track>]) -> bool {
+        if self.readonly() || self.original.props == self.preview.props
+            && self.original.name == self.preview.name && self.original.color == self.preview.color { return false; }
+        let Some(current) = tracks.iter_mut().find(|t| t.id == self.id()) else { return false; };
+        if !Arc::ptr_eq(current, &self.original) { return false; }
+        *current = self.preview;
+        true
+    }
+
+    pub(crate) fn publish(&self, ui: &DesktopWindow, edited_width: Option<&str>) {
+        let p = &self.draft;
+        ui.set_prop_name(p.description.as_str().into());
+        ui.set_prop_date(p.date_str.as_str().into());
+        ui.set_prop_callsign(p.callsign.as_str().into());
+        ui.set_prop_callsign_index(CALLSIGNS.iter().position(|s| *s == p.callsign.as_str()).map_or(-1, |i| i as i32));
+        ui.set_prop_num1(p.num1.to_string().into());
+        ui.set_prop_num2(p.num2.map(|n| n.to_string()).unwrap_or_default().into());
+        ui.set_prop_suffix(p.suffix.as_str().into());
+        // Preserve a valid in-progress decimal (e.g. "2.") so that typing
+        // "2.5" works. If naming rules changed the width, display that result.
+        if !edited_width.is_some_and(|text| text.parse::<f32>().ok() == Some(p.line_width)) {
+            ui.set_prop_width(p.line_width.to_string().into());
+        }
+        ui.set_prop_line_style_index(match &p.line_style {
+            LineStyle::Solid => 0, LineStyle::Dash => 1, LineStyle::Dot => 2,
+            LineStyle::DashDot => 3, LineStyle::DashDotDot => 4,
+        });
+        ui.set_prop_polygon(self.preview.area.is_some() || p.poly_type == PolyType::Polygon);
+        ui.set_prop_area_kind(match &self.original.area {
+            None => 0, Some(AreaKind::Circle { .. }) => 1, Some(AreaKind::Polygon) => 2,
+        });
+        ui.set_prop_fill_index(match &p.fill_type {
+            FillType::None => 0, FillType::Solid => 1, FillType::Diagonal1 => 2,
+            FillType::Diagonal2 => 3, FillType::CrossHatch => 4, FillType::DiagCross => 5,
+            FillType::Horizontal => 6, FillType::Vertical => 7,
+        });
+        let [fr,fg,fb] = p.fill_color;
+        ui.set_prop_fill_color(slint::Color::from_rgb_u8(fr,fg,fb));
+        ui.set_prop_fill_hex(format!("#{fr:02X}{fg:02X}{fb:02X}").into());
+        let [r,g,b] = p.line_color;
+        ui.set_prop_color(slint::Color::from_rgb_u8(r,g,b));
+        ui.set_prop_hex(format!("#{r:02X}{g:02X}{b:02X}").into());
+        ui.set_prop_readonly(self.readonly());
+        let source = match &self.original.source {
+            FileSource::File { path, .. } | FileSource::Synced { path } => path.to_string_lossy().into_owned(),
+            _ => String::new(),
+        };
+        ui.set_prop_source(source.into());
+    }
+}
+
+pub(crate) fn parse_rgb(text: &str) -> Option<[u8; 3]> {
+    let text = text.trim();
+    let text = text.strip_prefix('#').unwrap_or(text);
+    if text.len() != 6 || !text.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    Some([u8::from_str_radix(&text[..2],16).ok()?, u8::from_str_radix(&text[2..4],16).ok()?, u8::from_str_radix(&text[4..],16).ok()?])
+}
+
+pub(crate) fn input(field: i32, value: &str) -> Option<TrackPropertyEdit> {
+    use TrackPropertyEdit::*;
+    Some(match field {
+        0 => Description(value.into()),
+        1 => Date(value.into()),
+        2 if CALLSIGNS.contains(&value) => Callsign(value.into()),
+        3 => Num1(value.into()),
+        4 => Num2(value.into()),
+        5 => Suffix(value.into()),
+        6 => Width(value.into()),
+        7 => LineColor(parse_rgb(value)?),
+        8 => Date(foxy_services::calendar::local_date_offset(0)),
+        9 => Date(foxy_services::calendar::local_date_offset(-1)),
+        10 => LineStyle(match value {
+            "0" => foxy_core::domain::LineStyle::Solid,
+            "1" => foxy_core::domain::LineStyle::Dash,
+            "2" => foxy_core::domain::LineStyle::Dot,
+            "3" => foxy_core::domain::LineStyle::DashDot,
+            "4" => foxy_core::domain::LineStyle::DashDotDot,
+            _ => return None,
+        }),
+        11 => PolyType(match value {
+            "0" => foxy_core::domain::PolyType::Line,
+            "1" => foxy_core::domain::PolyType::Polygon,
+            _ => return None,
+        }),
+        12 => FillColor(parse_rgb(value)?),
+        13 => FillType(match value {
+            "0" => foxy_core::domain::FillType::None,
+            "1" => foxy_core::domain::FillType::Solid,
+            "2" => foxy_core::domain::FillType::Diagonal1,
+            "3" => foxy_core::domain::FillType::Diagonal2,
+            "4" => foxy_core::domain::FillType::CrossHatch,
+            "5" => foxy_core::domain::FillType::DiagCross,
+            "6" => foxy_core::domain::FillType::Horizontal,
+            "7" => foxy_core::domain::FillType::Vertical,
+            _ => return None,
+        }),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn track() -> Arc<Track> {
+        Arc::new(Track { id: 7, name: "ordinary".into(), color: [255,0,0], visible: true,
+            segments: vec![].into(), source: FileSource::New,
+            props: TrackProps { description: "ordinary".into(), ..Default::default() }, area: None,
+            needs_simplification: false, cached_points: 0, cached_distance_m: 0.0 })
+    }
+    #[test]
+    fn preview_is_isolated_and_commit_is_explicit() {
+        let mut tracks = vec![track()];
+        let mut edit = TrackEdit::new(tracks[0].clone());
+        assert!(edit.edit(TrackPropertyEdit::Description("new".into())));
+        assert_eq!(edit.render_track().name, "new");
+        assert_eq!(tracks[0].name, "ordinary");
+        drop(edit);
+        assert_eq!(tracks[0].name, "ordinary");
+        let mut edit = TrackEdit::new(tracks[0].clone());
+        assert!(edit.edit(TrackPropertyEdit::Description("new".into())));
+        assert!(edit.commit(&mut tracks));
+        assert_eq!(tracks[0].name, "new");
+        assert_eq!(tracks[0].id, 7);
+    }
+    #[test]
+    fn line_style_preview_and_commit_are_separate() {
+        let mut tracks = vec![track()];
+        let original = tracks[0].props.line_style.clone();
+        let mut edit = TrackEdit::new(tracks[0].clone());
+        assert!(edit.edit(input(10,"3").unwrap()));
+        assert!(edit.visual_change());
+        assert_eq!(edit.render_track().props.line_style, LineStyle::DashDot);
+        assert_eq!(tracks[0].props.line_style, original);
+        drop(edit);
+        assert_eq!(tracks[0].props.line_style, original);
+        let mut edit = TrackEdit::new(tracks[0].clone());
+        assert!(edit.edit(input(10,"4").unwrap()));
+        assert!(edit.commit(&mut tracks));
+        assert_eq!(tracks[0].props.line_style, LineStyle::DashDotDot);
+        assert!(input(10,"5").is_none());
+    }
+    #[test]
+    fn polygon_fill_preview_preserves_geometry_and_original() {
+        let mut tracks = vec![track()];
+        let identity = tracks[0].segments.identity();
+        let mut edit = TrackEdit::new(tracks[0].clone());
+        assert!(edit.edit(input(11,"1").unwrap()));
+        assert!(edit.edit(input(12,"#123456").unwrap()));
+        assert!(edit.edit(input(13,"4").unwrap()));
+        assert!(edit.visual_change());
+        assert_eq!(edit.render_track().props.fill_type, FillType::CrossHatch);
+        assert_eq!(tracks[0].props.poly_type, PolyType::Line);
+        assert_eq!(edit.render_track().segments.identity(), identity);
+        drop(edit);
+        assert_eq!(tracks[0].props.fill_type, FillType::None);
+        let mut edit = TrackEdit::new(tracks[0].clone());
+        assert!(edit.edit(input(11,"1").unwrap()));
+        assert!(edit.edit(input(12,"#123456").unwrap()));
+        assert!(edit.edit(input(13,"7").unwrap()));
+        assert!(edit.commit(&mut tracks));
+        assert_eq!(tracks[0].props.fill_type, FillType::Vertical);
+        assert_eq!(tracks[0].props.fill_color, [18,52,86]);
+        assert_eq!(tracks[0].segments.identity(), identity);
+    }
+    #[test]
+    fn area_cannot_be_converted_to_line_in_properties() {
+        let mut t = track();
+        Arc::make_mut(&mut t).area = Some(AreaKind::Circle { center_lon: 0.0, center_lat: 0.0, radius_m: 100.0 });
+        Arc::make_mut(&mut t).props.poly_type = PolyType::Polygon;
+        let mut edit = TrackEdit::new(t.clone());
+        assert!(!edit.edit(input(11,"0").unwrap()));
+        assert!(edit.edit(input(13,"1").unwrap()));
+        let mut tracks = vec![t];
+        assert!(edit.commit(&mut tracks));
+        assert_eq!(tracks[0].props.poly_type, PolyType::Polygon);
+        assert!(matches!(&tracks[0].area, Some(AreaKind::Circle { radius_m, .. }) if *radius_m == 100.0));
+        assert!(input(13,"8").is_none());
+        assert!(input(12,"bad").is_none());
+    }
+    #[test]
+    fn no_op_and_stale_editor_do_not_overwrite() {
+        let mut tracks = vec![track()];
+        assert!(!TrackEdit::new(tracks[0].clone()).commit(&mut tracks));
+        let mut edit = TrackEdit::new(tracks[0].clone());
+        assert!(edit.edit(TrackPropertyEdit::Description("new".into())));
+        tracks[0] = track();
+        assert!(!edit.commit(&mut tracks));
+    }
+    #[test]
+    fn protected_and_invalid_inputs_are_rejected() {
+        let mut t = track();
+        Arc::make_mut(&mut t).source = FileSource::Synced { path: "test.plt".into() };
+        let mut edit = TrackEdit::new(t.clone());
+        assert!(!edit.edit(TrackPropertyEdit::Description("new".into())));
+        assert!(!edit.commit(&mut [t]));
+        let mut edit = TrackEdit::new(track());
+        for width in ["NaN", "inf", "0", "9", "bad"] {
+            assert!(!edit.edit(TrackPropertyEdit::Width(width.into())));
+        }
+        assert!(edit.edit(TrackPropertyEdit::Width("4.5".into())));
+        assert_eq!(edit.render_track().props.line_width,4.5);
+        assert_eq!(parse_rgb("#12abFF"), Some([18,171,255]));
+        for value in ["#fff", "12345x", "\u{0430}1234", "#12345678"] { assert_eq!(parse_rgb(value), None); }
+    }
+}

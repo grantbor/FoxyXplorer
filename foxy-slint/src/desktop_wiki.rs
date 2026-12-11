@@ -1,8 +1,8 @@
 //! Read-only desktop adapters for local Wiki-WPT and the shared Wikimapia
 //! scheduler. No change to credentials, cache formats or API quota policy.
-use crate::{DesktopGridLabel, DesktopWindow, desktop_ozf::LocalCache};
+use crate::{DesktopWaypointLabel, DesktopWindow, desktop_ozf::LocalCache};
 use foxy_core::{map::{MercatorView, merc_of, xyz::{Camera, Viewport}},
-    session::{GridData, WikiPoint, replace_kit_overlays}};
+    session::{GridData, WikiPoint, replace_kit_overlays}, waypoint_label};
 use foxy_services::{grid_style::is_satellite_basemap, online_tiles::BasemapSource,
     wikimapia::{self as wm, Bbox, DetailRefresh, DetailStatus, Details, Page, Place, State}};
 use slint::{Color, Model, SharedString, VecModel};
@@ -17,19 +17,17 @@ pub(crate) struct WikiDisplay {
     kit: Vec<WikiPoint>,
     embedded: Option<(Option<GridData>, Vec<WikiPoint>)>,
     prepared: Vec<((f64,f64), String)>,
-    labels: Rc<VecModel<DesktopGridLabel>>,
+    labels: Rc<VecModel<DesktopWaypointLabel>>,
     key: Option<Option<(Viewport,Camera)>>,
 }
 
-fn wiki_rows(points: &[((f64,f64), String)], v: Viewport, view: MercatorView) -> Vec<DesktopGridLabel> {
+fn wiki_rows(points: &[((f64,f64), String)], v: Viewport, view: MercatorView) -> Vec<DesktopWaypointLabel> {
     points.iter().filter_map(|(world,name)| {
         let (x,y) = view.mercator_to_screen((v.w,v.h),*world);
-        // Match Iced's anchor, offset and label height; text width is an
-        // estimate here because Slint uses a different font/layout engine.
-        let width=(name.chars().count() as f64*14.0*0.60+16.0).max(40.0);
-        if x+width/2.0 < 0.0 || x-width/2.0 > v.w || y+5.0 < 0.0 || y-40.0 > v.h { return None; }
-        Some(DesktopGridLabel { left:(x-width/2.0) as f32, top:(y-40.0) as f32,
-            label_width:width as f32, label_height:24.0, text:name.as_str().into() })
+        if !waypoint_label::candidate_in_view((x,y),(v.w,v.h),name.chars().count()) { return None; }
+        Some(DesktopWaypointLabel { anchor_x:x as f32, anchor_y:y as f32,
+            name:name.as_str().into(), background:Color::from_rgb_u8(204,204,204),
+            foreground:Color::from_rgb_u8(0,0,0) })
     }).collect()
 }
 
@@ -74,7 +72,7 @@ impl WikiDisplay {
         if self.key==Some(key) { return; }
         self.key=Some(key);
         let rows=key.and_then(|(v,c)|c.to_mercator().map(|view|wiki_rows(&self.prepared,v,view))).unwrap_or_default();
-        if self.labels.row_count()==rows.len() && rows.iter().enumerate().all(|(i,r)|self.labels.row_data(i).is_some_and(|old|old.text==r.text)) {
+        if self.labels.row_count()==rows.len() && rows.iter().enumerate().all(|(i,r)|self.labels.row_data(i).is_some_and(|old|old.name==r.name)) {
             for (i,r) in rows.into_iter().enumerate() { self.labels.set_row_data(i,r); }
         } else { self.labels.set_vec(rows); }
     }
@@ -377,6 +375,21 @@ mod tests {
         assert_eq!(select_key(Some("app"),None,||Err("wm_key_error")).unwrap(),"app");
         assert_eq!(select_key(Some("app"),Some(false),||Ok(None)),Err("wm_key_missing"));
         assert_eq!(select_key(None,None,||Ok(Some("personal".into()))).unwrap(),"personal");
+    }
+    #[test]
+    fn wiki_labels_use_shared_anchor_culling_and_fixed_colors() {
+        let v=Viewport::new(100.,100.,1.).unwrap();
+        let m=MercatorView{cx:0.,cy:0.,scale:1.};
+        let points=[((0.,0.),"Wiki".into()), ((-100.,0.),"Long Wiki name".into()),
+            ((-1000.,0.),"Outside".into())];
+        let rows=wiki_rows(&points,v,m);
+        assert_eq!(rows.len(),2);
+        assert_eq!((rows[0].anchor_x,rows[0].anchor_y),(50.,50.));
+        assert_eq!(rows[0].name.as_str(),"Wiki");
+        assert_eq!(rows[0].background,Color::from_rgb_u8(204,204,204));
+        assert_eq!(rows[0].foreground,Color::from_rgb_u8(0,0,0));
+        assert_eq!(rows[1].anchor_x,-50.);
+        assert_eq!(rows[1].name.as_str(),"Long Wiki name");
     }
     #[test]
     fn wiki_portable_points_survive_mapless_kit_but_explicit_empty_session_wins() {

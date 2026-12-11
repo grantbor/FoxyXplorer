@@ -1,6 +1,7 @@
 //! Shared FoxyXplorer I/O and network services. No GUI dependency.
 
 pub mod online_tiles;
+pub mod calendar;
 
 mod grid_geometry;
 pub mod grid_style;

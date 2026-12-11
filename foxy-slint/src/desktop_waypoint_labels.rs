@@ -1,0 +1,156 @@
+//! Native waypoint text/anchor layer. Independent of line raster workers.
+use crate::{DesktopWaypointLabel, DesktopWindow, desktop_waypoint_properties::WaypointEdit};
+use foxy_core::{domain::Waypoint, map::xyz::{Camera, Viewport}, waypoint_label};
+use slint::{Color, Model, SharedString, VecModel};
+use std::{rc::Rc, sync::Arc};
+
+struct PreparedLabel {
+    id: u64,
+    world: (f64, f64),
+    name: SharedString,
+    text_scalars: usize,
+    background: Color,
+    foreground: Color,
+}
+
+fn color([r,g,b]: [u8;3]) -> Color { Color::from_rgb_u8(r,g,b) }
+
+fn prepare(waypoints: &[Arc<Waypoint>], edit: Option<&WaypointEdit>) -> Vec<PreparedLabel> {
+    waypoints.iter().filter_map(|original| {
+        let w = match edit {
+            Some(e) if e.id() == original.id => e.render_waypoint(),
+            _ => original,
+        };
+        if !w.visible { return None; }
+        let world = Camera::from_lat_lon(w.lat,w.lon,0.0)?.world_position();
+        Some(PreparedLabel { id: w.id, world, name: w.name.as_str().into(),
+            text_scalars: w.name.chars().count(), background: color(w.bg_color), foreground: color(w.text_color) })
+    }).collect()
+}
+
+fn rows(labels: &[PreparedLabel], v: Viewport, c: Camera) -> (Vec<u64>, Vec<DesktopWaypointLabel>) {
+    let (cx,cy) = c.world_position();
+    let size = c.world_size();
+    let mut keys = Vec::new();
+    let mut rows = Vec::new();
+    for label in labels {
+        let x = (label.world.0-cx)*size + v.w/2.0;
+        let y = (label.world.1-cy)*size + v.h/2.0;
+        if !waypoint_label::candidate_in_view((x,y),(v.w,v.h),label.text_scalars) { continue; }
+        keys.push(label.id);
+        rows.push(DesktopWaypointLabel { anchor_x: x as f32, anchor_y: y as f32,
+            name: label.name.clone(), background: label.background, foreground: label.foreground });
+    }
+    (keys, rows)
+}
+
+#[derive(Default)]
+pub(crate) struct LabelLayer {
+    prepared: Option<Vec<PreparedLabel>>,
+    previous: Option<(Viewport,Camera)>,
+    keys: Vec<u64>,
+    model: Rc<VecModel<DesktopWaypointLabel>>,
+}
+
+impl LabelLayer {
+    pub(crate) fn attach(&self, ui: &DesktopWindow) {
+        ui.set_waypoint_labels(self.model.clone().into());
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.prepared = None;
+        self.previous = None;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.invalidate();
+        self.keys.clear();
+        self.model.set_vec(Vec::new());
+    }
+
+    pub(crate) fn update(&mut self, waypoints: &[Arc<Waypoint>], edit: Option<&WaypointEdit>, v: Viewport, c: Camera) {
+        if self.previous == Some((v,c)) { return; }
+        let prepared = self.prepared.get_or_insert_with(|| prepare(waypoints,edit));
+        let (keys, rows) = rows(prepared,v,c);
+        if self.keys == keys && self.model.row_count() == rows.len() {
+            for (i,row) in rows.into_iter().enumerate() {
+                if self.model.row_data(i).is_none_or(|old| old.anchor_x != row.anchor_x || old.anchor_y != row.anchor_y
+                    || old.name != row.name || old.background != row.background || old.foreground != row.foreground) {
+                    self.model.set_row_data(i,row);
+                }
+            }
+        } else {
+            self.model.set_vec(rows);
+            self.keys = keys;
+        }
+        self.previous = Some((v,c));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use foxy_core::domain::FileSource;
+
+    fn point(id: u64, name: &str, visible: bool) -> Arc<Waypoint> {
+        Arc::new(Waypoint { id, name: name.into(), lat: 55.0, lon: 37.0,
+            ele: None, time: None, symbol: None, description: None, visible,
+            source: FileSource::New, text_color: [0,0,0], bg_color: [255,0,0],
+            category_code: None, azimuth: None, timezone_id: None, utc_offset_minutes: None })
+    }
+
+    #[test]
+    fn label_projection_preserves_order_visibility_and_logical_pixels() {
+        let points = vec![point(8,"Точка",true),point(9,"hidden",false),point(10,"Second",true)];
+        let prepared = prepare(&points,None);
+        let c = Camera::from_lat_lon(55.0,37.0,13.0).unwrap();
+        let v = Viewport::new(800.0,600.0,1.0).unwrap();
+        let (keys, first) = rows(&prepared,v,c);
+        assert_eq!(keys,vec![8,10]);
+        assert_eq!(first[0].name.as_str(),"Точка");
+        assert_eq!((first[0].anchor_x,first[0].anchor_y),(400.0,300.0));
+        let v2 = Viewport::new(800.0,600.0,2.0).unwrap();
+        let (_, retina) = rows(&prepared,v2,c);
+        assert_eq!((retina[0].anchor_x,retina[0].anchor_y),(400.0,300.0));
+        let mut next = c;
+        next.pan_by(20.0,-10.0);
+        let (_, moved) = rows(&prepared,v,next);
+        assert_eq!((moved[0].anchor_x,moved[0].anchor_y),(420.0,290.0));
+        let mut zoom = c;
+        zoom.zoom += 1.0;
+        let (_, zoomed) = rows(&prepared,v,zoom);
+        assert_eq!((zoomed[0].anchor_x,zoomed[0].anchor_y),(400.0,300.0));
+        next.pan_by(10000.0,0.0);
+        assert!(rows(&prepared,v,next).1.is_empty());
+    }
+
+    #[test]
+    fn draft_updates_label_without_mutating_original_or_leaking_on_cancel() {
+        let points = vec![point(8,"original",true)];
+        let mut edit = WaypointEdit::new(points[0].clone(),0.0);
+        let mut layer = LabelLayer::default();
+        let v = Viewport::new(800.0,600.0,1.0).unwrap();
+        let c = Camera::from_lat_lon(55.0,37.0,13.0).unwrap();
+        layer.update(&points,None,v,c);
+        assert_eq!(layer.model.row_data(0).unwrap().name.as_str(),"original");
+        assert!(edit.edit(0,"new"));
+        assert!(edit.edit(6,"#123456"));
+        assert!(edit.edit(7,"#FFFFFF"));
+        assert!(edit.visual_change());
+        layer.invalidate();
+        layer.update(&points,Some(&edit),v,c);
+        let row = layer.model.row_data(0).unwrap();
+        assert_eq!(row.name.as_str(),"new");
+        assert_eq!(row.background,color([18,52,86]));
+        assert_eq!(row.foreground,color([255,255,255]));
+        assert_eq!(points[0].name,"original");
+        layer.invalidate();
+        layer.update(&points,None,v,c);
+        assert_eq!(layer.model.row_data(0).unwrap().name.as_str(),"original");
+        layer.clear();
+        assert_eq!(layer.model.row_count(),0);
+        // Same camera after session replacement must not retain old labels.
+        layer.update(&[point(8,"replacement",true)],None,v,c);
+        assert_eq!(layer.model.row_data(0).unwrap().name.as_str(),"replacement");
+    }
+}

@@ -24,6 +24,7 @@ httpdate = "1"
 geoio = { path = "../geoio" }
 foxy-core = { path = "../foxy-core" }
 grid = { path = "../grid" }
+declination = { path = "../declination" }
 foxy-services = { path = "../foxy-services", features = ["garmin-img", "dem", "wikimapia", "geodata"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
 # Same native credential store and browser opener as the Iced client.

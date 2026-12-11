@@ -17,6 +17,19 @@ export struct DesktopGridLabel {
     text: string,
 }
 
+export struct DesktopWaypointLabel {
+    anchor-x: float,
+    anchor-y: float,
+    name: string,
+    background: color,
+    foreground: color,
+}
+
+export struct DesktopWaypointSwatch {
+    shade: color,
+    code: string,
+}
+
 export struct DesktopDemTick {
     fraction: float,
     text: string,
@@ -33,6 +46,38 @@ export struct DesktopExportRow {
     name: string,
     selected: bool,
     visible: bool,
+}
+
+// Shared native label for session WPT and read-only Wiki-WPT.
+// Logical-pixel metrics mirror foxy_core::waypoint_label.
+// Slint measures the actual font; Rust only culls candidates.
+component MapPointLabel inherits Rectangle {
+    in property <DesktopWaypointLabel> point-label;
+    x: root.point-label.anchor-x * 1px - self.width / 2;
+    y: root.point-label.anchor-y * 1px - 40px;
+    width: max(40px, label-text.width + 16px);
+    height: 45px;
+    background: transparent;
+    Rectangle {
+        x: (parent.width - self.width) / 2; y: 24px;
+        width: 1.5px; height: 16px; background: black;
+    }
+    Rectangle {
+        x: (parent.width - self.width) / 2; y: 35px;
+        width: 10px; height: 10px; border-radius: 5px;
+        background: white; border-width: 1.5px; border-color: black;
+        Rectangle { x: 3px; y: 3px; width: 4px; height: 4px; border-radius: 2px; background: black; }
+    }
+    Rectangle {
+        x: 0px; y: 0px; width: parent.width; height: 24px;
+        background: root.point-label.background; border-width: 1.5px; border-color: black;
+        label-text := Text {
+            // No width constraint: Text takes its intrinsic width.
+            x: (parent.width - self.width) / 2; height: parent.height;
+            text: root.point-label.name; color: root.point-label.foreground; font-size: 14px;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
 }
 
 component ExportList inherits Rectangle {
@@ -92,6 +137,8 @@ component ObjectList inherits Rectangle {
     in property <bool> all-visible;
     in property <[DesktopObject]> items;
     in-out property <string> query;
+    in property <bool> editable: false;
+    callback edit-item(int);
     callback center-item(int);
     callback toggle-item(int);
     callback filter-changed(string);
@@ -148,6 +195,11 @@ component ObjectList inherits Rectangle {
                         text: item.visible ? "●" : "○";
                         clicked => { root.toggle-item(item.source-index); }
                     }
+                    if root.editable : Button {
+                        width: 30px;
+                        text: "✎";
+                        clicked => { root.edit-item(item.source-index); }
+                    }
                     Rectangle {
                         horizontal-stretch: 1;
                         min-width: 0px;
@@ -173,7 +225,7 @@ component ObjectList inherits Rectangle {
 }
 
 export component DesktopWindow inherits Window {
-    title: "FoxyXplorer — Desktop / D5.3b";
+    title: "FoxyXplorer — Desktop / D5.4d.2b";
     preferred-width: 1200px;
     preferred-height: 800px;
     min-width: 860px;
@@ -192,6 +244,7 @@ export component DesktopWindow inherits Window {
     in property <[DesktopTile]> tiles;
     in property <[DesktopTile]> geometry-tiles;
     in property <[DesktopTile]> waypoint-images;
+    in property <[DesktopWaypointLabel]> waypoint-labels;
     in-out property <bool> show-dem: false;
     in-out property <bool> dem-online: false;
     in property <bool> dem-ready;
@@ -219,7 +272,7 @@ export component DesktopWindow inherits Window {
     in property <[DesktopGridLabel]> utm-labels;
     in-out property <bool> show-wiki: true;
     in property <bool> wiki-available;
-    in property <[DesktopGridLabel]> wiki-labels;
+    in property <[DesktopWaypointLabel]> wiki-labels;
     in-out property <bool> show-wikimapia: false;
     in property <[string]> wm-polygons;
     in property <color> wm-stroke: #ff0000f2;
@@ -323,6 +376,50 @@ export component DesktopWindow inherits Window {
     callback center-object(bool, int);
     callback filter-objects(bool, string);
     callback toggle-object(bool, int);
+    in property <bool> prop-active;
+    in property <bool> prop-waypoint;
+    in-out property <string> wprop-name;
+    in-out property <string> wprop-description;
+    in-out property <string> wprop-coordinates;
+    in-out property <string> wprop-elevation;
+    in-out property <string> wprop-azimuth;
+    in property <[string]> wprop-categories;
+    in-out property <int> wprop-category-index;
+    in property <string> wprop-unknown-category;
+    in property <[DesktopWaypointSwatch]> wprop-palette;
+    in-out property <string> wprop-bg-hex;
+    in property <color> wprop-bg;
+    in property <color> wprop-text-color;
+    callback open-waypoint-properties(int);
+    callback edit-waypoint-property(int, string);
+    callback edit-waypoint-category(int);
+    callback finish-waypoint-properties(bool);
+    in-out property <bool> prop-fill-page;
+    in property <bool> prop-polygon;
+    in property <int> prop-area-kind;
+    in-out property <int> prop-fill-index;
+    in-out property <string> prop-fill-hex;
+    in property <color> prop-fill-color;
+    property <[string]> prop-fill-codes: ["0", "1", "2", "3", "4", "5", "6", "7"];
+    in property <bool> prop-readonly;
+    in property <string> prop-source;
+    in property <string> prop-error;
+    in-out property <string> prop-name;
+    in-out property <string> prop-date;
+    in property <string> prop-callsign;
+    in-out property <int> prop-callsign-index: -1;
+    in-out property <string> prop-num1;
+    in-out property <string> prop-num2;
+    in-out property <string> prop-suffix;
+    in-out property <string> prop-width;
+    in-out property <int> prop-line-style-index;
+    property <[string]> prop-line-style-codes: ["0", "1", "2", "3", "4"];
+    in-out property <string> prop-hex;
+    in property <color> prop-color;
+    property <[string]> prop-color-codes: ["#FF0000", "#0000FF", "#008000", "#FFFFFF", "#00FFFF", "#FFFF00", "#FF00FF", "#00FF00", "#000000"];
+    callback open-track-properties(int);
+    callback edit-track-property(int, string);
+    callback finish-track-properties(bool);
     init => { Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light; }
     changed dark-mode => { Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light; }
 
@@ -337,10 +434,10 @@ export component DesktopWindow inherits Window {
         spacing: 4px;
         HorizontalLayout {
             spacing: 5px;
-            Button { text: root.english ? "Map kit" : "Комплект"; enabled: root.import-stage == 0 && root.export-stage == 0; clicked => { root.open-kit(); } }
-            Button { text: root.english ? "Import" : "Импорт"; enabled: root.import-stage == 0 && root.export-stage == 0; clicked => { root.import-files(); } }
-            Button { text: root.english ? "Export" : "Экспорт"; enabled: root.import-stage == 0 && root.export-stage == 0 && (root.tracks-count > 0 || root.waypoints-count > 0); clicked => { root.export-files(); } }
-            Button { text: root.english ? "Open session" : "Открыть сессию"; enabled: root.import-stage == 0 && root.export-stage == 0; clicked => { root.open-session(); } }
+            Button { text: root.english ? "Map kit" : "Комплект"; enabled: root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.open-kit(); } }
+            Button { text: root.english ? "Import" : "Импорт"; enabled: root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.import-files(); } }
+            Button { text: root.english ? "Export" : "Экспорт"; enabled: root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && (root.tracks-count > 0 || root.waypoints-count > 0); clicked => { root.export-files(); } }
+            Button { text: root.english ? "Open session" : "Открыть сессию"; enabled: root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.open-session(); } }
             Button { text: root.english ? "Refresh map" : "Обновить карту"; clicked => { root.refresh-tiles(); } }
             Button {
                 text: root.sidebar-visible ? (root.english ? "Hide lists" : "Скрыть списки") : (root.english ? "Show lists" : "Показать списки");
@@ -431,40 +528,17 @@ export component DesktopWindow inherits Window {
                     commands: polygon;
                     fill: root.wm-fill; stroke: root.wm-stroke; stroke-width: 1.2px;
                 }
-                for label in root.wiki-labels : Rectangle {
+                for label in root.wiki-labels : MapPointLabel {
                     visible: root.show-wiki && root.wiki-available;
-                    x: label.left * 1px; y: label.top * 1px;
-                    width: label.label-width * 1px; height: 45px;
-                    background: transparent;
-                    Rectangle {
-                        x: (parent.width - self.width) / 2; y: 24px;
-                        width: 1.5px; height: 16px; background: black;
-                    }
-                    Rectangle {
-                        x: (parent.width - self.width) / 2; y: 35px;
-                        width: 10px; height: 10px; border-radius: 5px;
-                        background: white; border-width: 1.5px; border-color: black;
-                        Rectangle { x: 3px; y: 3px; width: 4px; height: 4px; border-radius: 2px; background: black; }
-                    }
-                    Rectangle {
-                        x: 0px; y: 0px; width: parent.width; height: 24px;
-                        background: #cccccc; border-width: 1.5px; border-color: black;
-                        Text {
-                            x: 3px; width: parent.width - 6px; height: parent.height;
-                            text: label.text; color: black; font-size: 14px;
-                            horizontal-alignment: center; vertical-alignment: center; overflow: elide;
-                        }
-                    }
+                    point-label: label;
                 }
                 for tile in root.geometry-tiles : Image {
                     x: tile.left * 1px; y: tile.top * 1px;
                     width: tile.tile-width * 1px; height: tile.tile-height * 1px;
                     source: tile.picture; image-fit: fill;
                 }
-                for marker in root.waypoint-images : Image {
-                    x: marker.left * 1px; y: marker.top * 1px;
-                    width: marker.tile-width * 1px; height: marker.tile-height * 1px;
-                    source: marker.picture; image-fit: fill;
+                for label in root.waypoint-labels : MapPointLabel {
+                    point-label: label;
                 }
                 // Separate vector overlays: visibility or color changes do
                 // not retire any session geometry or basemap worker.
@@ -805,6 +879,8 @@ export component DesktopWindow inherits Window {
                         query <=> root.tracks-query;
                         empty-text: root.english ? "No tracks" : "Нет треков";
                         items: root.tracks;
+                        editable: true;
+                        edit-item(index) => { root.open-track-properties(index); }
                         center-item(index) => { root.center-object(true, index); }
                         toggle-item(index) => { root.toggle-object(true, index); }
                         filter-changed(value) => { root.filter-objects(true, value); }
@@ -818,6 +894,8 @@ export component DesktopWindow inherits Window {
                         query <=> root.waypoints-query;
                         empty-text: root.english ? "No waypoints" : "Нет путевых точек";
                         items: root.waypoints;
+                        editable: true;
+                        edit-item(index) => { root.open-waypoint-properties(index); }
                         center-item(index) => { root.center-object(false, index); }
                         toggle-item(index) => { root.toggle-object(false, index); }
                         filter-changed(value) => { root.filter-objects(false, value); }
@@ -835,7 +913,7 @@ export component DesktopWindow inherits Window {
                 vertical-alignment: center;
                 font-size: 12px;
             }
-            Button { text: root.english ? "Save session…" : "Сохранить сессию…"; enabled: root.import-stage == 0 && root.export-stage == 0; clicked => { root.save-session(); } }
+            Button { text: root.english ? "Save session…" : "Сохранить сессию…"; enabled: root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.save-session(); } }
         }
         if root.import-dirty : Text {
             text: root.english ? "Changes not saved to a separate file" : "Изменения не сохранены в отдельный файл";
@@ -890,7 +968,7 @@ export component DesktopWindow inherits Window {
                 text: (root.geometry-raster ? (root.english ? "Raster · " : "Растр · ") : (root.english ? "Geometry · " : "Гео · ")) + root.geometry-info + (root.geometry-waiting ? " · …" : "");
                 color: Palette.foreground; font-size: 12px;
             }
-            Text { text: "FoxyXplorer · D5.3a"; color: Palette.foreground; font-size: 12px; }
+            Text { text: "FoxyXplorer · D5.4b.1"; color: Palette.foreground; font-size: 12px; }
         }
         Text { text: root.attribution; color: Palette.foreground; font-size: 11px; wrap: word-wrap; }
     }
@@ -1019,6 +1097,290 @@ export component DesktopWindow inherits Window {
                         clicked => { root.export-write(); }
                     }
                     Button { text: root.english ? "Cancel" : "Отмена"; clicked => { root.export-cancel(); } }
+                }
+            }
+        }
+    }
+    // Keep a large part of the map visible during live preview. The overlay
+    // consumes pointer input, while the transaction never changes saved data.
+    if root.prop-active && !root.prop-waypoint : Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        background: #00000018;
+        TouchArea {
+            width: parent.width; height: parent.height;
+            scroll-event(event) => { return accept; }
+        }
+        Rectangle {
+            width: min(460px, parent.width - 24px);
+            height: min(580px, parent.height - 24px);
+            x: parent.width - self.width - 12px;
+            y: (parent.height - self.height) / 2;
+            background: Palette.background;
+            border-width: 1px; border-color: Palette.border; border-radius: 6px;
+            TouchArea { width: parent.width; height: parent.height; }
+            VerticalLayout {
+                padding: 12px; spacing: 6px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.prop-polygon ? (root.english ? "Polygon properties" : "Свойства полигона") : (root.english ? "Track properties" : "Свойства трека");
+                        color: Palette.foreground; font-weight: 600; vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: root.prop-fill-page ? (root.english ? "Name / line" : "Название / линия") : (root.english ? "Polygon / fill" : "Полигон / заливка");
+                        clicked => { root.prop-fill-page = !root.prop-fill-page; }
+                    }
+                }
+                if root.prop-readonly : Text {
+                    text: root.english ? "FoxySync: read only" : "FoxySync: только просмотр";
+                    color: Palette.foreground;
+                }
+                Text { text: root.prop-source == "" ? (root.english ? "No source file" : "Нет исходного файла") : root.prop-source; color: Palette.foreground; overflow: elide; font-size: 11px; }
+                if !root.prop-fill-page : VerticalLayout {
+                    spacing: 6px;
+                    Text { text: root.english ? "Name" : "Название"; color: Palette.foreground; }
+                    LineEdit {
+                        text <=> root.prop-name; enabled: !root.prop-readonly;
+                        edited(value) => { root.edit-track-property(0, value); }
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        Text { text: root.english ? "Date" : "Дата"; color: Palette.foreground; vertical-alignment: center; }
+                        LineEdit { text <=> root.prop-date; enabled: !root.prop-readonly; horizontal-stretch: 1; edited(value) => { root.edit-track-property(1, value); } }
+                        Button { text: root.english ? "Yesterday" : "Вчера"; enabled: !root.prop-readonly; clicked => { root.edit-track-property(9, ""); } }
+                        Button { text: root.english ? "Today" : "Сегодня"; enabled: !root.prop-readonly; clicked => { root.edit-track-property(8, ""); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        Text { text: root.english ? "Callsign" : "Позывной"; color: Palette.foreground; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            enabled: !root.prop-readonly;
+                            model: ["Lisa", "Veter", "Kinolog", "BPLA", "Bort", "Zadacha", "Avtonom", "Pegas"];
+                            current-index <=> root.prop-callsign-index;
+                            selected(value) => { root.edit-track-property(2, value); }
+                        }
+                        Text { text: "#"; color: Palette.foreground; vertical-alignment: center; }
+                        LineEdit { width: 68px; text <=> root.prop-num1; enabled: !root.prop-readonly; edited(value) => { root.edit-track-property(3, value); } }
+                    }
+                    if root.prop-callsign-index < 0 : Text { text: root.prop-callsign; color: Palette.foreground; }
+                    if root.prop-callsign != "Zadacha" : HorizontalLayout {
+                        spacing: 4px;
+                        Text { text: "#_#"; color: Palette.foreground; vertical-alignment: center; }
+                        LineEdit { width: 68px; text <=> root.prop-num2; enabled: !root.prop-readonly; edited(value) => { root.edit-track-property(4, value); } }
+                        Text { text: root.english ? "Suffix" : "Суффикс"; color: Palette.foreground; vertical-alignment: center; }
+                        LineEdit { horizontal-stretch: 1; text <=> root.prop-suffix; enabled: !root.prop-readonly; edited(value) => { root.edit-track-property(5, value); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        Text { text: root.english ? "Line width (1–8 px)" : "Толщина линии (1–8 px)"; color: Palette.foreground; vertical-alignment: center; }
+                        LineEdit { width: 80px; text <=> root.prop-width; enabled: !root.prop-readonly; edited(value) => { root.edit-track-property(6, value); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        Text { text: root.english ? "Line style" : "Стиль линии"; color: Palette.foreground; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            enabled: !root.prop-readonly;
+                            model: root.english ? ["Solid", "Dash", "Dot", "Dash-dot", "Dash-dot-dot"] : ["Сплошная", "Штриховая", "Точечная", "Штрих-точка", "Штрих-точка-точка"];
+                            current-index <=> root.prop-line-style-index;
+                            selected(value) => {
+                                if self.current-index >= 0 && self.current-index < 5 {
+                                    root.edit-track-property(10, root.prop-line-style-codes[self.current-index]);
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        Text { text: root.english ? "Color" : "Цвет"; color: Palette.foreground; vertical-alignment: center; }
+                        Rectangle { width: 28px; height: 24px; background: root.prop-color; border-width: 1px; border-color: Palette.border; }
+                        LineEdit { horizontal-stretch: 1; text <=> root.prop-hex; enabled: !root.prop-readonly; placeholder-text: "#RRGGBB"; edited(value) => { root.edit-track-property(7, value); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        for swatch[index] in [#ff0000, #0000ff, #008000, #ffffff, #00ffff, #ffff00, #ff00ff, #00ff00, #000000] : Rectangle {
+                            height: 24px;
+                            horizontal-stretch: 1;
+                            background: swatch;
+                            border-width: root.prop-hex == root.prop-color-codes[index] ? 2px : 1px;
+                            border-color: Palette.border;
+                            TouchArea {
+                                enabled: !root.prop-readonly;
+                                clicked => { root.edit-track-property(7, root.prop-color-codes[index]); }
+                            }
+                        }
+                    }
+                }
+                if root.prop-fill-page : VerticalLayout {
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 4px;
+                        Text { text: root.english ? "Object type" : "Тип объекта"; color: Palette.foreground; vertical-alignment: center; }
+                        if root.prop-area-kind == 0 : ComboBox {
+                            horizontal-stretch: 1;
+                            enabled: !root.prop-readonly;
+                            model: root.english ? ["Line", "Polygon"] : ["Линия", "Полигон"];
+                            current-index: root.prop-polygon ? 1 : 0;
+                            selected(value) => { root.edit-track-property(11, self.current-index == 1 ? "1" : "0"); }
+                        }
+                        if root.prop-area-kind != 0 : Text {
+                            text: root.prop-area-kind == 1 ? (root.english ? "Circle" : "Окружность") : (root.english ? "Area polygon" : "Полигон области");
+                            color: Palette.foreground; vertical-alignment: center; horizontal-stretch: 1;
+                        }
+                    }
+                    if root.prop-polygon : VerticalLayout {
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 4px;
+                            Text { text: root.english ? "Fill style" : "Тип заливки"; color: Palette.foreground; vertical-alignment: center; }
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                enabled: !root.prop-readonly;
+                                model: root.english ? ["None", "Solid", "Diagonal 1", "Diagonal 2", "Cross hatch", "Diagonal cross", "Horizontal", "Vertical"] : ["Нет", "Сплошная", "Диагональная 1", "Диагональная 2", "Крестовая", "Диагональная крестовая", "Горизонтальная", "Вертикальная"];
+                                current-index <=> root.prop-fill-index;
+                                selected(value) => {
+                                    if self.current-index >= 0 && self.current-index < 8 {
+                                        root.edit-track-property(13, root.prop-fill-codes[self.current-index]);
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            Text { text: root.english ? "Fill color" : "Цвет заливки"; color: Palette.foreground; vertical-alignment: center; }
+                            Rectangle { width: 28px; height: 24px; background: root.prop-fill-color; border-width: 1px; border-color: Palette.border; }
+                            LineEdit { horizontal-stretch: 1; text <=> root.prop-fill-hex; enabled: !root.prop-readonly; placeholder-text: "#RRGGBB"; edited(value) => { root.edit-track-property(12, value); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            for swatch[index] in [#ff0000, #0000ff, #008000, #ffffff, #00ffff, #ffff00, #ff00ff, #00ff00, #000000] : Rectangle {
+                                height: 24px;
+                                horizontal-stretch: 1;
+                                background: swatch;
+                                border-width: root.prop-fill-hex == root.prop-color-codes[index] ? 2px : 1px;
+                                border-color: Palette.border;
+                                TouchArea {
+                                    enabled: !root.prop-readonly;
+                                    clicked => { root.edit-track-property(12, root.prop-color-codes[index]); }
+                                }
+                            }
+                        }
+                        Text {
+                            text: root.english ? "As in Iced, hatch styles are displayed with 30% opacity. Their original values are preserved." : "Как в Iced, стили штриховки отображаются заливкой с непрозрачностью 30%. Исходные значения сохраняются.";
+                            color: Palette.foreground; wrap: word-wrap;
+                        }
+                    }
+                    if !root.prop-polygon : Text {
+                        text: root.english ? "Select Polygon to close the contour and configure its fill." : "Выберите полигон, чтобы замкнуть контур и настроить заливку.";
+                        color: Palette.foreground; wrap: word-wrap;
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+                Text { text: root.prop-name; color: root.prop-color; overflow: elide; }
+                Text {
+                    text: root.prop-error;
+                    color: Palette.foreground; wrap: word-wrap;
+                }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Rectangle { horizontal-stretch: 1; }
+                    if !root.prop-readonly : Button {
+                        text: root.english ? "Apply" : "Применить";
+                        enabled: root.prop-error == "";
+                        clicked => { root.finish-track-properties(true); }
+                    }
+                    Button { text: root.prop-readonly ? (root.english ? "Close" : "Закрыть") : (root.english ? "Cancel" : "Отмена"); clicked => { root.finish-track-properties(false); } }
+                }
+            }
+        }
+    }
+
+    if root.prop-active && root.prop-waypoint : Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        background: #00000018;
+        TouchArea {
+            width: parent.width; height: parent.height;
+            scroll-event(event) => { return accept; }
+        }
+        Rectangle {
+            width: min(460px, parent.width - 24px);
+            height: min(580px, parent.height - 24px);
+            x: parent.width - self.width - 12px;
+            y: (parent.height - self.height) / 2;
+            background: Palette.background;
+            border-width: 1px; border-color: Palette.border; border-radius: 6px;
+            TouchArea { width: parent.width; height: parent.height; }
+            VerticalLayout {
+                padding: 12px; spacing: 6px;
+                Text { text: root.english ? "Waypoint properties" : "Свойства путевой точки"; color: Palette.foreground; font-weight: 600; }
+                if root.prop-readonly : Text { text: root.english ? "FoxySync: read only" : "FoxySync: только просмотр"; color: Palette.foreground; }
+                Text { text: root.prop-source == "" ? (root.english ? "No source file" : "Нет исходного файла") : root.prop-source; color: Palette.foreground; overflow: elide; font-size: 11px; }
+                Text { text: root.english ? "Name" : "Название"; color: Palette.foreground; }
+                LineEdit { text <=> root.wprop-name; enabled: !root.prop-readonly; edited(value) => { root.edit-waypoint-property(0, value); } }
+                Text { text: root.english ? "Description" : "Описание"; color: Palette.foreground; }
+                LineEdit { text <=> root.wprop-description; enabled: !root.prop-readonly; edited(value) => { root.edit-waypoint-property(1, value); } }
+                Text { text: root.english ? "Coordinates (latitude, longitude)" : "Координаты (широта, долгота)"; color: Palette.foreground; }
+                LineEdit { text <=> root.wprop-coordinates; enabled: !root.prop-readonly; edited(value) => { root.edit-waypoint-property(2, value); } }
+                Text { text: root.english ? "DD / DM / DMS · grid node or node azimuth distance (m)" : "Градусы / минуты / секунды · узел или узел азимут расстояние (м)"; color: Palette.foreground; font-size: 11px; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    VerticalLayout {
+                        spacing: 3px;
+                        Text { text: root.english ? "Elevation (m)" : "Высота (м)"; color: Palette.foreground; }
+                        LineEdit { text <=> root.wprop-elevation; enabled: !root.prop-readonly; edited(value) => { root.edit-waypoint-property(4, value); } }
+                    }
+                    VerticalLayout {
+                        spacing: 3px;
+                        Text { text: root.english ? "Azimuth (0–359°)" : "Азимут (0–359°)"; color: Palette.foreground; }
+                        LineEdit { text <=> root.wprop-azimuth; enabled: !root.prop-readonly; edited(value) => { root.edit-waypoint-property(5, value); } }
+                    }
+                }
+                Text { text: root.english ? "Category" : "Категория"; color: Palette.foreground; }
+                ComboBox {
+                    model: root.wprop-categories;
+                    current-index <=> root.wprop-category-index;
+                    enabled: !root.prop-readonly;
+                    selected(value) => { root.edit-waypoint-category(self.current-index); }
+                }
+                if root.wprop-unknown-category != "" : Text {
+                    text: (root.english ? "Imported category: " : "Импортированная категория: ") + root.wprop-unknown-category;
+                    color: Palette.foreground; overflow: elide;
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    Text { text: root.english ? "Background" : "Фон"; color: Palette.foreground; vertical-alignment: center; }
+                    Rectangle { width: 28px; height: 24px; background: root.wprop-bg; border-width: 1px; border-color: Palette.border; }
+                    LineEdit { text <=> root.wprop-bg-hex; enabled: !root.prop-readonly; horizontal-stretch: 1; placeholder-text: "#RRGGBB"; edited(value) => { root.edit-waypoint-property(6, value); } }
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    for swatch in root.wprop-palette : Rectangle {
+                        height: 24px; horizontal-stretch: 1; background: swatch.shade;
+                        border-width: root.wprop-bg == swatch.shade ? 2px : 1px;
+                        border-color: Palette.border;
+                        TouchArea { enabled: !root.prop-readonly; clicked => { root.wprop-bg-hex = swatch.code; root.edit-waypoint-property(6, swatch.code); } }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: root.english ? "Text color" : "Цвет текста"; color: Palette.foreground; vertical-alignment: center; }
+                    Button { text: root.english ? "Black" : "Чёрный"; enabled: !root.prop-readonly; clicked => { root.edit-waypoint-property(7, "#000000"); } }
+                    Button { text: root.english ? "White" : "Белый"; enabled: !root.prop-readonly; clicked => { root.edit-waypoint-property(7, "#FFFFFF"); } }
+                    Rectangle { horizontal-stretch: 1; min-height: 26px; background: root.wprop-bg; border-width: 1px; border-color: Palette.border;
+                        Text { width: parent.width; height: parent.height; text: root.wprop-name; color: root.wprop-text-color; vertical-alignment: center; horizontal-alignment: center; overflow: elide; }
+                    }
+                }
+                Text { text: root.prop-error; color: Palette.foreground; wrap: word-wrap; }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Rectangle { horizontal-stretch: 1; }
+                    if !root.prop-readonly : Button { text: root.english ? "Apply" : "Применить"; enabled: root.prop-error == ""; clicked => { root.finish-waypoint-properties(true); } }
+                    Button { text: root.prop-readonly ? (root.english ? "Close" : "Закрыть") : (root.english ? "Cancel" : "Отмена"); clicked => { root.finish-waypoint-properties(false); } }
                 }
             }
         }

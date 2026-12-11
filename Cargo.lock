@@ -1924,6 +1924,7 @@ dependencies = [
 name = "foxy-core"
 version = "0.1.0"
 dependencies = [
+ "coord",
  "grid",
  "rmp-serde",
  "serde",
@@ -1959,6 +1960,7 @@ dependencies = [
 name = "foxy-slint"
 version = "0.1.0"
 dependencies = [
+ "declination",
  "dirs",
  "foxy-core",
  "foxy-services",
