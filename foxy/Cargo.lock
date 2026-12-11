@@ -1606,6 +1606,7 @@ dependencies = [
  "rusty_tiff",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

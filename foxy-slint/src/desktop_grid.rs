@@ -1,9 +1,9 @@
 //! Independent GPX and UTM overlays in logical viewport pixels. Slint draws
 //! native paths and text; no texture uploads or session-geometry invalidation.
-use crate::{DesktopGridLabel, DesktopWindow, desktop_ozf::LocalCache};
+use crate::{DesktopGridLabel, DesktopWindow, desktop_ozf::LocalCache, desktop_wiki::WikiDisplay};
 use foxy_core::{
     map::{MercatorView, merc_of, utm::{self, LabelLayout, LabelRect}, xyz::{Camera, Viewport}},
-    session::{GridData, KitOverlays},
+    session::{GridData, KitOverlays, WikiPoint},
 };
 use foxy_services::{grid_style::effective_grid_color, online_tiles::BasemapSource};
 use slint::{Color, Model, VecModel};
@@ -149,6 +149,7 @@ pub(crate) struct GridDisplay {
     gpx_labels: Rc<VecModel<DesktopGridLabel>>,
     utm_labels: Rc<VecModel<DesktopGridLabel>>,
     color: Option<[u8;3]>,
+    wiki: WikiDisplay,
 }
 
 fn publish_labels(model: &VecModel<DesktopGridLabel>, rows: Vec<DesktopGridLabel>) {
@@ -163,6 +164,7 @@ impl GridDisplay {
     pub(crate) fn attach(&self, ui:&DesktopWindow) {
         ui.set_gpx_labels(self.gpx_labels.clone().into());
         ui.set_utm_labels(self.utm_labels.clone().into());
+        self.wiki.attach(ui);
     }
 
     fn current(&self) -> Option<&PreparedGrid> {
@@ -170,15 +172,20 @@ impl GridDisplay {
     }
 
     pub(crate) fn set_session(&mut self, embedded:Option<KitOverlays>) {
-        self.embedded=embedded.map(|overlays| {
+        self.embedded=if let Some(overlays)=embedded {
             let (mut grid,mut lines,mut wiki)=(None,Vec::new(),Vec::new());
             overlays.install(&mut grid,&mut lines,&mut wiki);
-            grid.map(|g| PreparedGrid::from_data((g,lines)))
-        });
+            self.wiki.set_session(Some((grid.as_ref().map(|g|(g.clone(),Vec::new())),wiki)));
+            Some(grid.map(|g| PreparedGrid::from_data((g,lines))))
+        } else {
+            self.wiki.set_session(None);
+            None
+        };
         self.gpx_key=None;
     }
 
-    pub(crate) fn set_kit(&mut self, incoming:Option<GridData>) {
+    pub(crate) fn set_kit(&mut self, incoming:Option<GridData>, wiki:Vec<WikiPoint>) {
+        self.wiki.set_kit(incoming.as_ref(),wiki);
         self.kit=incoming.map(PreparedGrid::from_data);
         // Explicit new grid replaces the embedded one. A raster-only kit
         // must not erase portable reference data from the open session.
@@ -187,6 +194,7 @@ impl GridDisplay {
     }
 
     pub(crate) fn update(&mut self, ui:&DesktopWindow, v:Viewport, c:Camera, local:Option<&LocalCache>) {
+        self.wiki.update(ui,v,c);
         let show_gpx=ui.get_show_grid();
         let show_utm=ui.get_show_utm_grid();
         let show_labels=ui.get_show_grid_labels();
@@ -288,7 +296,7 @@ mod tests {
         assert!(g.current().is_none());
         g.set_session(None);
         assert!(g.current().is_some());
-        g.set_kit(None);
+        g.set_kit(None,vec![]);
         assert!(g.current().is_none());
     }
 
@@ -305,7 +313,7 @@ mod tests {
         std::fs::remove_file(source).unwrap();
         let mut g=GridDisplay::default();
         g.set_session(Some(overlays));
-        g.set_kit(None);
+        g.set_kit(None,vec![]);
         let prepared=g.current().unwrap();
         assert_eq!(prepared.nodes.len(),1);
         let view=Camera::from_lat_lon(55.0,83.0,14.0).unwrap().to_mercator().unwrap();

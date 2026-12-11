@@ -749,7 +749,8 @@ impl<'a> canvas::Program<Message> for AttributionProgram<'a> {
             });
         }
         if self.app.wikimapia.enabled {
-            let status = self.app.wikimapia.status(crate::wikimapia::viewport(self.app));
+            let status = self.app.wikimapia.status(crate::wikimapia::viewport(self.app),
+                crate::i18n::current_lang(), crate::i18n::translate, crate::wikimapia::age_label);
             let width = 300.0_f32.min((bounds.width - 8.0).max(0.0));
             let y = attribution_top(bounds.height, row_count);
             if y >= 0.0 && width > 0.0 {

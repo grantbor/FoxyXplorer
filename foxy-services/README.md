@@ -40,3 +40,19 @@ The reader does not write to the kit directory or open the companion Wiki WPT.
 Iced retains its existing Wiki loader and optional grid copy to `10-Tracks`.
 The Slint local raster renderer will be connected in D4.2b; online rendering,
 CI, sessions and the workspace are unchanged by this step.
+
+## D4.6a: Wiki and Wikimapia
+
+`wiki` reads the companion WPT using the existing filename priorities and
+actual grid-node filtering, including the FIT Locations import helper. It
+never writes to the kit. `wikimapia` (optional feature) owns the unchanged
+HTTPS API, bounded polygon/detail parsing, request scheduler and v1 disk
+cache. The caller supplies language, localized status labels, user agent
+and the final cache directory; `State::default()` is memory-only. Iced
+retains its existing keyring identifiers, application-key selection,
+localization, task scheduling and cache path. No credentials enter sessions
+or the shared cache. Slint integration is deferred to D4.6b.
+
+```sh
+cargo test --release --manifest-path foxy-services/Cargo.toml --features garmin-img,dem,wikimapia
+```

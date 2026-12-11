@@ -22,7 +22,7 @@ fn drawable(app: &App, bounds: Rectangle, p: &Place) -> bool {
 /// Match drawing and hover hit testing, including minimum visible size and
 /// the smallest bounding box for nested objects.
 pub(super) fn hit_place<'a>(app: &'a App, bounds: Rectangle, world: (f64, f64)) -> Option<&'a Place> {
-    app.wikimapia.places(crate::wikimapia::viewport(app)).iter().rev()
+    app.wikimapia.places(crate::wikimapia::viewport(app), crate::i18n::current_lang()).iter().rev()
         .find(|p| drawable(app, bounds, p) && p.contains(world))
 }
 
@@ -41,7 +41,7 @@ impl canvas::Program<Message> for WikimapiaProgram<'_> {
         let view = crate::wikimapia::viewport(app);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let [r,g,b] = overlay_color(app.online_basemap(), app.layers.get(app.active).map(|l| l.name.as_str()));
-        for p in app.wikimapia.places(view) {
+        for p in app.wikimapia.places(view, crate::i18n::current_lang()) {
             if !drawable(app, bounds, p) { continue; }
             let path = Path::new(|b| {
                 b.move_to(project(app, bounds, p.polygon[0]));

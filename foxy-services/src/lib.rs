@@ -25,3 +25,8 @@ mod garmin_tiles;
 // Copernicus DEM is optional for clients without terrain overlays.
 #[cfg(feature = "dem")]
 pub mod dem;
+
+// Local Wiki WPT loading is shared; Wikimapia's online cache is optional.
+pub mod wiki;
+#[cfg(feature = "wikimapia")]
+pub mod wikimapia;

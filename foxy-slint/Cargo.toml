@@ -23,8 +23,12 @@ tempfile = "3"
 httpdate = "1"
 geoio = { path = "../geoio" }
 foxy-core = { path = "../foxy-core" }
-foxy-services = { path = "../foxy-services", features = ["garmin-img", "dem"] }
+foxy-services = { path = "../foxy-services", features = ["garmin-img", "dem", "wikimapia"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
+# Same native credential store and browser opener as the Iced client.
+keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+serde_json = "1.0"
+open = "5"
 
 [build-dependencies]
 slint-build = "=1.19.1"

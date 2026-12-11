@@ -1,5 +1,5 @@
-// D4.5b: desktop shell. The S1/S2/S3 benchmark windows remain separate.
-import { Button, ComboBox, LineEdit, ListView, Palette } from "std-widgets.slint";
+// D4.6b: desktop shell. The S1/S2/S3 benchmark windows remain separate.
+import { Button, ComboBox, LineEdit, ListView, Palette, TextEdit } from "std-widgets.slint";
 
 export struct DesktopTile {
     left: float,
@@ -117,7 +117,7 @@ component ObjectList inherits Rectangle {
 }
 
 export component DesktopWindow inherits Window {
-    title: "FoxyXplorer — Desktop / D4.5b";
+    title: "FoxyXplorer — Desktop / D4.6b";
     preferred-width: 1200px;
     preferred-height: 800px;
     min-width: 860px;
@@ -161,6 +161,19 @@ export component DesktopWindow inherits Window {
     in property <string> utm-lines;
     in property <string> utm-boundaries;
     in property <[DesktopGridLabel]> utm-labels;
+    in-out property <bool> show-wiki: true;
+    in property <bool> wiki-available;
+    in property <[DesktopGridLabel]> wiki-labels;
+    in-out property <bool> show-wikimapia: false;
+    in property <[string]> wm-polygons;
+    in property <color> wm-stroke: #ff0000f2;
+    in property <color> wm-fill: #ff000012;
+    in property <string> wm-hover-text;
+    in property <string> wm-status;
+    in property <bool> wm-selected;
+    in property <bool> wm-detail-active;
+    in property <string> wm-title;
+    in property <string> wm-detail-text;
     in property <bool> geometry-waiting;
     in property <bool> geometry-raster;
     in property <string> geometry-info;
@@ -195,12 +208,17 @@ export component DesktopWindow inherits Window {
     in property <string> garmin-name;
     in property <string> garmin-error;
     in property <string> garmin-hover-text;
+    out property <bool> map-panning: map-touch.panning;
     out property <bool> map-hover: map-touch.has-hover && !map-touch.panning;
     out property <float> map-mouse-x: map-touch.mouse-x / 1px;
     out property <float> map-mouse-y: map-touch.mouse-y / 1px;
     out property <float> viewport-width: viewport.width / 1px;
     out property <float> viewport-height: viewport.height / 1px;
 
+    callback wm-select(float, float);
+    callback wm-info();
+    callback wm-open();
+    callback wm-close();
     callback pan-by(float, float);
     callback zoom-at(float, float, float);
     callback reset-view();
@@ -311,6 +329,40 @@ export component DesktopWindow inherits Window {
                     x: 0px; y: 0px; width: parent.width; height: parent.height;
                     source: root.dem-image; image-fit: fill;
                 }
+                // Wiki and Wikimapia are reference layers, below user geometry.
+                for polygon in root.wm-polygons : Path {
+                    visible: root.show-wikimapia;
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill;
+                    commands: polygon;
+                    fill: root.wm-fill; stroke: root.wm-stroke; stroke-width: 1.2px;
+                }
+                for label in root.wiki-labels : Rectangle {
+                    visible: root.show-wiki && root.wiki-available;
+                    x: label.left * 1px; y: label.top * 1px;
+                    width: label.label-width * 1px; height: 45px;
+                    background: transparent;
+                    Rectangle {
+                        x: (parent.width - self.width) / 2; y: 24px;
+                        width: 1.5px; height: 16px; background: black;
+                    }
+                    Rectangle {
+                        x: (parent.width - self.width) / 2; y: 35px;
+                        width: 10px; height: 10px; border-radius: 5px;
+                        background: white; border-width: 1.5px; border-color: black;
+                        Rectangle { x: 3px; y: 3px; width: 4px; height: 4px; border-radius: 2px; background: black; }
+                    }
+                    Rectangle {
+                        x: 0px; y: 0px; width: parent.width; height: 24px;
+                        background: #cccccc; border-width: 1.5px; border-color: black;
+                        Text {
+                            x: 3px; width: parent.width - 6px; height: parent.height;
+                            text: label.text; color: black; font-size: 14px;
+                            horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                        }
+                    }
+                }
                 for tile in root.geometry-tiles : Image {
                     x: tile.left * 1px; y: tile.top * 1px;
                     width: tile.tile-width * 1px; height: tile.tile-height * 1px;
@@ -414,7 +466,23 @@ export component DesktopWindow inherits Window {
                         color: white; font-size: 12px; vertical-alignment: center; overflow: elide;
                     }
                 }
-                if root.garmin-active && root.map-hover && root.garmin-hover-text != "" : Rectangle {
+                // Keep changing server status inside the viewport: text wrap
+                // must never resize the geographic query region.
+                if root.show-wikimapia : Rectangle {
+                    x: 4px;
+                    y: max(4px, parent.height - self.height - (root.show-dem ? 56px : 4px));
+                    width: min(parent.width - 8px, 360px); height: 38px;
+                    background: #000000b3;
+                    Text {
+                        x: 4px; y: 1px; width: parent.width - 8px; height: 18px;
+                        text: root.wm-status; color: white; font-size: 11px; overflow: elide; vertical-alignment: center;
+                    }
+                    Text {
+                        x: 4px; y: 19px; width: parent.width - 8px; height: 18px;
+                        text: "© Wikimapia.org · CC BY-SA 3.0"; color: white; font-size: 11px; overflow: elide; vertical-alignment: center;
+                    }
+                }
+                if root.map-hover && !root.wm-selected && ((root.show-wikimapia && root.wm-hover-text != "") || (root.garmin-active && root.garmin-hover-text != "")) : Rectangle {
                     // Mouse coordinates are relative to the map, just like
                     // this rectangle. Flip at the right/bottom viewport edge.
                     width: min(parent.width - 8px, 360px);
@@ -433,7 +501,7 @@ export component DesktopWindow inherits Window {
                         x: 8px;
                         width: parent.width - 16px;
                         height: parent.height;
-                        text: root.garmin-hover-text;
+                        text: root.show-wikimapia && root.wm-hover-text != "" ? root.wm-hover-text : root.garmin-hover-text;
                         color: Palette.alternate-foreground;
                         vertical-alignment: center;
                         overflow: elide;
@@ -457,6 +525,9 @@ export component DesktopWindow inherits Window {
                         } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
                             // Slint releases its grab on any button-up event.
                             self.panning = false;
+                            if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right && root.show-wikimapia) {
+                                root.wm-select(self.mouse-x / 1px, self.mouse-y / 1px);
+                            }
                         }
                     }
                     moved => {
@@ -469,6 +540,33 @@ export component DesktopWindow inherits Window {
                     scroll-event(event) => {
                         root.zoom-at(self.mouse-x / 1px, self.mouse-y / 1px, event.delta-y / 1px);
                         return accept;
+                    }
+                }
+                // Right click only selects the object. Request details only
+                // after the explicit Info action, as in the Iced context menu.
+                if root.show-wikimapia && root.wm-selected : Rectangle {
+                    x: 8px; y: 8px;
+                    width: min(440px, parent.width - 16px);
+                    height: root.wm-detail-active ? min(340px, parent.height - 16px) : 88px;
+                    background: Palette.alternate-background;
+                    border-width: 1px; border-color: Palette.border;
+                    border-radius: 3px;
+                    TouchArea { width: parent.width; height: parent.height; }
+                    VerticalLayout {
+                        padding: 6px; spacing: 4px;
+                        Text { text: root.wm-title == "" ? "Wikimapia" : root.wm-title; color: Palette.alternate-foreground; font-weight: 600; overflow: elide; }
+                        if root.wm-detail-active : TextEdit {
+                            vertical-stretch: 1;
+                            text: root.wm-detail-text;
+                            read-only: true;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 3px;
+                            if !root.wm-detail-active : Button { text: root.english ? "Info" : "Инфо"; clicked => { root.wm-info(); } }
+                            Button { text: root.english ? "Open on web" : "На сайте"; clicked => { root.wm-open(); } }
+                            Button { text: root.english ? "Close" : "Закрыть"; clicked => { root.wm-close(); } }
+                        }
                     }
                 }
             }
@@ -584,6 +682,18 @@ export component DesktopWindow inherits Window {
                                     clicked => { root.dem-online = !root.dem-online; }
                                 }
                             }
+                            HorizontalLayout {
+                                spacing: 3px;
+                                Button {
+                                    text: (root.show-wiki && root.wiki-available ? "● " : "○ ") + "Wiki";
+                                    enabled: root.wiki-available;
+                                    clicked => { root.show-wiki = !root.show-wiki; }
+                                }
+                                Button {
+                                    text: (root.show-wikimapia ? "● " : "○ ") + "Wikimapia";
+                                    clicked => { root.show-wikimapia = !root.show-wikimapia; }
+                                }
+                            }
                             if root.provider-pause : Text { text: root.english ? "Provider cooldown" : "Пауза сервера"; color: Palette.alternate-foreground; font-size: 12px; }
                         }
                     }
@@ -624,7 +734,7 @@ export component DesktopWindow inherits Window {
         }
         Text {
             color: Palette.foreground;
-            text: root.session-name == "" ? (root.english ? "D4.5b · empty session · Open session to preview geometry" : "D4.5b · пустая сессия · Открыть сессию для просмотра геометрии") : (root.english ? "Session preview (no writes): " : "Просмотр сессии (без записи): ") + root.session-name + (root.session-camera ? "" : (root.english ? " · default camera (outside XYZ range)" : " · исходная камера (вне диапазона XYZ)"));
+            text: root.session-name == "" ? (root.english ? "D4.6b · empty session · Open session to preview geometry" : "D4.6b · пустая сессия · Открыть сессию для просмотра геометрии") : (root.english ? "Session preview (no writes): " : "Просмотр сессии (без записи): ") + root.session-name + (root.session-camera ? "" : (root.english ? " · default camera (outside XYZ range)" : " · исходная камера (вне диапазона XYZ)"));
             overflow: elide;
             font-size: 12px;
         }
@@ -658,7 +768,7 @@ export component DesktopWindow inherits Window {
                 text: (root.geometry-raster ? (root.english ? "Raster · " : "Растр · ") : (root.english ? "Geometry · " : "Гео · ")) + root.geometry-info + (root.geometry-waiting ? " · …" : "");
                 color: Palette.foreground; font-size: 12px;
             }
-            Text { text: "FoxyXplorer · D4.5b"; color: Palette.foreground; font-size: 12px; }
+            Text { text: "FoxyXplorer · D4.6b"; color: Palette.foreground; font-size: 12px; }
         }
         Text { text: root.attribution; color: Palette.foreground; font-size: 11px; wrap: word-wrap; }
     }

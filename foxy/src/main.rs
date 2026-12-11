@@ -1295,7 +1295,7 @@ impl App {
         if !force_osm {
             if let Some(session) = restored {
                 let mut app = App {
-                    layers: Vec::new(), garmin: garmin_map::State::default(), global_search: global_search::State::default(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), retain_session_overlays: false, show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
+                    layers: Vec::new(), garmin: garmin_map::State::default(), global_search: global_search::State::default(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), retain_session_overlays: false, show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::new_state(),
                     show_grid: true, show_utm_grid: false, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
                     drop_service: Arc::new(foxydrop::DropService::new(PathBuf::from(if session.foxydrop_folder.is_empty() { &cfg.drop_folder } else { &session.foxydrop_folder }))),
                     drop_phase: foxydrop::Phase::Stopped,
@@ -1390,7 +1390,7 @@ impl App {
         }
 
         let mut app = App {
-            layers: Vec::new(), garmin: garmin_map::State::default(), global_search: global_search::State::default(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), retain_session_overlays: false, show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::State::default(),
+            layers: Vec::new(), garmin: garmin_map::State::default(), global_search: global_search::State::default(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), retain_session_overlays: false, show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::new_state(),
             show_grid: true, show_utm_grid: false, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
             drop_service: Arc::new(foxydrop::DropService::new(PathBuf::from(&cfg.drop_folder))),
             drop_phase: foxydrop::Phase::Stopped,

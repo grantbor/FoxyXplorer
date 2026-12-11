@@ -72,10 +72,11 @@ fn complete_area() -> bool { true }
 #[derive(Serialize, Deserialize)]
 struct Info { id: u64, lang: String, data: Stored<Details> }
 
+#[derive(Default)]
 pub(super) struct Cache { root: Option<PathBuf>, last_cleanup: Option<u64>, total: u64 }
-impl Default for Cache {
-    fn default() -> Self {
-        Self { root: if cfg!(test) { None } else { dirs::cache_dir().map(|p| p.join("foxy/wikimapia/v1")) }, last_cleanup: None, total: 0 }
+impl Cache {
+    pub(super) fn with_root(root: Option<PathBuf>) -> Self {
+        Self { root, last_cleanup: None, total: 0 }
     }
 }
 fn language(lang: &str) -> Option<&str> { match lang { "ru" | "en" => Some(lang), _ => None } }
@@ -104,7 +105,7 @@ fn write<T: Serialize>(root: &Path, path: &Path, value: &T) -> Option<()> {
 }
 fn region_id(r: Region) -> [i64;5] { [r.level.into(),r.x0.into(),r.y0.into(),r.x1.into(),r.y1.into()] }
 fn valid_places(places: &mut [Place]) -> bool {
-    let limit = std::f64::consts::PI * crate::util::geo::R;
+    let limit = std::f64::consts::PI * foxy_core::map::R;
     let mut ids = std::collections::HashSet::new();
     places.len() <= MAX_PAGES*PAGE_SIZE && places.iter().map(|p|p.polygon.len()).sum::<usize>() <= MAX_VERTICES
         && places.iter_mut().all(|p| {
@@ -188,8 +189,8 @@ impl Cache {
         }
         // Newest representation of each object wins. Keep original polygons.
         candidates.sort_by(|a,b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
-        let (w,s)=crate::util::geo::merc_of(view.west,view.south);
-        let (e,n)=crate::util::geo::merc_of(view.east,view.north);
+        let (w,s)=foxy_core::map::merc_of(view.west,view.south);
+        let (e,n)=foxy_core::map::merc_of(view.east,view.north);
         let mut places=Vec::new(); let mut ids=HashSet::new();
         let mut saved=time; let mut vertices=0;
         for (_,region,path) in candidates {
@@ -317,13 +318,12 @@ mod tests {
         c.save_area(r,"ru",&Stored::new(page.places));
         let b=Bbox{west:82.905,east:82.915,..b}; let (cached_r,cached)=c.area(b,"ru").unwrap();
         assert_eq!(cached_r,r); assert_eq!(cached.value[0].id,55);
-        assert!(cached.value[0].contains(crate::util::geo::merc_of(82.9101,54.9601)));
+        assert!(cached.value[0].contains(foxy_core::map::merc_of(82.9101,54.9601)));
     }
     #[test] fn stale_area_survives_partial_or_failed_refresh() {
         use super::super::{State,DEBOUNCE,INTERVAL};
         use std::time::Instant;
-        let tmp=tempfile::tempdir().unwrap(); let mut s=State::default();
-        s.cache=Cache{root:Some(tmp.path().into()),last_cleanup:None,total:0};
+        let tmp=tempfile::tempdir().unwrap(); let mut s=State::with_cache_root(Some(tmp.path().into()));
         let b=view(); let r=Region::for_view(b);
         let page=super::super::parse_page(br#"{"folder":[{"id":"55","name":"old","polygon":[{"x":82.91,"y":54.96},{"x":82.911,"y":54.96},{"x":82.91,"y":54.961}]}],"page":1,"count":100,"found":"1"}"#,1).unwrap();
         let mut data=Stored::new(page.places); data.saved=now()-15*DAY; s.cache.save_area(r,"en",&data);
@@ -344,8 +344,7 @@ mod tests {
     #[test] fn fresh_cache_skips_network_and_successful_refresh_replaces_stale() {
         use super::super::{State,DEBOUNCE};
         use std::time::Instant;
-        let tmp=tempfile::tempdir().unwrap(); let mut s=State::default();
-        s.cache=Cache{root:Some(tmp.path().into()),last_cleanup:None,total:0};
+        let tmp=tempfile::tempdir().unwrap(); let mut s=State::with_cache_root(Some(tmp.path().into()));
         let b=view(); let r=Region::for_view(b);
         let mut data=Stored::new(Vec::new()); s.cache.save_area(r,"en",&data);
         let t=Instant::now(); s.enable("test".into()); s.observe(Some(b),"en",t);
@@ -360,8 +359,8 @@ mod tests {
         assert!(saved.fresh()); assert_eq!(saved.value[0].name,"new");
     }
     fn test_place(id:u64, name:&str, lon:f64, lat:f64) -> Place {
-        let (w,s)=crate::util::geo::merc_of(lon,lat);
-        let (e,n)=crate::util::geo::merc_of(lon+0.001,lat+0.001);
+        let (w,s)=foxy_core::map::merc_of(lon,lat);
+        let (e,n)=foxy_core::map::merc_of(lon+0.001,lat+0.001);
         Place{id,name:name.into(),polygon:vec![(w,s),(e,s),(w,n)],bounds:(w,s,e,n),area:(e-w)*(n-s)}
     }
     #[test] fn overlapping_regions_are_reused_without_duplicate_ids() {
@@ -407,8 +406,7 @@ mod tests {
     #[test] fn rate_limit_preserves_partial_pages_across_key_switch_and_offline_restart() {
         use super::super::{State,DEBOUNCE,INTERVAL,Page};
         use std::time::Instant;
-        let tmp=tempfile::tempdir().unwrap(); let mut s=State::default();
-        s.cache=Cache{root:Some(tmp.path().into()),last_cleanup:None,total:0};
+        let tmp=tempfile::tempdir().unwrap(); let mut s=State::with_cache_root(Some(tmp.path().into()));
         let b=view(); let t=Instant::now();
         s.enable("app".into()); s.observe(Some(b),"en",t);
         let sent=t+DEBOUNCE; let generation=s.begin(sent).unwrap().0;
@@ -425,8 +423,7 @@ mod tests {
         s.change_key("app".into()); s.observe(Some(b),"en",t);
         assert!(s.begin(t+INTERVAL).is_none());
         assert_eq!(s.data.as_ref().unwrap().visible()[0].id,55);
-        let mut reopened=State::default();
-        reopened.cache=Cache{root:Some(tmp.path().into()),last_cleanup:None,total:0};
+        let mut reopened=State::with_cache_root(Some(tmp.path().into()));
         reopened.enable(String::new()); reopened.observe(Some(b),"en",t);
         assert!(reopened.begin(t+DEBOUNCE).is_none());
         assert_eq!(reopened.data.as_ref().unwrap().visible()[0].id,55);
@@ -434,8 +431,7 @@ mod tests {
     #[test] fn cache_lookup_does_not_wait_for_an_unrelated_network_request() {
         use super::super::{State,DEBOUNCE};
         use std::time::Instant;
-        let tmp=tempfile::tempdir().unwrap(); let mut s=State::default();
-        s.cache=Cache{root:Some(tmp.path().into()),last_cleanup:None,total:0};
+        let tmp=tempfile::tempdir().unwrap(); let mut s=State::with_cache_root(Some(tmp.path().into()));
         let b=view(); let r=Region::for_view(b);
         s.cache.save_area(r,"en",&Stored::new(vec![test_place(55,"cached",82.91,54.96)]));
         let other=Bbox{west:83.0,east:83.02,..b}; let t=Instant::now();
