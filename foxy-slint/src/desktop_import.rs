@@ -25,18 +25,18 @@ fn choose<'a>(english: bool, en: &'a str, ru: &'a str) -> &'a str {
     if english { en } else { ru }
 }
 
-// Session changes remain in memory until the session-saving stage. Never
-// silently discard them on opening another session or closing the window.
+// Opening a different session replaces the local recovery checkpoint.
+// Explicit portable saves still clear the dirty flag after successful writing.
 pub(crate) fn confirm_discard(ui: &DesktopWindow) -> bool {
     if !ui.get_import_dirty() { return true; }
     let english = ui.get_english();
     let parent = ui.window().window_handle();
     rfd::MessageDialog::new().set_parent(&parent)
         .set_level(rfd::MessageLevel::Warning)
-        .set_title(choose(english, "Discard imported data?", "Отбросить импортированные данные?"))
+        .set_title(choose(english, "Discard session changes?", "Отбросить изменения сессии?"))
         .set_description(choose(english,
-            "The session has imported objects. Export does not save the session itself. Discard the unsaved session changes?",
-            "В сессии есть импортированные объекты. Экспорт не сохраняет саму сессию. Отбросить несохранённые изменения?"))
+            "Opening another session will replace this local workspace. Save a separate session file first if you need to keep these changes. Continue?",
+            "При открытии другой сессии текущая локальная копия будет заменена. Если нужно сохранить изменения, сначала сохраните отдельный файл сессии. Продолжить?"))
         .set_buttons(rfd::MessageButtons::OkCancel)
         .show() == rfd::MessageDialogResult::Ok
 }

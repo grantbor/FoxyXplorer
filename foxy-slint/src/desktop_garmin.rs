@@ -4,7 +4,7 @@ use crate::{DesktopTile, DesktopWindow, desktop_view::replace_rows};
 use foxy_core::map::{MercatorView, xyz::{Camera, Viewport}};
 use foxy_services::garmin_render::{self as service, Frame, FrameInfo, Map, Viewport as RenderView};
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer, VecModel};
-use std::{io, path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}}, thread, time::Instant};
+use std::{io, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}}, thread, time::Instant};
 
 fn logical_view(v: Viewport, c: Camera) -> Option<RenderView> {
     let m = c.to_mercator()?;
@@ -86,6 +86,7 @@ impl DisplayFrame {
 pub(crate) struct GarminCache {
     map: Option<Map>,
     pending_open: Option<PathBuf>,
+    requested_path: Option<PathBuf>,
     job: Option<Job>,
     active: bool,
     frame: Option<DisplayFrame>,
@@ -107,12 +108,23 @@ impl Drop for GarminCache {
 impl GarminCache {
     pub(crate) fn request_open(&mut self, path: PathBuf) {
         if let Some(job) = &self.job { job.cancel(); }
+        self.requested_path = Some(path.clone());
         self.pending_open = Some(path);
         self.open_error.clear();
         self.render_error.clear();
         self.clear_frames();
         // Keep the previous reader until a successful open; a bad file must
         // not discard a valid map. Do not start new renders while opening.
+    }
+
+    // Keep the last successfully opened reader on a failed replacement.
+    // With no reader, remember the requested file for a later startup retry.
+    pub(crate) fn preferred_path(&self) -> Option<&Path> {
+        self.map.as_ref().map(|map| map.path.as_path()).or(self.requested_path.as_deref())
+    }
+
+    pub(crate) fn unavailable(&self) -> bool {
+        self.map.is_none() && !self.opening() && !self.open_error.is_empty()
     }
 
     pub(crate) fn fit_camera(&self, v: Viewport) -> Option<Camera> {
@@ -381,6 +393,20 @@ mod tests {
         cache.poll(view,view);
         assert!(cache.job.is_none());
         assert!(cache.render_error.is_empty());
+    }
+
+    #[test]
+    fn missing_img_retains_requested_path_for_future_retry() {
+        let mut cache = GarminCache::default();
+        assert!(cache.preferred_path().is_none());
+        assert!(!cache.unavailable());
+        cache.request_open(PathBuf::from("missing.img"));
+        assert_eq!(cache.preferred_path(), Some(Path::new("missing.img")));
+        assert!(!cache.unavailable());
+        cache.pending_open = None;
+        cache.failed(Kind::Open, "missing file".into());
+        assert!(cache.unavailable());
+        assert_eq!(cache.preferred_path(), Some(Path::new("missing.img")));
     }
 
     #[test]

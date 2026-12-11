@@ -1,4 +1,4 @@
-//! D5.2 desktop shell: maps, batch geodata import and export.
+//! D5.3c desktop shell: portable sessions, recovery and local map restoration.
 
 // Keep the read-only supplemental cache fallback from the experiment.
 #[allow(dead_code)]
@@ -35,18 +35,25 @@ mod desktop_wiki;
 mod desktop_import;
 #[path = "../desktop_export.rs"]
 mod desktop_export;
+#[path = "../desktop_session.rs"]
+mod desktop_session;
+#[path = "../desktop_autosave.rs"]
+mod desktop_autosave;
+#[path = "../desktop_maps.rs"]
+mod desktop_maps;
 
 use foxy_core::{
     commands::{VisibilityCommand, apply_track_visibility, apply_waypoint_visibility},
     domain::{Track, Waypoint},
     map::{MercatorView, XyzView, xyz::{Camera, TileId, Viewport, visible}},
     search_text::NameQuery,
-    session::{KitOverlays, load_session_from},
+    session::{KitOverlays, Session, load_session_from, write_session_to},
 };
 use slint::{CloseRequestResponse, ComponentHandle, LogicalSize, Model, Timer, TimerMode, VecModel};
 use std::{cell::{Cell, RefCell}, ffi::OsString, io::{self, Write}, path::{Path, PathBuf}, rc::Rc, sync::Arc, time::{Duration, Instant}};
 use desktop_tiles::DesktopCache;
-use foxy_services::{local_kit, online_tiles::BasemapSource};
+use foxy_services::online_tiles::BasemapSource;
+use desktop_maps::{MapPreferences, PreparedKit, restore_session_kit};
 use desktop_ozf::LocalCache;
 use desktop_garmin::GarminCache;
 use desktop_grid::GridDisplay;
@@ -161,6 +168,7 @@ struct Options {
     session: Option<PathBuf>,
     help: bool,
     img_perf: bool,
+    autosave_test: bool,
     // Event-driven IMG camera presentation is the default.
     img_timer_camera: bool,
 }
@@ -172,6 +180,7 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
         match arg.to_str() {
             Some("--help" | "-h") => opts.help = true,
             Some("--img-perf") => opts.img_perf = true,
+            Some("--autosave-test") => opts.autosave_test = true,
             Some("--img-event-camera") => opts.img_timer_camera = false,
             Some("--img-timer-camera") => opts.img_timer_camera = true,
             Some("--cache") if opts.cache.is_none() => {
@@ -194,9 +203,11 @@ fn viewport(ui: &DesktopWindow) -> Option<Viewport> {
     Viewport::new(f64::from(ui.get_viewport_width()), f64::from(ui.get_viewport_height()), f64::from(ui.window().scale_factor()))
 }
 
-// Both the CLI and the native chooser use the same read-only path. Decode
+// Both the CLI and the native chooser use the same decoder. Decode
 // completely before replacing any existing lists or the camera.
 struct SessionPreview {
+    metadata: Session,
+    source_path: PathBuf,
     next_id: u64,
     camera: Option<Camera>,
     kit_overlays: Option<KitOverlays>,
@@ -254,6 +265,10 @@ fn publish_rows(model: &VecModel<DesktopObject>, rows: Vec<DesktopObject>) {
 
 #[derive(Default)]
 struct PreviewState {
+    // Keep metadata for fields not yet exposed by Slint, without retaining
+    // stale copies of the live object vectors or embedded overlays.
+    session_metadata: Option<Session>,
+    session_path: Option<PathBuf>,
     next_id: u64,
     overlay: Option<desktop_overlay::Overlay>,
     pending_overlay: Option<desktop_overlay::Overlay>,
@@ -316,8 +331,8 @@ impl PreviewState {
         self.publish_list(ui, track);
     }
 
-    // Preview-only commands. The source session is not retained as a writable
-    // path. -1 means all objects of this kind, including filtered-out rows.
+    // -1 means all objects of this kind, including filtered-out rows.
+    // Visibility changes participate in both portable and local recovery saves.
     fn toggle(&mut self, track: bool, index: i32) -> bool {
         if track {
             let command = if index == -1 {
@@ -407,7 +422,11 @@ impl PreviewState {
 fn read_preview(path: &Path) -> io::Result<SessionPreview> {
     if !path.is_file() { return Err(io::Error::other("not a regular file")); }
     let session = load_session_from(path).ok_or_else(|| io::Error::other("cannot read session (unsupported or damaged file)"))?;
-    Ok(SessionPreview {
+    Ok(preview_from_session(&std::path::absolute(path)?, session))
+}
+
+fn preview_from_session(path: &Path, mut session: Session) -> SessionPreview {
+    SessionPreview {
         next_id: session.next_id,
         camera: Camera::from_mercator(MercatorView {
             cx: session.view.cx, cy: session.view.cy, scale: session.view.scale,
@@ -418,14 +437,16 @@ fn read_preview(path: &Path) -> io::Result<SessionPreview> {
         show_grid_labels: session.view.show_labels,
         show_dem: session.view.show_dem,
         show_wiki: session.view.show_wiki,
-        kit_overlays: session.kit_overlays,
+        kit_overlays: session.kit_overlays.take(),
         track_centers: session.tracks.iter().map(|t| center_of(t.segments.iter()
             .flat_map(|seg| seg.points.iter()).map(|p| (p.lat,p.lon)))).collect(),
         waypoint_centers: session.waypoints.iter().map(|w| center_of([(w.lat,w.lon)])).collect(),
         geometry: geometry::Geometry::from_session_objects(&session.tracks,&session.waypoints),
-        tracks: session.tracks,
-        waypoints: session.waypoints,
-    })
+        tracks: std::mem::take(&mut session.tracks),
+        waypoints: std::mem::take(&mut session.waypoints),
+        metadata: session,
+        source_path: path.to_path_buf(),
+    }
 }
 
 fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut PreviewState, grids: &mut GridDisplay) -> Camera {
@@ -443,6 +464,12 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
     ui.set_import_dirty(false);
     // Reset both filters only on a successful new session load. No edits to
     // the previous session or its in-flight result may reach the new one.
+    if let Some(theme) = preview.metadata.theme.as_deref() {
+        match theme { "light" => ui.set_dark_mode(false), "dark" => ui.set_dark_mode(true), _ => {} }
+    }
+    state.session_metadata = Some(preview.metadata);
+    state.session_path = Some(preview.source_path);
+    ui.set_session_save_status("".into());
     state.next_id = preview.next_id;
     state.tracks = preview.tracks;
     state.waypoints = preview.waypoints;
@@ -462,7 +489,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D5.2\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE read-only .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Geodata export is available. Session writes and editing are not yet available.");
+        println!("FoxyXplorer Desktop D5.3c\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Editing is not yet available.");
         return Ok(());
     }
     let profile = dirs::config_dir().ok_or_else(|| io::Error::other("no system config directory"))?.join("foxy-slint-dev");
@@ -487,8 +514,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.window().set_size(LogicalSize::new(prefs.window_width, prefs.window_height));
     ui.window().set_maximized(prefs.maximized);
 
-    // Do not call SessionPaths::load_session(), which has startup migration/
-    // recovery semantics. Do not read paths embedded in the preview session.
+    // The local checkpoint and global map preferences are separate from all
+    // portable session files and from the Iced profile.
     let preview_state = Rc::new(RefCell::new(PreviewState::default()));
     let grids = Rc::new(RefCell::new(GridDisplay::default()));
     let importer = Rc::new(RefCell::new(ImportDisplay::default()));
@@ -500,22 +527,83 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_tracks(state.track_rows.clone().into());
         ui.set_waypoints(state.waypoint_rows.clone().into());
     }
-    let initial = match opts.session.as_deref() {
-        Some(path) => install_preview(&ui, read_preview(path)?, &mut preview_state.borrow_mut(), &mut grids.borrow_mut()),
-        None => default_camera(),
-    };
+    let (mut autosave, recovered, startup_notice) = desktop_autosave::DesktopAutosave::open(&profile, opts.autosave_test)?;
+    let map_preferences = MapPreferences::load(&profile);
+    if let Some(notice) = startup_notice {
+        eprintln!("[desktop-autosave] {notice}");
+        ui.set_autosave_notice(notice.into());
+    }
+    let explicit = opts.session.as_deref().filter(|path| !desktop_autosave::is_internal_session(&profile,path));
+    let restore_global_selection = explicit.is_none();
+    let initial = if let Some(path) = explicit {
+        let preview = read_preview(path)?;
+        if recovered.is_some() {
+            let backup = desktop_autosave::preserve_before_cli_open(&profile)?;
+            println!("[desktop-autosave] previous workspace preserved: {}", backup.display());
+        }
+        autosave.request_soon();
+        install_preview(&ui, preview, &mut preview_state.borrow_mut(), &mut grids.borrow_mut())
+    } else if let Some(saved) = recovered {
+        let previous = saved.last_session_file.clone().filter(|path| !desktop_autosave::is_internal_session(&profile, path));
+        let dirty = previous.is_some() || saved.last_kit.is_some() || !saved.tracks.is_empty() || !saved.waypoints.is_empty();
+        let fallback = profile.join("session.foxy");
+        let preview = preview_from_session(previous.as_deref().unwrap_or(&fallback), saved);
+        let next = install_preview(&ui, preview, &mut preview_state.borrow_mut(), &mut grids.borrow_mut());
+        preview_state.borrow_mut().session_path = previous;
+        if preview_state.borrow().session_path.is_none() {
+            ui.set_session_name((if ui.get_english() { "Local session" } else { "Локальная сессия" }).into());
+        }
+        // The v3 codec has no dirty bit. Conservatively require confirmation
+        // before discarding recovered objects; never mark a portable file saved.
+        ui.set_import_dirty(dirty);
+        ui.set_autosave_status((if ui.get_english() { "Local autosave restored" } else { "Локальная копия восстановлена" }).into());
+        println!("[desktop-autosave] workspace restored: {}", fallback.display());
+        next
+    } else { default_camera() };
+    let autosave = Rc::new(RefCell::new(autosave));
     let initial = Rc::new(Cell::new(initial));
-    println!("[desktop] D5.2 profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
+    println!("[desktop] D5.3c profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
     let mut cache = DesktopCache::new(root, extra)?;
     ui.set_attribution(desktop_tiles::attribution(BasemapSource::Osm).into());
     let camera = Rc::new(Cell::new(initial.get()));
     let refresh = Rc::new(Cell::new(false));
     let local_cache = Rc::new(RefCell::new(None::<LocalCache>));
     let garmin_cache = Rc::new(RefCell::new(GarminCache::default()));
+    // Load the kit for the already installed session, without fitting its
+    // bounds or overwriting its embedded reference data. Global IMG/XYZ
+    // selection belongs to this profile, not to an explicitly opened file.
+    restore_session_kit(&ui, &preview_state.borrow(), &mut local_cache.borrow_mut(),
+        &mut grids.borrow_mut(), &mut export_kit.borrow_mut());
+    if restore_global_selection { ui.set_basemap_index(map_preferences.xyz_index); }
+    map_preferences.reopen_garmin(&ui, &mut garmin_cache.borrow_mut(), restore_global_selection);
     let dem = Rc::new(RefCell::new(DemDisplay::new(&ui)?));
     let wikimapia = Rc::new(RefCell::new(WikimapiaDisplay::new(&ui, Some(system_cache.join("foxy/wikimapia/v1")))?));
     let rows = Rc::new(VecModel::<DesktopTile>::default());
     ui.set_tiles(rows.clone().into());
+    // Capture on the GUI thread; only owned Session data crosses to the
+    // autosave worker. Portable saves use the very same snapshot builder.
+    let capture_session = {
+        let state = preview_state.clone();
+        let camera = camera.clone();
+        let grids = grids.clone();
+        let local_cache = local_cache.clone();
+        let export_kit = export_kit.clone();
+        Rc::new(move |ui: &DesktopWindow, local: bool| -> io::Result<Session> {
+            let active = local_cache.borrow().as_ref().map_or(0, |cache| {
+                cache.session_layer(if ui.get_local_active() && !ui.get_garmin_active() { ui.get_local_index() } else { -1 })
+            });
+            let kit_path = export_kit.borrow();
+            let state = state.borrow();
+            let flags = desktop_session::ViewFlags::from_ui(ui);
+            let overlays = grids.borrow().session_overlays();
+            let kit = kit_path.as_deref().map(|path| (path, active));
+            if local {
+                desktop_session::local_snapshot(&state, camera.get(), flags, overlays, kit)
+            } else {
+                desktop_session::snapshot(&state, camera.get(), flags, overlays, kit)
+            }
+        })
+    };
     // Present existing IMG frames directly on camera input by default.
     // The timer remains responsible for scheduling and polling IMG jobs.
     // The timer-only presentation path is retained for comparison.
@@ -593,25 +681,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // production preferences.
         let preview_state = preview_state.clone();
         let grids = grids.clone();
-        let last_dir = RefCell::new(opts.session.as_deref().and_then(Path::parent).map(Path::to_path_buf));
+        let last_dir = RefCell::new(preview_state.borrow().session_path.as_deref().and_then(Path::parent).map(Path::to_path_buf));
+        let local_cache = local_cache.clone();
+        let export_kit = export_kit.clone();
+        let autosave = autosave.clone();
+        let profile = profile.clone();
         ui.on_open_session(move || {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new()
                 .set_parent(&parent)
-                .set_title(if ui.get_english() { "Open session (read-only)" } else { "Открыть сессию (только чтение)" })
+                .set_title(if ui.get_english() { "Open session" } else { "Открыть сессию" })
                 .add_filter("FoxyXplorer (.foxy)", &["foxy"]);
             if let Some(dir) = last_dir.borrow().as_ref() { dialog = dialog.set_directory(dir); }
             let Some(path) = dialog.pick_file() else { return };
+            if desktop_autosave::is_internal_session(&profile, &path) {
+                ui.set_session_error((if ui.get_english() { "Internal autosave; restored on startup" } else { "Служебная копия; восстанавливается при запуске" }).into());
+                return;
+            }
             match read_preview(&path) {
                 Ok(preview) => {
                     if !desktop_import::confirm_discard(&ui) { return; }
                     let next = install_preview(&ui, preview, &mut preview_state.borrow_mut(), &mut grids.borrow_mut());
+                    restore_session_kit(&ui, &preview_state.borrow(), &mut local_cache.borrow_mut(),
+                        &mut grids.borrow_mut(), &mut export_kit.borrow_mut());
+                    ui.set_basemap_index(BasemapSource::Osm.index() as i32);
                     initial.set(next);
                     camera.set(next);
                     *last_dir.borrow_mut() = path.parent().map(Path::to_path_buf);
-                    println!("[desktop] session preview opened: {}", path.display());
+                    autosave.borrow_mut().request_soon();
+                    ui.set_autosave_status("".into());
+                    println!("[desktop] session opened: {}", path.display());
                 }
                 Err(e) => {
                     eprintln!("[desktop] cannot open {}: {e}", path.display());
@@ -626,7 +727,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let local_cache = local_cache.clone();
         let grids = grids.clone();
         let weak = ui.as_weak();
-        let last_dir = RefCell::new(None::<PathBuf>);
+        let last_dir = RefCell::new(export_kit.borrow().as_deref().and_then(Path::parent).map(Path::to_path_buf));
         let export_kit = export_kit.clone();
         ui.on_open_kit(move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -637,55 +738,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(dir) = last_dir.borrow().as_ref() { dialog = dialog.set_directory(dir); }
             let Some(path) = dialog.pick_folder() else { return };
             let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-            if !local_kit::looks_like_map_kit(&path) {
-                eprintln!("[desktop-ozf] not a map kit: {}",path.display());
-                ui.set_kit_error(name.as_ref().into());
-                return;
-            }
-            let kit = match local_kit::read_kit(&path) {
+            let kit = match PreparedKit::read(&path) {
                 Ok(kit) => kit,
                 Err(error) => {
-                    eprintln!("[desktop-ozf] cannot open {}: {error:?}",path.display());
+                    eprintln!("[desktop-ozf] cannot open {}: {error}", path.display());
                     ui.set_kit_error(name.as_ref().into());
                     return;
                 }
             };
-            for note in &kit.notes { eprintln!("[desktop-ozf] {note:?}"); }
-            if let Some((grid,_)) = kit.grid.as_ref() {
-                println!("[desktop-ozf] kit has {} grid nodes",grid.nodes.len());
-            }
-            let (next,names) = if kit.layers.is_empty() { (None,Vec::new()) } else {
-                match LocalCache::new(kit.layers) {
-                    Ok((cache,names)) => (Some(cache),names),
-                    Err(e) => {
-                        eprintln!("[desktop-ozf] cannot prepare {}: {e}",path.display());
-                        ui.set_kit_error(name.as_ref().into());
-                        return;
-                    }
-                }
-            };
-            // Commit only after the new kit has been fully validated. The
-            // previous worker's replies cannot reach this replacement cache.
-            let has_maps = next.is_some();
-            let fit = next.as_ref().and_then(|cache| viewport(&ui).and_then(|v| cache.fit_camera(0,v)));
-            *local_cache.borrow_mut() = next;
-            let wiki=kit.grid_source.as_deref().map(|source|foxy_services::wiki::load_for_grid(source)
-                .unwrap_or_else(|e|{eprintln!("[desktop-wiki] {e}");Vec::new()})).unwrap_or_default();
-            grids.borrow_mut().set_kit(kit.grid,wiki);
-            let map_rows = Rc::new(VecModel::<slint::SharedString>::default());
-            map_rows.set_vec(names.iter().map(|name| name.as_str().into()).collect::<Vec<slint::SharedString>>());
-            ui.set_local_maps(map_rows.into());
-            ui.set_local_index(if has_maps { 0 } else { -1 });
-            ui.set_local_active(has_maps);
-            ui.set_garmin_active(false);
-            ui.set_local_limited(false);
-            ui.set_kit_name(name.as_ref().into());
-            ui.set_kit_error("".into());
-            if has_maps { ui.set_network_enabled(false); }
-            if let Some(next) = fit { initial.set(next);camera.set(next); }
+            // Manual opening keeps the old workflow: select and fit the first
+            // local map, and apply the existing grid replacement rule.
+            let fit = kit.install(&ui, &path, &mut local_cache.borrow_mut(), &mut grids.borrow_mut(), None);
+            if let Some(next) = fit { initial.set(next); camera.set(next); }
             *last_dir.borrow_mut() = path.parent().map(Path::to_path_buf);
             *export_kit.borrow_mut() = Some(path.clone());
+            ui.set_import_dirty(true);
             println!("[desktop-ozf] read-only kit opened: {}",path.display());
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let export_kit = export_kit.clone();
+        let capture_session = capture_session.clone();
+        let autosave = autosave.clone();
+        let profile = profile.clone();
+        let weak = ui.as_weak();
+        ui.on_save_session(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
+            let previous = state.borrow().session_path.clone();
+            let kit_path = export_kit.borrow().clone();
+            let result = (|| -> io::Result<Option<PathBuf>> {
+                let Some(path) = desktop_session::choose_destination(&ui, previous.as_deref(), kit_path.as_deref())? else { return Ok(None); };
+                if desktop_autosave::is_internal_session(&profile, &path) {
+                    return Err(io::Error::other(if ui.get_english() { "Choose a portable file, not the internal autosave" } else { "Выберите отдельный файл, а не служебную копию" }));
+                }
+                let snapshot = capture_session(&ui, false)?;
+                let path = std::path::absolute(path)?;
+                write_session_to(&snapshot, &path)?;
+                Ok(Some(path))
+            })();
+            match result {
+                Ok(Some(path)) => {
+                    state.borrow_mut().session_path = Some(path.clone());
+                    ui.set_session_name(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().as_ref().into());
+                    ui.set_session_camera(true);
+                    ui.set_import_dirty(false);
+                    autosave.borrow_mut().request_soon();
+                    ui.set_session_error("".into());
+                    ui.set_session_save_status((if ui.get_english() { "Session saved" } else { "Сессия сохранена" }).into());
+                    println!("[desktop] session saved: {}", path.display());
+                }
+                Ok(None) => {},
+                Err(error) => {
+                    eprintln!("[desktop] session save failed: {error}");
+                    ui.set_session_save_status(format!("{}: {error}", if ui.get_english() { "Session not saved" } else { "Сессия не сохранена" }).into());
+                }
+            }
         });
     }
     {
@@ -705,7 +814,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let garmin_cache=garmin_cache.clone();
         let weak=ui.as_weak();
-        let last_dir=RefCell::new(None::<PathBuf>);
+        let last_dir=RefCell::new(map_preferences.garmin_path.as_deref().and_then(Path::parent).map(Path::to_path_buf));
         ui.on_open_garmin(move || {
             let Some(ui)=weak.upgrade() else { return };
             let parent=ui.window().window_handle();
@@ -759,6 +868,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if state.toggle(track,index) {
                 state.publish_list(&ui,track);
                 state.invalidate_geometry(&ui);
+                ui.set_import_dirty(true);
             }
         });
     }
@@ -878,10 +988,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let normal_size = normal_size.clone();
         let closing = closing.clone();
         let importer = importer.clone();
+        let capture_session = capture_session.clone();
+        let autosave = autosave.clone();
+        let garmin_cache = garmin_cache.clone();
         ui.window().on_close_requested(move || {
             if let Some(ui) = weak.upgrade() {
                 if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return CloseRequestResponse::KeepWindowShown; }
-                if !desktop_import::confirm_discard(&ui) { return CloseRequestResponse::KeepWindowShown; }
+                let maps = MapPreferences::capture(&ui, &garmin_cache.borrow());
+                let result = autosave.borrow_mut().flush(&ui, capture_session(&ui, true), maps);
+                if let Err(error) = result {
+                    let parent = ui.window().window_handle();
+                    let english = ui.get_english();
+                    let response = rfd::MessageDialog::new().set_parent(&parent)
+                        .set_title(if english { "Autosave failed" } else { "Ошибка автосохранения" })
+                        .set_description(&format!("{error}\n\n{}", if english { "Exit without saving the latest local changes? Cancel to keep working and save a separate file." } else { "Выйти без сохранения последних изменений в локальной копии? Отмена — остаться и сохранить отдельный файл." }))
+                        .set_level(rfd::MessageLevel::Warning).set_buttons(rfd::MessageButtons::OkCancel).show();
+                    if response != rfd::MessageDialogResult::Ok { return CloseRequestResponse::KeepWindowShown; }
+                }
                 importer.borrow_mut().cancel();
                 remember_normal_size(&ui, &normal_size);
                 closing.set(Some(capture_preferences(&ui, normal_size.get(), ui.window().is_maximized())));
@@ -902,6 +1025,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // viewport has not yet been laid out. Only this GUI thread installs data.
         importer.borrow_mut().poll(&ui, &mut preview_state.borrow_mut());
         exporter.borrow_mut().poll(&ui);
+        {
+            let mut autosave = autosave.borrow_mut();
+            autosave.poll(&ui);
+            if ui.get_import_stage() == 0 && ui.get_export_stage() == 0 && autosave.ready() {
+                let maps = MapPreferences::capture(&ui, &garmin_cache.borrow());
+                autosave.start(&ui, capture_session(&ui, true), maps);
+            }
+        }
         let Some(v) = viewport(&ui) else { return };
         let c = camera.get();
         let source = usize::try_from(ui.get_basemap_index()).ok().and_then(BasemapSource::from_index).unwrap_or(BasemapSource::Osm);
@@ -914,6 +1045,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Garmin uses the same basemap image model, never a network overlay.
         // Poll file-open jobs even when another map has been selected.
         garmin_cache.borrow_mut().update(&ui,&rows,v,c,reload);
+        if ui.get_garmin_active() && garmin_cache.borrow().unavailable() {
+            // An inaccessible IMG must not strand the restored session on a
+            // blank map or enable network requests. Keep the error visible.
+            ui.set_garmin_active(false);
+            ui.set_network_enabled(false);
+            previous = None;
+            keys.clear();
+        }
         if ui.get_garmin_active() {
             if let Some(local)=local_cache.borrow_mut().as_mut() { local.suspend(); }
             cache.update(source,false,&[],false);
@@ -1109,7 +1248,8 @@ mod tests {
         assert_eq!((g.tracks,g.polygons,g.vertices,g.waypoints), (1,1,5,1));
         assert!(g.has_polygon_parts());
         assert!(preview.track_centers[0].is_none());
-        let mut state = PreviewState { track_centers: preview.track_centers,
+        let mut state = PreviewState { session_metadata: Some(preview.metadata), session_path: Some(preview.source_path),
+            next_id: preview.next_id, track_centers: preview.track_centers,
             waypoint_centers: preview.waypoint_centers, tracks: preview.tracks,
             waypoints: preview.waypoints, ..Default::default() };
         let center = state.center(false,0,default_camera()).unwrap();
@@ -1137,6 +1277,20 @@ mod tests {
         assert!((restored.cx - view.cx).abs() < 1e-7);
         assert!((restored.cy - view.cy).abs() < 1e-7);
         assert!((restored.scale - view.scale).abs() < 1e-9);
+        // A named save includes hidden objects as well as visible ones,
+        // and must not overwrite the source when saving a different file.
+        let copy = temp.path().join("copy.foxy");
+        let flags = desktop_session::ViewFlags { grid: true, utm: false, labels: true,
+            wiki: true, dem: false, dark: false };
+        let saved = desktop_session::snapshot(&state, preview.camera.unwrap(), flags, None, None).unwrap();
+        write_session_to(&saved, &copy).unwrap();
+        let reloaded = load_session_from(&copy).unwrap();
+        assert_eq!(reloaded.tracks.len(), 4);
+        assert_eq!(reloaded.waypoints.len(), 2);
+        assert_eq!(reloaded.next_id, 7);
+        assert!(!reloaded.tracks[0].visible && reloaded.tracks[2].visible);
+        assert!(reloaded.waypoints.iter().all(|w| w.visible));
+        assert_eq!(reloaded.last_kit, session.last_kit);
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert!(!temp.path().join("absent-kit").exists());
         assert!(!temp.path().join("absent.wpt").exists());
@@ -1200,6 +1354,7 @@ mod tests {
         assert!(options([OsString::from("--session")]).is_err());
         assert!(options([OsString::from("--online")]).is_err());
         assert!(options([OsString::from("--img-perf")]).unwrap().img_perf);
+        assert!(options([OsString::from("--autosave-test")]).unwrap().autosave_test);
     }
 
     #[test]

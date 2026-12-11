@@ -144,6 +144,9 @@ fn manual_color(index:i32) -> Option<[u8;3]> {
 #[derive(Default)]
 pub(crate) struct GridDisplay {
     kit: Option<PreparedGrid>,
+    // Preserve original lines, including any not used by the renderer.
+    kit_overlays: Option<KitOverlays>,
+    embedded_overlays: Option<KitOverlays>,
     // None means legacy session/unknown. Some(None) explicitly means empty.
     embedded: Option<Option<PreparedGrid>>,
     gpx_key: Option<(Option<(Viewport,Camera)>,bool)>,
@@ -180,6 +183,7 @@ impl GridDisplay {
     }
 
     pub(crate) fn set_session(&mut self, embedded:Option<KitOverlays>) {
+        self.embedded_overlays=embedded.clone();
         self.embedded=if let Some(overlays)=embedded {
             let (mut grid,mut lines,mut wiki)=(None,Vec::new(),Vec::new());
             overlays.install(&mut grid,&mut lines,&mut wiki);
@@ -194,11 +198,43 @@ impl GridDisplay {
 
     pub(crate) fn set_kit(&mut self, incoming:Option<GridData>, wiki:Vec<WikiPoint>) {
         self.wiki.set_kit(incoming.as_ref(),wiki);
+        // If a new grid replaces the embedded one, the Wiki adapter has
+        // already resolved retention against the new grid identity.
+        if incoming.is_some() { self.embedded_overlays=None; }
+        if self.embedded_overlays.is_none() {
+            self.kit_overlays=Some(KitOverlays::capture(incoming.as_ref().map(|(g,_)|g),
+                incoming.as_ref().map_or(&[][..], |(_,lines)|lines.as_slice()), self.wiki.session_points()));
+        } else {
+            // A raster-only kit keeps embedded overlays active, but keep
+            // its own fallback separate for a later legacy session.
+            self.kit_overlays=Some(KitOverlays::capture(None,&[],self.wiki.kit_points()));
+        }
         self.kit=incoming.map(PreparedGrid::from_data);
         // Explicit new grid replaces the embedded one. A raster-only kit
         // must not erase portable reference data from the open session.
         if self.kit.is_some() { self.embedded=None; }
         self.gpx_key=None;
+    }
+
+    // A session load is different from manually replacing its grid. The
+    // embedded payload (even explicitly empty) is authoritative over disk.
+    // Clear the previous kit first so legacy sessions cannot inherit it.
+    pub(crate) fn restore_kit(&mut self, incoming: Option<(Option<GridData>, Vec<WikiPoint>)>) {
+        let embedded = self.embedded_overlays.clone();
+        self.set_session(None);
+        match incoming {
+            Some((grid, wiki)) => self.set_kit(grid, wiki),
+            None => {
+                self.set_kit(None, Vec::new());
+                // No source was read: retain legacy/unknown versus empty.
+                self.kit_overlays = None;
+            }
+        }
+        self.set_session(embedded);
+    }
+
+    pub(crate) fn session_overlays(&self) -> Option<KitOverlays> {
+        self.embedded_overlays.as_ref().or(self.kit_overlays.as_ref()).cloned()
     }
 
     pub(crate) fn update(&mut self, ui:&DesktopWindow, v:Viewport, c:Camera, local:Option<&LocalCache>) {
@@ -309,6 +345,25 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_preserves_raw_embedded_grid_and_wiki_across_mapless_kit() {
+        let grid = grid::Grid { nodes: vec![grid::Node { name: "A1".into(), lat: 55.0, lon: 83.0 }] };
+        // A one-point line is deliberately omitted by rendering but remains
+        // in the original portable session data.
+        let lines = vec![vec![(1.0, 2.0)]];
+        let wiki = vec![WikiPoint { name: "Wiki".into(), lat: 55.0, lon: 83.0 }];
+        let overlays = KitOverlays::capture(Some(&grid), &lines, &wiki);
+        let mut display = GridDisplay::default();
+        display.set_session(Some(overlays.clone()));
+        assert_eq!(display.session_overlays(), Some(overlays.clone()));
+        display.set_kit(None, vec![]);
+        assert_eq!(display.session_overlays(), Some(overlays));
+        display.set_kit(Some((grid.clone(), lines.clone())), vec![]);
+        assert_eq!(display.session_overlays(), Some(KitOverlays::capture(Some(&grid), &lines, &wiki)));
+        display.set_session(Some(KitOverlays::capture(None,&[],&[])));
+        assert_eq!(display.session_overlays(), Some(KitOverlays::capture(None,&[],&[])));
+    }
+
+    #[test]
     fn portable_grid_survives_mapless_kit_without_reopening_source() {
         let tmp=tempfile::tempdir().unwrap();
         let tracks=tmp.path().join("10-Tracks");
@@ -332,6 +387,29 @@ mod tests {
         assert_eq!(labels[0].text.as_str(),"A1");
         assert!((labels[0].left-406.0).abs()<0.01);
         assert!((labels[0].top-275.0).abs()<0.01);
+    }
+
+    #[test]
+    fn reopening_kit_does_not_replace_embedded_session_grid_or_wiki() {
+        let old = grid::Grid { nodes: vec![grid::Node { name: "old".into(), lat: 55.0, lon: 83.0 }] };
+        let new = grid::Grid { nodes: vec![grid::Node { name: "new".into(), lat: 56.0, lon: 84.0 }] };
+        let wiki = vec![WikiPoint { name: "embedded".into(), lat: 55.0, lon: 83.0 }];
+        let embedded = KitOverlays::capture(Some(&old), &[], &wiki);
+        let mut display = GridDisplay::default();
+        display.set_session(Some(embedded.clone()));
+        display.restore_kit(Some((Some((new.clone(), Vec::new())), Vec::new())));
+        assert_eq!(display.session_overlays(), Some(embedded.clone()));
+        assert_eq!(display.import_grid().unwrap().nodes, old.nodes);
+        display.restore_kit(None);
+        assert_eq!(display.session_overlays(), Some(embedded));
+        display.set_session(Some(KitOverlays::capture(None, &[], &[])));
+        display.restore_kit(Some((Some((new.clone(), Vec::new())), Vec::new())));
+        assert!(display.import_grid().is_none());
+        display.set_session(None);
+        display.restore_kit(Some((Some((new.clone(), Vec::new())), Vec::new())));
+        assert_eq!(display.import_grid().unwrap().nodes, new.nodes);
+        display.restore_kit(None);
+        assert!(display.import_grid().is_none() && display.session_overlays().is_none());
     }
 
     #[test]

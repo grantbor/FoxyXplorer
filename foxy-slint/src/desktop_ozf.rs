@@ -17,6 +17,8 @@ struct Entry { image:Option<Image>, bytes:usize, failed:bool, touched:u64 }
 
 pub(crate) struct LocalCache {
     infos:Vec<RasterInfo>,
+    original_indices:Vec<usize>,
+    original_count:usize,
     style_names:Vec<String>,
     tx:SyncSender<Request>,
     rx:Receiver<Reply>,
@@ -39,7 +41,9 @@ impl LocalCache {
         let mut infos=Vec::new();
         let mut names=Vec::new();
         let mut style_names=Vec::new();
-        for layer in layers {
+        let original_count=layers.len();
+        let mut original_indices=Vec::new();
+        for (original_index,layer) in layers.into_iter().enumerate() {
             let Some(info)=RasterInfo::from_layer(&layer) else {
                 eprintln!("[desktop-ozf] invalid calibration: {}",layer.name);
                 continue;
@@ -47,6 +51,7 @@ impl LocalCache {
             style_names.push(layer.name.clone());
             names.push(if layer.name.is_empty() { layer.kit_name.clone() } else { layer.name.clone() });
             infos.push(info);
+            original_indices.push(original_index);
             valid.push(layer);
         }
         if valid.is_empty() { return Err(io::Error::other("no usable OZF calibration")); }
@@ -63,7 +68,7 @@ impl LocalCache {
                 if replies.send((request.generation,pixels)).is_err() { break; }
             }
         })?;
-        Ok((Self { infos,style_names,tx,rx,pending:false,disconnected:false,generation:0,previous:None,
+        Ok((Self { infos,original_indices,original_count,style_names,tx,rx,pending:false,disconnected:false,generation:0,previous:None,
             plan:RasterPlan::default(),entries:HashMap::new(),shown:None,clock:0 },names))
     }
 
@@ -73,6 +78,18 @@ impl LocalCache {
 
     pub(crate) fn valid_index(&self,index:i32) -> Option<usize> {
         usize::try_from(index).ok().filter(|&i| i<self.infos.len())
+    }
+
+    // Iced persists the original kit layer slot; its online fallback is
+    // one past the last local layer. Slint may omit invalid calibrations.
+    pub(crate) fn session_layer(&self,index:i32) -> usize {
+        self.valid_index(index).map_or(self.original_count, |i|self.original_indices[i])
+    }
+
+    // Inverse mapping for an Iced v3 session. An online fallback slot or
+    // a rejected calibration must not select an unrelated raster.
+    pub(crate) fn index_for_session_layer(&self, slot: usize) -> Option<usize> {
+        index_for_slot(&self.original_indices, slot)
     }
 
     pub(crate) fn grid_name(&self,index:i32) -> Option<&str> {
@@ -213,9 +230,22 @@ impl LocalCache {
 // are already stored as resolved entries and excluded from `missing`.
 fn view_complete(missing:i32,disconnected:bool)->bool { missing==0 || disconnected }
 
+fn index_for_slot(original_indices: &[usize], slot: usize) -> Option<usize> {
+    original_indices.iter().position(|&original| original == slot)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_kit_slots_do_not_shift_when_calibrations_are_rejected() {
+        assert_eq!(index_for_slot(&[0, 2, 4], 2), Some(1));
+        assert_eq!(index_for_slot(&[0, 2, 4], 4), Some(2));
+        assert_eq!(index_for_slot(&[0, 2, 4], 1), None);
+        assert_eq!(index_for_slot(&[0, 2, 4], 5), None);
+        assert_eq!(index_for_slot(&[], 0), None);
+    }
 
     #[test]
     fn publish_only_resolved_view_or_terminal_failure() {

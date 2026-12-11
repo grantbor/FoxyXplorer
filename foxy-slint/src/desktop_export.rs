@@ -153,8 +153,8 @@ pub(crate) fn choose_destination(ui: &DesktopWindow, plan: &Plan, directory: Opt
         .add_filter(upper.as_str(), &[extension, upper.as_str()]);
     if let Some(dir) = directory { dialog = dialog.set_directory(dir); }
     let path = if append { dialog.pick_file() } else { dialog.set_file_name(&plan.default_name()).save_file() };
-    let Some(path) = path else { return Ok(None) };
-    let path = plan.format.destination(path).map_err(|_| format!("{} .{extension}",
+    let Some(selected) = path else { return Ok(None) };
+    let path = plan.format.destination(selected.clone()).map_err(|_| format!("{} .{extension}",
         choose(english, "Expected file extension", "Ожидается расширение файла")))?;
     if append && !path.is_file() {
         return Err(choose(english, "Select an existing WPT file", "Выберите существующий WPT-файл").into());
@@ -164,9 +164,10 @@ pub(crate) fn choose_destination(ui: &DesktopWindow, plan: &Plan, directory: Opt
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
-    // Check the final name after extension normalization. Some native save
-    // dialogs only confirm replacement of the original name they returned.
-    if existing {
+    // The native Save dialog already confirms its returned path. An extra
+    // confirmation is needed only for a changed destination or WPT+, which
+    // uses an Open dialog and modifies an existing file.
+    if existing && (append || path != selected) {
         let message = if append { choose(english, "Update this WPT file using WPT+ rules?", "Обновить этот WPT-файл по правилам WPT+?") }
             else { choose(english, "Replace this existing file?", "Перезаписать существующий файл?") };
         let result = rfd::MessageDialog::new().set_parent(&parent)

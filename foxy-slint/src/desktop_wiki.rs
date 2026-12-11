@@ -53,8 +53,12 @@ impl WikiDisplay {
         } else { points };
         self.rebuild();
     }
+    pub(crate) fn kit_points(&self) -> &[WikiPoint] { &self.kit }
+    pub(crate) fn session_points(&self) -> &[WikiPoint] {
+        self.embedded.as_ref().map_or(&self.kit, |(_,p)|p).as_slice()
+    }
     fn rebuild(&mut self) {
-        let points=self.embedded.as_ref().map_or(&self.kit, |(_,p)|p);
+        let points=self.session_points();
         self.prepared=points.iter().filter_map(|p| {
             if p.name.is_empty() || !p.lon.is_finite() || !p.lat.is_finite()
                 || p.lon.abs()>180.0 || p.lat.abs()>90.0 { return None; }

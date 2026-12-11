@@ -1,4 +1,4 @@
-// D5.2: desktop shell. The S1/S2/S3 benchmark windows remain separate.
+// D5.3a: desktop shell. The S1/S2/S3 benchmark windows remain separate.
 import { Button, ComboBox, LineEdit, ListView, Palette, TextEdit } from "std-widgets.slint";
 
 export struct DesktopTile {
@@ -173,7 +173,7 @@ component ObjectList inherits Rectangle {
 }
 
 export component DesktopWindow inherits Window {
-    title: "FoxyXplorer — Desktop / D5.2";
+    title: "FoxyXplorer — Desktop / D5.3b";
     preferred-width: 1200px;
     preferred-height: 800px;
     min-width: 860px;
@@ -267,6 +267,10 @@ export component DesktopWindow inherits Window {
         && (root.export-format != 5 || root.export-track-count <= 1);
     in property <string> session-name;
     in property <string> session-error;
+    in property <string> session-save-status;
+    in property <string> autosave-status;
+    in property <string> autosave-error;
+    in property <string> autosave-notice;
     in property <bool> session-camera: false;
     in property <string> camera-info;
     in property <int> tile-ready;
@@ -304,6 +308,7 @@ export component DesktopWindow inherits Window {
     callback reset-view();
     callback refresh-tiles();
     callback open-session();
+    callback save-session();
     callback import-files();
     callback import-resolve(int);
     callback export-files();
@@ -820,15 +825,34 @@ export component DesktopWindow inherits Window {
                 }
             }
         }
-        Text {
-            color: Palette.foreground;
-            text: root.session-name == "" ? (root.english ? "D5.2 · Open a session or import geodata" : "D5.2 · Откройте сессию или импортируйте геоданные") : (root.english ? "Session preview (no writes): " : "Просмотр сессии (без записи): ") + root.session-name + (root.session-camera ? "" : (root.english ? " · default camera (outside XYZ range)" : " · исходная камера (вне диапазона XYZ)"));
-            overflow: elide;
-            font-size: 12px;
+        HorizontalLayout {
+            spacing: 5px;
+            Text {
+                color: Palette.foreground;
+                text: root.session-name == "" ? (root.english ? "D5.3b · Open a session or import geodata" : "D5.3b · Откройте сессию или импортируйте геоданные") : (root.english ? "Session: " : "Сессия: ") + root.session-name + (root.session-camera ? "" : (root.english ? " · default camera (outside XYZ range)" : " · исходная камера (вне диапазона XYZ)"));
+                overflow: elide;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                font-size: 12px;
+            }
+            Button { text: root.english ? "Save session…" : "Сохранить сессию…"; enabled: root.import-stage == 0 && root.export-stage == 0; clicked => { root.save-session(); } }
         }
         if root.import-dirty : Text {
-            text: root.english ? "Imported objects: session not saved (geodata export available)" : "Импортированные объекты: сессия не сохранена (экспорт доступен)";
+            text: root.english ? "Changes not saved to a separate file" : "Изменения не сохранены в отдельный файл";
             color: Palette.foreground; font-size: 12px; overflow: elide;
+        }
+        if root.session-save-status != "" : Text {
+            text: root.session-save-status; color: Palette.foreground; font-size: 12px; overflow: elide;
+        }
+        if root.autosave-status != "" : Text {
+            text: root.autosave-status; color: Palette.foreground; font-size: 12px; overflow: elide;
+        }
+        if root.autosave-error != "" : Text {
+            text: (root.english ? "Autosave failed: " : "Ошибка автосохранения: ") + root.autosave-error;
+            color: Palette.foreground; font-size: 12px; overflow: elide;
+        }
+        if root.autosave-notice != "" : Text {
+            text: root.autosave-notice; color: Palette.foreground; font-size: 12px; overflow: elide;
         }
         if root.import-status != "" : Text {
             text: root.import-status; color: Palette.foreground; font-size: 12px; overflow: elide;
@@ -866,7 +890,7 @@ export component DesktopWindow inherits Window {
                 text: (root.geometry-raster ? (root.english ? "Raster · " : "Растр · ") : (root.english ? "Geometry · " : "Гео · ")) + root.geometry-info + (root.geometry-waiting ? " · …" : "");
                 color: Palette.foreground; font-size: 12px;
             }
-            Text { text: "FoxyXplorer · D5.2"; color: Palette.foreground; font-size: 12px; }
+            Text { text: "FoxyXplorer · D5.3a"; color: Palette.foreground; font-size: 12px; }
         }
         Text { text: root.attribution; color: Palette.foreground; font-size: 11px; wrap: word-wrap; }
     }
