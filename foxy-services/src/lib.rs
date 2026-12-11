@@ -30,3 +30,17 @@ pub mod dem;
 pub mod wiki;
 #[cfg(feature = "wikimapia")]
 pub mod wikimapia;
+
+// Production geodata I/O, including the bundled offline timezone dataset.
+#[cfg(feature = "geodata")]
+pub mod geodata;
+#[cfg(feature = "geodata")]
+pub mod timezones;
+#[cfg(feature = "geodata")]
+pub mod atomic_write;
+
+// Batch parsing, conflict handling and WPT+ use the same geodata codecs.
+#[cfg(feature = "geodata")]
+pub mod geodata_import;
+#[cfg(feature = "geodata")]
+pub mod wpt_import;

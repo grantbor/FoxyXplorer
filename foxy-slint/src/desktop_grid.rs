@@ -53,6 +53,7 @@ fn near(a: XY, b: XY) -> bool { (a.0-b.0).abs() < 1e-6 && (a.1-b.1).abs() < 1e-6
 
 #[derive(Default)]
 struct PreparedGrid {
+    source: Option<grid::Grid>,
     lines: Vec<(Bounds, Vec<XY>)>,
     nodes: Vec<(XY, String)>,
 }
@@ -64,10 +65,11 @@ impl PreparedGrid {
                 if line.len() < 2 { return None; }
                 Some((Bounds::points(&line)?,line))
             }).collect(),
-            nodes: grid.nodes.into_iter().filter_map(|node| {
+            nodes: grid.nodes.iter().filter_map(|node| {
                 let p=merc_of(node.lon,node.lat);
-                (p.0.is_finite() && p.1.is_finite()).then_some((p,node.name))
+                (p.0.is_finite() && p.1.is_finite()).then(|| (p,node.name.clone()))
             }).collect(),
+            source: Some(grid),
         }
     }
 
@@ -171,6 +173,12 @@ impl GridDisplay {
         self.embedded.as_ref().map_or(self.kit.as_ref(),Option::as_ref)
     }
 
+    // The FIT Locations importer must see the exact active reference nodes,
+    // including a portable grid loaded from the session. Visibility is irrelevant.
+    pub(crate) fn import_grid(&self) -> Option<grid::Grid> {
+        self.current().and_then(|g| g.source.clone())
+    }
+
     pub(crate) fn set_session(&mut self, embedded:Option<KitOverlays>) {
         self.embedded=if let Some(overlays)=embedded {
             let (mut grid,mut lines,mut wiki)=(None,Vec::new(),Vec::new());
@@ -263,7 +271,7 @@ mod tests {
     #[test]
     fn gpx_stroke_and_node_share_logical_coordinates_across_dpi() {
         let g=PreparedGrid { lines:vec![(Bounds::points(&[(-20.0,0.0),(20.0,0.0)]).unwrap(),vec![(-20.0,0.0),(20.0,0.0)])],
-            nodes:vec![((0.0,0.0),"A1".into())] };
+            nodes:vec![((0.0,0.0),"A1".into())], ..Default::default() };
         let view=MercatorView { cx:0.0,cy:0.0,scale:1.0 };
         for dpi in [1.0,1.25,2.0] {
             let v=Viewport::new(100.0,100.0,dpi).unwrap();
@@ -316,6 +324,7 @@ mod tests {
         g.set_kit(None,vec![]);
         let prepared=g.current().unwrap();
         assert_eq!(prepared.nodes.len(),1);
+        assert_eq!(g.import_grid().unwrap().nodes,grid.nodes);
         let view=Camera::from_lat_lon(55.0,83.0,14.0).unwrap().to_mercator().unwrap();
         let v=Viewport::new(800.0,600.0,1.25).unwrap();
         let (_,dots,labels)=prepared.render(v,view,true);

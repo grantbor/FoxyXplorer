@@ -5538,10 +5538,10 @@ impl App {
     // =========================================================================
     // 8. Системные операции
     // =========================================================================
-    /// Record only a real change; an all-duplicate WPT import with Skip has no Undo step.
+    /// Record only a real change; an all-duplicate GPX/WPT import with Skip has no Undo step.
     fn apply_wpt_import_batch(&mut self, mut batch: Batch, resolution: Resolution) {
         if !batch.would_change(&self.waypoints, resolution) {
-            self.status = crate::tf!("msg_0646", added = 0, replaced = 0, skipped = batch.wpt_point_count());
+            self.status = crate::tf!("msg_0646", added = 0, replaced = 0, skipped = batch.checked_waypoint_count());
             return;
         }
         batch.assign_ids(self.next_id);

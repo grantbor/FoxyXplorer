@@ -9,8 +9,11 @@ publish = false
 garmin-img = ["dep:garminimg", "dep:resvg"]
 dem = ["dep:rusty_tiff", "dep:dirs", "tokio/fs", "tokio/rt", "tokio/macros"]
 wikimapia = ["dep:tempfile"]
+geodata = ["dep:tempfile", "dep:tzf-rs", "dep:chrono-tz"]
 
 [dependencies]
+tzf-rs = { version = "2.1.3", default-features = false, features = ["bundled"], optional = true }
+chrono-tz = { version = "0.10.4", optional = true }
 tempfile = { version = "3", optional = true }
 rusty_tiff = { version = "=0.1.8", default-features = false, optional = true }
 dirs = { version = "5", optional = true }

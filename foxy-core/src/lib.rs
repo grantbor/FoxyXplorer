@@ -8,3 +8,5 @@ pub mod session;
 pub mod map;
 pub mod commands;
 pub mod search_text;
+
+pub mod track_style;

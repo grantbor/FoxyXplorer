@@ -1,4 +1,4 @@
-//! D4.6b desktop shell. XYZ, OZF2, IMG, reference grids, DEM and Wiki.
+//! D5.1c desktop shell: maps and in-memory batch geodata import.
 
 // Keep the read-only supplemental cache fallback from the experiment.
 #[allow(dead_code)]
@@ -31,6 +31,8 @@ mod desktop_grid;
 mod desktop_dem;
 #[path = "../desktop_wiki.rs"]
 mod desktop_wiki;
+#[path = "../desktop_import.rs"]
+mod desktop_import;
 
 use foxy_core::{
     commands::{VisibilityCommand, apply_track_visibility, apply_waypoint_visibility},
@@ -48,6 +50,8 @@ use desktop_garmin::GarminCache;
 use desktop_grid::GridDisplay;
 use desktop_dem::DemDisplay;
 use desktop_wiki::WikimapiaDisplay;
+use desktop_import::ImportDisplay;
+use foxy_services::wpt_import::{Batch, Resolution, Stats};
 
 slint::include_modules!();
 
@@ -190,6 +194,7 @@ fn viewport(ui: &DesktopWindow) -> Option<Viewport> {
 // Both the CLI and the native chooser use the same read-only path. Decode
 // completely before replacing any existing lists or the camera.
 struct SessionPreview {
+    next_id: u64,
     camera: Option<Camera>,
     kit_overlays: Option<KitOverlays>,
     show_grid: bool,
@@ -246,6 +251,7 @@ fn publish_rows(model: &VecModel<DesktopObject>, rows: Vec<DesktopObject>) {
 
 #[derive(Default)]
 struct PreviewState {
+    next_id: u64,
     overlay: Option<desktop_overlay::Overlay>,
     pending_overlay: Option<desktop_overlay::Overlay>,
     tracks: Vec<Arc<Track>>,
@@ -260,6 +266,28 @@ struct PreviewState {
 }
 
 impl PreviewState {
+    // Session IDs must not be reused, even if an old session has a stale
+    // next_id. Check capacity before handing a batch to the shared allocator.
+    fn apply_batch(&mut self, mut batch: Batch, action: Resolution) -> Result<Stats, &'static str> {
+        if !batch.would_change(&self.waypoints, action) {
+            return Ok(Stats { skipped: batch.checked_waypoint_count(), ..Stats::default() });
+        }
+        let count = batch.files.iter().try_fold(0u64, |n, file| {
+            n.checked_add(u64::try_from(file.content.tracks.len()).ok()?)?
+                .checked_add(u64::try_from(file.content.waypoints.len()).ok()?)
+        }).ok_or("Object ID limit reached")?;
+        let next = self.next_id.max(self.tracks.iter().map(|t| t.id)
+            .chain(self.waypoints.iter().map(|w| w.id))
+            .max().map_or(0, |id| id.saturating_add(1)));
+        next.checked_add(count).ok_or("Object ID limit reached")?;
+        batch.assign_ids(next);
+        let stats = batch.apply(&mut self.tracks, &mut self.waypoints, &mut self.next_id, action);
+        self.track_centers = self.tracks.iter().map(|t| center_of(t.segments.iter()
+            .flat_map(|seg| seg.points.iter()).map(|p| (p.lat,p.lon)))).collect();
+        self.waypoint_centers = self.waypoints.iter().map(|w| center_of([(w.lat,w.lon)])).collect();
+        Ok(stats)
+    }
+
     fn center(&self, track: bool, index: i32, current: Camera) -> Option<Camera> {
         let rows = if track { &self.track_centers } else { &self.waypoint_centers };
         let (x,y) = rows.get(usize::try_from(index).ok()?).copied().flatten()?;
@@ -377,6 +405,7 @@ fn read_preview(path: &Path) -> io::Result<SessionPreview> {
     if !path.is_file() { return Err(io::Error::other("not a regular file")); }
     let session = load_session_from(path).ok_or_else(|| io::Error::other("cannot read session (unsupported or damaged file)"))?;
     Ok(SessionPreview {
+        next_id: session.next_id,
         camera: Camera::from_mercator(MercatorView {
             cx: session.view.cx, cy: session.view.cy, scale: session.view.scale,
         }),
@@ -406,8 +435,11 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
     ui.set_session_camera(preview.camera.is_some());
     ui.set_session_name(preview.name.as_str().into());
     ui.set_session_error("".into());
+    ui.set_import_status("".into());
+    ui.set_import_dirty(false);
     // Reset both filters only on a successful new session load. No edits to
     // the previous session or its in-flight result may reach the new one.
+    state.next_id = preview.next_id;
     state.tracks = preview.tracks;
     state.waypoints = preview.waypoints;
     state.track_centers = preview.track_centers;
@@ -426,7 +458,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D4.6b\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE read-only .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. No session writes or editing.");
+        println!("FoxyXplorer Desktop D5.1c\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE read-only .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Imported objects are in memory only. No session writes or editing.");
         return Ok(());
     }
     let profile = dirs::config_dir().ok_or_else(|| io::Error::other("no system config directory"))?.join("foxy-slint-dev");
@@ -455,6 +487,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // recovery semantics. Do not read paths embedded in the preview session.
     let preview_state = Rc::new(RefCell::new(PreviewState::default()));
     let grids = Rc::new(RefCell::new(GridDisplay::default()));
+    let importer = Rc::new(RefCell::new(ImportDisplay::default()));
     grids.borrow().attach(&ui);
     {
         let state = preview_state.borrow();
@@ -466,7 +499,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => default_camera(),
     };
     let initial = Rc::new(Cell::new(initial));
-    println!("[desktop] D4.6b profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
+    println!("[desktop] D5.1c profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
     let mut cache = DesktopCache::new(root, extra)?;
     ui.set_attribution(desktop_tiles::attribution(BasemapSource::Osm).into());
     let camera = Rc::new(Cell::new(initial.get()));
@@ -557,6 +590,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let last_dir = RefCell::new(opts.session.as_deref().and_then(Path::parent).map(Path::to_path_buf));
         ui.on_open_session(move || {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_import_stage() != 0 { return; }
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new()
                 .set_parent(&parent)
@@ -566,6 +600,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(path) = dialog.pick_file() else { return };
             match read_preview(&path) {
                 Ok(preview) => {
+                    if !desktop_import::confirm_discard(&ui) { return; }
                     let next = install_preview(&ui, preview, &mut preview_state.borrow_mut(), &mut grids.borrow_mut());
                     initial.set(next);
                     camera.set(next);
@@ -588,6 +623,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let last_dir = RefCell::new(None::<PathBuf>);
         ui.on_open_kit(move || {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_import_stage() != 0 { return; }
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new().set_parent(&parent)
                 .set_title(if ui.get_english() { "Open map kit (read-only)" } else { "Открыть комплект (только чтение)" });
@@ -710,10 +746,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_toggle_object(move |track,index| {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_import_stage() != 0 { return; }
             let mut state = state.borrow_mut();
             if state.toggle(track,index) {
                 state.publish_list(&ui,track);
                 state.invalidate_geometry(&ui);
+            }
+        });
+    }
+    {
+        let importer = importer.clone();
+        let grids = grids.clone();
+        let weak = ui.as_weak();
+        let last_dir = RefCell::new(None::<PathBuf>);
+        ui.on_import_files(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_import_stage() != 0 { return; }
+            let parent = ui.window().window_handle();
+            let mut dialog = rfd::FileDialog::new().set_parent(&parent)
+                .set_title(if ui.get_english() { "Import geodata" } else { "Импорт геоданных" })
+                .add_filter("GPX / PLT / WPT / KML / MS / FIT / TRK",
+                    &["gpx", "plt", "wpt", "kml", "klm", "ms", "fit", "trk", "GPX", "PLT", "WPT", "KML", "KLM", "MS", "FIT", "TRK"]);
+            if let Some(dir) = last_dir.borrow().as_ref() { dialog = dialog.set_directory(dir); }
+            let Some(paths) = dialog.pick_files() else { return };
+            if paths.is_empty() { return; }
+            *last_dir.borrow_mut() = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf);
+            importer.borrow_mut().start(&ui, paths, grids.borrow().import_grid());
+        });
+    }
+    {
+        let importer = importer.clone();
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        ui.on_import_resolve(move |action| {
+            if let Some(ui) = weak.upgrade() {
+                importer.borrow_mut().resolve(&ui, &mut state.borrow_mut(), action);
             }
         });
     }
@@ -745,8 +812,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         let normal_size = normal_size.clone();
         let closing = closing.clone();
+        let importer = importer.clone();
         ui.window().on_close_requested(move || {
             if let Some(ui) = weak.upgrade() {
+                if ui.get_import_stage() != 0 { return CloseRequestResponse::KeepWindowShown; }
+                if !desktop_import::confirm_discard(&ui) { return CloseRequestResponse::KeepWindowShown; }
+                importer.borrow_mut().cancel();
                 remember_normal_size(&ui, &normal_size);
                 closing.set(Some(capture_preferences(&ui, normal_size.get(), ui.window().is_maximized())));
             }
@@ -762,6 +833,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tick_started = img_perf.is_some().then(Instant::now);
         let Some(ui) = weak.upgrade() else { return };
         remember_normal_size(&ui, &sampled_size);
+        // Poll imports even when a basemap has its own early return or the
+        // viewport has not yet been laid out. Only this GUI thread installs data.
+        importer.borrow_mut().poll(&ui, &mut preview_state.borrow_mut());
         let Some(v) = viewport(&ui) else { return };
         let c = camera.get();
         let source = usize::try_from(ui.get_basemap_index()).ok().and_then(BasemapSource::from_index).unwrap_or(BasemapSource::Osm);
@@ -955,6 +1029,7 @@ mod tests {
         let original = std::fs::read(&path).unwrap();
         let preview = read_preview(&path).unwrap();
         assert_eq!(preview.name, "preview.foxy");
+        assert_eq!(preview.next_id, 7);
         assert!(preview.show_grid && !preview.show_utm_grid && preview.show_grid_labels);
         assert!(preview.show_dem && preview.show_wiki);
         assert!(preview.kit_overlays.is_none());

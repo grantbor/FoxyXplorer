@@ -2216,8 +2216,8 @@
     "en": "No GPX grid found in the working folder. Only the selected PLT/WPT files will be uploaded."
   },
   "msg_0640": {
-    "ru": "Повторяющиеся точки при загрузке WPT",
-    "en": "Duplicate waypoints in WPT import"
+    "ru": "Повторяющиеся точки при загрузке GPX/WPT",
+    "en": "Duplicate waypoints in GPX/WPT import"
   },
   "msg_0641": {
     "ru": "Совпадений: {count}. Файлы:",

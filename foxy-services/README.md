@@ -56,3 +56,19 @@ or the shared cache. Slint integration is deferred to D4.6b.
 ```sh
 cargo test --release --manifest-path foxy-services/Cargo.toml --features garmin-img,dem,wikimapia
 ```
+
+## D5.1a: production geodata I/O
+
+The optional `geodata` feature exposes `geodata`, `timezones` and
+`atomic_write`. `geodata` uses `geoio` and the existing shared model, with the
+original per-format source flags, measurements, WPT metadata and track naming
+rules (`foxy_core::track_style`). Reads are nonmutating; exports use the original
+same-directory atomic replacement. Errors carry typed localization cases or
+unchanged parser/OS messages. Iced translates errors with its existing keys.
+Timezone lookups use the same bundled dataset and recording-time UTC offset.
+The Iced batch worker, WPT duplicate/append policy, session installation and
+UI remain unchanged. Slint integration will follow separately.
+
+```sh
+cargo test --release --manifest-path foxy-services/Cargo.toml --features garmin-img,dem,wikimapia,geodata
+```

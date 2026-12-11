@@ -1,4 +1,4 @@
-// D4.6b: desktop shell. The S1/S2/S3 benchmark windows remain separate.
+// D5.1c: desktop shell. The S1/S2/S3 benchmark windows remain separate.
 import { Button, ComboBox, LineEdit, ListView, Palette, TextEdit } from "std-widgets.slint";
 
 export struct DesktopTile {
@@ -117,7 +117,7 @@ component ObjectList inherits Rectangle {
 }
 
 export component DesktopWindow inherits Window {
-    title: "FoxyXplorer — Desktop / D4.6b";
+    title: "FoxyXplorer — Desktop / D5.1c";
     preferred-width: 1200px;
     preferred-height: 800px;
     min-width: 860px;
@@ -185,6 +185,17 @@ export component DesktopWindow inherits Window {
     in property <int> waypoints-count;
     in property <bool> tracks-all-visible: true;
     in property <bool> waypoints-all-visible: true;
+    // 0 = idle, 1 = reading, 2 = waiting for a duplicate resolution.
+    in property <int> import-stage;
+    in property <bool> import-progress-visible;
+    in property <bool> import-cancelling;
+    in property <int> import-completed;
+    in property <int> import-total;
+    in property <string> import-current;
+    in property <int> import-conflicts;
+    in property <string> import-conflict-files;
+    in property <string> import-status;
+    in property <bool> import-dirty;
     in property <string> session-name;
     in property <string> session-error;
     in property <bool> session-camera: false;
@@ -224,6 +235,8 @@ export component DesktopWindow inherits Window {
     callback reset-view();
     callback refresh-tiles();
     callback open-session();
+    callback import-files();
+    callback import-resolve(int);
     callback open-kit();
     callback fit-local-map();
     callback open-garmin();
@@ -245,9 +258,9 @@ export component DesktopWindow inherits Window {
         spacing: 4px;
         HorizontalLayout {
             spacing: 5px;
-            Button { text: root.english ? "Map kit" : "Комплект"; clicked => { root.open-kit(); } }
-            Button { text: root.english ? "Import" : "Импорт"; enabled: false; }
-            Button { text: root.english ? "Open session" : "Открыть сессию"; clicked => { root.open-session(); } }
+            Button { text: root.english ? "Map kit" : "Комплект"; enabled: root.import-stage == 0; clicked => { root.open-kit(); } }
+            Button { text: root.english ? "Import" : "Импорт"; enabled: root.import-stage == 0; clicked => { root.import-files(); } }
+            Button { text: root.english ? "Open session" : "Открыть сессию"; enabled: root.import-stage == 0; clicked => { root.open-session(); } }
             Button { text: root.english ? "Refresh map" : "Обновить карту"; clicked => { root.refresh-tiles(); } }
             Button {
                 text: root.sidebar-visible ? (root.english ? "Hide lists" : "Скрыть списки") : (root.english ? "Show lists" : "Показать списки");
@@ -734,9 +747,16 @@ export component DesktopWindow inherits Window {
         }
         Text {
             color: Palette.foreground;
-            text: root.session-name == "" ? (root.english ? "D4.6b · empty session · Open session to preview geometry" : "D4.6b · пустая сессия · Открыть сессию для просмотра геометрии") : (root.english ? "Session preview (no writes): " : "Просмотр сессии (без записи): ") + root.session-name + (root.session-camera ? "" : (root.english ? " · default camera (outside XYZ range)" : " · исходная камера (вне диапазона XYZ)"));
+            text: root.session-name == "" ? (root.english ? "D5.1c · Open a session or import geodata" : "D5.1c · Откройте сессию или импортируйте геоданные") : (root.english ? "Session preview (no writes): " : "Просмотр сессии (без записи): ") + root.session-name + (root.session-camera ? "" : (root.english ? " · default camera (outside XYZ range)" : " · исходная камера (вне диапазона XYZ)"));
             overflow: elide;
             font-size: 12px;
+        }
+        if root.import-dirty : Text {
+            text: root.english ? "Imported objects are in memory only — saving is not available yet" : "Импортированные объекты только в памяти — сохранение пока недоступно";
+            color: Palette.foreground; font-size: 12px; overflow: elide;
+        }
+        if root.import-status != "" : Text {
+            text: root.import-status; color: Palette.foreground; font-size: 12px; overflow: elide;
         }
         if root.kit-error != "" : Text {
             color: Palette.foreground;
@@ -768,8 +788,60 @@ export component DesktopWindow inherits Window {
                 text: (root.geometry-raster ? (root.english ? "Raster · " : "Растр · ") : (root.english ? "Geometry · " : "Гео · ")) + root.geometry-info + (root.geometry-waiting ? " · …" : "");
                 color: Palette.foreground; font-size: 12px;
             }
-            Text { text: "FoxyXplorer · D4.6b"; color: Palette.foreground; font-size: 12px; }
+            Text { text: "FoxyXplorer · D5.1c"; color: Palette.foreground; font-size: 12px; }
         }
         Text { text: root.attribution; color: Palette.foreground; font-size: 11px; wrap: word-wrap; }
+    }
+    // Block pointer interaction with the underlying view until parsing or
+    // duplicate resolution is complete. Short imports do not flash a dialog.
+    if root.import-stage != 0 : Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        background: root.import-progress-visible || root.import-stage == 2 ? #00000066 : transparent;
+        TouchArea {
+            width: parent.width; height: parent.height;
+            scroll-event(event) => { return accept; }
+        }
+        if root.import-progress-visible || root.import-stage == 2 : Rectangle {
+            width: min(580px, parent.width - 32px);
+            height: root.import-stage == 2 ? min(340px, parent.height - 32px) : 150px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Palette.background;
+            border-width: 1px; border-color: Palette.border; border-radius: 6px;
+            TouchArea { width: parent.width; height: parent.height; }
+            VerticalLayout {
+                padding: 12px; spacing: 8px;
+                if root.import-stage == 1 : Text {
+                    text: root.import-cancelling ? (root.english ? "Cancelling import…" : "Отмена импорта…") : (root.english ? "Importing geodata…" : "Импорт геоданных…");
+                    color: Palette.foreground; font-weight: 600;
+                }
+                if root.import-stage == 1 : Text {
+                    text: "" + root.import-completed + "/" + root.import-total + " · " + root.import-current;
+                    color: Palette.foreground; overflow: elide;
+                }
+                if root.import-stage == 1 : Rectangle {
+                    height: 8px; background: Palette.alternate-background; border-radius: 3px;
+                    Rectangle { x: 0px; y: 0px; width: parent.width * root.import-completed / max(1, root.import-total); height: parent.height; background: #3685d4; border-radius: 3px; }
+                }
+                if root.import-stage == 2 : Text {
+                    text: (root.english ? "Duplicate GPX/WPT waypoints: " : "Повторяющиеся точки GPX/WPT: ") + root.import-conflicts;
+                    color: Palette.foreground; font-weight: 600;
+                }
+                if root.import-stage == 2 : TextEdit {
+                    vertical-stretch: 1; text: root.import-conflict-files; read-only: true; wrap: word-wrap;
+                }
+                if root.import-stage == 2 : Text {
+                    text: root.english ? "Replace matching points, skip duplicates or load all. Other objects will be imported. Cancel discards the whole batch." : "Замените совпавшие точки, пропустите дубликаты или загрузите все. Остальные объекты будут импортированы. Отмена — для всего пакета.";
+                    color: Palette.foreground; wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    if root.import-stage == 2 : Button { text: root.english ? "Replace" : "Заменить"; clicked => { root.import-resolve(0); } }
+                    if root.import-stage == 2 : Button { text: root.english ? "Skip" : "Пропустить"; clicked => { root.import-resolve(1); } }
+                    if root.import-stage == 2 : Button { text: root.english ? "Load all" : "Загрузить все"; clicked => { root.import-resolve(2); } }
+                    Button { text: root.english ? "Cancel" : "Отмена"; enabled: !root.import-cancelling; clicked => { root.import-resolve(3); } }
+                }
+            }
+        }
     }
 }

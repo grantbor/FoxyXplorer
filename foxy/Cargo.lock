@@ -1593,6 +1593,7 @@ name = "foxy-services"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "chrono-tz",
  "dirs",
  "foxy-core",
  "garminimg",
@@ -1608,6 +1609,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tzf-rs",
 ]
 
 [[package]]
@@ -1616,7 +1618,6 @@ version = "0.6.1"
 dependencies = [
  "axum",
  "chrono",
- "chrono-tz",
  "coord",
  "declination",
  "dirs",
@@ -1646,7 +1647,6 @@ dependencies = [
  "tempfile",
  "tiny-skia 0.11.4",
  "tokio",
- "tzf-rs",
  "winresource",
  "zip",
 ]
