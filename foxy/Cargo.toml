@@ -50,19 +50,5 @@ before-packaging-command = "bash ./build-universal.sh"
 
 [package.metadata.packager.linux]
 
-[profile.dev]
-incremental = false
-
-
-[profile.release]
-strip = true
-lto = "thin"
-codegen-units = 1
-panic = "abort"
-
-[patch.crates-io]
-lucide-iced = { path = "vendor/lucide-iced" }
-
 [package.metadata.wix]
 eula = false
-

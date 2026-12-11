@@ -16,13 +16,12 @@
 
 ```sh
 rustc --version
-cargo generate-lockfile
 cargo test --locked
 cargo run --release --locked -- --perf
 ```
 
-`cargo generate-lockfile` требуется один раз после первого наложения патча;
-добавьте полученный `Cargo.lock` в Git. Он независим от `foxy/Cargo.lock`.
+Начиная с D5.0w используется общий `Cargo.lock` в корне репозитория.
+Обновление lock-файла выполняется из корня; после этого используйте `--locked`.
 
 Для сравнения двух рендереров отдельно (Linux/macOS):
 
@@ -978,7 +977,7 @@ S3 and Android prototypes retain their existing cache behavior. CI and the
 workspace layout are unchanged.
 
 ```sh
-cargo test --release --manifest-path foxy-services/Cargo.toml --target-dir foxy/target
+cargo test --release --manifest-path foxy-services/Cargo.toml
 cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
 cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
 ```
@@ -1031,7 +1030,7 @@ full-file decode; the first cold view may take longer to appear.
 No external Cargo dependency, Iced behavior, CI or workspace change.
 
 ```sh
-cargo test --release --manifest-path foxy-services/Cargo.toml --target-dir foxy/target
+cargo test --release --manifest-path foxy-services/Cargo.toml
 cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
 cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
 ```

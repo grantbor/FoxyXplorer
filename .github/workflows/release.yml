@@ -99,8 +99,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            foxy/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('foxy/Cargo.lock') }}
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
       - name: Download linuxdeploy
         working-directory: ./foxy
         run: |
@@ -113,11 +113,11 @@ jobs:
           NO_STRIP: 1
           FOXY_WIKIMAPIA_API_KEY: ${{ secrets.FOXY_WIKIMAPIA_API_KEY }}
         run: |
-          cargo build --release --locked
+          cargo build -p foxyXplorer --release --locked
           mkdir -p AppDir/usr/bin
           mkdir -p AppDir/usr/share/applications
           mkdir -p AppDir/usr/share/icons/hicolor/256x256/apps
-          cp target/release/foxyXplorer AppDir/usr/bin/
+          cp ../target/release/foxyXplorer AppDir/usr/bin/
           cp assets/icon.png AppDir/usr/share/icons/hicolor/256x256/apps/foxyxplorer.png
           cat > AppDir/usr/share/applications/foxyxplorer.desktop <<'EOF'
           [Desktop Entry]
@@ -238,11 +238,11 @@ jobs:
               export PATH="/home/builder/.cargo/bin:$PATH"
               # Указываем использовать clang для компиляции C/ассемблерных файлов ring
               export CC=clang
-              cargo build --release --locked
+              cargo build -p foxyXplorer --release --locked
           }
 
           package() {
-              install -Dm755 "$GITHUB_WORKSPACE/foxy/target/release/foxyXplorer" \
+              install -Dm755 "$GITHUB_WORKSPACE/target/release/foxyXplorer" \
                   "$pkgdir/usr/bin/foxyxplorer"
               install -Dm644 "$GITHUB_WORKSPACE/foxy/assets/icon.png" \
                   "$pkgdir/usr/share/icons/hicolor/256x256/apps/foxyxplorer.png"
@@ -308,18 +308,18 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            foxy/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('foxy/Cargo.lock') }}
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
       - name: Build release
         working-directory: ./foxy
         env:
           FOXY_WIKIMAPIA_API_KEY: ${{ secrets.FOXY_WIKIMAPIA_API_KEY }}
-        run: cargo build --release --locked
+        run: cargo build -p foxyXplorer --release --locked
       - name: Upload portable EXE
         uses: actions/upload-artifact@v4
         with:
           name: windows-exe
-          path: foxy/target/release/foxyXplorer.exe
+          path: target/release/foxyXplorer.exe
           if-no-files-found: error
 
   # ──────────────────────────────────────────────────────────────
@@ -347,8 +347,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            foxy/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('foxy/Cargo.lock') }}
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
       - name: Install cargo-packager
         run: cargo install cargo-packager --version 0.11.8 --locked
       - name: Build DMG (universal)

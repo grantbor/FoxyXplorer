@@ -1,0 +1,63 @@
+name: Slint Desktop CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/slint]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'foxy-slint/**'
+      - 'foxy-core/**'
+      - 'foxy-services/**'
+      - 'declination/**'
+      - 'garminimg/**'
+      - 'ozf/**'
+      - 'ozmap/**'
+      - 'foxy/Cargo.toml'
+      - 'foxy/vendor/lucide-iced/**'
+      - 'geoio/**'
+      - 'grid/**'
+      - 'coord/**'
+      - '.github/workflows/slint-desktop-ci.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libgl1-mesa-dev libfontconfig1-dev libx11-dev libxcb1-dev libdbus-1-dev
+      - name: Test shared core
+        run: cargo test -p foxy-core --locked
+      - name: Test shared services
+        run: cargo test -p foxy-services --all-features --locked
+      - name: Compile desktop and existing benchmarks
+        run: cargo check -p foxy-slint --bins --locked
+      - name: Test desktop shell
+        run: cargo test -p foxy-slint --bin foxy-desktop --locked
+      - name: Build desktop release binary
+        run: cargo build -p foxy-slint --bin foxy-desktop --release --locked
+      - name: Test release entrypoint without opening a GUI
+        run: cargo run -p foxy-slint --bin foxy-desktop --release --locked -- --help
+      - name: Upload desktop test binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: foxy-desktop-${{ matrix.os }}
+          path: |
+            target/release/foxy-desktop
+            target/release/foxy-desktop.exe
+          if-no-files-found: error

@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "foxy",
+    "foxy-core",
+    "foxy-services",
+    "foxy-slint",
+    "coord",
+    "declination",
+    "geoio",
+    "grid",
+    "garminimg",
+    "ozf",
+    "ozmap",
+]
+default-members = ["foxy"]
+exclude = ["foxy-slint-android", "foxy/vendor/lucide-iced"]
+
+[profile.dev]
+incremental = false
+
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[patch.crates-io]
+lucide-iced = { path = "foxy/vendor/lucide-iced" }
