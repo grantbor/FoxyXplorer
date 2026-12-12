@@ -84,7 +84,7 @@ pub struct MercatorView {
 }
 
 /// Continuous XYZ camera coordinates. Unlike the experimental UI camera,
-/// this conversion type does not clamp world bounds or the zoom to 0..=19.
+/// this conversion type does not clamp world bounds or the zoom.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct XyzView {
     pub x: f64,

@@ -28,8 +28,7 @@ fn result_camera(target: (f64, f64), scale: f64) -> Option<Camera> {
     let mut xyz = MercatorView { cx: target.0, cy: target.1, scale }.to_xyz()?;
     xyz.x = xyz.x.clamp(0.0, 1.0);
     xyz.y = xyz.y.clamp(0.0, 1.0);
-    xyz.zoom = xyz.zoom.clamp(0.0, 19.0);
-    Camera::from_xyz(xyz)
+    Camera::from_xyz_clamped_zoom(xyz)
 }
 
 fn row_kind(kind: Kind, english: bool) -> &'static str {
@@ -447,7 +446,9 @@ mod tests {
     fn navigation_retains_center_and_clamps_only_camera_zoom() {
         let target = merc_of(82.9,55.5);
         let camera = result_camera(target,0.001).unwrap();
-        assert_eq!(camera.zoom,19.);
+        assert_eq!(camera.zoom,foxy_core::map::xyz::MAX_CAMERA_ZOOM);
+        let close = result_camera(target,0.1).unwrap();
+        assert!((close.to_mercator().unwrap().scale-0.1).abs()<1e-12);
         let (lat,lon) = camera.lat_lon();
         assert!((lat-55.5).abs()<1e-9 && (lon-82.9).abs()<1e-9);
     }

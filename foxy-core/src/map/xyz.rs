@@ -3,6 +3,12 @@ use std::f64::consts::PI;
 
 pub const MAX_LAT: f64 = 85.051_128_779_806_6;
 pub const MAX_VISIBLE: usize = 192;
+/// Continuous camera zoom, independent of the available XYZ tile levels.
+/// Equivalent to the legacy Iced minimum projected scale of 0.05 m/px:
+/// log2(WORLD_METRES / TILE_SIZE) - log2(0.05).
+pub const MAX_CAMERA_ZOOM: f64 = 21.578_127_880_157_36;
+/// Keep the original synthetic benchmark trajectory and input limits.
+pub const PROTOTYPE_MAX_ZOOM: f64 = 19.0;
 use super::{MercatorView, XyzView, TILE_SIZE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -25,7 +31,7 @@ pub struct Camera { x: f64, y: f64, pub zoom: f64 }
 impl Camera {
     pub fn from_lat_lon(lat: f64, lon: f64, zoom: f64) -> Option<Self> {
         if !(-MAX_LAT..=MAX_LAT).contains(&lat) || !(-180.0..=180.0).contains(&lon)
-            || !(0.0..=19.0).contains(&zoom) { return None; }
+            || !(0.0..=MAX_CAMERA_ZOOM).contains(&zoom) { return None; }
         let x = (lon + 180.0) / 360.0;
         let y = (1.0 - lat.to_radians().tan().asinh() / PI) / 2.0;
         Some(Self { x, y: y.clamp(0.0, 1.0), zoom })
@@ -35,8 +41,16 @@ impl Camera {
     /// A legacy Iced session may legitimately be outside this prototype's bounds.
     pub fn from_xyz(view: XyzView) -> Option<Self> {
         if !(0.0..=1.0).contains(&view.x) || !(0.0..=1.0).contains(&view.y)
-            || !(0.0..=19.0).contains(&view.zoom) { return None; }
+            || !(0.0..=MAX_CAMERA_ZOOM).contains(&view.zoom) { return None; }
         Some(Self { x: view.x, y: view.y, zoom: view.zoom })
+    }
+
+    /// For explicit fit/navigation commands, clamp zoom but do not silently
+    /// change the requested center. Session restoration uses the strict API.
+    pub fn from_xyz_clamped_zoom(mut view: XyzView) -> Option<Self> {
+        if !view.zoom.is_finite() { return None; }
+        view.zoom = view.zoom.clamp(0.0, MAX_CAMERA_ZOOM);
+        Self::from_xyz(view)
     }
 
     pub fn to_xyz(self) -> XyzView {
@@ -60,9 +74,14 @@ impl Camera {
 
     pub fn world_size(self) -> f64 { TILE_SIZE * self.zoom.exp2() }
 
+    /// Precompute a logical-pixel projection once per frame, not per vertex.
+    pub fn projection(self, v: Viewport) -> Projection {
+        Projection { center: (self.x, self.y), half: (v.w / 2.0, v.h / 2.0),
+            size: self.world_size() }
+    }
+
     fn world_at(self, v: Viewport, px: f64, py: f64) -> (f64, f64) {
-        let size = self.world_size();
-        (self.x + (px - v.w / 2.0) / size, self.y + (py - v.h / 2.0) / size)
+        self.projection(v).screen_to_world((px, py))
     }
 
     pub fn pan_by(&mut self, dx: f64, dy: f64) {
@@ -79,21 +98,49 @@ impl Camera {
     pub fn zoom_to_between(&mut self, v: Viewport, from: (f64, f64), to: (f64, f64), zoom: f64) {
         if ![from.0, from.1, to.0, to.1, zoom].iter().all(|n| n.is_finite()) { return; }
         let (wx, wy) = self.world_at(v, from.0, from.1);
-        self.zoom = zoom.clamp(0.0, 19.0);
+        self.zoom = zoom.clamp(0.0, MAX_CAMERA_ZOOM);
         let size = self.world_size();
         self.x = (wx - (to.0 - v.w / 2.0) / size).clamp(0.0, 1.0);
         self.y = (wy - (to.1 - v.h / 2.0) / size).clamp(0.0, 1.0);
     }
 
     pub fn zoom_at(&mut self, v: Viewport, px: f64, py: f64, delta: f64) {
-        if !px.is_finite() || !py.is_finite() || !delta.is_finite() { return; }
+        self.zoom_at_with_max(v, px, py, delta, MAX_CAMERA_ZOOM);
+    }
+
+    /// A client may impose a narrower zoom range (e.g. the old benchmark).
+    pub fn zoom_at_with_max(&mut self, v: Viewport, px: f64, py: f64, delta: f64, max_zoom: f64) {
+        if !px.is_finite() || !py.is_finite() || !delta.is_finite() || !max_zoom.is_finite() { return; }
         let (px, py) = (px.clamp(0.0, v.w), py.clamp(0.0, v.h));
         let (wx, wy) = self.world_at(v, px, py);
         self.zoom = (self.zoom + (delta / 40.0).clamp(-4.0, 4.0) * 1.2_f64.log2())
-            .clamp(0.0, 19.0);
+            .clamp(0.0, max_zoom.clamp(0.0, MAX_CAMERA_ZOOM));
         let size = self.world_size();
         self.x = (wx - (px - v.w / 2.0) / size).clamp(0.0, 1.0);
         self.y = (wy - (py - v.h / 2.0) / size).clamp(0.0, 1.0);
+    }
+}
+
+/// Display transform from normalized XYZ world to viewport-local logical
+/// pixels. DPI and raster downscaling are deliberately not part of this type.
+#[derive(Debug, Clone, Copy)]
+pub struct Projection {
+    center: (f64, f64),
+    half: (f64, f64),
+    size: f64,
+}
+
+impl Projection {
+    #[inline]
+    pub fn world_to_screen(self, (x, y): (f64, f64)) -> (f64, f64) {
+        ((x - self.center.0) * self.size + self.half.0,
+         (y - self.center.1) * self.size + self.half.1)
+    }
+
+    #[inline]
+    pub fn screen_to_world(self, (x, y): (f64, f64)) -> (f64, f64) {
+        (self.center.0 + (x - self.half.0) / self.size,
+         self.center.1 + (y - self.half.1) / self.size)
     }
 }
 
@@ -209,7 +256,48 @@ mod tests {
         c.zoom_to_between(v, from, to, f64::NAN);
         assert_eq!(c, before);
         c.zoom_to_between(v, from, to, 100.0);
-        assert_eq!(c.zoom, 19.0);
+        assert_eq!(c.zoom, MAX_CAMERA_ZOOM);
+    }
+
+    #[test]
+    fn close_camera_restores_iced_scale_and_keeps_source_tile_ceiling() {
+        let v = Viewport::new(984.0, 579.0, 1.25).unwrap();
+        let (cx, cy) = super::super::merc_of(83.0, 55.0);
+        for scale in [0.05, 0.1, 0.2, 1.0, 10000.0] {
+            let c = Camera::from_mercator(MercatorView { cx, cy, scale }).unwrap();
+            let restored = c.to_mercator().unwrap();
+            assert!((restored.scale - scale).abs() <= scale * 1e-12);
+            assert!((restored.cx - cx).abs() < 1e-7 && (restored.cy - cy).abs() < 1e-7);
+            let (z, tiles) = visible(c, v, 0, 19);
+            assert!(z <= 19 && !tiles.is_empty());
+            if scale <= 0.2 { assert_eq!(z, 19); }
+            assert!(tiles.iter().all(|t| t.id.z == z && t.w > 0.0 && t.h > 0.0));
+        }
+        let mut c = Camera::from_lat_lon(55.0, 83.0, 19.0).unwrap();
+        let point = (710.0, 330.0);
+        let anchor = c.projection(v).screen_to_world(point);
+        for _ in 0..10 { c.zoom_at(v, point.0, point.1, 120.0); }
+        assert_eq!(c.zoom, MAX_CAMERA_ZOOM);
+        let pixel = c.projection(v).world_to_screen(anchor);
+        assert!((pixel.0-point.0).abs() < 1e-5 && (pixel.1-point.1).abs() < 1e-5);
+        let mut legacy = Camera::from_lat_lon(55.0, 83.0, 19.0).unwrap();
+        legacy.zoom_at_with_max(v, point.0, point.1, 120.0, PROTOTYPE_MAX_ZOOM);
+        assert_eq!(legacy.zoom, PROTOTYPE_MAX_ZOOM);
+    }
+
+    #[test]
+    fn projection_is_inverse_and_independent_of_dpi() {
+        for zoom in [0.0, 13.25, 19.0, MAX_CAMERA_ZOOM] {
+            let c = Camera::from_lat_lon(55.0, 83.0, zoom).unwrap();
+            let a = c.projection(Viewport::new(803.0, 601.0, 1.0).unwrap());
+            let b = c.projection(Viewport::new(803.0, 601.0, 2.5).unwrap());
+            for point in [(0.0,0.0), (401.5,300.5), (803.0,601.0)] {
+                let world = a.screen_to_world(point);
+                assert_eq!(world, b.screen_to_world(point));
+                let pixel = b.world_to_screen(world);
+                assert!((pixel.0-point.0).abs() < 1e-6 && (pixel.1-point.1).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]
@@ -254,7 +342,7 @@ mod tests {
         for xyz in [
             XyzView { x: -0.01, y: 0.5, zoom: 13.0 },
             XyzView { x: 0.5, y: 1.01, zoom: 13.0 },
-            XyzView { x: 0.5, y: 0.5, zoom: 19.01 },
+            XyzView { x: 0.5, y: 0.5, zoom: MAX_CAMERA_ZOOM + 0.01 },
             XyzView { x: 0.5, y: 0.5, zoom: -0.01 },
             XyzView { x: f64::NAN, y: 0.5, zoom: 13.0 },
         ] {
@@ -264,7 +352,7 @@ mod tests {
             }
         }
         assert!(Camera::from_mercator(MercatorView { cx: 0.0, cy: 0.0, scale: 0.0 }).is_none());
-        for xyz in [XyzView { x: 0.0, y: 1.0, zoom: 0.0 }, XyzView { x: 1.0, y: 0.0, zoom: 19.0 }] {
+        for xyz in [XyzView { x: 0.0, y: 1.0, zoom: 0.0 }, XyzView { x: 1.0, y: 0.0, zoom: MAX_CAMERA_ZOOM }] {
             assert_eq!(Camera::from_xyz(xyz).unwrap().to_xyz(), xyz);
         }
     }

@@ -656,10 +656,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "foxy-render"
+version = "0.1.0"
+dependencies = [
+ "foxy-core",
+ "geoio",
+ "tiny-skia 0.11.4",
+]
+
+[[package]]
 name = "foxy-slint-android"
 version = "0.1.0"
 dependencies = [
  "foxy-core",
+ "foxy-render",
  "geoio",
  "httpdate",
  "image",

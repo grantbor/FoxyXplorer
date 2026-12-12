@@ -432,16 +432,14 @@ impl PreviewState {
 
     fn fit_track(&mut self, id: u64, v: Viewport) -> Option<Camera> {
         let track = self.tracks.iter().find(|t| t.id == id)?;
-        // Use the shared continuous Mercator fit policy. Keep the existing
-        // Slint camera's bounded zoom until the camera migration is complete.
+        // Use the shared fit policy and continuous camera zoom bounds.
         let points = track.segments.iter().flat_map(|seg| seg.points.iter())
             .filter(|p| Camera::from_lat_lon(p.lat, p.lon, 0.0).is_some())
             .map(|p| foxy_core::map::merc_of(p.lon, p.lat));
         let mut xyz = foxy_core::map::fit_mercator_points(points, (v.w, v.h))?.to_xyz()?;
         xyz.x = xyz.x.clamp(0.0, 1.0);
         xyz.y = xyz.y.clamp(0.0, 1.0);
-        xyz.zoom = xyz.zoom.clamp(0.0, 19.0);
-        let camera = Camera::from_xyz(xyz)?;
+        let camera = Camera::from_xyz_clamped_zoom(xyz)?;
         // Match Iced's FitTrackById selection: replace track selection only.
         self.selection.tracks.clear();
         self.selection.tracks.insert(id);
@@ -486,7 +484,7 @@ impl PreviewState {
     }
 
     fn publish_selection(&mut self) {
-        self.selection_layer.set_selected(&self.selection.tracks);
+        self.selection_layer.sync(&self.selection.tracks,&self.tracks,self.track_edit.as_ref());
         self.waypoint_labels.set_selected(&self.selection.waypoints);
         publish_selected_rows(&self.track_rows, &self.selection.tracks);
         publish_selected_rows(&self.waypoint_rows, &self.selection.waypoints);
@@ -683,7 +681,7 @@ impl PreviewState {
     }
 
     fn invalidate_geometry(&mut self, ui: &DesktopWindow) {
-        self.selection_layer.invalidate();
+        self.selection_layer.sync(&self.selection.tracks,&self.tracks,self.track_edit.as_ref());
         // Keep the published geometry, including the old visibility of the
         // changed objects, until the replacement covers the current view.
         // Do not publish an intermediate empty or partially built model.
@@ -697,7 +695,7 @@ impl PreviewState {
     fn update_geometry(&mut self, ui: &DesktopWindow, v: Viewport, c: Camera) {
         // Labels follow the current camera even while line tiles are pending.
         self.waypoint_labels.update(&self.waypoints, self.waypoint_edit.as_ref(), v, c);
-        self.selection_layer.update(&self.tracks, self.track_edit.as_ref(), v, c);
+        self.selection_layer.update(v,c);
         if self.rebuild_after.is_some() || self.pending_overlay.is_some() {
             if let Some(overlay) = self.overlay.as_mut() { overlay.reproject_held(v,c); }
             if let Some(deadline) = self.rebuild_after {
@@ -856,7 +854,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D5.6e\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Track name and basic style editing are available; geometry editing is not yet available.");
+        println!("FoxyXplorer Desktop D6.0f\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Track name and basic style editing are available; geometry editing is not yet available.");
         return Ok(());
     }
     let profile = dirs::config_dir().ok_or_else(|| io::Error::other("no system config directory"))?.join("foxy-slint-dev");
@@ -2344,6 +2342,16 @@ mod tests {
         assert_eq!(ordered.waypoints.iter().map(|w| w.id).collect::<Vec<_>>(), [5, 2]);
         assert_eq!(ordered.waypoints[1].source, point.source);
         assert!(!ordered.waypoints[0].visible && ordered.waypoints[1].visible);
+        // A session saved by Iced at its closest zoom must not fall back
+        // to the default desktop camera when reopened in Slint.
+        let mut close = ordered;
+        close.view.scale = 0.05;
+        let close_path = temp.path().join("close.foxy");
+        write_session_to(&close, &close_path).unwrap();
+        let close_view = read_preview(&close_path).unwrap().camera.unwrap().to_mercator().unwrap();
+        assert!((close_view.scale - 0.05).abs() < 1e-12);
+        assert!((close_view.cx - close.view.cx).abs() < 1e-7);
+        assert!((close_view.cy - close.view.cy).abs() < 1e-7);
 
         // Drag an unselected object to either end without changing selection.
         let selection = state.selection.tracks.clone();

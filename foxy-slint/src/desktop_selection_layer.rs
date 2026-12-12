@@ -1,126 +1,86 @@
-//! Independent selection overlay. A change of selected IDs never retires the
-//! main session geometry worker. Obsolete selection images are cleared before
-//! another job is scheduled, and at most one old job is allowed to drain.
+//! Native selection image adapter. The independent layer and its worker
+//! lifecycle live in foxy-render; this module owns only the Slint model.
 use crate::{DesktopTile, DesktopWindow, desktop_properties::TrackEdit,
-    desktop_view::replace_rows, geometry::{Geometry, Raster},
-    geometry_tiles::background::Background, map::{Camera, Viewport}};
+    desktop_view::replace_rows, geometry_tiles::background::image_from_raw, map::{Camera, Viewport}};
 use foxy_core::domain::Track;
-use slint::{Image, Model, Rgba8Pixel, SharedPixelBuffer, VecModel};
-use std::{collections::HashSet, rc::Rc, sync::Arc};
+use foxy_render::{layers::{SelectionLayer as RawSelection, SelectionKey}, tiles::{Id,RawPixels}};
+use slint::{Image, Model, VecModel};
+use std::{collections::{HashMap, HashSet}, rc::Rc, sync::Arc};
 
-const CACHE_MIB: usize = 64;
-
-fn selected_tracks(tracks: &[Arc<Track>], ids: &HashSet<u64>, edit: Option<&TrackEdit>) -> Vec<Arc<Track>> {
-    tracks.iter().filter(|t| t.visible && ids.contains(&t.id)).map(|t| {
-        match edit {
-            Some(e) if e.id() == t.id => e.render_track().clone(),
-            _ => t.clone(),
-        }
-    }).collect()
-}
-
+const GUI_IMAGE_BYTES:usize=32*1024*1024;
+type Key=(SelectionKey,u8,Id);
 #[derive(Default)]
 pub(crate) struct SelectionLayer {
-    ids: HashSet<u64>,
-    dirty: bool,
-    geometry: Option<Arc<Geometry>>,
-    worker: Option<Background>,
-    previous: Option<(Viewport, Camera)>,
-    model: Rc<VecModel<DesktopTile>>,
+    raw:RawSelection,
+    images:HashMap<Key,(RawPixels,Image)>,
+    model:Rc<VecModel<DesktopTile>>,
+    view:Option<(Viewport,Camera)>,
+    pending_presentation:bool,
 }
-
 impl SelectionLayer {
-    pub(crate) fn attach(&self, ui: &DesktopWindow) {
+    pub(crate) fn attach(&self,ui:&DesktopWindow) {
         ui.set_selection_tiles(self.model.clone().into());
     }
-
-    pub(crate) fn set_selected(&mut self, ids: &HashSet<u64>) {
-        if &self.ids == ids { return; }
-        self.ids.clone_from(ids);
-        self.invalidate();
+    pub(crate) fn sync(&mut self,ids:&HashSet<u64>,tracks:&[Arc<Track>],edit:Option<&TrackEdit>) {
+        if self.raw.sync(ids,tracks,edit.map(TrackEdit::render_track)) {
+            // Remove hidden/deselected objects immediately, but the camera
+            // may have moved since our last update. Confirm the new selection
+            // only with the next current viewport/camera pair.
+            self.pending_presentation=true;
+            self.publish(false);
+        }
     }
-
-    pub(crate) fn invalidate(&mut self) {
-        if self.dirty { return; }
-        if self.ids.is_empty() && self.geometry.is_none() && self.worker.is_none() { return; }
-        self.dirty = true;
-        self.previous = None;
-        self.geometry = None;
-        if self.model.row_count() != 0 { self.model.set_vec(Vec::new()); }
-        if let Some(worker) = self.worker.as_mut() { worker.reset(); }
-    }
-
     pub(crate) fn clear(&mut self) {
-        self.ids.clear();
-        self.invalidate();
+        self.raw.clear();self.images.clear();self.view=None;self.pending_presentation=false;
+        if self.model.row_count()!=0 {self.model.set_vec(Vec::new());}
     }
-
-    pub(crate) fn update(&mut self, tracks: &[Arc<Track>], edit: Option<&TrackEdit>, v: Viewport, c: Camera) {
-        if self.dirty {
-            if let Some(worker) = self.worker.as_mut() {
-                worker.discard_finished();
-                if worker.job_pending() { return; }
+    fn publish(&mut self,confirm_view:bool) {
+        let Some((v,c))=self.view else {return;};
+        let mut visible=HashSet::new();
+        let raw_rows=if confirm_view {self.raw.rows(v,c)} else {self.raw.rows_for_previous_view(v,c)};
+        let rows=raw_rows.into_iter().map(|(key,pass,id,t)|{
+            let key=(key,pass,id);visible.insert(key);
+            let entry=self.images.entry(key).or_insert_with(|| {
+                (t.picture.clone(),image_from_raw(&t.picture))
+            });
+            if !entry.0.same_allocation(&t.picture) {
+                *entry=(t.picture.clone(),image_from_raw(&t.picture));
             }
-            self.worker = None;
-            self.dirty = false;
-            if self.ids.is_empty() { return; }
-            let selected = selected_tracks(tracks, &self.ids, edit);
-            let geometry = match Geometry::from_selected_tracks(&selected) {
-                Ok(g) if g.available() => Arc::new(g),
-                Ok(_) => return,
-                Err(e) => { eprintln!("[desktop] selection geometry unavailable: {e}"); return; }
-            };
-            self.worker = match Background::new(geometry.clone()) {
-                Ok(worker) => Some(worker),
-                Err(e) => { eprintln!("[desktop] selection raster fallback: {e}"); None }
-            };
-            self.geometry = Some(geometry);
+            let image=&entry.1;
+            DesktopTile {left:t.left,top:t.top,tile_width:t.tile_width,tile_height:t.tile_height,picture:image.clone()}
+        }).collect();
+        // Warm deselection/reselection is cheap, but never retain a large
+        // inactive native image cache. Visible images are protected.
+        if self.images.values().map(|(p,_)|p.as_bytes().len()).sum::<usize>()>GUI_IMAGE_BYTES {
+            self.images.retain(|key,_|visible.contains(key));
         }
-        let Some(geometry) = self.geometry.as_ref() else { return; };
-        let unchanged = self.previous == Some((v,c));
-        if unchanged && !self.worker.as_ref().is_some_and(Background::job_pending) { return; }
-        self.previous = Some((v,c));
-        if let Some(worker) = self.worker.as_mut() {
-            match worker.frame(v,c,CACHE_MIB,None) {
-                Ok((_, rows, completed, _)) => {
-                    if unchanged && completed.is_none() { return; }
-                    replace_rows(&self.model, rows.into_iter().map(|t| DesktopTile {
-                        left: t.left, top: t.top, tile_width: t.tile_width,
-                        tile_height: t.tile_height, picture: t.picture,
-                    }).collect());
-                    return;
-                }
-                Err(e) => eprintln!("[desktop] selection raster fallback: {e}"),
-            }
-            self.worker = None;
+        replace_rows(&self.model,rows);
+    }
+    pub(crate) fn update(&mut self,v:Viewport,c:Camera) {
+        self.view=Some((v,c));
+        let changed=self.raw.update(v,c);
+        if changed || self.pending_presentation {
+            self.pending_presentation=false;
+            self.publish(true);
         }
-        // Same bounded synchronous fallback as the main geometry layer.
-        let r = Raster::new(v);
-        let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(r.width,r.height);
-        geometry.draw(pixels.make_mut_bytes(),r,v,c,None,false,false,false);
-        self.model.set_vec(vec![DesktopTile { left:0.0, top:0.0, tile_width:v.w as f32,
-            tile_height:v.h as f32, picture:Image::from_rgba8_premultiplied(pixels) }]);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use foxy_render::tiles::{TilePixels,PixelRect};
 
     #[test]
-    fn invalidation_discards_published_selection_and_clear_resets_ids() {
-        let mut layer = SelectionLayer::default();
-        layer.set_selected(&HashSet::from([42]));
-        assert!(layer.dirty);
-        layer.dirty = false;
-        layer.model.set_vec(vec![DesktopTile { left:0.0, top:0.0, tile_width:10.0,
-            tile_height:10.0, picture:Image::default() }]);
-        layer.set_selected(&HashSet::from([42]));
-        assert_eq!(layer.model.row_count(),1);
-        layer.set_selected(&HashSet::from([43]));
-        assert_eq!(layer.model.row_count(),0);
-        layer.clear();
-        assert!(layer.ids.is_empty());
-        assert!(layer.dirty);
+    fn clear_releases_native_model_and_warm_image_cache() {
+        let mut layer=SelectionLayer::default();
+        let pixels=RawPixels::from_tile(vec![255;4],1,PixelRect::full(1));
+        let image=image_from_raw(&pixels);
+        layer.images.insert((SelectionKey::Track(42),0,(0,0)),(pixels,image.clone()));
+        layer.model.set_vec(vec![DesktopTile {left:0.0,top:0.0,tile_width:1.0,tile_height:1.0,picture:image}]);
+        layer.view=Some((Viewport::new(800.0,600.0,1.0).unwrap(),Camera::from_lat_lon(55.0,37.0,13.0).unwrap()));
+        layer.pending_presentation=true;
+        layer.clear();assert!(layer.images.is_empty());assert_eq!(layer.model.row_count(),0);
+        assert!(layer.view.is_none());assert!(!layer.pending_presentation);
     }
 }

@@ -130,6 +130,7 @@ fn options() -> Result<Option<Options>, String> {
         return Err("--line-tile-size requires --tiled-lines".into());
     }
     let line_tile_size = line_tile_size.unwrap_or_default();
+    if !(0.0..=foxy_core::map::xyz::PROTOTYPE_MAX_ZOOM).contains(&zoom) { return Err("invalid coordinates or zoom".into()); }
     let camera = Camera::from_lat_lon(lat, lon, zoom).ok_or("invalid coordinates or zoom")?;
     let root = root.ok_or("no system cache directory; use --cache")?;
     if fetch_missing && !matches!(source, Source::Osm) {
@@ -653,7 +654,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let Some(ui) = weak.upgrade() else { return; };
         let Some(v) = Viewport::new(f64::from(ui.get_viewport_width()), f64::from(ui.get_viewport_height()), f64::from(ui.window().scale_factor())) else { return; };
         let mut c = zoom_camera.get();
-        c.zoom_at(v, f64::from(x), f64::from(y), f64::from(d));
+        c.zoom_at_with_max(v, f64::from(x), f64::from(y), f64::from(d), foxy_core::map::xyz::PROTOTYPE_MAX_ZOOM);
         zoom_camera.set(c);
     });
     let reset_camera = camera.clone();

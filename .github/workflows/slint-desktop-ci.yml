@@ -9,6 +9,7 @@ on:
       - 'Cargo.lock'
       - 'foxy-slint/**'
       - 'foxy-core/**'
+      - 'foxy-render/**'
       - 'foxy-services/**'
       - 'declination/**'
       - 'garminimg/**'
@@ -43,6 +44,8 @@ jobs:
           sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libgl1-mesa-dev libfontconfig1-dev libx11-dev libxcb1-dev libdbus-1-dev
       - name: Test shared core
         run: cargo test -p foxy-core --locked
+      - name: Test shared renderer
+        run: cargo test -p foxy-render --locked
       - name: Test shared services
         run: cargo test -p foxy-services --all-features --locked
       - name: Compile desktop and existing benchmarks

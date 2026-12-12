@@ -22,9 +22,8 @@ fn bounded_view(view: RenderView) -> RenderView {
 
 fn fit_camera(map: &Map, v: Viewport) -> Option<Camera> {
     let (cx, cy, scale) = map.fit(v.w, v.h);
-    let mut xyz = MercatorView { cx, cy, scale }.to_xyz()?;
-    xyz.zoom = xyz.zoom.clamp(0.0, 19.0);
-    Camera::from_xyz(xyz)
+    let xyz = MercatorView { cx, cy, scale }.to_xyz()?;
+    Camera::from_xyz_clamped_zoom(xyz)
 }
 
 #[derive(Clone, Copy)]

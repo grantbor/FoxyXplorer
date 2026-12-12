@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "foxy",
     "foxy-core",
+    "foxy-render",
     "foxy-services",
     "foxy-slint",
     "coord",

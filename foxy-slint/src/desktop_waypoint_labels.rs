@@ -1,14 +1,13 @@
 //! Native waypoint text/anchor layer. Independent of line raster workers.
 use crate::{DesktopWaypointLabel, DesktopWindow, desktop_waypoint_properties::WaypointEdit};
-use foxy_core::{domain::Waypoint, map::xyz::{Camera, Viewport}, waypoint_label};
+use foxy_core::{domain::Waypoint, map::xyz::{Camera, Viewport}};
+use foxy_render::layers::WaypointAnchor;
 use slint::{Color, Model, SharedString, VecModel};
 use std::{collections::HashSet, rc::Rc, sync::Arc};
 
 struct PreparedLabel {
-    id: u64,
-    world: (f64, f64),
+    anchor: WaypointAnchor,
     name: SharedString,
-    text_scalars: usize,
     background: Color,
     foreground: Color,
 }
@@ -21,23 +20,18 @@ fn prepare(waypoints: &[Arc<Waypoint>], edit: Option<&WaypointEdit>) -> Vec<Prep
             Some(e) if e.id() == original.id => e.render_waypoint(),
             _ => original,
         };
-        if !w.visible { return None; }
-        let world = Camera::from_lat_lon(w.lat,w.lon,0.0)?.world_position();
-        Some(PreparedLabel { id: w.id, world, name: w.name.as_str().into(),
-            text_scalars: w.name.chars().count(), background: color(w.bg_color), foreground: color(w.text_color) })
+        Some(PreparedLabel { anchor: WaypointAnchor::new(w)?, name: w.name.as_str().into(),
+            background: color(w.bg_color), foreground: color(w.text_color) })
     }).collect()
 }
 
 fn rows(labels: &[PreparedLabel], v: Viewport, c: Camera) -> (Vec<u64>, Vec<DesktopWaypointLabel>) {
-    let (cx,cy) = c.world_position();
-    let size = c.world_size();
+    let projection = c.projection(v);
     let mut keys = Vec::new();
     let mut rows = Vec::new();
     for label in labels {
-        let x = (label.world.0-cx)*size + v.w/2.0;
-        let y = (label.world.1-cy)*size + v.h/2.0;
-        if !waypoint_label::candidate_in_view((x,y),(v.w,v.h),label.text_scalars) { continue; }
-        keys.push(label.id);
+        let Some((x,y)) = label.anchor.screen(projection,v) else { continue; };
+        keys.push(label.anchor.id);
         rows.push(DesktopWaypointLabel { anchor_x: x as f32, anchor_y: y as f32,
             name: label.name.clone(), background: label.background, foreground: label.foreground, selected: false });
     }

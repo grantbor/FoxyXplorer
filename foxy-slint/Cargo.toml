@@ -23,6 +23,7 @@ tempfile = "3"
 httpdate = "1"
 geoio = { path = "../geoio" }
 foxy-core = { path = "../foxy-core" }
+foxy-render = { path = "../foxy-render" }
 grid = { path = "../grid" }
 declination = { path = "../declination" }
 foxy-services = { path = "../foxy-services", features = ["garmin-img", "dem", "wikimapia", "geodata"] }
