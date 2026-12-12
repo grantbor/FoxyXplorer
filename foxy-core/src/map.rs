@@ -92,6 +92,29 @@ pub struct XyzView {
     pub zoom: f64,
 }
 
+/// Fit projected points into the viewport with the original Iced policy:
+/// 100 logical pixels of padding on the shorter viewport side, and a
+/// continuous Mercator scale of 0.1..=10000 metres per logical pixel.
+/// The caller's camera adapter may have a narrower supported zoom range.
+pub fn fit_mercator_points(
+    points: impl IntoIterator<Item = (f64, f64)>, viewport: (f64, f64),
+) -> Option<MercatorView> {
+    let (vw, vh) = viewport;
+    if !vw.is_finite() || !vh.is_finite() { return None; }
+    let mut points = points.into_iter().filter(|(x, y)| x.is_finite() && y.is_finite());
+    let (x, y) = points.next()?;
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (x, x, y, y);
+    for (x, y) in points {
+        min_x = min_x.min(x); max_x = max_x.max(x);
+        min_y = min_y.min(y); max_y = max_y.max(y);
+    }
+    let (pad_x, pad_y) = if vw < vh { (100.0, 0.0) } else { (0.0, 100.0) };
+    let sx = (max_x - min_x).max(0.001) / (vw - pad_x).max(1.0);
+    let sy = (max_y - min_y).max(0.001) / (vh - pad_y).max(1.0);
+    Some(MercatorView { cx: (min_x + max_x) / 2.0, cy: (min_y + max_y) / 2.0,
+        scale: sx.max(sy).clamp(0.1, 10000.0) })
+}
+
 impl MercatorView {
     /// Viewport and point are in viewport-local logical pixels.
     pub fn screen_to_mercator(self, viewport: (f64, f64), point: (f64, f64)) -> (f64, f64) {
@@ -156,6 +179,18 @@ impl XyzView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fit_points_preserves_padding_scale_and_center() {
+        let points = [(100.0, 200.0), (500.0, 700.0)];
+        let v = super::fit_mercator_points(points, (800.0, 600.0)).unwrap();
+        assert_eq!((v.cx, v.cy, v.scale), (300.0, 450.0, 1.0));
+        let v = super::fit_mercator_points(points, (300.0, 800.0)).unwrap();
+        assert_eq!(v.scale, 2.0);
+        assert_eq!(super::fit_mercator_points([(1.0, 2.0)], (800.0, 600.0)).unwrap().scale, 0.1);
+        assert!(super::fit_mercator_points([], (800.0, 600.0)).is_none());
+        assert!(super::fit_mercator_points([(f64::NAN, 1.0)], (800.0, 600.0)).is_none());
+    }
+
     use super::*;
 
     fn close(a: f64, b: f64, tolerance: f64) {

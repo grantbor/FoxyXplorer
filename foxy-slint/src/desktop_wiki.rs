@@ -27,7 +27,7 @@ fn wiki_rows(points: &[((f64,f64), String)], v: Viewport, view: MercatorView) ->
         if !waypoint_label::candidate_in_view((x,y),(v.w,v.h),name.chars().count()) { return None; }
         Some(DesktopWaypointLabel { anchor_x:x as f32, anchor_y:y as f32,
             name:name.as_str().into(), background:Color::from_rgb_u8(204,204,204),
-            foreground:Color::from_rgb_u8(0,0,0) })
+            foreground:Color::from_rgb_u8(0,0,0), selected:false })
     }).collect()
 }
 

@@ -2,7 +2,7 @@
 use crate::{DesktopWaypointLabel, DesktopWindow, desktop_waypoint_properties::WaypointEdit};
 use foxy_core::{domain::Waypoint, map::xyz::{Camera, Viewport}, waypoint_label};
 use slint::{Color, Model, SharedString, VecModel};
-use std::{rc::Rc, sync::Arc};
+use std::{collections::HashSet, rc::Rc, sync::Arc};
 
 struct PreparedLabel {
     id: u64,
@@ -39,7 +39,7 @@ fn rows(labels: &[PreparedLabel], v: Viewport, c: Camera) -> (Vec<u64>, Vec<Desk
         if !waypoint_label::candidate_in_view((x,y),(v.w,v.h),label.text_scalars) { continue; }
         keys.push(label.id);
         rows.push(DesktopWaypointLabel { anchor_x: x as f32, anchor_y: y as f32,
-            name: label.name.clone(), background: label.background, foreground: label.foreground });
+            name: label.name.clone(), background: label.background, foreground: label.foreground, selected: false });
     }
     (keys, rows)
 }
@@ -49,6 +49,7 @@ pub(crate) struct LabelLayer {
     prepared: Option<Vec<PreparedLabel>>,
     previous: Option<(Viewport,Camera)>,
     keys: Vec<u64>,
+    selected: HashSet<u64>,
     model: Rc<VecModel<DesktopWaypointLabel>>,
 }
 
@@ -62,8 +63,24 @@ impl LabelLayer {
         self.previous = None;
     }
 
+    pub(crate) fn set_selected(&mut self, ids: &HashSet<u64>) {
+        if &self.selected == ids { return; }
+        self.selected.clone_from(ids);
+        // Selection changes neither projection nor measured text.
+        for (i,id) in self.keys.iter().enumerate() {
+            if let Some(mut row) = self.model.row_data(i) {
+                let selected = ids.contains(id);
+                if row.selected != selected {
+                    row.selected = selected;
+                    self.model.set_row_data(i,row);
+                }
+            }
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.invalidate();
+        self.selected.clear();
         self.keys.clear();
         self.model.set_vec(Vec::new());
     }
@@ -71,11 +88,12 @@ impl LabelLayer {
     pub(crate) fn update(&mut self, waypoints: &[Arc<Waypoint>], edit: Option<&WaypointEdit>, v: Viewport, c: Camera) {
         if self.previous == Some((v,c)) { return; }
         let prepared = self.prepared.get_or_insert_with(|| prepare(waypoints,edit));
-        let (keys, rows) = rows(prepared,v,c);
+        let (keys, mut rows) = rows(prepared,v,c);
+        for (id,row) in keys.iter().zip(&mut rows) { row.selected = self.selected.contains(id); }
         if self.keys == keys && self.model.row_count() == rows.len() {
             for (i,row) in rows.into_iter().enumerate() {
                 if self.model.row_data(i).is_none_or(|old| old.anchor_x != row.anchor_x || old.anchor_y != row.anchor_y
-                    || old.name != row.name || old.background != row.background || old.foreground != row.foreground) {
+                    || old.name != row.name || old.background != row.background || old.foreground != row.foreground || old.selected != row.selected) {
                     self.model.set_row_data(i,row);
                 }
             }
@@ -122,6 +140,27 @@ mod tests {
         assert_eq!((zoomed[0].anchor_x,zoomed[0].anchor_y),(400.0,300.0));
         next.pan_by(10000.0,0.0);
         assert!(rows(&prepared,v,next).1.is_empty());
+    }
+
+    #[test]
+    fn selection_survives_reprojection_and_resets_on_clear() {
+        let points = vec![point(8,"visible",true),point(9,"hidden",false)];
+        let mut layer = LabelLayer::default();
+        let v = Viewport::new(800.0,600.0,1.0).unwrap();
+        let mut c = Camera::from_lat_lon(55.0,37.0,13.0).unwrap();
+        layer.update(&points,None,v,c);
+        layer.set_selected(&HashSet::from([8,9]));
+        assert_eq!(layer.model.row_count(),1);
+        assert!(layer.model.row_data(0).unwrap().selected);
+        c.pan_by(20.0,0.0);
+        layer.update(&points,None,v,c);
+        assert!(layer.model.row_data(0).unwrap().selected);
+        layer.set_selected(&HashSet::new());
+        assert!(!layer.model.row_data(0).unwrap().selected);
+        layer.set_selected(&HashSet::from([8]));
+        layer.clear();
+        layer.update(&points,None,v,c);
+        assert!(!layer.model.row_data(0).unwrap().selected);
     }
 
     #[test]

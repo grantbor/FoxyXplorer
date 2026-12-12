@@ -23,6 +23,7 @@ export struct DesktopWaypointLabel {
     name: string,
     background: color,
     foreground: color,
+    selected: bool,
 }
 
 export struct DesktopWaypointSwatch {
@@ -39,6 +40,8 @@ export struct DesktopObject {
     name: string,
     visible: bool,
     source-index: int,
+    object-id: string,
+    selected: bool,
 }
 
 // Independent export selection, in session order (not filtered sidebar rows).
@@ -96,7 +99,9 @@ component MapPointLabel inherits Rectangle {
     }
     Rectangle {
         x: 0px; y: 0px; width: parent.width; height: 24px;
-        background: root.point-label.background; border-width: 1.5px; border-color: black;
+        background: root.point-label.background;
+        border-width: root.point-label.selected ? 2.5px : 1.5px;
+        border-color: root.point-label.selected ? #2a7fff : black;
         label-text := Text {
             // No width constraint: Text takes its intrinsic width.
             x: (parent.width - self.width) / 2; height: parent.height;
@@ -161,32 +166,148 @@ component ObjectList inherits Rectangle {
     in property <bool> english;
     in property <int> total-count;
     in property <bool> all-visible;
+    in property <int> selected-index: -1;
+    in property <string> selected-id;
     in property <[DesktopObject]> items;
     in-out property <string> query;
     in property <bool> editable: false;
+    in property <bool> track-list;
+    property <string> center-hint: root.english ? "Center on map" : "На карту";
+    property <string> solo-hint: root.english ? "Show only the selected object" : "Показать только выбранный объект";
+    property <string> up-hint: root.english ? "Move selected object up" : "Переместить выбранный объект вверх";
+    property <string> down-hint: root.english ? "Move selected object down" : "Переместить выбранный объект вниз";
+    property <string> eye-hint: root.english ? "Toggle visibility; Alt+click: show only this object" : "Видимость; Alt+щелчок: показать только этот объект";
     callback edit-item(int);
     callback center-item(int);
-    callback toggle-item(int);
+    callback select-item(string, bool, bool);
+    callback toggle-item(string, bool);
+    callback move-selected(bool);
+    callback move-item(string, int);
+    callback reset-click();
+    // Menu target is captured by ID before opening, never by recycled row index.
+    callback context-action(string, int);
+    property <string> menu-id;
+    property <string> menu-name;
+    property <length> menu-x;
+    property <length> menu-y;
+    function open-context(id: string, name: string, px: length, py: length) {
+        root.reset-click();
+        root.clear-drag();
+        root.menu-id = id;
+        root.menu-name = name;
+        root.menu-x = px;
+        root.menu-y = py;
+        object-menu.show();
+    }
+    // Execute from the persistent ObjectList, not a child of a popup that
+    // is being destroyed. Capture the target before closing the popup.
+    function dispatch-context(id: string, action: int) {
+        object-menu.close();
+        root.context-action(id, action);
+    }
+    object-menu := PopupWindow {
+        x: root.menu-x; y: root.menu-y;
+        width: 240px; height: root.track-list ? 210px : 172px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            width: parent.width; height: parent.height;
+            background: Palette.background;
+            border-width: 1px; border-color: Palette.border;
+            VerticalLayout {
+                padding: 5px; spacing: 3px;
+                Text { text: root.menu-name; color: Palette.foreground; font-weight: 600; overflow: elide; }
+                Button {
+                    text: root.english ? "Properties" : "Свойства";
+                    clicked => { root.dispatch-context(root.menu-id, 0); }
+                }
+                Button {
+                    text: root.english ? "Center on map" : "Центрировать";
+                    clicked => { root.dispatch-context(root.menu-id, 1); }
+                }
+                Button {
+                    text: root.track-list ? (root.english ? "Fit to screen" : "Вместить в экран") : (root.english ? "Copy coordinates" : "Копировать координаты");
+                    clicked => { root.dispatch-context(root.menu-id, 2); }
+                }
+                // Keep the action in the same popup component as its siblings.
+                // A conditional item has a separate generated component.
+                Button {
+                    visible: root.track-list;
+                    height: root.track-list ? 34px : 0px;
+                    text: root.english ? "Copy track" : "Копировать трек";
+                    clicked => { root.dispatch-context(root.menu-id, 3); }
+                }
+                Button {
+                    text: root.english ? "Remove from session" : "Удалить из сессии";
+                    clicked => { root.dispatch-context(root.menu-id, 4); }
+                }
+            }
+        }
+    }
+    property <length> row-height: 30px;
+    property <string> drag-source;
+    property <int> drag-gap: -1;
+    function clear-drag() {
+        root.drag-source = "";
+        root.drag-gap = -1;
+    }
+    // y is in list content coordinates, not viewport coordinates. Round
+    // to the nearest row boundary, including the first and last gaps.
+    pure function gap-at(x: length, y: length) -> int {
+        if (root.query != "" || x < 0px || x >= rows.visible-width ||
+            y + rows.content-y < 0px || y + rows.content-y >= rows.visible-height ||
+            y < 0px || y > root.items.length * root.row-height) {
+            return -1;
+        }
+        return floor(y / root.row-height + 0.5);
+    }
     callback filter-changed(string);
     background: Palette.alternate-background;
     border-width: 1px;
     border-color: Palette.border;
     min-height: 120px;
+    changed query => { root.clear-drag(); root.reset-click(); object-menu.close(); rows.content-y = 0px; }
     VerticalLayout {
         padding: 6px;
         spacing: 4px;
-        Text {
-            text: root.heading + root.items.length + (root.items.length == root.total-count ? "" : "/" + root.total-count);
-            color: Palette.alternate-foreground;
-            font-weight: 600;
-            overflow: elide;
+        HorizontalLayout {
+            spacing: 4px;
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: root.heading + root.items.length + (root.items.length == root.total-count ? "" : "/" + root.total-count);
+                color: Palette.alternate-foreground;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Button {
+                width: 28px;
+                text: "1";
+                enabled: root.selected-index >= 0;
+                Tooltip { text: @markdown("\{root.solo-hint}"); }
+                clicked => { root.toggle-item(root.selected-id, true); }
+            }
+            Button {
+                width: 28px;
+                text: "↑";
+                enabled: root.query == "" && root.selected-index > 0;
+                Tooltip { text: @markdown("\{root.up-hint}"); }
+                clicked => { root.move-selected(true); rows.ensure-row-visible(root.selected-index, ScrollBehavior.instant); }
+            }
+            Button {
+                width: 28px;
+                text: "↓";
+                enabled: root.query == "" && root.selected-index >= 0 && root.selected-index < root.total-count - 1;
+                Tooltip { text: @markdown("\{root.down-hint}"); }
+                clicked => { root.move-selected(false); rows.ensure-row-visible(root.selected-index, ScrollBehavior.instant); }
+            }
         }
         HorizontalLayout {
             spacing: 4px;
             Button {
                 text: (root.all-visible ? "● " : "○ ") + (root.english ? "All" : "Все");
                 enabled: root.total-count > 0;
-                clicked => { root.toggle-item(-1); }
+                clicked => { root.toggle-item("", false); }
             }
             LineEdit {
                 horizontal-stretch: 1;
@@ -208,42 +329,154 @@ component ObjectList inherits Rectangle {
             font-size: 12px;
             overflow: elide;
         }
-        ListView {
+        rows := ListView {
             vertical-stretch: 1;
+            mouse-drag-pan-enabled: false;
+            scrolled => { root.clear-drag(); root.reset-click(); object-menu.close(); }
             for item in root.items : Rectangle {
-                height: 30px;
+                height: root.row-height;
                 HorizontalLayout {
                     padding-left: 2px;
                     padding-right: 4px;
                     spacing: 6px;
-                    Button {
+                    Rectangle {
                         width: 28px;
-                        text: item.visible ? "●" : "○";
-                        clicked => { root.toggle-item(item.source-index); }
+                        // A native Button's clicked() cannot report modifiers.
+                        // Keep its keyboard action and appearance, and capture
+                        // pointer modifiers on the covering TouchArea instead.
+                        Button {
+                            width: parent.width; height: parent.height;
+                            text: item.visible ? "●" : "○";
+                            clicked => { root.toggle-item(item.object-id, false); }
+                        }
+                        eye-touch := TouchArea {
+                            width: parent.width; height: parent.height;
+                            property <bool> click-alt;
+                            pointer-event(event) => {
+                                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                    self.click-alt = event.modifiers.alt;
+                                }
+                            }
+                            clicked => { root.toggle-item(item.object-id, self.click-alt); }
+                        }
+                        Tooltip { text: @markdown("\{root.eye-hint}"); }
                     }
                     if root.editable : Button {
                         width: 30px;
                         text: "✎";
                         clicked => { root.edit-item(item.source-index); }
                     }
-                    Rectangle {
+                    Button {
+                        width: 30px;
+                        text: "◎";
+                        Tooltip { text: @markdown("\{root.center-hint}"); }
+                        clicked => { root.center-item(item.source-index); }
+                    }
+                    name-cell := Rectangle {
                         horizontal-stretch: 1;
                         min-width: 0px;
-                        background: row-touch.has-hover ? #80808030 : transparent;
+                        background: item.selected ? #366fa8 : (row-touch.has-hover ? #80808030 : transparent);
                         Text {
                             width: parent.width;
                             height: parent.height;
                             text: item.name;
-                            color: Palette.alternate-foreground;
+                            color: item.selected ? white : Palette.alternate-foreground;
                             vertical-alignment: center;
                             overflow: elide;
                         }
                         row-touch := TouchArea {
                             x: 0px; y: 0px;
                             width: parent.width; height: parent.height;
-                            clicked => { root.center-item(item.source-index); }
+                            // One gesture is either a click or a reorder; never both.
+                            property <bool> click-ctrl;
+                            property <bool> click-shift;
+                            property <bool> armed;
+                            property <bool> dragged;
+                            property <bool> can-drag;
+                            property <string> pressed-id;
+                            property <int> pressed-index;
+                            property <length> start-x;
+                            property <length> start-y;
+                            property <length> start-scroll;
+                            property <float> dx: (self.mouse-x - self.start-x) / 1px;
+                            property <float> dy: (self.mouse-y - self.start-y) / 1px;
+                            property <bool> beyond-threshold: self.dx * self.dx + self.dy * self.dy >= 25;
+                            property <int> current-gap: root.gap-at(name-cell.x + self.mouse-x,
+                                self.pressed-index * root.row-height + self.mouse-y);
+                            mouse-cursor: root.drag-source == item.object-id ? MouseCursor.grabbing : MouseCursor.default;
+                            pointer-event(event) => {
+                                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                    root.clear-drag();
+                                    self.armed = true;
+                                    self.dragged = false;
+                                    self.click-ctrl = event.modifiers.control;
+                                    self.click-shift = event.modifiers.shift;
+                                    self.can-drag = root.query == "";
+                                    self.pressed-id = item.object-id;
+                                    self.pressed-index = item.source-index;
+                                    self.start-x = self.mouse-x;
+                                    self.start-y = self.mouse-y;
+                                    self.start-scroll = rows.content-y;
+                                } else if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                                    self.armed = false;
+                                    root.open-context(item.object-id, item.name,
+                                        self.absolute-position.x + self.mouse-x - root.absolute-position.x,
+                                        self.absolute-position.y + self.mouse-y - root.absolute-position.y);
+                                } else if (event.kind == PointerEventKind.cancel) {
+                                    self.armed = false;
+                                    root.reset-click();
+                                    root.clear-drag();
+                                } else if (event.kind == PointerEventKind.up) {
+                                    if (self.armed) {
+                                        self.armed = false;
+                                        if (event.button == PointerEventButton.left && self.pressed-id == item.object-id &&
+                                            self.pressed-index == item.source-index && self.start-scroll == rows.content-y) {
+                                            if (self.dragged) {
+                                                if (root.drag-source == self.pressed-id && self.current-gap >= 0) {
+                                                    root.clear-drag();
+                                                    root.move-item(self.pressed-id, self.current-gap);
+                                                }
+                                            } else if (!self.beyond-threshold && self.mouse-x >= 0px && self.mouse-x < self.width &&
+                                                self.mouse-y >= 0px && self.mouse-y < self.height) {
+                                                root.select-item(self.pressed-id, self.click-ctrl, self.click-shift);
+                                            }
+                                        }
+                                    }
+                                    root.clear-drag();
+                                }
+                            }
+                            moved => {
+                                if (self.armed && self.can-drag && root.query == "" && self.start-scroll == rows.content-y &&
+                                    self.pressed-id == item.object-id && self.pressed-index == item.source-index) {
+                                    if (!self.dragged && self.beyond-threshold) {
+                                        self.dragged = true;
+                                        root.reset-click();
+                                        root.drag-source = self.pressed-id;
+                                    }
+                                    if (self.dragged && root.drag-source == self.pressed-id) {
+                                        root.drag-gap = self.current-gap == self.pressed-index || self.current-gap == self.pressed-index + 1
+                                            ? -1 : self.current-gap;
+                                    }
+                                }
+                            }
+                            scroll-event(event) => {
+                                if (self.armed && self.dragged) { return accept; }
+                                return reject;
+                            }
                         }
                     }
+                }
+                // No layout changes during a gesture. Draw the marker at the
+                // top of the target row, or at the bottom of the last row.
+                Rectangle {
+                    x: 0px; y: 0px; width: parent.width; height: 2px;
+                    background: #368bff;
+                    visible: root.drag-source != "" && root.drag-gap == item.source-index;
+                }
+                Rectangle {
+                    x: 0px; y: parent.height - self.height; width: parent.width; height: 2px;
+                    background: #368bff;
+                    visible: root.drag-source != "" && root.drag-gap == root.items.length && item.source-index == root.items.length - 1;
                 }
             }
         }
@@ -269,6 +502,7 @@ export component DesktopWindow inherits Window {
     property <length> actual-sidebar-width: min(root.sidebar-max-width, max(180px, root.sidebar-width));
     in property <[DesktopTile]> tiles;
     in property <[DesktopTile]> geometry-tiles;
+    in property <[DesktopTile]> selection-tiles;
     in property <[DesktopTile]> waypoint-images;
     in property <[DesktopWaypointLabel]> waypoint-labels;
     in-out property <bool> show-dem: false;
@@ -318,6 +552,10 @@ export component DesktopWindow inherits Window {
     in-out property <string> waypoints-query;
     in property <int> tracks-count;
     in property <int> waypoints-count;
+    in property <int> tracks-selected-index: -1;
+    in property <int> waypoints-selected-index: -1;
+    in property <string> tracks-selected-id;
+    in property <string> waypoints-selected-id;
     in property <bool> tracks-all-visible: true;
     in property <bool> waypoints-all-visible: true;
     // 0 = idle, 1 = reading, 2 = waiting for a duplicate resolution.
@@ -400,8 +638,21 @@ export component DesktopWindow inherits Window {
     callback open-garmin();
     callback fit-garmin-map();
     callback center-object(bool, int);
+    callback select-object(bool, string, bool, bool);
+    callback reset-sidebar-click();
+    callback object-menu-action(bool, string, int);
+    callback waypoint-coordinate-text(string) -> string;
+    callback select-all-or-clear(bool);
+    callback delete-selected-objects();
+    callback history-action(bool);
+    in property <bool> can-undo;
+    in property <bool> can-redo;
+    in property <bool> objects-selected;
+    in property <string> object-action-status;
     callback filter-objects(bool, string);
-    callback toggle-object(bool, int);
+    callback toggle-object(bool, string, bool);
+    callback move-selected-object(bool, bool);
+    callback move-dragged-object(bool, string, int);
     in property <bool> prop-active;
     in property <bool> prop-waypoint;
     in-out property <string> wprop-name;
@@ -453,6 +704,54 @@ export component DesktopWindow inherits Window {
     init => { Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light; }
     changed dark-mode => { Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light; }
 
+    // Restore map/list keyboard focus after either properties dialog closes,
+    // including the asynchronous Save path. Keep text shortcuts local while
+    // the dialog remains open (invalid input, cancelled save, or save error).
+    changed prop-active => {
+        if (!root.prop-active && root.import-stage == 0 && root.export-stage == 0 && !root.wm-selected) {
+            selection-keys.focus();
+        }
+    }
+
+    // Explicit map/list keyboard focus keeps Ctrl+A in text editors local.
+    // Clipboard adapter: use Slint's own TextInput clipboard support rather
+    // than a second clipboard backend (particularly important on Wayland).
+    clipboard-helper := TextInput { visible: false; width: 0px; height: 0px; }
+    forward-focus: selection-keys;
+    selection-keys := FocusScope {
+        width: 0px; height: 0px;
+        key-pressed(event) => {
+            if (root.import-stage != 0 || root.export-stage != 0 || root.prop-active || root.wm-selected) {
+                return reject;
+            }
+            if (event.modifiers.control && !event.modifiers.alt) {
+                if (event.text == "z" || event.text == "Z" || event.text == "я" || event.text == "Я") {
+                    if (!event.repeat) { root.history-action(event.modifiers.shift); }
+                    return accept;
+                }
+                if (!event.modifiers.shift && (event.text == "y" || event.text == "Y" || event.text == "н" || event.text == "Н")) {
+                    if (!event.repeat) { root.history-action(true); }
+                    return accept;
+                }
+            }
+            if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.shift) {
+                if (event.text == Key.Delete) {
+                    if (!event.repeat) { root.delete-selected-objects(); }
+                    return accept;
+                }
+                if (event.text == "a" || event.text == "A" || event.text == "ф" || event.text == "Ф") {
+                    root.select-all-or-clear(true);
+                    return accept;
+                }
+                if (event.text == "d" || event.text == "D" || event.text == "в" || event.text == "В") {
+                    root.select-all-or-clear(false);
+                    return accept;
+                }
+            }
+            return reject;
+        }
+    }
+
     VerticalLayout {
         // The window determines the available size, not the sidebar's
         // width constraints. Explicit placement breaks the layout feedback.
@@ -499,6 +798,21 @@ export component DesktopWindow inherits Window {
                     Button { text: root.english ? "Track" : "Трек"; enabled: false; }
                     Button { text: root.english ? "Point" : "Точка"; enabled: false; }
                     Button { text: root.english ? "Area" : "Область"; enabled: false; }
+                    Button {
+                        text: root.english ? "Remove" : "Удалить";
+                        enabled: root.objects-selected && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
+                        clicked => { selection-keys.focus(); root.delete-selected-objects(); }
+                    }
+                    Button {
+                        text: root.english ? "Undo" : "Отмена";
+                        enabled: root.can-undo && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
+                        clicked => { selection-keys.focus(); root.history-action(false); }
+                    }
+                    Button {
+                        text: root.english ? "Redo" : "Повтор";
+                        enabled: root.can-redo && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
+                        clicked => { selection-keys.focus(); root.history-action(true); }
+                    }
                     Rectangle { height: 1px; background: Palette.border; }
                     Button {
                         text: (root.show-grid && root.grid-available ? "● " : "○ ") + "GPX";
@@ -563,6 +877,11 @@ export component DesktopWindow inherits Window {
                     point-label: label;
                 }
                 for tile in root.geometry-tiles : Image {
+                    x: tile.left * 1px; y: tile.top * 1px;
+                    width: tile.tile-width * 1px; height: tile.tile-height * 1px;
+                    source: tile.picture; image-fit: fill;
+                }
+                for tile in root.selection-tiles : Image {
                     x: tile.left * 1px; y: tile.top * 1px;
                     width: tile.tile-width * 1px; height: tile.tile-height * 1px;
                     source: tile.picture; image-fit: fill;
@@ -716,6 +1035,7 @@ export component DesktopWindow inherits Window {
                         if (event.kind == PointerEventKind.down) {
                             self.panning = event.button == PointerEventButton.left || event.button == PointerEventButton.middle;
                             if (self.panning) {
+                                selection-keys.focus();
                                 self.last-x = self.mouse-x / 1px;
                                 self.last-y = self.mouse-y / 1px;
                             }
@@ -895,7 +1215,7 @@ export component DesktopWindow inherits Window {
                         }
                     }
                     Text {
-                        text: root.english ? "Preview · click name to center" : "Просмотр · щелчок по имени центрирует карту";
+                        text: root.english ? "Click name to select · ◎ to center" : "Имя — выделение · ◎ — центрирование";
                         color: Palette.foreground;
                         font-size: 12px;
                         overflow: elide;
@@ -906,13 +1226,21 @@ export component DesktopWindow inherits Window {
                         english: root.english;
                         total-count: root.tracks-count;
                         all-visible: root.tracks-all-visible;
+                        selected-index: root.tracks-selected-index;
+                        selected-id: root.tracks-selected-id;
                         query <=> root.tracks-query;
                         empty-text: root.english ? "No tracks" : "Нет треков";
                         items: root.tracks;
                         editable: true;
-                        edit-item(index) => { root.open-track-properties(index); }
-                        center-item(index) => { root.center-object(true, index); }
-                        toggle-item(index) => { root.toggle-object(true, index); }
+                        track-list: true;
+                        reset-click => { root.reset-sidebar-click(); }
+                        context-action(id, action) => { selection-keys.focus(); root.object-menu-action(true, id, action); }
+                        edit-item(index) => { root.reset-sidebar-click(); root.open-track-properties(index); }
+                        center-item(index) => { root.reset-sidebar-click(); selection-keys.focus(); root.center-object(true, index); }
+                        select-item(id, ctrl, shift) => { selection-keys.focus(); root.select-object(true, id, ctrl, shift); }
+                        toggle-item(id, solo) => { root.reset-sidebar-click(); selection-keys.focus(); root.toggle-object(true, id, solo); }
+                        move-selected(up) => { root.reset-sidebar-click(); selection-keys.focus(); root.move-selected-object(true, up); }
+                        move-item(id, gap) => { selection-keys.focus(); root.move-dragged-object(true, id, gap); }
                         filter-changed(value) => { root.filter-objects(true, value); }
                     }
                     ObjectList {
@@ -921,13 +1249,31 @@ export component DesktopWindow inherits Window {
                         english: root.english;
                         total-count: root.waypoints-count;
                         all-visible: root.waypoints-all-visible;
+                        selected-index: root.waypoints-selected-index;
+                        selected-id: root.waypoints-selected-id;
                         query <=> root.waypoints-query;
                         empty-text: root.english ? "No waypoints" : "Нет путевых точек";
                         items: root.waypoints;
                         editable: true;
-                        edit-item(index) => { root.open-waypoint-properties(index); }
-                        center-item(index) => { root.center-object(false, index); }
-                        toggle-item(index) => { root.toggle-object(false, index); }
+                        track-list: false;
+                        reset-click => { root.reset-sidebar-click(); }
+                        context-action(id, action) => {
+                            selection-keys.focus();
+                            if (action == 2) {
+                                clipboard-helper.text = root.waypoint-coordinate-text(id);
+                                if (clipboard-helper.text != "") {
+                                    clipboard-helper.select-all();
+                                    clipboard-helper.copy();
+                                    clipboard-helper.clear-selection();
+                                }
+                            } else { root.object-menu-action(false, id, action); }
+                        }
+                        edit-item(index) => { root.reset-sidebar-click(); root.open-waypoint-properties(index); }
+                        center-item(index) => { root.reset-sidebar-click(); selection-keys.focus(); root.center-object(false, index); }
+                        select-item(id, ctrl, shift) => { selection-keys.focus(); root.select-object(false, id, ctrl, shift); }
+                        toggle-item(id, solo) => { root.reset-sidebar-click(); selection-keys.focus(); root.toggle-object(false, id, solo); }
+                        move-selected(up) => { root.reset-sidebar-click(); selection-keys.focus(); root.move-selected-object(false, up); }
+                        move-item(id, gap) => { selection-keys.focus(); root.move-dragged-object(false, id, gap); }
                         filter-changed(value) => { root.filter-objects(false, value); }
                     }
                 }
@@ -961,6 +1307,9 @@ export component DesktopWindow inherits Window {
         }
         if root.autosave-notice != "" : Text {
             text: root.autosave-notice; color: Palette.foreground; font-size: 12px; overflow: elide;
+        }
+        if root.object-action-status != "" : Text {
+            text: root.object-action-status; color: Palette.foreground; font-size: 12px; overflow: elide;
         }
         if root.import-status != "" : Text {
             text: root.import-status; color: Palette.foreground; font-size: 12px; overflow: elide;

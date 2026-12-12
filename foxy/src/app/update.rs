@@ -23,8 +23,8 @@ use crate::undo;
 use crate::undo::HistoryEntry;
 use foxy_core::map::MercatorView;
 use foxy_core::commands::{VisibilityCommand, apply_track_visibility, apply_waypoint_visibility,
-    move_to_index, unique_track_copy_name, independent_track_copy};
-use foxy_core::selection::{selection_for_visible_objects, select_search_object, apply_marquee_selection};
+    move_to_index, unique_track_copy_name, independent_track_copy, next_object_id, remove_objects_by_ids};
+use foxy_core::selection::{selection_for_visible_objects, select_search_object, select_sidebar_click, apply_marquee_selection};
 use foxy_core::undo::{track_properties_before, waypoint_properties_before};
 use crate::{AppTheme, theme_for};
 
@@ -43,26 +43,6 @@ fn is_session_removal_message(message: &Message) -> bool {
         Message::DeleteTrackById(_) | Message::DeleteSelectedTracks
         | Message::DeleteWaypointById(_) | Message::DeleteSelectedWaypoints
         | Message::DeleteSelectedMapObjects)
-}
-
-/// Extend the selection by a range of matching sidebar rows, including rows
-/// outside the virtualized viewport. A missing/filtered-out anchor starts a
-/// new range at the clicked row; a stale target does not select anything.
-fn select_sidebar_range<'a>(
-    items: impl Iterator<Item = (u64, &'a str)>,
-    query: &str,
-    anchor: Option<u64>,
-    target: u64,
-    selected: &mut HashSet<u64>,
-) {
-    let query = crate::util::search_text::NameQuery::new(query);
-    let rows: Vec<u64> = items
-        .filter(|(_, name)| query.matches(name))
-        .map(|(id, _)| id)
-        .collect();
-    let Some(end) = rows.iter().position(|&id| id == target) else { return; };
-    let start = anchor.and_then(|a| rows.iter().position(|&id| id == a)).unwrap_or(end);
-    selected.extend(rows[start.min(end)..=start.max(end)].iter().copied());
 }
 
 /// Fit multiple selected Tracklist points with a 100 px margin on *every*
@@ -2805,8 +2785,8 @@ impl App {
         let mut dismissed = false;
         for id in &track_ids { dismissed |= self.dismiss_sync_track(*id); }
         for id in &waypoint_ids { dismissed |= self.dismiss_sync_waypoint(*id); }
-        self.tracks.retain(|t| !track_ids.contains(&t.id));
-        self.waypoints.retain(|w| !waypoint_ids.contains(&w.id));
+        remove_objects_by_ids(&mut self.tracks, &track_ids, |t| t.id);
+        remove_objects_by_ids(&mut self.waypoints, &waypoint_ids, |w| w.id);
         self.selection.points.retain(|(id, _, _)| !track_ids.contains(id));
         if dismissing_synced {
             self.status = "FoxySync: объекты удалены из сеанса; файлы 10-Tracks сохранены".into();
@@ -4248,22 +4228,10 @@ impl App {
                     let ctrl = self.modifiers.control() || self.modifiers.command();
                     let shift = self.modifiers.shift();
 
-                    if shift {
-                        select_sidebar_range(
-                            self.tracks.iter().map(|t| (t.id, t.name.as_str())),
-                            &self.search_tracks, self.last_track_clicked, id,
-                            &mut self.selection.tracks,
-                        );
-                    } else if ctrl {
-                        if !self.selection.tracks.remove(&id) {
-                            self.selection.tracks.insert(id);
-                        }
-                    } else {
-                        self.selection.tracks.clear();
-                        self.selection.waypoints.clear();
-                        self.selection.tracks.insert(id);
+                    if select_sidebar_click(&mut self.selection, &self.tracks, &self.waypoints,
+                        false, id, &self.search_tracks, self.last_track_clicked, ctrl, shift) {
+                        self.last_track_clicked = Some(id);
                     }
-                    self.last_track_clicked = Some(id);
                     self.tracks_cache.clear(); 
                 }
             }
@@ -4290,7 +4258,7 @@ impl App {
                 if has_local { self.push_undo(t!("msg_0044")); }
                 let dismissed = ids.iter().any(|id| self.sync_track_slots.contains_key(id));
                 for id in &ids { self.dismiss_sync_track(*id); }
-                self.tracks.retain(|t| !ids.contains(&t.id));
+                remove_objects_by_ids(&mut self.tracks, &ids, |t| t.id);
                 if has_synced {
                     self.status = "FoxySync: треки удалены из сеанса; файлы сохранены".into();
                 }
@@ -4528,43 +4496,15 @@ impl App {
                     self.tracks.iter().filter(|t| t.visible).map(|t| t.id).collect()
                 };
 
-                let mut min_x = f64::INFINITY;
-                let mut max_x = f64::NEG_INFINITY;
-                let mut min_y = f64::INFINITY;
-                let mut max_y = f64::NEG_INFINITY;
-                let mut found = false;
-
-                for id in ids {
-                    if let Some(t) = self.tracks.iter().find(|t| t.id == id) {
-                        for seg in &t.segments {
-                            for pt in &seg.points {
-                                let (mx, my) = merc_of(pt.lon, pt.lat);
-                                if mx < min_x { min_x = mx; }
-                                if mx > max_x { max_x = mx; }
-                                if my < min_y { min_y = my; }
-                                if my > max_y { max_y = my; }
-                                found = true;
-                            }
-                        }
-                    }
-                }
-
-                if found {
-                    let w = (max_x - min_x).max(0.001);
-                    let h = (max_y - min_y).max(0.001);
-                    let sz = self.last_bounds.get();
-                    let vw = sz.width as f64;
-                    let vh = sz.height as f64;
-
-                    // Паддинг 100px на узкую сторону
-                    let (pad_x, pad_y) = if vw < vh { (100.0, 0.0) } else { (0.0, 100.0) };
-
-                    let scale_x = w / (vw - pad_x).max(1.0);
-                    let scale_y = h / (vh - pad_y).max(1.0);
-
-                    self.scale = scale_x.max(scale_y).max(0.1).min(10000.0);
-                    self.cx = (min_x + max_x) / 2.0;
-                    self.cy = (min_y + max_y) / 2.0;
+                let tracks = &self.tracks;
+                let points = ids.iter().filter_map(|id| tracks.iter().find(|t| t.id == *id))
+                    .flat_map(|t| t.segments.iter()).flat_map(|seg| seg.points.iter())
+                    .map(|pt| merc_of(pt.lon, pt.lat));
+                let sz = self.last_bounds.get();
+                if let Some(view) = foxy_core::map::fit_mercator_points(points, (sz.width as f64, sz.height as f64)) {
+                    self.scale = view.scale;
+                    self.cx = view.cx;
+                    self.cy = view.cy;
 
                     self.canvas_cache.clear();
                     self.grid_cache.clear(); self.wiki_cache.clear();
@@ -4582,7 +4522,7 @@ impl App {
                 let synced = self.readonly_track(id);
                 if !synced { self.push_undo(t!("msg_0052")); }
                 let dismissed = self.dismiss_sync_track(id);
-                self.tracks.retain(|t| t.id != id);
+                remove_objects_by_ids(&mut self.tracks, &std::collections::HashSet::from([id]), |t| t.id);
                 self.selection.tracks.remove(&id);
                 if synced {
                     self.status = "FoxySync: трек удалён из сеанса; файл сохранён".into();
@@ -4595,9 +4535,10 @@ impl App {
                 let copy_label = if crate::i18n::current_lang() == "en" { "copy" } else { "копия" };
                 let name = unique_track_copy_name(&original.name,
                     self.tracks.iter().map(|t| t.name.as_str()), copy_label);
+                let Some((id, next)) = next_object_id(self.next_id, &self.tracks, &self.waypoints) else { return; };
                 self.push_undo(t!("msg_0648"));
-                let copy = independent_track_copy(original.as_ref(), self.next_id, name.clone());
-                self.next_id = self.next_id.saturating_add(1);
+                let copy = independent_track_copy(original.as_ref(), id, name.clone());
+                self.next_id = next;
                 let new_id = copy.id;
                 self.tracks.push(Arc::new(copy));
                 self.selection = Selection::default();
@@ -4743,22 +4684,10 @@ impl App {
                     let ctrl = self.modifiers.control() || self.modifiers.command();
                     let shift = self.modifiers.shift();
 
-                    if shift {
-                        select_sidebar_range(
-                            self.waypoints.iter().map(|w| (w.id, w.name.as_str())),
-                            &self.search_waypoints, self.last_waypoint_clicked, id,
-                            &mut self.selection.waypoints,
-                        );
-                    } else if ctrl {
-                        if !self.selection.waypoints.remove(&id) {
-                            self.selection.waypoints.insert(id);
-                        }
-                    } else {
-                        self.selection.waypoints.clear();
-                        self.selection.tracks.clear();
-                        self.selection.waypoints.insert(id);
+                    if select_sidebar_click(&mut self.selection, &self.tracks, &self.waypoints,
+                        true, id, &self.search_waypoints, self.last_waypoint_clicked, ctrl, shift) {
+                        self.last_waypoint_clicked = Some(id);
                     }
-                    self.last_waypoint_clicked = Some(id);
                     self.tracks_cache.clear();
                 }
             }
@@ -4785,7 +4714,7 @@ impl App {
                 if has_local { self.push_undo(t!("msg_0056")); }
                 let dismissed = ids.iter().any(|id| self.sync_waypoint_slots.contains_key(id));
                 for id in &ids { self.dismiss_sync_waypoint(*id); }
-                self.waypoints.retain(|w| !ids.contains(&w.id));
+                remove_objects_by_ids(&mut self.waypoints, &ids, |w| w.id);
                 if has_synced {
                     self.status = "FoxySync: точки удалены из сеанса; файлы сохранены".into();
                 }
@@ -4907,7 +4836,7 @@ impl App {
                 let synced = self.readonly_waypoint(id);
                 if !synced { self.push_undo(t!("msg_0060")); }
                 let dismissed = self.dismiss_sync_waypoint(id);
-                self.waypoints.retain(|w| w.id != id);
+                remove_objects_by_ids(&mut self.waypoints, &std::collections::HashSet::from([id]), |w| w.id);
                 self.selection.waypoints.remove(&id);
                 if synced {
                     self.status = "FoxySync: точка удалена из сеанса; файл сохранён".into();
@@ -6751,60 +6680,6 @@ mod tracklist_shared_boundary_split_tests {
         assert!(!split_segment_at_shared_point(&mut segments, 1, 1));
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].points.len(), 4);
-    }
-}
-
-#[cfg(test)]
-mod sidebar_range_selection_tests {
-    use super::{select_sidebar_range, HashSet};
-
-    const ROWS: [(u64, &str); 5] = [
-        (11, "Veter1"), (22, "Lisa1"), (33, "VETER2"),
-        (44, "Lisa2"), (55, "veter3"),
-    ];
-
-    #[test]
-    fn filtered_range_excludes_nonmatching_rows_in_both_directions() {
-        for (start, end) in [(11, 55), (55, 11)] {
-            let mut selected = HashSet::from([start]);
-            select_sidebar_range(ROWS.into_iter(), "VeTeR", Some(start), end, &mut selected);
-            assert_eq!(selected, HashSet::from([11, 33, 55]));
-        }
-    }
-
-    #[test]
-    fn transliterated_filter_and_range_use_the_same_matching_rows() {
-        let mut selected=HashSet::new();
-        select_sidebar_range([(1,"Fantom1"),(2,"Veter"),(3,"Фантом2")].into_iter(),
-            "Фантом",Some(1),3,&mut selected);
-        assert_eq!(selected,HashSet::from([1,3]));
-    }
-
-    #[test]
-    fn unfiltered_range_preserves_additive_selection() {
-        let mut selected = HashSet::from([11]);
-        select_sidebar_range(ROWS.into_iter(), "", Some(22), 44, &mut selected);
-        assert_eq!(selected, HashSet::from([11, 22, 33, 44]));
-    }
-
-    #[test]
-    fn hidden_missing_or_absent_anchor_starts_at_clicked_row() {
-        for anchor in [Some(22), Some(999), None] {
-            let mut selected = HashSet::new();
-            select_sidebar_range(ROWS.into_iter(), "veter", anchor, 55, &mut selected);
-            assert_eq!(selected, HashSet::from([55]));
-        }
-        let mut selected = HashSet::from([11]);
-        select_sidebar_range(ROWS.into_iter(), "veter", Some(11), 44, &mut selected);
-        assert_eq!(selected, HashSet::from([11]));
-    }
-
-    #[test]
-    fn range_includes_matching_rows_outside_virtualized_viewport() {
-        let mut selected = HashSet::new();
-        select_sidebar_range((0..1000).map(|id| (id, if id % 2 == 0 { "veter" } else { "lisa" })),
-            "veter", Some(0), 998, &mut selected);
-        assert_eq!(selected, (0..1000).step_by(2).collect::<HashSet<u64>>());
     }
 }
 

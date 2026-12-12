@@ -221,6 +221,13 @@ mod tests {
         let stats = state.apply_batch(batch, Resolution::Skip).unwrap();
         assert_eq!((stats.added, stats.skipped), (1, 1));
         assert_eq!((state.tracks.len(), state.waypoints.len()), (2, 1));
+        assert_eq!(state.history_step(false).unwrap().as_deref(), Some("import"));
+        assert_eq!((state.tracks.len(), state.waypoints.len()), (1, 1));
+        assert_eq!(state.history_step(false).unwrap().as_deref(), Some("import"));
+        assert!(state.tracks.is_empty() && state.waypoints.is_empty());
+        assert_eq!(state.history_step(true).unwrap().as_deref(), Some("import"));
+        assert_eq!((state.tracks[0].id, state.waypoints[0].id), (40, 41));
+        assert!(state.next_id >= 44);
         assert_eq!(std::fs::read(path).unwrap().as_slice(), gpx);
     }
 

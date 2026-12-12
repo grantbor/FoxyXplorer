@@ -42,6 +42,7 @@ struct Marker { position: Point, color: [u8; 3], grid: bool }
 #[derive(Default)]
 pub struct Geometry {
     parts: Vec<Part>, markers: Vec<Marker>,
+    selection_overlay: bool,
     pub tracks: usize, pub polygons: usize, pub waypoints: usize,
     pub grid_parts: usize, pub grid_nodes: usize, pub vertices: usize,
     pub skipped: usize, pub files: usize,
@@ -427,6 +428,18 @@ fn patterned_stroke(width: f32) -> Stroke {
     Stroke { width, line_cap: LineCap::Butt, ..Stroke::default() }
 }
 
+// A casing follows exactly the same solid or patterned path as the stroke.
+fn draw_line(pixmap: &mut PixmapMut<'_>, path: &tiny_skia::Path, style: Style, dpi: f32, selected: bool) {
+    let make_stroke = |width: f32| {
+        if style.pattern.is_empty() { stroke((width*dpi).max(0.5)) }
+        else { patterned_stroke((width*dpi).max(0.5)) }
+    };
+    if selected {
+        pixmap.stroke_path(path, &paint([255,255,255],255), &make_stroke(style.width+2.0), Transform::identity(), None);
+    }
+    pixmap.stroke_path(path, &paint(style.color,255), &make_stroke(style.width), Transform::identity(), None);
+}
+
 // Append clipped subpaths in source order. Never draw a chord through an
 // excursion outside the padded viewport. Each new call starts a new path.
 fn append_line_commands(commands: &mut String, points: &[Point], pixel: impl Fn(Point) -> Point, v: Viewport) -> usize {
@@ -521,7 +534,7 @@ fn append_tile_edges(path: &mut PathBuilder, points: &[Point], pixel: &impl Fn(P
         *join = ends;
     }
 }
-pub struct LineTileScene { lines: Vec<TileLine>, grid_markers: Vec<Marker>, scale: f64, dpi: f64, counts: DrawStats }
+pub struct LineTileScene { lines: Vec<TileLine>, grid_markers: Vec<Marker>, scale: f64, dpi: f64, counts: DrawStats, selection_overlay: bool }
 impl LineTileScene {
     // Approximate owned heap storage, excluding allocator and Vec headers.
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -558,7 +571,7 @@ impl LineTileScene {
         -> Result<Option<Vec<u8>>, &'static str> {
         // Render into an expanded tile and crop the inner pixels. A cap or
         // join created by clipping cannot intrude into the displayed tile.
-        let pad = (4.0*self.dpi).ceil() as u32+4;
+        let pad = ((if self.selection_overlay { 5.0 } else { 4.0 })*self.dpi).ceil() as u32+4;
         let dim = side+2*pad;
         let (x0,y0) = (left-f64::from(pad),top-f64::from(pad));
         let (x1,y1) = (x0+f64::from(dim),y0+f64::from(dim));
@@ -582,9 +595,8 @@ impl LineTileScene {
                     else { patterned_path(&points, &|p| p, v, line.style.pattern, self.dpi, true) };
                 if let Some(path) = outline {
                     if pixmap.is_none() { pixmap=Some(Pixmap::new(dim,dim).ok_or("polygon tile allocation failed")?); }
-                    pixmap.as_mut().expect("tile pixels").stroke_path(&path,&paint(line.style.color,255),
-                        &if line.style.pattern.is_empty() { stroke((line.style.width*self.dpi as f32).max(0.5)) }
-                        else { patterned_stroke((line.style.width*self.dpi as f32).max(0.5)) },Transform::identity(),None);
+                    draw_line(&mut pixmap.as_mut().expect("tile pixels").as_mut(), &path,
+                        line.style, self.dpi as f32, self.selection_overlay);
                 }
                 continue;
             }
@@ -617,9 +629,8 @@ impl LineTileScene {
             if !any { continue; }
             if let Some(path) = path.finish() {
                 if pixmap.is_none() { pixmap=Some(Pixmap::new(dim,dim).ok_or("line tile allocation failed")?); }
-                pixmap.as_mut().expect("tile pixels").stroke_path(&path,&paint(line.style.color,255),
-                    &if line.style.pattern.is_empty() { stroke((line.style.width*self.dpi as f32).max(0.5)) }
-                    else { patterned_stroke((line.style.width*self.dpi as f32).max(0.5)) },Transform::identity(),None);
+                draw_line(&mut pixmap.as_mut().expect("tile pixels").as_mut(), &path,
+                    line.style, self.dpi as f32, self.selection_overlay);
             }
         }
         // S3.11: optional static grid symbols share the same tile and padding
@@ -658,7 +669,7 @@ impl Geometry {
         for (closed,grid) in [(true,false),(false,true),(false,false)] {
             for part in self.parts.iter().filter(|p| p.grid==grid && p.style.closed==closed) {
                 let mut points = Vec::new();
-                if lod && !grid && !closed && part.style.pattern.is_empty() { simplify_track(&part.points,TRACK_LOD_PX/lod_scale,&mut points); }
+                if lod && !self.selection_overlay && !grid && !closed && part.style.pattern.is_empty() { simplify_track(&part.points,TRACK_LOD_PX/lod_scale,&mut points); }
                 else { points.extend_from_slice(&part.points); }
                 counts.parts += 1;
                 counts.vertices += part.points.len();
@@ -673,7 +684,7 @@ impl Geometry {
         let grid_markers = if tiled_grid_markers {
             self.markers.iter().copied().filter(|m| m.grid).collect()
         } else { Vec::new() };
-        LineTileScene { lines,grid_markers,scale,dpi,counts }
+        LineTileScene { lines,grid_markers,scale,dpi,counts,selection_overlay:self.selection_overlay }
     }
     pub fn has_polygon_parts(&self) -> bool {
         self.parts.iter().any(|p| p.style.closed)
@@ -992,6 +1003,18 @@ impl Geometry {
         Ok(out)
     }
 
+    /// Selection uses the same source vertices and styles, but no polygon
+    /// fills or markers. The independent layer draws a white casing followed
+    /// by the original stroke, without mutating the normal scene.
+    #[allow(dead_code)]
+    pub fn from_selected_tracks(tracks: &[std::sync::Arc<foxy_core::domain::Track>]) -> io::Result<Self> {
+        let mut out = Self::from_session_objects(tracks, &[])?;
+        out.selection_overlay = true;
+        out.markers.clear();
+        for part in &mut out.parts { part.style.fill = None; }
+        Ok(out)
+    }
+
     fn add_segment(&mut self, segment: impl IntoIterator<Item = (f64, f64)>, style: Style, grid: bool) {
         // No phantom line between the two sides of the Mercator
         // world, or across an unprojectable vertex. Broken polygons
@@ -1070,7 +1093,7 @@ impl Geometry {
             for part in self.parts.iter().filter(|p| p.style.closed == closed && !(native_grid && p.grid) && !(native_tracks && !p.grid && !closed) && p.bounds.intersects(bounds)) {
                 let part_start = Instant::now();
                 let is_track = !closed && !part.grid;
-                let points = if is_track && track_lod && part.style.pattern.is_empty() {
+                let points = if is_track && track_lod && !self.selection_overlay && part.style.pattern.is_empty() {
                     let lod_start = Instant::now();
                     simplify_track(&part.points, tolerance, &mut simplified);
                     stats.track_lod_ms += lod_start.elapsed().as_secs_f64() * 1000.0;
@@ -1089,11 +1112,11 @@ impl Geometry {
                 if let Some(path) = b.finish() {
                     if let Some((fill, alpha)) = part.style.fill { pixmap.fill_path(&path, &paint(fill, alpha), FillRule::EvenOdd, tx, None); }
                     if part.style.pattern.is_empty() {
-                        pixmap.stroke_path(&path, &paint(part.style.color, 255), &stroke((part.style.width*dpi).max(0.5)), tx, None);
+                        draw_line(&mut pixmap, &path, part.style, dpi, self.selection_overlay);
                     } else {
                         let raster_v = Viewport { w:f64::from(r.width), h:f64::from(r.height), dpi:1.0 };
                         if let Some(outline) = patterned_path(points, &pixel, raster_v, part.style.pattern, f64::from(dpi), closed) {
-                            pixmap.stroke_path(&outline, &paint(part.style.color, 255), &patterned_stroke((part.style.width*dpi).max(0.5)), tx, None);
+                            draw_line(&mut pixmap, &outline, part.style, dpi, self.selection_overlay);
                         }
                     }
                     stats.parts += 1; stats.vertices += part.points.len();
@@ -1253,6 +1276,28 @@ mod tests {
         assert!(g.parts[0].style.closed);
         assert_eq!(g.parts[0].style.fill, Some(([10,120,200],255)));
     }
+    #[test]
+    fn selected_line_has_white_casing_and_keeps_pattern_gaps() {
+        use foxy_core::domain::LineStyle;
+        let mut g = Geometry::default();
+        g.selection_overlay = true;
+        let points = vec![(-1000.0,64.0),(173.0,64.0),(1000.0,64.0)];
+        g.parts.push(Part { bounds:Bounds::of(&points).unwrap(),points,
+            style:Style {color:[220,20,20],fill:None,width:2.0,closed:false,pattern:LineStyle::Dash.dash_pattern()},grid:false });
+        let scene = g.line_tile_scene(1.0,1.0,true,false);
+        assert_eq!(scene.lines[0].points.len(),3);
+        let whole = scene.render(0.0,0.0,256).unwrap().unwrap();
+        let left = scene.render(0.0,0.0,128).unwrap().unwrap();
+        let right = scene.render(128.0,0.0,128).unwrap().unwrap();
+        for y in 0..128 {
+            let row = &whole[y*256*4..(y+1)*256*4];
+            assert_eq!(&row[..128*4], &left[y*128*4..(y+1)*128*4]);
+            assert_eq!(&row[128*4..], &right[y*128*4..(y+1)*128*4]);
+        }
+        assert!((0..256).any(|x| whole[(64*256+x)*4+3]==0));
+        assert!(whole.chunks_exact(4).any(|p| p == [255,255,255,255]));
+    }
+
     #[test]
     fn polygon_tiles_keep_fill_and_real_outline() {
         let mut g = Geometry::default();

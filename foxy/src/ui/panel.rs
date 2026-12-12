@@ -5,6 +5,7 @@ use iced::{Alignment, Color, Element, Length};
 use crate::{App, Message, ContextMenuItem, SidebarKind};
 use crate::ui::controls::with_tooltip;
 use crate::t;
+use foxy_core::commands::sidebar_gap_target;
 
 /// Show the waypoint's wall-clock time in its recording region, not the
 /// timezone of the computer where FoxyXplorer is running.
@@ -62,13 +63,6 @@ fn sidebar_drop_gap(from: usize, to: usize) -> Option<usize> {
     // move_to_index removes the source first. In the original list, its final
     // position is after the hovered row when moving down, before it otherwise.
     Some(if from < to { to + 1 } else { to })
-}
-
-// Which row should own hover events in a gap? A gap before the dragged row
-// or directly after it would be a no-op and deliberately has no target.
-fn sidebar_gap_target(source: usize, gap: usize, count: usize) -> Option<usize> {
-    let target = if source < gap { gap.checked_sub(1)? } else { gap };
-    (target < count && target != source).then_some(target)
 }
 
 // Keep the regular arrow while hovering rows; show a closed hand only

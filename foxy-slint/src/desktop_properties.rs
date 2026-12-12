@@ -75,7 +75,10 @@ impl TrackEdit {
         if self.save_snapshot(tracks).is_none() { return false; }
         let Some(current) = tracks.iter_mut().find(|t| Arc::ptr_eq(t, &self.original)) else { return false; };
         properties::finish_track_save(Arc::make_mut(&mut self.preview));
-        *current = self.preview;
+        if current.props != self.preview.props || current.name != self.preview.name
+            || current.color != self.preview.color {
+            *current = self.preview;
+        }
         true
     }
 
@@ -214,7 +217,9 @@ mod tests {
     #[test]
     fn properties_save_unchanged_new_and_area_source() {
         let mut tracks = vec![track()];
+        let before = tracks[0].clone();
         assert!(TrackEdit::new(tracks[0].clone()).commit_saved(&mut tracks));
+        assert!(Arc::ptr_eq(&before, &tracks[0]));
         assert_eq!(tracks[0].source, FileSource::New);
         let source = FileSource::File { path: "original.plt".into(), read_only: true };
         Arc::make_mut(&mut tracks[0]).source = source.clone();

@@ -544,6 +544,26 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_selection_does_not_reveal_or_modify_objects() {
+        let mut tracks = state(1).tracks;
+        Arc::make_mut(&mut tracks[0]).visible = false;
+        let before = tracks[0].clone();
+        let waypoints = vec![waypoint(2, FileSource::New)];
+        let mut selection = crate::selection::Selection::default();
+        selection.points.insert((1, 0, 0));
+        use crate::selection::select_sidebar_object;
+        assert!(select_sidebar_object(&mut selection, &tracks, &waypoints, false, 1));
+        assert_eq!(selection.tracks, HashSet::from([1]));
+        assert!(!tracks[0].visible && Arc::ptr_eq(&tracks[0], &before));
+        assert!(!select_sidebar_object(&mut selection, &tracks, &waypoints, true, 1));
+        assert_eq!(selection.tracks, HashSet::from([1]));
+        assert!(select_sidebar_object(&mut selection, &tracks, &waypoints, true, 2));
+        assert!(selection.tracks.is_empty());
+        assert_eq!(selection.waypoints, HashSet::from([2]));
+        assert_eq!(selection.points, HashSet::from([(1, 0, 0)]));
+    }
+
+    #[test]
     fn selecting_search_hit_reveals_it_without_editing_snapshot() {
         let mut original = state(1);
         Arc::make_mut(&mut original.tracks[0]).visible = false;
