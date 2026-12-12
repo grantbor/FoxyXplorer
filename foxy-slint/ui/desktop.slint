@@ -45,10 +45,76 @@ export struct DesktopObject {
 }
 
 // Independent export selection, in session order (not filtered sidebar rows).
+export struct DesktopSearchRow {
+    title: string,
+    detail: string,
+    distance: string,
+    distance-light: color,
+    distance-dark: color,
+    description: string,
+    symbol: string,
+    revision: string,
+    row: int,
+    member: string,
+    expandable: bool,
+    expanded: bool,
+    navigable: bool,
+    can-fit: bool,
+}
+
 export struct DesktopExportRow {
     name: string,
     selected: bool,
     visible: bool,
+}
+
+// Slint's native shortcuts handle Latin keys. For a standard Russian
+// keyboard layout, recognize only the Cyrillic equivalents of clipboard
+// and select-all keys. Leave all other input to the native widget.
+global DesktopTextKeys {
+    public pure function action(event: KeyEvent) -> int {
+        if (!event.modifiers.control || event.modifiers.alt || event.modifiers.shift || event.modifiers.meta) { return 0; }
+        if (event.text == "с" || event.text == "С") { return 1; }
+        if (event.text == "м" || event.text == "М") { return 2; }
+        if (event.text == "ч" || event.text == "Ч") { return 3; }
+        if (event.text == "ф" || event.text == "Ф") { return 4; }
+        return 0;
+    }
+}
+
+component DesktopLineEdit inherits LineEdit {
+    callback navigation-key(KeyEvent) -> bool;
+    key-pressed(event) => {
+        if (!root.enabled) { return reject; }
+        let action = DesktopTextKeys.action(event);
+        if (action == 1) {
+            if (root.input-type != InputType.password) { root.copy(); }
+        } else if (action == 2) {
+            if (!root.read-only) { root.paste(); }
+        } else if (action == 3) {
+            if (!root.read-only && root.input-type != InputType.password) { root.cut(); }
+        } else if (action == 4) {
+            root.select-all();
+        } else { return root.navigation-key(event) ? accept : reject; }
+        return accept;
+    }
+}
+
+component DesktopTextEdit inherits TextEdit {
+    key-pressed(event) => {
+        if (!root.enabled) { return reject; }
+        let action = DesktopTextKeys.action(event);
+        if (action == 1) {
+            root.copy();
+        } else if (action == 2) {
+            if (!root.read-only) { root.paste(); }
+        } else if (action == 3) {
+            if (!root.read-only) { root.cut(); }
+        } else if (action == 4) {
+            root.select-all();
+        } else { return reject; }
+        return accept;
+    }
 }
 
 // Shared provenance field for track and waypoint editors. Keep the LineEdit
@@ -63,7 +129,7 @@ component SourceFileField inherits HorizontalLayout {
         color: Palette.foreground;
         vertical-alignment: center;
     }
-    if root.full-path != "" : LineEdit {
+    if root.full-path != "" : DesktopLineEdit {
         horizontal-stretch: 1;
         text: root.file-name;
         read-only: true;
@@ -260,6 +326,14 @@ component ObjectList inherits Rectangle {
         }
         return floor(y / root.row-height + 0.5);
     }
+    in property <int> reveal-index: -1;
+    in property <int> reveal-request;
+    changed reveal-request => {
+        if (root.reveal-request > 0 && root.reveal-index >= 0 && root.reveal-index < root.items.length) {
+            root.clear-drag();
+            rows.ensure-row-visible(root.reveal-index, ScrollBehavior.instant);
+        }
+    }
     callback filter-changed(string);
     background: Palette.alternate-background;
     border-width: 1px;
@@ -309,7 +383,7 @@ component ObjectList inherits Rectangle {
                 enabled: root.total-count > 0;
                 clicked => { root.toggle-item("", false); }
             }
-            LineEdit {
+            DesktopLineEdit {
                 horizontal-stretch: 1;
                 min-width: 36px;
                 placeholder-text: root.english ? "Find…" : "Поиск…";
@@ -484,7 +558,7 @@ component ObjectList inherits Rectangle {
 }
 
 export component DesktopWindow inherits Window {
-    title: "FoxyXplorer — Desktop / D5.4d.2b";
+    title: "FoxyXplorer — Desktop / D5.6e";
     preferred-width: 1200px;
     preferred-height: 800px;
     min-width: 860px;
@@ -622,6 +696,63 @@ export component DesktopWindow inherits Window {
     callback wm-close();
     callback pan-by(float, float);
     callback zoom-at(float, float, float);
+    property <bool> search-allowed: root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
+    function open-search() {
+        if (root.search-allowed && !root.search-open) {
+            root.search-open = true;
+            root.search-changed(root.search-query);
+        }
+    }
+    in-out property <bool> search-open;
+    in-out property <string> search-query;
+    in property <[DesktopSearchRow]> search-rows;
+    in property <int> search-status;
+    in property <int> search-total;
+    in property <string> search-img-status;
+    in property <bool> search-marker-visible;
+    in property <float> search-marker-x;
+    in property <float> search-marker-y;
+    callback search-changed(string);
+    callback search-close();
+    in-out property <int> search-active-row: -1;
+    callback search-step(int);
+    callback search-navigate(string, int, string, bool, bool);
+    // The sidebar is conditionally instantiated. Requests are routed through
+    // bindings instead of reaching into a potentially absent component.
+    property <int> track-reveal-index: -1;
+    property <int> waypoint-reveal-index: -1;
+    property <int> track-reveal-request;
+    property <int> waypoint-reveal-request;
+    callback reveal-search-object(bool, int);
+    reveal-search-object(track, index) => {
+        if (root.sidebar-visible) {
+            if (track) {
+                root.track-reveal-index = index;
+                root.track-reveal-request += 1;
+            } else {
+                root.waypoint-reveal-index = index;
+                root.waypoint-reveal-request += 1;
+            }
+        }
+    }
+    changed sidebar-visible => {
+        if (!root.sidebar-visible) {
+            root.track-reveal-index = -1;
+            root.waypoint-reveal-index = -1;
+            root.track-reveal-request = 0;
+            root.waypoint-reveal-request = 0;
+        }
+    }
+    function activate-search-row(index: int, revision: string, row: int, member: string, fit: bool, append: bool) {
+        if (!root.search-open || !root.search-allowed || index < 0 || index >= root.search-rows.length) { return; }
+        let hit = root.search-rows[index];
+        // Never reinterpret a click on an obsolete model as a new target.
+        if (hit.revision != revision || hit.row != row || hit.member != member || !hit.navigable || (fit && !hit.can-fit)) { return; }
+        root.search-active-row = index;
+        root.search-navigate(hit.revision, hit.row, hit.member, fit, append);
+        // A collection stays open; ordinary navigation closes the search.
+        if (root.search-open) { search-input.focus(); }
+    }
     callback reset-view();
     callback refresh-tiles();
     callback open-session();
@@ -707,6 +838,9 @@ export component DesktopWindow inherits Window {
     // Restore map/list keyboard focus after either properties dialog closes,
     // including the asynchronous Save path. Keep text shortcuts local while
     // the dialog remains open (invalid input, cancelled save, or save error).
+    changed search-open => {
+        if (!root.search-open && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected) { selection-keys.focus(); }
+    }
     changed prop-active => {
         if (!root.prop-active && root.import-stage == 0 && root.export-stage == 0 && !root.wm-selected) {
             selection-keys.focus();
@@ -793,6 +927,14 @@ export component DesktopWindow inherits Window {
                     Button { text: "+"; clicked => { root.zoom-at(root.viewport-width / 2, root.viewport-height / 2, 40); } }
                     Button { text: "−"; clicked => { root.zoom-at(root.viewport-width / 2, root.viewport-height / 2, -40); } }
                     Button { text: root.english ? "Reset" : "Сброс"; clicked => { root.reset-view(); } }
+                    Button {
+                        text: root.english ? "Search" : "Поиск";
+                        enabled: root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
+                        clicked => {
+                            if (root.search-open) { root.search-close(); }
+                            else { root.open-search(); search-input.focus(); }
+                        }
+                    }
                     Button { text: root.english ? "Select" : "Выбор"; enabled: false; }
                     Button { text: root.english ? "Vertex" : "Вершина"; enabled: false; }
                     Button { text: root.english ? "Track" : "Трек"; enabled: false; }
@@ -852,7 +994,7 @@ export component DesktopWindow inherits Window {
                 if root.tile-ready == 0 && !(root.show-dem && root.dem-ready) : Text {
                     width: parent.width - 16px;
                     x: 8px;
-                    y: 8px;
+                    y: root.search-allowed ? 50px : 8px;
                     color: root.dark-mode ? #e4e9e4 : #35433d;
                     text: root.garmin-active ? (root.garmin-opening ? (root.english ? "Opening Garmin IMG…" : "Открытие Garmin IMG…") : root.tile-pending > 0 ? (root.english ? "Rendering IMG…" : "Отрисовка IMG…") : root.garmin-error != "" ? (root.english ? "Cannot display IMG · see status" : "Не удалось отобразить IMG · см. статус") : (root.english ? "No IMG at this view · Fit IMG" : "Нет IMG в этой области · К IMG")) : root.local-active ? (root.local-limited ? (root.english ? "Too many local blocks · zoom in" : "Слишком много блоков · увеличьте масштаб") : root.tile-pending > 0 ? (root.english ? "Reading OZF2…" : "Чтение OZF2…") : root.tile-failed > 0 ? (root.english ? "Cannot decode OZF2 blocks" : "Не удалось прочитать блоки OZF2") : (root.english ? "No local raster at this view" : "Нет локального растра в этой области")) : root.provider-pause ? (root.english ? "OpenTopoMap: provider cooldown" : "OpenTopoMap: пауза сервера") : root.tile-pending > 0 ? (root.network-enabled ? (root.english ? "Loading map…" : "Загрузка карты…") : (root.english ? "Reading local tiles…" : "Чтение локальных тайлов…")) : (root.network-enabled ? (root.english ? "Tiles unavailable · retry or refresh" : "Тайлы недоступны · ожидание или обновление") : (root.english ? "No local tiles · enable network in Maps" : "Нет локальных тайлов · включите сеть в разделе Карты"));
                     wrap: word-wrap;
@@ -1033,6 +1175,7 @@ export component DesktopWindow inherits Window {
                     property <bool> panning: false;
                     pointer-event(event) => {
                         if (event.kind == PointerEventKind.down) {
+                            if (root.search-open) { root.search-close(); }
                             self.panning = event.button == PointerEventButton.left || event.button == PointerEventButton.middle;
                             if (self.panning) {
                                 selection-keys.focus();
@@ -1059,6 +1202,222 @@ export component DesktopWindow inherits Window {
                         return accept;
                     }
                 }
+                if root.search-marker-visible : Rectangle {
+                    x: root.search-marker-x * 1px - 24px; y: root.search-marker-y * 1px - 24px;
+                    width: 48px; height: 48px; background: transparent;
+                    Rectangle { x: 7px; y: 7px; width: 34px; height: 34px; border-radius: 17px; border-width: 3px; border-color: white; background: transparent; }
+                    Rectangle { x: 8px; y: 8px; width: 32px; height: 32px; border-radius: 16px; border-width: 2px; border-color: #ff3333; background: transparent; }
+                    Rectangle { x: 22.5px; y: 0px; width: 3px; height: 48px; background: white; }
+                    Rectangle { x: 0px; y: 22.5px; width: 48px; height: 3px; background: white; }
+                    Rectangle { x: 23.25px; y: 0px; width: 1.5px; height: 48px; background: #ff3333; }
+                    Rectangle { x: 0px; y: 23.25px; width: 48px; height: 1.5px; background: #ff3333; }
+                }
+                // Search is an overlay, not a row of the surrounding layout:
+                // opening it must never change map dimensions or ranking bounds.
+                search-bar := Rectangle {
+                    x: 8px; y: 8px;
+                    width: min(430px, parent.width - 16px);
+                    height: 36px;
+                    visible: root.search-allowed;
+                    background: Palette.background;
+                    border-width: 1px; border-color: Palette.border; border-radius: 4px;
+                    TouchArea { scroll-event(event) => { return accept; } }
+                    HorizontalLayout {
+                        padding: 3px; spacing: 3px;
+                        search-input := DesktopLineEdit {
+                            horizontal-stretch: 1;
+                            enabled: root.search-allowed;
+                            text <=> root.search-query;
+                            placeholder-text: root.english ? "Global search" : "Глобальный поиск";
+                            changed has-focus => { if (self.has-focus) { root.open-search(); } }
+                            edited(value) => { root.search-open = true; root.search-changed(value); }
+                            navigation-key(event) => {
+                                if (!root.search-allowed || event.modifiers.alt || event.modifiers.meta) { return false; }
+                                if (event.text == Key.Escape) {
+                                    if (!event.repeat) { root.search-close(); }
+                                    return true;
+                                }
+                                if (event.text == Key.DownArrow || event.text == Key.UpArrow) {
+                                    if (event.modifiers.control || event.modifiers.shift) { return false; }
+                                    if (!root.search-open) { root.open-search(); }
+                                    else { root.search-step(event.text == Key.DownArrow ? 1 : -1); }
+                                    return true;
+                                }
+                                if (event.text == Key.Return && !event.modifiers.control) {
+                                    if (!event.repeat && root.search-active-row >= 0 && root.search-active-row < root.search-rows.length) {
+                                        let hit = root.search-rows[root.search-active-row];
+                                        root.activate-search-row(root.search-active-row, hit.revision, hit.row, hit.member, false, event.modifiers.shift);
+                                    }
+                                    return true;
+                                }
+                                return false;
+                            }
+                        }
+                        Button {
+                            width: 28px;
+                            text: "×";
+                            enabled: root.search-query != "";
+                            clicked => {
+                                root.search-query = "";
+                                root.search-open = true;
+                                root.search-changed("");
+                                search-input.focus();
+                            }
+                            Tooltip { text: root.english ? @markdown("Clear query") : @markdown("Очистить запрос"); }
+                        }
+                        Button {
+                            visible: root.search-open;
+                            width: root.search-open ? 28px : 0px;
+                            text: "⌃";
+                            clicked => { root.search-close(); }
+                            Tooltip { text: root.english ? @markdown("Close results") : @markdown("Закрыть результаты"); }
+                        }
+                    }
+                }
+                if root.search-open && root.search-allowed : Rectangle {
+                    x: search-bar.x; y: search-bar.y + search-bar.height + 2px;
+                    width: search-bar.width;
+                    property <length> row-height: 60px;
+                    property <length> header-height: root.search-img-status == "" ? 26px : 54px;
+                    property <int> active-row: root.search-active-row;
+                    changed active-row => {
+                        if (self.active-row >= 0) { result-list.ensure-row-visible(self.active-row, ScrollBehavior.instant); }
+                    }
+                    property <int> result-status: root.search-status;
+                    changed result-status => {
+                        if (self.result-status != 2) { result-list.content-y = 0px; }
+                    }
+                    height: min(max(0px, viewport.height - self.y - 8px),
+                        self.header-height + min(420px, root.search-rows.length * self.row-height) + 4px);
+                    background: root.dark-mode ? #202020 : #fafafa;
+                    border-width: 1px; border-color: Palette.border; border-radius: 4px;
+                    clip: true;
+                    // Consume blank-area clicks and wheel events instead of
+                    // letting them reach the map under the search overlay.
+                    TouchArea { scroll-event(event) => { return accept; } }
+                    VerticalLayout {
+                        padding: 2px; spacing: 0px;
+                        Rectangle {
+                            height: 26px;
+                            Text {
+                                x: 6px; width: parent.width - 12px; height: parent.height;
+                                color: root.dark-mode ? #eeeeee : #222222; font-size: 12px;
+                                vertical-alignment: center; overflow: elide;
+                                text: root.search-status == 0 ? (root.english ? "Enter at least two characters" : "Введите не менее двух символов") : root.search-status == 1 ? (root.english ? "Searching…" : "Поиск…") : root.search-status == 3 ? (root.english ? "Search failed" : "Ошибка поиска") : root.search-total == 0 ? (root.english ? "No matches" : "Ничего не найдено") : (root.english ? "Results: " : "Результатов: ") + root.search-total;
+                            }
+                        }
+                        if root.search-img-status != "" : Rectangle {
+                            height: 28px;
+                            Text {
+                                x: 6px; width: parent.width - 12px; height: parent.height;
+                                color: root.dark-mode ? #eeeeee : #222222; font-size: 11px;
+                                text: root.search-img-status; wrap: word-wrap; overflow: elide;
+                                Tooltip { text: @markdown("\{root.search-img-status}"); }
+                            }
+                        }
+                        result-list := ListView {
+                            vertical-stretch: 1;
+                            mouse-drag-pan-enabled: false;
+                            for hit[index] in root.search-rows : Rectangle {
+                                height: 60px;
+                                // The blue border always identifies the Enter target.
+                                // Hover is independent and uses a neutral background.
+                                background: hit-area.has-hover && hit.navigable && index != root.search-active-row
+                                    ? (root.dark-mode ? #303030 : #eeeeee)
+                                    : (root.dark-mode ? #202020 : #fafafa);
+                                border-width: 1px;
+                                border-color: index == root.search-active-row && hit.navigable ? #368bff : Palette.border;
+                                border-radius: 3px;
+                                property <length> inset: hit.member == "" ? 0px : 10px;
+                                property <bool> has-action: hit.expandable || hit.can-fit;
+                                Text {
+                                    x: 5px + parent.inset; width: 18px; height: parent.height;
+                                    text: hit.symbol; font-size: 19px;
+                                    color: root.dark-mode ? #eeeeee : #222222;
+                                    horizontal-alignment: center; vertical-alignment: center;
+                                }
+                                VerticalLayout {
+                                    x: 28px + parent.inset; y: 3px;
+                                    width: max(0px, parent.width - self.x - (parent.has-action ? 48px : 6px));
+                                    height: parent.height - 6px;
+                                    alignment: center; spacing: 1px;
+                                    Text {
+                                        text: hit.title; font-size: 14px; height: 19px;
+                                        color: root.dark-mode ? #eeeeee : #222222; overflow: elide;
+                                    }
+                                    HorizontalLayout {
+                                        height: 16px; spacing: 4px;
+                                        if hit.distance != "" : Text {
+                                            text: hit.distance; font-size: 12px;
+                                            color: root.dark-mode ? hit.distance-dark : hit.distance-light;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1; text: hit.detail; font-size: 12px;
+                                            color: root.dark-mode ? #dddddd : #444444; overflow: elide;
+                                        }
+                                    }
+                                    if hit.description != "" : Text {
+                                        text: hit.description; font-size: 11px; height: 15px;
+                                        color: root.dark-mode ? #dddddd : #444444; overflow: elide;
+                                    }
+                                }
+                                hit-area := TouchArea {
+                                    width: parent.width - (parent.has-action ? 44px : 0px);
+                                    height: parent.height;
+                                    property <bool> click-shift;
+                                    property <string> pressed-revision;
+                                    property <int> pressed-row: -1;
+                                    property <string> pressed-member;
+                                    pointer-event(event) => {
+                                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                            self.click-shift = event.modifiers.shift;
+                                            self.pressed-revision = hit.revision;
+                                            self.pressed-row = hit.row;
+                                            self.pressed-member = hit.member;
+                                        }
+                                    }
+                                    clicked => { root.activate-search-row(index, self.pressed-revision, self.pressed-row, self.pressed-member, false, self.click-shift); }
+                                    Tooltip { text: @markdown("\{hit.title}\n\{hit.detail}\n\{hit.description}"); }
+                                }
+                                Rectangle {
+                                    visible: parent.has-action;
+                                    x: parent.width - 42px; y: (parent.height - self.height) / 2;
+                                    width: 38px; height: 28px;
+                                    Button {
+                                        width: parent.width; height: parent.height;
+                                        enabled: hit.navigable && parent.visible;
+                                        text: hit.expandable ? (hit.expanded ? "−" : "+") : "⛶";
+                                        clicked => { root.activate-search-row(index, hit.revision, hit.row, hit.member, !hit.expandable, false); }
+                                    }
+                                    TouchArea {
+                                        width: parent.width; height: parent.height;
+                                        enabled: hit.navigable && parent.visible;
+                                        property <bool> click-shift;
+                                        property <string> pressed-revision;
+                                        property <int> pressed-row: -1;
+                                        property <string> pressed-member;
+                                        property <bool> pressed-fit;
+                                        pointer-event(event) => {
+                                            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                                self.click-shift = event.modifiers.shift;
+                                                self.pressed-revision = hit.revision;
+                                                self.pressed-row = hit.row;
+                                                self.pressed-member = hit.member;
+                                                self.pressed-fit = !hit.expandable;
+                                            }
+                                        }
+                                        clicked => { root.activate-search-row(index, self.pressed-revision, self.pressed-row, self.pressed-member, self.pressed-fit, self.click-shift); }
+                                    }
+                                    Tooltip {
+                                        text: hit.expandable
+                                            ? (root.english ? @markdown("Expand / collapse") : @markdown("Раскрыть / свернуть"))
+                                            : (root.english ? @markdown("Fit to screen") : @markdown("Вместить в экран"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 // Right click only selects the object. Request details only
                 // after the explicit Info action, as in the Iced context menu.
                 if root.show-wikimapia && root.wm-selected : Rectangle {
@@ -1072,7 +1431,7 @@ export component DesktopWindow inherits Window {
                     VerticalLayout {
                         padding: 6px; spacing: 4px;
                         Text { text: root.wm-title == "" ? "Wikimapia" : root.wm-title; color: Palette.alternate-foreground; font-weight: 600; overflow: elide; }
-                        if root.wm-detail-active : TextEdit {
+                        if root.wm-detail-active : DesktopTextEdit {
                             vertical-stretch: 1;
                             text: root.wm-detail-text;
                             read-only: true;
@@ -1221,6 +1580,8 @@ export component DesktopWindow inherits Window {
                         overflow: elide;
                     }
                     ObjectList {
+                        reveal-index: root.track-reveal-index;
+                        reveal-request: root.track-reveal-request;
                         vertical-stretch: 1;
                         heading: root.english ? "Tracks / areas: " : "Треки / области: ";
                         english: root.english;
@@ -1244,6 +1605,8 @@ export component DesktopWindow inherits Window {
                         filter-changed(value) => { root.filter-objects(true, value); }
                     }
                     ObjectList {
+                        reveal-index: root.waypoint-reveal-index;
+                        reveal-request: root.waypoint-reveal-request;
                         vertical-stretch: 1;
                         heading: root.english ? "Waypoints: " : "Путевые точки: ";
                         english: root.english;
@@ -1347,7 +1710,7 @@ export component DesktopWindow inherits Window {
                 text: (root.geometry-raster ? (root.english ? "Raster · " : "Растр · ") : (root.english ? "Geometry · " : "Гео · ")) + root.geometry-info + (root.geometry-waiting ? " · …" : "");
                 color: Palette.foreground; font-size: 12px;
             }
-            Text { text: "FoxyXplorer · D5.4b.1"; color: Palette.foreground; font-size: 12px; }
+            Text { text: "FoxyXplorer · D5.6e"; color: Palette.foreground; font-size: 12px; }
         }
         Text { text: root.attribution; color: Palette.foreground; font-size: 11px; wrap: word-wrap; }
     }
@@ -1386,7 +1749,7 @@ export component DesktopWindow inherits Window {
                     text: (root.english ? "Duplicate GPX/WPT waypoints: " : "Повторяющиеся точки GPX/WPT: ") + root.import-conflicts;
                     color: Palette.foreground; font-weight: 600;
                 }
-                if root.import-stage == 2 : TextEdit {
+                if root.import-stage == 2 : DesktopTextEdit {
                     vertical-stretch: 1; text: root.import-conflict-files; read-only: true; wrap: word-wrap;
                 }
                 if root.import-stage == 2 : Text {
@@ -1464,7 +1827,7 @@ export component DesktopWindow inherits Window {
                         : (root.english ? "Select the objects to write. Visibility is unchanged." : "Выберите объекты для записи. Видимость не меняется.");
                     color: Palette.foreground; wrap: word-wrap;
                 }
-                if root.export-stage == 1 && root.export-error != "" : TextEdit {
+                if root.export-stage == 1 && root.export-error != "" : DesktopTextEdit {
                     text: root.export-error; read-only: true; wrap: word-wrap; height: 68px;
                 }
                 if root.export-stage == 1 : HorizontalLayout {
@@ -1520,14 +1883,14 @@ export component DesktopWindow inherits Window {
                 if !root.prop-fill-page : VerticalLayout {
                     spacing: 6px;
                     Text { text: root.english ? "Name" : "Название"; color: Palette.foreground; }
-                    LineEdit {
+                    DesktopLineEdit {
                         text <=> root.prop-name; enabled: !root.prop-readonly && !root.prop-saving;
                         edited(value) => { root.edit-track-property(0, value); }
                     }
                     HorizontalLayout {
                         spacing: 4px;
                         Text { text: root.english ? "Date" : "Дата"; color: Palette.foreground; vertical-alignment: center; }
-                        LineEdit { text <=> root.prop-date; enabled: !root.prop-readonly && !root.prop-saving; horizontal-stretch: 1; edited(value) => { root.edit-track-property(1, value); } }
+                        DesktopLineEdit { text <=> root.prop-date; enabled: !root.prop-readonly && !root.prop-saving; horizontal-stretch: 1; edited(value) => { root.edit-track-property(1, value); } }
                         Button { text: root.english ? "Yesterday" : "Вчера"; enabled: !root.prop-readonly && !root.prop-saving; clicked => { root.edit-track-property(9, ""); } }
                         Button { text: root.english ? "Today" : "Сегодня"; enabled: !root.prop-readonly && !root.prop-saving; clicked => { root.edit-track-property(8, ""); } }
                     }
@@ -1542,20 +1905,20 @@ export component DesktopWindow inherits Window {
                             selected(value) => { root.edit-track-property(2, value); }
                         }
                         Text { text: "#"; color: Palette.foreground; vertical-alignment: center; }
-                        LineEdit { width: 68px; text <=> root.prop-num1; enabled: !root.prop-readonly && !root.prop-saving; edited(value) => { root.edit-track-property(3, value); } }
+                        DesktopLineEdit { width: 68px; text <=> root.prop-num1; enabled: !root.prop-readonly && !root.prop-saving; edited(value) => { root.edit-track-property(3, value); } }
                     }
                     if root.prop-callsign-index < 0 : Text { text: root.prop-callsign; color: Palette.foreground; }
                     if root.prop-callsign != "Zadacha" : HorizontalLayout {
                         spacing: 4px;
                         Text { text: "#_#"; color: Palette.foreground; vertical-alignment: center; }
-                        LineEdit { width: 68px; text <=> root.prop-num2; enabled: !root.prop-readonly && !root.prop-saving; edited(value) => { root.edit-track-property(4, value); } }
+                        DesktopLineEdit { width: 68px; text <=> root.prop-num2; enabled: !root.prop-readonly && !root.prop-saving; edited(value) => { root.edit-track-property(4, value); } }
                         Text { text: root.english ? "Suffix" : "Суффикс"; color: Palette.foreground; vertical-alignment: center; }
-                        LineEdit { horizontal-stretch: 1; text <=> root.prop-suffix; enabled: !root.prop-readonly && !root.prop-saving; edited(value) => { root.edit-track-property(5, value); } }
+                        DesktopLineEdit { horizontal-stretch: 1; text <=> root.prop-suffix; enabled: !root.prop-readonly && !root.prop-saving; edited(value) => { root.edit-track-property(5, value); } }
                     }
                     HorizontalLayout {
                         spacing: 4px;
                         Text { text: root.english ? "Line width (1–8 px)" : "Толщина линии (1–8 px)"; color: Palette.foreground; vertical-alignment: center; }
-                        LineEdit { width: 80px; text <=> root.prop-width; enabled: !root.prop-readonly && !root.prop-saving; edited(value) => { root.edit-track-property(6, value); } }
+                        DesktopLineEdit { width: 80px; text <=> root.prop-width; enabled: !root.prop-readonly && !root.prop-saving; edited(value) => { root.edit-track-property(6, value); } }
                         Rectangle { horizontal-stretch: 1; }
                     }
                     HorizontalLayout {
@@ -1577,7 +1940,7 @@ export component DesktopWindow inherits Window {
                         spacing: 4px;
                         Text { text: root.english ? "Color" : "Цвет"; color: Palette.foreground; vertical-alignment: center; }
                         Rectangle { width: 28px; height: 24px; background: root.prop-color; border-width: 1px; border-color: Palette.border; }
-                        LineEdit { horizontal-stretch: 1; text <=> root.prop-hex; enabled: !root.prop-readonly && !root.prop-saving; placeholder-text: "#RRGGBB"; edited(value) => { root.edit-track-property(7, value); } }
+                        DesktopLineEdit { horizontal-stretch: 1; text <=> root.prop-hex; enabled: !root.prop-readonly && !root.prop-saving; placeholder-text: "#RRGGBB"; edited(value) => { root.edit-track-property(7, value); } }
                     }
                     HorizontalLayout {
                         spacing: 4px;
@@ -1632,7 +1995,7 @@ export component DesktopWindow inherits Window {
                             spacing: 4px;
                             Text { text: root.english ? "Fill color" : "Цвет заливки"; color: Palette.foreground; vertical-alignment: center; }
                             Rectangle { width: 28px; height: 24px; background: root.prop-fill-color; border-width: 1px; border-color: Palette.border; }
-                            LineEdit { horizontal-stretch: 1; text <=> root.prop-fill-hex; enabled: !root.prop-readonly && !root.prop-saving; placeholder-text: "#RRGGBB"; edited(value) => { root.edit-track-property(12, value); } }
+                            DesktopLineEdit { horizontal-stretch: 1; text <=> root.prop-fill-hex; enabled: !root.prop-readonly && !root.prop-saving; placeholder-text: "#RRGGBB"; edited(value) => { root.edit-track-property(12, value); } }
                         }
                         HorizontalLayout {
                             spacing: 4px;
@@ -1709,23 +2072,23 @@ export component DesktopWindow inherits Window {
                 if root.prop-readonly : Text { text: root.english ? "FoxySync: read only" : "FoxySync: только просмотр"; color: Palette.foreground; }
                 SourceFileField { english: root.english; file-name: root.prop-source-name; full-path: root.prop-source; }
                 Text { text: root.english ? "Name" : "Название"; color: Palette.foreground; }
-                LineEdit { text <=> root.wprop-name; enabled: !root.prop-readonly; edited(value) => { root.edit-waypoint-property(0, value); } }
+                DesktopLineEdit { text <=> root.wprop-name; enabled: !root.prop-readonly; edited(value) => { root.edit-waypoint-property(0, value); } }
                 Text { text: root.english ? "Description" : "Описание"; color: Palette.foreground; }
-                LineEdit { text <=> root.wprop-description; enabled: !root.prop-readonly; edited(value) => { root.edit-waypoint-property(1, value); } }
+                DesktopLineEdit { text <=> root.wprop-description; enabled: !root.prop-readonly; edited(value) => { root.edit-waypoint-property(1, value); } }
                 Text { text: root.english ? "Coordinates (latitude, longitude)" : "Координаты (широта, долгота)"; color: Palette.foreground; }
-                LineEdit { text <=> root.wprop-coordinates; enabled: !root.prop-readonly; edited(value) => { root.edit-waypoint-property(2, value); } }
+                DesktopLineEdit { text <=> root.wprop-coordinates; enabled: !root.prop-readonly; edited(value) => { root.edit-waypoint-property(2, value); } }
                 Text { text: root.english ? "DD / DM / DMS · grid node or node azimuth distance (m)" : "Градусы / минуты / секунды · узел или узел азимут расстояние (м)"; color: Palette.foreground; font-size: 11px; wrap: word-wrap; }
                 HorizontalLayout {
                     spacing: 6px;
                     VerticalLayout {
                         spacing: 3px;
                         Text { text: root.english ? "Elevation (m)" : "Высота (м)"; color: Palette.foreground; }
-                        LineEdit { text <=> root.wprop-elevation; enabled: !root.prop-readonly; edited(value) => { root.edit-waypoint-property(4, value); } }
+                        DesktopLineEdit { text <=> root.wprop-elevation; enabled: !root.prop-readonly; edited(value) => { root.edit-waypoint-property(4, value); } }
                     }
                     VerticalLayout {
                         spacing: 3px;
                         Text { text: root.english ? "Azimuth (0–359°)" : "Азимут (0–359°)"; color: Palette.foreground; }
-                        LineEdit { text <=> root.wprop-azimuth; enabled: !root.prop-readonly; edited(value) => { root.edit-waypoint-property(5, value); } }
+                        DesktopLineEdit { text <=> root.wprop-azimuth; enabled: !root.prop-readonly; edited(value) => { root.edit-waypoint-property(5, value); } }
                     }
                 }
                 Text { text: root.english ? "Category" : "Категория"; color: Palette.foreground; }
@@ -1743,7 +2106,7 @@ export component DesktopWindow inherits Window {
                     spacing: 4px;
                     Text { text: root.english ? "Background" : "Фон"; color: Palette.foreground; vertical-alignment: center; }
                     Rectangle { width: 28px; height: 24px; background: root.wprop-bg; border-width: 1px; border-color: Palette.border; }
-                    LineEdit { text <=> root.wprop-bg-hex; enabled: !root.prop-readonly; horizontal-stretch: 1; placeholder-text: "#RRGGBB"; edited(value) => { root.edit-waypoint-property(6, value); } }
+                    DesktopLineEdit { text <=> root.wprop-bg-hex; enabled: !root.prop-readonly; horizontal-stretch: 1; placeholder-text: "#RRGGBB"; edited(value) => { root.edit-waypoint-property(6, value); } }
                 }
                 HorizontalLayout {
                     spacing: 4px;

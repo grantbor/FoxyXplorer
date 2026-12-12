@@ -3,6 +3,7 @@
 use crate::{DesktopTile, DesktopWindow, desktop_view::replace_rows};
 use foxy_core::map::{MercatorView, xyz::{Camera, Viewport}};
 use foxy_services::garmin_render::{self as service, Frame, FrameInfo, Map, Viewport as RenderView};
+use foxy_services::garmin_index::{self, Ready, State as IndexState};
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use std::{io, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}}, thread, time::Instant};
 
@@ -85,6 +86,8 @@ impl DisplayFrame {
 #[derive(Default)]
 pub(crate) struct GarminCache {
     map: Option<Map>,
+    pub(crate) search: IndexState,
+    index_worker: Option<(u64, Receiver<Result<Arc<Ready>, String>>)>,
     pending_open: Option<PathBuf>,
     requested_path: Option<PathBuf>,
     job: Option<Job>,
@@ -108,6 +111,7 @@ impl Drop for GarminCache {
 impl GarminCache {
     pub(crate) fn request_open(&mut self, path: PathBuf) {
         if let Some(job) = &self.job { job.cancel(); }
+        self.search.clear();
         self.requested_path = Some(path.clone());
         self.pending_open = Some(path);
         self.open_error.clear();
@@ -115,6 +119,30 @@ impl GarminCache {
         self.clear_frames();
         // Keep the previous reader until a successful open; a bad file must
         // not discard a valid map. Do not start new renders while opening.
+    }
+
+    /// Poll independently of the visible basemap and of the rendering job.
+    pub(crate) fn update_index(&mut self) {
+        if let Some((generation, rx)) = &self.index_worker {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err("IMG index worker stopped".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.search.finish(*generation, result);
+                self.index_worker = None;
+            }
+        }
+        if let Some((generation, request, cancel)) = self.search.begin() {
+            let (tx, rx) = mpsc::channel();
+            match thread::Builder::new().name("desktop-img-index".into()).spawn(move || {
+                let _ = tx.send(garmin_index::prepare(request, &cancel));
+            }) {
+                Ok(_) => self.index_worker = Some((generation, rx)),
+                Err(error) => { self.search.finish(generation, Err(error.to_string())); }
+            }
+        }
     }
 
     // Keep the last successfully opened reader on a failed replacement.
@@ -152,7 +180,14 @@ impl GarminCache {
 
     fn failed(&mut self, kind: Kind, error: String) {
         eprintln!("[desktop-img] {error}");
-        match kind { Kind::Open => self.open_error = error, Kind::Render(_) => self.render_error = error }
+        match kind {
+            Kind::Open => {
+                self.open_error = error;
+                // The old reader is still valid after a failed replacement.
+                if let Some(map) = &self.map { self.search.request(map.path.clone(), map.index_options()); }
+            }
+            Kind::Render(_) => self.render_error = error,
+        }
         self.dirty = true;
     }
 
@@ -170,6 +205,7 @@ impl GarminCache {
         match reply {
             Some(Reply::Open(Ok(map))) => {
                 println!("[desktop-img] opened {}",map.path.display());
+                self.search.request(map.path.clone(), map.index_options());
                 self.map = Some(map);
                 self.clear_frames();
                 self.open_error.clear();
@@ -407,6 +443,24 @@ mod tests {
         cache.failed(Kind::Open, "missing file".into());
         assert!(cache.unavailable());
         assert_eq!(cache.preferred_path(), Some(Path::new("missing.img")));
+    }
+
+    #[test]
+    fn replacement_cancels_index_and_discards_obsolete_completion() {
+        let mut cache = GarminCache::default();
+        cache.search.request("old.img".into(), Default::default());
+        let (generation, _, cancel) = cache.search.begin().unwrap();
+        let (tx, rx) = mpsc::channel();
+        cache.index_worker = Some((generation, rx));
+        cache.request_open("replacement.img".into());
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_ne!(cache.search.generation(), generation);
+        assert!(cache.search.begin().is_none());
+        tx.send(Err("obsolete index".into())).unwrap();
+        cache.update_index();
+        assert!(cache.index_worker.is_none());
+        assert!(cache.search.ready.is_none() && !cache.search.failed());
+        assert!(cache.search.begin().is_none());
     }
 
     #[test]

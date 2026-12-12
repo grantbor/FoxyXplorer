@@ -17,3 +17,7 @@ pub mod waypoint_categories;
 pub mod coordinates;
 
 pub mod waypoint_label;
+
+pub mod global_search;
+
+pub mod measurement_color;

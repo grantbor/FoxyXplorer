@@ -1,14 +1,14 @@
 //! Live operational objects. Search snapshots share the existing immutable
 //! Arcs; no track vertices are copied or placed in the IMG index.
 use crate::domain::{AreaKind, Track, Waypoint};
-use crate::util::{geo::{lonlat_of, merc_of}, search_text::{NameQuery, TextMatch}};
+use crate::{map::{lonlat_of, merc_of}, search_text::{NameQuery, TextMatch}};
 use std::sync::{Arc, Weak, atomic::{AtomicBool, Ordering}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Kind { Waypoint, Track, Circle, Polygon }
+pub enum Kind { Waypoint, Track, Circle, Polygon }
 
 #[derive(Debug)]
-pub(crate) struct Hit {
+pub struct Hit {
     pub id: u64,
     pub kind: Kind,
     pub name: String,
@@ -32,17 +32,17 @@ impl Hit {
 /// Weak allocation identities detect replacement, edits (Arc::make_mut),
 /// deletion, Undo and imports without keeping old session geometry alive.
 /// Keeping the Weak prevents address reuse from masquerading as equality.
-pub(super) struct Revision {
+pub struct Revision {
     tracks: Vec<Weak<Track>>,
     waypoints: Vec<Weak<Waypoint>>,
 }
 
 impl Revision {
-    pub(super) fn new(tracks: &[Arc<Track>], waypoints: &[Arc<Waypoint>]) -> Self {
+    pub fn new(tracks: &[Arc<Track>], waypoints: &[Arc<Waypoint>]) -> Self {
         Self { tracks: tracks.iter().map(Arc::downgrade).collect(),
             waypoints: waypoints.iter().map(Arc::downgrade).collect() }
     }
-    pub(super) fn matches(&self, tracks: &[Arc<Track>], waypoints: &[Arc<Waypoint>]) -> bool {
+    pub fn matches(&self, tracks: &[Arc<Track>], waypoints: &[Arc<Waypoint>]) -> bool {
         self.tracks.len() == tracks.len() && self.waypoints.len() == waypoints.len()
             && self.tracks.iter().zip(tracks).all(|(a,b)| a.as_ptr() == Arc::as_ptr(b))
             && self.waypoints.iter().zip(waypoints).all(|(a,b)| a.as_ptr() == Arc::as_ptr(b))
@@ -50,7 +50,7 @@ impl Revision {
 }
 
 #[derive(Default)]
-pub(super) struct Snapshot {
+pub struct Snapshot {
     pub tracks: Vec<Arc<Track>>,
     pub waypoints: Vec<Arc<Waypoint>>,
 }
@@ -132,7 +132,7 @@ fn match_fields(query:&NameQuery, name:&str, description:Option<&str>)
 }
 
 impl Snapshot {
-    pub(super) fn search(&self, query:&str, center:(f64,f64), cancel:&AtomicBool)
+    pub fn search(&self, query:&str, center:(f64,f64), cancel:&AtomicBool)
         -> Result<Vec<Hit>,String> {
         let query = NameQuery::new(query.trim());
         let mut hits=Vec::new();
@@ -196,6 +196,22 @@ mod tests {
         assert!(!hits[2].visible);
     }
     #[test]
+    fn ozi_mixed_spelling_is_searchable_without_renaming_objects() {
+        let snapshot=Snapshot {tracks:vec![],waypoints:vec![
+            waypoint(1,"Cосна",""), waypoint(2,"Сосна",""),
+            waypoint(3,"P3","Леcная дорога"), waypoint(4,"CAMP","")]};
+        let center=merc_of(83.0,55.0);
+        let cancel=AtomicBool::new(false);
+        let hits=snapshot.search("сосна",center,&cancel).unwrap();
+        assert_eq!(hits.iter().map(|h|h.id).collect::<Vec<_>>(),vec![2,1]);
+        assert_eq!(hits[1].name,"Cосна");
+        let hits=snapshot.search("лесная",center,&cancel).unwrap();
+        assert_eq!(hits.len(),1);
+        assert_eq!(hits[0].id,3);
+        assert_eq!(hits[0].description.as_deref(),Some("Леcная дорога"));
+        assert!(snapshot.search("СAMP",center,&cancel).unwrap().is_empty());
+    }
+    #[test]
     fn same_name_different_objects_are_not_merged() {
         let snapshot=Snapshot {tracks:vec![track(1,"Зона",Some(AreaKind::Circle{center_lon:83.0,center_lat:55.0,radius_m:50.0}),vec![]),
             track(2,"Зона",Some(AreaKind::Polygon),vec![vec![point(83.1,55.0),point(83.2,55.0),point(83.2,55.1),point(83.1,55.0)]]),
@@ -220,29 +236,6 @@ mod tests {
         cancel.store(true,Ordering::Relaxed);
         assert!(geometry(&split,center,&cancel).is_err());
     }
-    #[test]
-    fn combined_results_cap_keeps_session_hits_and_rejects_stale_clicks() {
-        use super::super::{DEBOUNCE,MAX_RESULTS,State,run};
-        use garminimg::index::ranking::RankContext;
-        use std::time::Instant;
-        let points:Vec<_>=(0..125).map(|id|waypoint(id,"Фантом","описание")).collect();
-        let now=Instant::now(); let mut state=State::default();
-        state.sync_source(1,false,now);
-        state.change("Фантом".into(),now);
-        state.sync_session(&[],&points,now);
-        let (revision,query,cancel)=state.begin(now+DEBOUNCE).unwrap();
-        let results=run(None,Snapshot {tracks:vec![],waypoints:points.clone()},&query,
-            RankContext::default(),merc_of(83.0,55.0),&cancel).unwrap();
-        assert_eq!(results.total,125);
-        assert_eq!(results.shown(),MAX_RESULTS);
-        assert!(results.img_row(0).is_none());
-        state.finish(revision,Ok(results));
-        assert_eq!(state.current_session(revision,0).unwrap().id,0);
-        state.sync_session(&[],&points[1..],now+DEBOUNCE);
-        assert!(state.current_session(revision,0).is_none());
-        assert!(state.wants_tick());
-    }
-
     #[test]
     fn weak_revision_detects_edits_removal_and_replacement() {
         let mut tracks=vec![track(1,"before",None,vec![])];

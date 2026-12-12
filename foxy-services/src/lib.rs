@@ -45,3 +45,6 @@ pub mod atomic_write;
 pub mod geodata_import;
 #[cfg(feature = "geodata")]
 pub mod wpt_import;
+
+#[cfg(feature = "garmin-img")]
+pub mod global_search;

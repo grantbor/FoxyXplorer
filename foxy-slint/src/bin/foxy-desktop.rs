@@ -49,6 +49,8 @@ mod desktop_waypoint_properties;
 mod desktop_waypoint_labels;
 #[path = "../desktop_selection_layer.rs"]
 mod desktop_selection_layer;
+#[path = "../desktop_search.rs"]
+mod desktop_search;
 
 use foxy_core::{
     commands::{VisibilityCommand, apply_track_visibility, apply_waypoint_visibility, move_to_index, single_selected_index, sidebar_gap_target, unique_track_copy_name, independent_track_copy, next_object_id, remove_objects_by_ids},
@@ -854,7 +856,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D5.4d.2b\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Track name and basic style editing are available; geometry editing is not yet available.");
+        println!("FoxyXplorer Desktop D5.6e\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Track name and basic style editing are available; geometry editing is not yet available.");
         return Ok(());
     }
     let profile = dirs::config_dir().ok_or_else(|| io::Error::other("no system config directory"))?.join("foxy-slint-dev");
@@ -883,6 +885,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // portable session files and from the Iced profile.
     let preview_state = Rc::new(RefCell::new(PreviewState::default()));
     let grids = Rc::new(RefCell::new(GridDisplay::default()));
+    let search_display = Rc::new(RefCell::new(desktop_search::SearchDisplay::default()));
     let importer = Rc::new(RefCell::new(ImportDisplay::default()));
     let exporter = Rc::new(RefCell::new(ExportDisplay::default()));
     let export_kit = Rc::new(RefCell::new(None::<PathBuf>));
@@ -1053,6 +1056,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let export_kit = export_kit.clone();
         let autosave = autosave.clone();
         let profile = profile.clone();
+        let search = search_display.clone();
         ui.on_open_session(move || {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
@@ -1070,6 +1074,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match read_preview(&path) {
                 Ok(preview) => {
                     if !desktop_import::confirm_discard(&ui) { return; }
+                    search.borrow_mut().reset_source(&ui);
                     let next = install_preview(&ui, preview, &mut preview_state.borrow_mut(), &mut grids.borrow_mut());
                     restore_session_kit(&ui, &preview_state.borrow(), &mut local_cache.borrow_mut(),
                         &mut grids.borrow_mut(), &mut export_kit.borrow_mut());
@@ -1096,6 +1101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         let last_dir = RefCell::new(export_kit.borrow().as_deref().and_then(Path::parent).map(Path::to_path_buf));
         let export_kit = export_kit.clone();
+        let search = search_display.clone();
         ui.on_open_kit(move || {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
@@ -1115,6 +1121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             // Manual opening keeps the old workflow: select and fit the first
             // local map, and apply the existing grid replacement rule.
+            search.borrow_mut().reset_source(&ui);
             let fit = kit.install(&ui, &path, &mut local_cache.borrow_mut(), &mut grids.borrow_mut(), None);
             if let Some(next) = fit { initial.set(next); camera.set(next); }
             *last_dir.borrow_mut() = path.parent().map(Path::to_path_buf);
@@ -1759,6 +1766,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             CloseRequestResponse::HideWindow
         });
     }
+    {
+        let weak = ui.as_weak();
+        let search = search_display.clone();
+        ui.on_search_changed(move |query| {
+            if let Some(ui) = weak.upgrade() { search.borrow_mut().change(&ui, query.to_string()); }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let search = search_display.clone();
+        ui.on_search_close(move || {
+            if let Some(ui) = weak.upgrade() { search.borrow_mut().close(&ui); }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_search_step(move |direction| {
+            if let Some(ui) = weak.upgrade() { desktop_search::SearchDisplay::step(&ui, direction); }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let search = search_display.clone();
+        let state = preview_state.clone();
+        let grids = grids.clone();
+        let camera = camera.clone();
+        let autosave = autosave.clone();
+        let garmin_cache = garmin_cache.clone();
+        ui.on_search_navigate(move |revision, row, member, fit, append| {
+            let Some(ui) = weak.upgrade() else { return; };
+            let (Ok(revision), Ok(row), Some(v)) = (revision.as_str().parse::<u64>(), usize::try_from(row), viewport(&ui)) else { return; };
+            let member = if member.as_str().is_empty() { None } else { let Ok(id) = member.as_str().parse::<usize>() else { return; }; Some(id) };
+            if let Some((next, dirty)) = search.borrow_mut().navigate(&ui, &mut state.borrow_mut(), &grids.borrow(), camera.get(), v, revision, row, member, fit, append, &garmin_cache.borrow().search) {
+                camera.set(next);
+                if dirty { ui.set_import_dirty(true); ui.set_session_save_status("".into()); autosave.borrow_mut().request_soon(); }
+            }
+        });
+    }
     let timer = Timer::default();
     let weak = ui.as_weak();
     let sampled_size = normal_size.clone();
@@ -1815,6 +1860,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 autosave.start(&ui, capture_session(&ui, true), maps);
             }
         }
+        garmin_cache.borrow_mut().update_index();
+        search_display.borrow_mut().tick(&ui, &preview_state.borrow(), &grids.borrow(), camera.get(), viewport(&ui), &garmin_cache.borrow().search);
         let Some(v) = viewport(&ui) else { return };
         let c = camera.get();
         let source = usize::try_from(ui.get_basemap_index()).ok().and_then(BasemapSource::from_index).unwrap_or(BasemapSource::Osm);

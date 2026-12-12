@@ -1,6 +1,6 @@
 use iced::Point;
 
-pub use foxy_core::map::{R, merc_of, lonlat_of, true_bearing};
+pub use foxy_core::map::{merc_of, lonlat_of, true_bearing};
 
 pub struct Affine {
     pub x0: f64,
