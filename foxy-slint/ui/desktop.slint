@@ -48,6 +48,32 @@ export struct DesktopExportRow {
     visible: bool,
 }
 
+// Shared provenance field for track and waypoint editors. Keep the LineEdit
+// enabled so selecting and copying text also works for protected objects.
+component SourceFileField inherits HorizontalLayout {
+    in property <bool> english;
+    in property <string> file-name;
+    in property <string> full-path;
+    spacing: 6px;
+    Text {
+        text: root.english ? "Source:" : "Исходник:";
+        color: Palette.foreground;
+        vertical-alignment: center;
+    }
+    if root.full-path != "" : LineEdit {
+        horizontal-stretch: 1;
+        text: root.file-name;
+        read-only: true;
+        Tooltip { text: @markdown("\{root.full-path}"); }
+    }
+    if root.full-path == "" : Text {
+        text: root.english ? "Created in session" : "Создан в сессии";
+        color: Palette.foreground;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+    }
+}
+
 // Shared native label for session WPT and read-only Wiki-WPT.
 // Logical-pixel metrics mirror foxy_core::waypoint_label.
 // Slint measures the actual font; Rust only culls candidates.
@@ -403,7 +429,11 @@ export component DesktopWindow inherits Window {
     property <[string]> prop-fill-codes: ["0", "1", "2", "3", "4", "5", "6", "7"];
     in property <bool> prop-readonly;
     in property <string> prop-source;
+    in property <string> prop-source-name;
     in property <string> prop-error;
+    in property <bool> prop-saving;
+    in property <string> prop-save-error;
+    callback save-track-properties();
     in-out property <string> prop-name;
     in-out property <string> prop-date;
     in property <string> prop-callsign;
@@ -1129,6 +1159,7 @@ export component DesktopWindow inherits Window {
                     }
                     Button {
                         text: root.prop-fill-page ? (root.english ? "Name / line" : "Название / линия") : (root.english ? "Polygon / fill" : "Полигон / заливка");
+                        enabled: !root.prop-saving;
                         clicked => { root.prop-fill-page = !root.prop-fill-page; }
                     }
                 }
@@ -1136,46 +1167,46 @@ export component DesktopWindow inherits Window {
                     text: root.english ? "FoxySync: read only" : "FoxySync: только просмотр";
                     color: Palette.foreground;
                 }
-                Text { text: root.prop-source == "" ? (root.english ? "No source file" : "Нет исходного файла") : root.prop-source; color: Palette.foreground; overflow: elide; font-size: 11px; }
+                SourceFileField { english: root.english; file-name: root.prop-source-name; full-path: root.prop-source; }
                 if !root.prop-fill-page : VerticalLayout {
                     spacing: 6px;
                     Text { text: root.english ? "Name" : "Название"; color: Palette.foreground; }
                     LineEdit {
-                        text <=> root.prop-name; enabled: !root.prop-readonly;
+                        text <=> root.prop-name; enabled: !root.prop-readonly && !root.prop-saving;
                         edited(value) => { root.edit-track-property(0, value); }
                     }
                     HorizontalLayout {
                         spacing: 4px;
                         Text { text: root.english ? "Date" : "Дата"; color: Palette.foreground; vertical-alignment: center; }
-                        LineEdit { text <=> root.prop-date; enabled: !root.prop-readonly; horizontal-stretch: 1; edited(value) => { root.edit-track-property(1, value); } }
-                        Button { text: root.english ? "Yesterday" : "Вчера"; enabled: !root.prop-readonly; clicked => { root.edit-track-property(9, ""); } }
-                        Button { text: root.english ? "Today" : "Сегодня"; enabled: !root.prop-readonly; clicked => { root.edit-track-property(8, ""); } }
+                        LineEdit { text <=> root.prop-date; enabled: !root.prop-readonly && !root.prop-saving; horizontal-stretch: 1; edited(value) => { root.edit-track-property(1, value); } }
+                        Button { text: root.english ? "Yesterday" : "Вчера"; enabled: !root.prop-readonly && !root.prop-saving; clicked => { root.edit-track-property(9, ""); } }
+                        Button { text: root.english ? "Today" : "Сегодня"; enabled: !root.prop-readonly && !root.prop-saving; clicked => { root.edit-track-property(8, ""); } }
                     }
                     HorizontalLayout {
                         spacing: 4px;
                         Text { text: root.english ? "Callsign" : "Позывной"; color: Palette.foreground; vertical-alignment: center; }
                         ComboBox {
                             horizontal-stretch: 1;
-                            enabled: !root.prop-readonly;
+                            enabled: !root.prop-readonly && !root.prop-saving;
                             model: ["Lisa", "Veter", "Kinolog", "BPLA", "Bort", "Zadacha", "Avtonom", "Pegas"];
                             current-index <=> root.prop-callsign-index;
                             selected(value) => { root.edit-track-property(2, value); }
                         }
                         Text { text: "#"; color: Palette.foreground; vertical-alignment: center; }
-                        LineEdit { width: 68px; text <=> root.prop-num1; enabled: !root.prop-readonly; edited(value) => { root.edit-track-property(3, value); } }
+                        LineEdit { width: 68px; text <=> root.prop-num1; enabled: !root.prop-readonly && !root.prop-saving; edited(value) => { root.edit-track-property(3, value); } }
                     }
                     if root.prop-callsign-index < 0 : Text { text: root.prop-callsign; color: Palette.foreground; }
                     if root.prop-callsign != "Zadacha" : HorizontalLayout {
                         spacing: 4px;
                         Text { text: "#_#"; color: Palette.foreground; vertical-alignment: center; }
-                        LineEdit { width: 68px; text <=> root.prop-num2; enabled: !root.prop-readonly; edited(value) => { root.edit-track-property(4, value); } }
+                        LineEdit { width: 68px; text <=> root.prop-num2; enabled: !root.prop-readonly && !root.prop-saving; edited(value) => { root.edit-track-property(4, value); } }
                         Text { text: root.english ? "Suffix" : "Суффикс"; color: Palette.foreground; vertical-alignment: center; }
-                        LineEdit { horizontal-stretch: 1; text <=> root.prop-suffix; enabled: !root.prop-readonly; edited(value) => { root.edit-track-property(5, value); } }
+                        LineEdit { horizontal-stretch: 1; text <=> root.prop-suffix; enabled: !root.prop-readonly && !root.prop-saving; edited(value) => { root.edit-track-property(5, value); } }
                     }
                     HorizontalLayout {
                         spacing: 4px;
                         Text { text: root.english ? "Line width (1–8 px)" : "Толщина линии (1–8 px)"; color: Palette.foreground; vertical-alignment: center; }
-                        LineEdit { width: 80px; text <=> root.prop-width; enabled: !root.prop-readonly; edited(value) => { root.edit-track-property(6, value); } }
+                        LineEdit { width: 80px; text <=> root.prop-width; enabled: !root.prop-readonly && !root.prop-saving; edited(value) => { root.edit-track-property(6, value); } }
                         Rectangle { horizontal-stretch: 1; }
                     }
                     HorizontalLayout {
@@ -1183,7 +1214,7 @@ export component DesktopWindow inherits Window {
                         Text { text: root.english ? "Line style" : "Стиль линии"; color: Palette.foreground; vertical-alignment: center; }
                         ComboBox {
                             horizontal-stretch: 1;
-                            enabled: !root.prop-readonly;
+                            enabled: !root.prop-readonly && !root.prop-saving;
                             model: root.english ? ["Solid", "Dash", "Dot", "Dash-dot", "Dash-dot-dot"] : ["Сплошная", "Штриховая", "Точечная", "Штрих-точка", "Штрих-точка-точка"];
                             current-index <=> root.prop-line-style-index;
                             selected(value) => {
@@ -1197,7 +1228,7 @@ export component DesktopWindow inherits Window {
                         spacing: 4px;
                         Text { text: root.english ? "Color" : "Цвет"; color: Palette.foreground; vertical-alignment: center; }
                         Rectangle { width: 28px; height: 24px; background: root.prop-color; border-width: 1px; border-color: Palette.border; }
-                        LineEdit { horizontal-stretch: 1; text <=> root.prop-hex; enabled: !root.prop-readonly; placeholder-text: "#RRGGBB"; edited(value) => { root.edit-track-property(7, value); } }
+                        LineEdit { horizontal-stretch: 1; text <=> root.prop-hex; enabled: !root.prop-readonly && !root.prop-saving; placeholder-text: "#RRGGBB"; edited(value) => { root.edit-track-property(7, value); } }
                     }
                     HorizontalLayout {
                         spacing: 4px;
@@ -1208,7 +1239,7 @@ export component DesktopWindow inherits Window {
                             border-width: root.prop-hex == root.prop-color-codes[index] ? 2px : 1px;
                             border-color: Palette.border;
                             TouchArea {
-                                enabled: !root.prop-readonly;
+                                enabled: !root.prop-readonly && !root.prop-saving;
                                 clicked => { root.edit-track-property(7, root.prop-color-codes[index]); }
                             }
                         }
@@ -1221,7 +1252,7 @@ export component DesktopWindow inherits Window {
                         Text { text: root.english ? "Object type" : "Тип объекта"; color: Palette.foreground; vertical-alignment: center; }
                         if root.prop-area-kind == 0 : ComboBox {
                             horizontal-stretch: 1;
-                            enabled: !root.prop-readonly;
+                            enabled: !root.prop-readonly && !root.prop-saving;
                             model: root.english ? ["Line", "Polygon"] : ["Линия", "Полигон"];
                             current-index: root.prop-polygon ? 1 : 0;
                             selected(value) => { root.edit-track-property(11, self.current-index == 1 ? "1" : "0"); }
@@ -1238,7 +1269,7 @@ export component DesktopWindow inherits Window {
                             Text { text: root.english ? "Fill style" : "Тип заливки"; color: Palette.foreground; vertical-alignment: center; }
                             ComboBox {
                                 horizontal-stretch: 1;
-                                enabled: !root.prop-readonly;
+                                enabled: !root.prop-readonly && !root.prop-saving;
                                 model: root.english ? ["None", "Solid", "Diagonal 1", "Diagonal 2", "Cross hatch", "Diagonal cross", "Horizontal", "Vertical"] : ["Нет", "Сплошная", "Диагональная 1", "Диагональная 2", "Крестовая", "Диагональная крестовая", "Горизонтальная", "Вертикальная"];
                                 current-index <=> root.prop-fill-index;
                                 selected(value) => {
@@ -1252,7 +1283,7 @@ export component DesktopWindow inherits Window {
                             spacing: 4px;
                             Text { text: root.english ? "Fill color" : "Цвет заливки"; color: Palette.foreground; vertical-alignment: center; }
                             Rectangle { width: 28px; height: 24px; background: root.prop-fill-color; border-width: 1px; border-color: Palette.border; }
-                            LineEdit { horizontal-stretch: 1; text <=> root.prop-fill-hex; enabled: !root.prop-readonly; placeholder-text: "#RRGGBB"; edited(value) => { root.edit-track-property(12, value); } }
+                            LineEdit { horizontal-stretch: 1; text <=> root.prop-fill-hex; enabled: !root.prop-readonly && !root.prop-saving; placeholder-text: "#RRGGBB"; edited(value) => { root.edit-track-property(12, value); } }
                         }
                         HorizontalLayout {
                             spacing: 4px;
@@ -1263,7 +1294,7 @@ export component DesktopWindow inherits Window {
                                 border-width: root.prop-fill-hex == root.prop-color-codes[index] ? 2px : 1px;
                                 border-color: Palette.border;
                                 TouchArea {
-                                    enabled: !root.prop-readonly;
+                                    enabled: !root.prop-readonly && !root.prop-saving;
                                     clicked => { root.edit-track-property(12, root.prop-color-codes[index]); }
                                 }
                             }
@@ -1284,16 +1315,25 @@ export component DesktopWindow inherits Window {
                     text: root.prop-error;
                     color: Palette.foreground; wrap: word-wrap;
                 }
+                if root.prop-saving || root.prop-save-error != "" : Text {
+                    text: root.prop-saving ? (root.english ? "Saving…" : "Сохранение…") : root.prop-save-error;
+                    color: Palette.foreground; wrap: word-wrap;
+                }
                 Rectangle { vertical-stretch: 1; }
                 HorizontalLayout {
                     spacing: 6px;
                     Rectangle { horizontal-stretch: 1; }
                     if !root.prop-readonly : Button {
+                        text: root.english ? "Save…" : "Сохранить…";
+                        enabled: !root.prop-saving && root.prop-error == "";
+                        clicked => { root.save-track-properties(); }
+                    }
+                    if !root.prop-readonly : Button {
                         text: root.english ? "Apply" : "Применить";
-                        enabled: root.prop-error == "";
+                        enabled: !root.prop-saving && root.prop-error == "";
                         clicked => { root.finish-track-properties(true); }
                     }
-                    Button { text: root.prop-readonly ? (root.english ? "Close" : "Закрыть") : (root.english ? "Cancel" : "Отмена"); clicked => { root.finish-track-properties(false); } }
+                    Button { text: root.prop-readonly ? (root.english ? "Close" : "Закрыть") : (root.english ? "Cancel" : "Отмена"); enabled: !root.prop-saving; clicked => { root.finish-track-properties(false); } }
                 }
             }
         }
@@ -1318,7 +1358,7 @@ export component DesktopWindow inherits Window {
                 padding: 12px; spacing: 6px;
                 Text { text: root.english ? "Waypoint properties" : "Свойства путевой точки"; color: Palette.foreground; font-weight: 600; }
                 if root.prop-readonly : Text { text: root.english ? "FoxySync: read only" : "FoxySync: только просмотр"; color: Palette.foreground; }
-                Text { text: root.prop-source == "" ? (root.english ? "No source file" : "Нет исходного файла") : root.prop-source; color: Palette.foreground; overflow: elide; font-size: 11px; }
+                SourceFileField { english: root.english; file-name: root.prop-source-name; full-path: root.prop-source; }
                 Text { text: root.english ? "Name" : "Название"; color: Palette.foreground; }
                 LineEdit { text <=> root.wprop-name; enabled: !root.prop-readonly; edited(value) => { root.edit-waypoint-property(0, value); } }
                 Text { text: root.english ? "Description" : "Описание"; color: Palette.foreground; }

@@ -62,6 +62,23 @@ impl TrackEdit {
         true
     }
 
+    pub(crate) fn save_snapshot(&self, tracks: &[Arc<Track>]) -> Option<Arc<Track>> {
+        if self.readonly() || !tracks.iter().any(|t| Arc::ptr_eq(t, &self.original)) {
+            return None;
+        }
+        Some(self.preview.clone())
+    }
+
+    /// Called only on successful file write, even for an unchanged draft.
+    /// The original source is provenance, independent of the export path.
+    pub(crate) fn commit_saved(mut self, tracks: &mut [Arc<Track>]) -> bool {
+        if self.save_snapshot(tracks).is_none() { return false; }
+        let Some(current) = tracks.iter_mut().find(|t| Arc::ptr_eq(t, &self.original)) else { return false; };
+        properties::finish_track_save(Arc::make_mut(&mut self.preview));
+        *current = self.preview;
+        true
+    }
+
     pub(crate) fn publish(&self, ui: &DesktopWindow, edited_width: Option<&str>) {
         let p = &self.draft;
         ui.set_prop_name(p.description.as_str().into());
@@ -96,12 +113,25 @@ impl TrackEdit {
         ui.set_prop_color(slint::Color::from_rgb_u8(r,g,b));
         ui.set_prop_hex(format!("#{r:02X}{g:02X}{b:02X}").into());
         ui.set_prop_readonly(self.readonly());
-        let source = match &self.original.source {
-            FileSource::File { path, .. } | FileSource::Synced { path } => path.to_string_lossy().into_owned(),
-            _ => String::new(),
-        };
-        ui.set_prop_source(source.into());
+        publish_source(ui, &self.original.source);
     }
+}
+
+/// The field shows only the filename; the tooltip shows the stored path.
+fn source_display(source: &FileSource) -> (String, String) {
+    match source {
+        FileSource::File { path, .. } | FileSource::Synced { path } => (
+            path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
+            path.to_string_lossy().into_owned(),
+        ),
+        FileSource::New => (String::new(), String::new()),
+    }
+}
+
+pub(crate) fn publish_source(ui: &DesktopWindow, source: &FileSource) {
+    let (name, path) = source_display(source);
+    ui.set_prop_source_name(name.into());
+    ui.set_prop_source(path.into());
 }
 
 pub(crate) fn parse_rgb(text: &str) -> Option<[u8; 3]> {
@@ -162,6 +192,60 @@ mod tests {
             props: TrackProps { description: "ordinary".into(), ..Default::default() }, area: None,
             needs_simplification: false, cached_points: 0, cached_distance_m: 0.0 })
     }
+    #[test]
+    fn properties_save_commits_name_but_keeps_original_source() {
+        for read_only in [false, true] {
+            let source = FileSource::File { path: "navigator/original.plt".into(), read_only };
+            let mut tracks = vec![track()];
+            Arc::make_mut(&mut tracks[0]).source = source.clone();
+            let mut edit = TrackEdit::new(tracks[0].clone());
+            assert!(edit.edit(TrackPropertyEdit::Description("saved".into())));
+            let snapshot = edit.save_snapshot(&tracks).unwrap();
+            assert_eq!(snapshot.name, "saved");
+            assert_eq!(snapshot.source, source);
+            assert_eq!(tracks[0].name, "ordinary");
+            assert!(edit.commit_saved(&mut tracks));
+            assert_eq!(tracks[0].name, "saved");
+            assert_eq!(tracks[0].source, source);
+            assert_eq!(tracks[0].id, 7);
+        }
+    }
+
+    #[test]
+    fn properties_save_unchanged_new_and_area_source() {
+        let mut tracks = vec![track()];
+        assert!(TrackEdit::new(tracks[0].clone()).commit_saved(&mut tracks));
+        assert_eq!(tracks[0].source, FileSource::New);
+        let source = FileSource::File { path: "original.plt".into(), read_only: true };
+        Arc::make_mut(&mut tracks[0]).source = source.clone();
+        Arc::make_mut(&mut tracks[0]).area = Some(AreaKind::Polygon);
+        assert!(TrackEdit::new(tracks[0].clone()).commit_saved(&mut tracks));
+        assert_eq!(tracks[0].source, source);
+        assert!(matches!(&tracks[0].area, Some(AreaKind::Polygon)));
+    }
+
+    #[test]
+    fn properties_save_rejects_stale_and_protected_objects() {
+        let mut tracks = vec![track()];
+        let edit = TrackEdit::new(tracks[0].clone());
+        Arc::make_mut(&mut tracks[0]).name = "replacement".into();
+        assert!(edit.save_snapshot(&tracks).is_none());
+        assert!(!edit.commit_saved(&mut tracks));
+        Arc::make_mut(&mut tracks[0]).source = FileSource::Synced { path: "remote.gpx".into() };
+        let edit = TrackEdit::new(tracks[0].clone());
+        assert!(edit.save_snapshot(&tracks).is_none());
+        assert!(!edit.commit_saved(&mut tracks));
+    }
+
+    #[test]
+    fn source_field_separates_filename_and_stored_path() {
+        let path = std::path::PathBuf::from("navigator").join("original.plt");
+        let expected = ("original.plt".to_string(), path.to_string_lossy().into_owned());
+        assert_eq!(source_display(&FileSource::File { path: path.clone(), read_only: true }), expected);
+        assert_eq!(source_display(&FileSource::Synced { path }), expected);
+        assert_eq!(source_display(&FileSource::New), (String::new(), String::new()));
+    }
+
     #[test]
     fn preview_is_isolated_and_commit_is_explicit() {
         let mut tracks = vec![track()];

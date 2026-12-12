@@ -288,6 +288,7 @@ struct PreviewState {
     waypoint_rows: Rc<VecModel<DesktopObject>>,
     rebuild_after: Option<Instant>,
     track_edit: Option<desktop_properties::TrackEdit>,
+    track_save: Option<std::sync::mpsc::Receiver<desktop_export::TrackSaveResult>>,
     waypoint_edit: Option<desktop_waypoint_properties::WaypointEdit>,
     waypoint_labels: desktop_waypoint_labels::LabelLayer,
 }
@@ -907,6 +908,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             edit.publish(&ui, None);
             ui.set_prop_waypoint(false);
             ui.set_prop_fill_page(false);
+            ui.set_prop_saving(false);
+            ui.set_prop_save_error("".into());
             ui.set_prop_error("".into());
             state.track_edit = Some(edit);
             ui.set_prop_active(true);
@@ -917,6 +920,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_edit_track_property(move |field, value| {
             let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_prop_saving() { return; }
+            ui.set_prop_save_error("".into());
             let mut state = state.borrow_mut();
             let Some(edit) = state.track_edit.as_mut() else { return; };
             let old_style = edit.render_style();
@@ -937,6 +942,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let autosave = autosave.clone();
         ui.on_finish_track_properties(move |apply| {
             let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_prop_saving() { return; }
             if apply && !ui.get_prop_error().is_empty() { return; }
             let mut state = state.borrow_mut();
             let Some(edit) = state.track_edit.take() else { return; };
@@ -952,6 +958,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state.invalidate_geometry(&ui);
             }
             ui.set_prop_active(false);
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        let export_kit = export_kit.clone();
+        ui.on_save_track_properties(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if !ui.get_prop_active() || ui.get_prop_waypoint() || ui.get_prop_saving()
+                || !ui.get_prop_error().is_empty() { return; }
+            let snapshot = {
+                let state = state.borrow();
+                state.track_edit.as_ref().and_then(|edit| edit.save_snapshot(&state.tracks))
+            };
+            let Some(snapshot) = snapshot else { return; };
+            let directory = export_kit.borrow().as_ref().and_then(|kit| {
+                let tracks = kit.join("10-Tracks");
+                if tracks.is_dir() { Some(tracks) } else if kit.is_dir() { Some(kit.clone()) } else { None }
+            });
+            ui.set_prop_save_error("".into());
+            ui.set_prop_saving(true);
+            // No RefCell borrow may survive a native modal dialog.
+            let destination = desktop_export::choose_track_destination(&ui, &snapshot.props.description, directory.as_deref());
+            match destination {
+                Ok(Some(path)) => match desktop_export::start_track_save(snapshot, path) {
+                    Ok(worker) => { state.borrow_mut().track_save = Some(worker); return; }
+                    Err(error) => ui.set_prop_save_error(format!("{}: {error}",
+                        if ui.get_english() { "Cannot start save" } else { "Не удалось запустить сохранение" }).into()),
+                },
+                Ok(None) => {},
+                Err(error) => ui.set_prop_save_error(error.into()),
+            }
+            ui.set_prop_saving(false);
         });
     }
     {
@@ -1187,6 +1226,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // viewport has not yet been laid out. Only this GUI thread installs data.
         importer.borrow_mut().poll(&ui, &mut preview_state.borrow_mut());
         exporter.borrow_mut().poll(&ui);
+        {
+            use std::sync::mpsc::TryRecvError;
+            let mut state = preview_state.borrow_mut();
+            let result = state.track_save.as_ref().map(|worker| worker.try_recv());
+            if let Some(result) = result.filter(|result| !matches!(result, Err(TryRecvError::Empty))) {
+                state.track_save = None;
+                ui.set_prop_saving(false);
+                match result {
+                    Ok(desktop_export::TrackSaveResult { path, result: Ok(()) }) => {
+                        let committed = state.track_edit.take().is_some_and(|edit| edit.commit_saved(&mut state.tracks));
+                        if committed {
+                            state.publish_list(&ui, true);
+                            ui.set_import_dirty(true);
+                            ui.set_session_save_status("".into());
+                            autosave.borrow_mut().request_soon();
+                            ui.set_export_status(format!("{}: {}", if ui.get_english() { "Saved" } else { "Сохранено" }, path.display()).into());
+                        } else {
+                            // A stale completion must never replace a different object.
+                            state.invalidate_geometry(&ui);
+                            ui.set_export_status(format!("{}: {}", if ui.get_english() { "File saved, but track changed; session not updated" } else { "Файл сохранён, но объект изменился; сессия не обновлена" }, path.display()).into());
+                        }
+                        ui.set_prop_active(false);
+                    }
+                    Ok(desktop_export::TrackSaveResult { path, result: Err(error) }) => {
+                        ui.set_prop_save_error(format!("{}: {}: {error}", if ui.get_english() { "Save failed" } else { "Ошибка сохранения" }, path.display()).into());
+                    }
+                    Err(_) => ui.set_prop_save_error((if ui.get_english() { "Save worker failed" } else { "Ошибка фоновой записи" }).into()),
+                }
+            }
+        }
         {
             let mut autosave = autosave.borrow_mut();
             autosave.poll(&ui);

@@ -5370,14 +5370,7 @@ impl App {
                         self.status = crate::tf!("msg_0390", path = path.display());
                         // remember_save_dir НЕ вызывать
                         if let Some(t_mut) = self.tracks.iter_mut().find(|t| t.id == track_id) {
-                            let t_m = Arc::make_mut(t_mut);
-                            if t_m.area.is_none() {
-                                t_m.source = domain::FileSource::File {
-                                    path: path.clone(),
-                                    read_only: false
-                                };
-                            }
-                            t_m.name = t_m.props.description.clone();
+                            properties::finish_track_save(Arc::make_mut(t_mut));
                         }
                         self.commit_track_properties_undo(t!("msg_0065"));
                         self.modal = None;

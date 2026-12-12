@@ -180,6 +180,62 @@ pub(crate) fn choose_destination(ui: &DesktopWindow, plan: &Plan, directory: Opt
     Ok(Some(path))
 }
 
+/// Properties Save is a single-track write, not the export-selection dialog.
+/// The file extension selects the encoder, as in Iced.
+pub(crate) fn choose_track_destination(ui: &DesktopWindow, name: &str, directory: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let english = ui.get_english();
+    let parent = ui.window().window_handle();
+    let mut dialog = rfd::FileDialog::new().set_parent(&parent)
+        .set_title(choose(english, "Save track", "Сохранить трек"))
+        .set_file_name(&format!("{name}.plt"))
+        .add_filter("OziExplorer (PLT)", &["plt"])
+        .add_filter("GPX", &["gpx"])
+        .add_filter("Guru Maps (MS)", &["ms"])
+        .add_filter("KML", &["kml"])
+        .add_filter("Garmin FIT", &["fit"]);
+    if let Some(dir) = directory { dialog = dialog.set_directory(dir); }
+    let Some(selected) = dialog.save_file() else { return Ok(None); };
+    let path = track_destination(selected.clone()).ok_or_else(||
+        choose(english, "Expected .plt, .gpx, .ms, .kml or .fit", "Ожидается .plt, .gpx, .ms, .kml или .fit").to_owned())?;
+    // Native dialogs confirm replacement of the selected path. If we added
+    // an extension, the final path may be different and needs confirmation.
+    if path != selected {
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let result = rfd::MessageDialog::new().set_parent(&parent)
+                    .set_level(rfd::MessageLevel::Warning)
+                    .set_title(choose(english, "Confirm save", "Подтверждение сохранения"))
+                    .set_description(&format!("{}\n{}", choose(english, "Replace this existing file?", "Перезаписать существующий файл?"), path.display()))
+                    .set_buttons(rfd::MessageButtons::OkCancel).show();
+                if result != rfd::MessageDialogResult::Ok { return Ok(None); }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        }
+    }
+    Ok(Some(path))
+}
+
+fn track_destination(mut path: PathBuf) -> Option<PathBuf> {
+    if path.extension().is_none() { path.set_extension("plt"); }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    matches!(ext.as_str(), "plt" | "gpx" | "ms" | "kml" | "fit").then_some(path)
+}
+
+pub(crate) struct TrackSaveResult {
+    pub(crate) path: PathBuf,
+    pub(crate) result: Result<(), geodata::Error>,
+}
+
+pub(crate) fn start_track_save(track: Arc<Track>, path: PathBuf) -> io::Result<Receiver<TrackSaveResult>> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::Builder::new().name("foxy-desktop-track-save".into()).spawn(move || {
+        let result = geodata::save_track_from_properties(&track, &path);
+        let _ = sender.send(TrackSaveResult { path, result });
+    })?;
+    Ok(receiver)
+}
+
 struct Completed {
     path: PathBuf,
     result: Result<Option<AppendStats>, geodata::Error>,
@@ -307,6 +363,35 @@ mod tests {
         let data = geodata::load_user_file(&path, &mut next_id).unwrap();
         PreviewState { next_id, tracks: data.tracks.into_iter().map(Arc::new).collect(),
             waypoints: data.waypoints.into_iter().map(Arc::new).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn track_properties_destination_supports_only_track_formats() {
+        assert_eq!(track_destination("file".into()), Some("file.plt".into()));
+        for ext in ["PLT", "gpx", "ms", "kml", "fit"] {
+            let path = PathBuf::from(format!("file.{ext}"));
+            assert_eq!(track_destination(path.clone()), Some(path));
+        }
+        assert!(track_destination("file.wpt".into()).is_none());
+        assert!(track_destination("file.foxy".into()).is_none());
+    }
+
+    #[test]
+    fn track_properties_worker_writes_snapshot_and_reports_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = sample(dir.path());
+        let mut snapshot = state.tracks[0].clone();
+        Arc::make_mut(&mut snapshot).props.description = "saved name".into();
+        let path = dir.path().join("out.gpx");
+        let done = start_track_save(snapshot.clone(), path.clone()).unwrap().recv().unwrap();
+        assert_eq!(done.path, path);
+        assert!(done.result.is_ok());
+        let mut id = 0;
+        let saved = geodata::load_user_file(&path, &mut id).unwrap();
+        assert_eq!(saved.tracks[0].name, "saved name");
+        assert_eq!(state.tracks[0].name, "Track");
+        let done = start_track_save(snapshot, dir.path().join("missing/out.gpx")).unwrap().recv().unwrap();
+        assert!(done.result.is_err());
     }
 
     #[test]

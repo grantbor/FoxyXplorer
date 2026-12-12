@@ -105,6 +105,14 @@ pub fn preview_track(tracks: &mut [Arc<Track>], id: u64, draft: &mut TrackProps)
     true
 }
 
+/// Update the model only after the properties exporter has succeeded.
+/// FileSource records provenance, not the last export destination.
+/// Preserve it for imported, new and special-area tracks alike.
+pub fn finish_track_save(track: &mut Track) {
+    if matches!(&track.source, FileSource::Synced { .. }) { return; }
+    track.name = track.props.description.clone();
+}
+
 #[derive(Debug, Clone)]
 pub enum WaypointPropertyEdit {
     Name(String),
@@ -190,6 +198,27 @@ mod tests {
             text_color: [0, 0, 0], bg_color: [0, 255, 255], category_code: None,
             azimuth: Some(45), timezone_id: Some("Europe/Moscow".into()), utc_offset_minutes: Some(180),
         })
+    }
+
+    #[test]
+    fn successful_save_preserves_provenance_and_updates_name() {
+        for source in [FileSource::New,
+            FileSource::File { path: "navigator/original.plt".into(), read_only: false },
+            FileSource::File { path: "tracker/original.fit".into(), read_only: true },
+            FileSource::Synced { path: "remote.plt".into() },
+        ] {
+            let mut item = track(1).as_ref().clone();
+            item.source = source.clone();
+            let old_name = item.name.clone();
+            item.props.description = "edited".into();
+            finish_track_save(&mut item);
+            assert_eq!(item.source, source);
+            if matches!(source, FileSource::Synced { .. }) {
+                assert_eq!(item.name, old_name);
+            } else {
+                assert_eq!(item.name, "edited");
+            }
+        }
     }
 
     #[test]

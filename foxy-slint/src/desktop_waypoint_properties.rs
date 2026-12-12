@@ -2,7 +2,7 @@
 use std::{rc::Rc, sync::Arc};
 use foxy_core::{coordinates::{format_decimal_pair, parse_search_coords}, domain::{FileSource, Waypoint}, properties::{self, WaypointPropertyEdit as Edit}, waypoint_categories};
 use slint::{SharedString, VecModel};
-use crate::{DesktopWindow, DesktopWaypointSwatch, desktop_properties::parse_rgb};
+use crate::{DesktopWindow, DesktopWaypointSwatch, desktop_properties::{parse_rgb, publish_source}};
 
 pub(crate) struct WaypointEdit {
     original: Arc<Waypoint>,
@@ -101,11 +101,7 @@ impl WaypointEdit {
     pub(crate) fn publish(&self, ui: &DesktopWindow) {
         let w = &self.preview;
         ui.set_prop_readonly(self.readonly());
-        let source = match &w.source {
-            FileSource::File { path, .. } | FileSource::Synced { path } => path.to_string_lossy().into_owned(),
-            FileSource::New => String::new(),
-        };
-        ui.set_prop_source(source.into());
+        publish_source(ui, &w.source);
         ui.set_wprop_name(w.name.as_str().into());
         ui.set_wprop_description(w.description.as_deref().unwrap_or("").into());
         ui.set_wprop_coordinates(format_decimal_pair(w.lat, w.lon).into());
