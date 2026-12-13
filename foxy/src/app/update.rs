@@ -191,40 +191,8 @@ fn new_user_waypoint(id: u64, name: String, lon: f64, lat: f64) -> domain::Waypo
     }
 }
 
-/// Screen-space rectangle membership. Alt+marquee must affect *only* enclosed
-/// items; everything outside the rectangle keeps its previous selection state.
-fn point_in_marquee(x: f32, y: f32, min_x: f32, max_x: f32, min_y: f32, max_y: f32) -> bool {
-    x >= min_x && x <= max_x && y >= min_y && y <= max_y
-}
-
-/// A track can cross the marquee without having any recorded vertex inside it.
-/// Liang-Barsky clipping tests the drawn line, including edge touches.
-fn line_intersects_marquee(
-    ax: f32, ay: f32, bx: f32, by: f32,
-    min_x: f32, max_x: f32, min_y: f32, max_y: f32,
-) -> bool {
-    if ![ax, ay, bx, by].iter().all(|v| v.is_finite()) {
-        return false;
-    }
-    let dx = bx - ax;
-    let dy = by - ay;
-    let mut enter: f32 = 0.0;
-    let mut exit: f32 = 1.0;
-    for (p, q) in [
-        (-dx, ax - min_x), (dx, max_x - ax),
-        (-dy, ay - min_y), (dy, max_y - ay),
-    ] {
-        if p == 0.0 {
-            if q < 0.0 { return false; }
-        } else {
-            let r = q / p;
-            if p < 0.0 { enter = enter.max(r); }
-            else { exit = exit.min(r); }
-            if enter > exit { return false; }
-        }
-    }
-    true
-}
+// Keep legacy f32 arithmetic, with the shared rectangle primitives.
+use foxy_core::map::spatial::{point_in_rect as point_in_marquee, line_intersects_rect_f32 as line_intersects_marquee};
 
 /// A selected kit (mapped or mapless) stages uploads in its 10-Tracks folder.
 fn ftp_kit_tracks_dir(kit: Option<&std::path::Path>) -> Option<PathBuf> {
@@ -1502,27 +1470,24 @@ impl App {
         let mx = self.cx + (p.x as f64 - sz.width as f64 / 2.0) * self.scale;
         let my = self.cy - (p.y as f64 - sz.height as f64 / 2.0) * self.scale;
 
-        let mut closest_pt = None;
-        let mut min_dist = 15.0;
+        let mut nearest = foxy_core::map::hit::NearestHit::new(foxy_core::map::hit::TRACK_VERTEX_HIT_RADIUS_PX);
 
         for track_id in &self.selection.tracks {
             if let Some(t) = self.tracks.iter().find(|t| t.id == *track_id && t.area.is_none()) {
-                let rect = QueryRect::around(Point::ORIGIN, 15.0);
+                let rect = QueryRect::around((0.0, 0.0), foxy_core::map::hit::TRACK_VERTEX_HIT_RADIUS_PX);
                 let transform = |(x, y): (f64, f64)| ((x - mx) / self.scale, (y - my) / self.scale);
                 self.tracks_cache.visit_candidates(self.perf.as_ref(), t, rect, &transform, false, |si, start, points| {
                     for (i, &q) in points.iter().enumerate() {
                         let (dx, dy) = transform(q);
                         let dist = (dx * dx + dy * dy).sqrt();
-                        if dist < min_dist {
-                            min_dist = dist;
-                            closest_pt = Some((*track_id, si, start + i));
-                        }
+                        nearest.consider(dist, (*track_id, si, start + i));
                     }
                     false
                 });
             }
         }
 
+        let closest_pt = nearest.finish();
         self.point_pressed_key = closest_pt;
         if closest_pt.is_none() {
             self.rubber_band_start = Some(p);
@@ -1548,18 +1513,14 @@ impl App {
         let hh = sz.height as f64 / 2.0;
 
         // 1. Ищем waypoint
-        let mut hit_wp = None;
-        for wp in &self.waypoints {
-            if !wp.visible { continue; }
-            let (mx, my) = merc_of(wp.lon, wp.lat);
-            let sx = (hw + (mx - self.cx) / self.scale) as f32;
-            let sy = (hh - (my - self.cy) / self.scale) as f32;
-            let dist = (p.x - sx).hypot(p.y - sy);
-            if dist < 20.0 {
-                hit_wp = Some(wp.id);
-                break;
-            }
-        }
+        let hit_wp = foxy_core::map::hit::waypoint_by_distance(
+            &self.waypoints, foxy_core::map::hit::WaypointHitOrder::FirstInSession, |wp| {
+                let (mx, my) = merc_of(wp.lon, wp.lat);
+                let sx = (hw + (mx - self.cx) / self.scale) as f32;
+                let sy = (hh - (my - self.cy) / self.scale) as f32;
+                Some(f64::from((p.x - sx).hypot(p.y - sy)))
+            },
+        ).map(|hit| hit.id);
 
         let ctrl = self.modifiers.control() || self.modifiers.command();
         let shift = self.modifiers.shift();
@@ -2109,6 +2070,7 @@ impl App {
 
     fn area_edit_press(&mut self, p: Point) {
         use crate::area::AreaDrag;
+        let handle_radius = foxy_core::map::hit::AREA_HANDLE_RADIUS_PX as f32;
         let size = self.last_bounds.get();
         let (cx, cy, scale) = (self.cx, self.cy, self.scale);
         let to_screen = |lon, lat| {
@@ -2121,7 +2083,7 @@ impl App {
         if let Some(draft) = &mut self.circle_draft {
             draft.dragging_edge = false;
             let center = to_screen(draft.center_lon, draft.center_lat);
-            if (p.x - center.x).hypot(p.y - center.y) <= 12.0 {
+            if (p.x - center.x).hypot(p.y - center.y) <= handle_radius {
                 drag = Some(AreaDrag::CircleCenter);
             } else {
                 draft.start_edge_drag(p, size, cx, cy, scale);
@@ -2129,7 +2091,7 @@ impl App {
         } else {
             let points: Vec<_> = self.ruler_points.iter().map(|&(lon, lat)| to_screen(lon, lat)).collect();
             let nearest = points.iter().enumerate().map(|(i, q)| (i, (p.x - q.x).hypot(p.y - q.y)))
-                .filter(|&(_, d)| d <= 12.0).min_by(|a, b| a.1.total_cmp(&b.1));
+                .filter(|&(_, d)| d <= handle_radius).min_by(|a, b| a.1.total_cmp(&b.1));
             let center_hit = crate::area::polygon_center_hit(&points, p);
             if center_hit && !self.modifiers.control() && !self.modifiers.command() && !self.modifiers.shift() {
                 drag = Some(AreaDrag::Body);
@@ -2142,7 +2104,7 @@ impl App {
                 let edge = (0..points.len()).map(|i| {
                     let (q, distance) = crate::area::nearest_on_segment(p, points[i], points[(i + 1) % points.len()]);
                     (i, q, distance)
-                }).filter(|&(_, _, d)| d <= 12.0).min_by(|a, b| a.2.total_cmp(&b.2));
+                }).filter(|&(_, _, d)| d <= handle_radius).min_by(|a, b| a.2.total_cmp(&b.2));
                 if let Some((i, q, _)) = edge {
                     self.ruler_points.insert(i + 1, to_geo(q));
                     drag = Some(AreaDrag::Vertex(i + 1));
@@ -6437,9 +6399,9 @@ impl App {
             (hw + (mx - self.cx) / self.scale) as f32,
             (hh - (my - self.cy) / self.scale) as f32,
         );
-        self.tracks_cache.hit_track_line(self, p, threshold, to_screen).or_else(|| self.tracks.iter().rev().find(|t|
-            t.visible && crate::area::hit_interior(t, p, sz, self.cx, self.cy, self.scale))
-            .map(|t| t.id))
+        self.tracks_cache.hit_track_line(self, p, threshold, to_screen).or_else(||
+            foxy_core::map::hit::area_by_contains(&self.tracks, |t|
+                crate::area::hit_interior(t, p, sz, self.cx, self.cy, self.scale)))
     }
 
     // =========================================================================

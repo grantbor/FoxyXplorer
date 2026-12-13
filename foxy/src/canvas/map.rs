@@ -127,18 +127,16 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
                 let (lon, lat) = crate::util::geo::lonlat_of(mx, my);
 
                 // --- Hit-test: waypoints (радиус 20 px) ---
-                let mut hit_wp = None;
-                let mut min_wp = 20.0_f32;
-                for wp in &self.app.waypoints {
-                    if !wp.visible { continue; }
-                    let (wmx, wmy) = crate::util::geo::merc_of(wp.lon, wp.lat);
-                    let sp = Point::new(
-                        hw + ((wmx - self.app.cx) / self.app.scale) as f32,
-                        hh - ((wmy - self.app.cy) / self.app.scale) as f32,
-                    );
-                    let d = (pos.x - sp.x).hypot(pos.y - sp.y);
-                    if d < min_wp { min_wp = d; hit_wp = Some(wp.id); }
-                }
+                let hit_wp = foxy_core::map::hit::waypoint_by_distance(
+                    &self.app.waypoints, foxy_core::map::hit::WaypointHitOrder::Nearest, |wp| {
+                        let (wmx, wmy) = crate::util::geo::merc_of(wp.lon, wp.lat);
+                        let sp = Point::new(
+                            hw + ((wmx - self.app.cx) / self.app.scale) as f32,
+                            hh - ((wmy - self.app.cy) / self.app.scale) as f32,
+                        );
+                        Some(f64::from((pos.x - sp.x).hypot(pos.y - sp.y)))
+                    },
+                ).map(|hit| hit.id);
 
                 // --- Hit-test: треки (радиус 15 px до линии или до точки) ---
                 let mut hit_track = None;
@@ -241,24 +239,16 @@ impl<'a> canvas::Program<Message> for MapProgram<'a> {
                 if let Some(id) = hit_track {
                     if let Some(t) = self.app.tracks.iter().find(|t| t.id == id) {
                         // Ищем ближайшую точку этого трека к клику (для "Разделить здесь")
-                        let mut best_seg = 0usize;
-                        let mut best_pt = 0usize;
-                        let mut best_d = f32::MAX;
-                        for (seg_idx, seg) in t.segments.iter().enumerate() {
-                            for (pt_idx, p) in seg.points.iter().enumerate() {
+                        let (best_seg,best_pt) = foxy_core::map::hit::nearest_source_vertex_by_distance(
+                            t, f64::from(f32::MAX), |p| {
                                 let (m, n) = crate::util::geo::merc_of(p.lon, p.lat);
                                 let sp = Point::new(
                                     hw + ((m - self.app.cx) / self.app.scale) as f32,
                                     hh - ((n - self.app.cy) / self.app.scale) as f32,
                                 );
-                                let d = (pos.x - sp.x).hypot(pos.y - sp.y);
-                                if d < best_d {
-                                    best_d = d;
-                                    best_seg = seg_idx;
-                                    best_pt = pt_idx;
-                                }
-                            }
-                        }
+                                f64::from((pos.x - sp.x).hypot(pos.y - sp.y))
+                            },
+                        ).map(|v| (v.segment,v.point)).unwrap_or((0,0));
 
                         let mut items = vec![
                             crate::ContextMenuItem::Label(t.name.clone()),

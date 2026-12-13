@@ -19,10 +19,7 @@ pub(crate) struct AreaEdit {
 /// The stored contour contains a closing point; the editor only exposes the
 /// actual vertices. Do not lose an actual last vertex on an unclosed input.
 pub(crate) fn vertices(track: &Track) -> Vec<(f64, f64)> {
-    let mut points: Vec<_> = track.segments.first().into_iter()
-        .flat_map(|seg| &seg.points).map(|p| (p.lon, p.lat)).collect();
-    if points.len() > 1 && points.first() == points.last() { points.pop(); }
-    points
+    foxy_core::map::hit::area_vertices(track)
 }
 
 /// Close exactly at the first point, with no duplicate closing vertex in the
@@ -83,21 +80,11 @@ pub(crate) fn polygon_center(points: &[Point]) -> Option<Point> {
 }
 
 pub(crate) fn polygon_center_hit(points: &[Point], p: Point) -> bool {
-    polygon_center(points).is_some_and(|center| (p.x - center.x).hypot(p.y - center.y) <= 8.0)
+    polygon_center(points).is_some_and(|center| (p.x - center.x).hypot(p.y - center.y) <= foxy_core::map::hit::POLYGON_CENTER_RADIUS_PX as f32)
 }
 
 pub(crate) fn contains(points: &[Point], p: Point) -> bool {
-    if points.len() < 3 { return false; }
-    let mut inside = false;
-    for i in 0..points.len() {
-        let a = points[i];
-        let b = points[(i + 1) % points.len()];
-        if (a.y > p.y) != (b.y > p.y)
-            && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
-            inside = !inside;
-        }
-    }
-    inside
+    foxy_core::map::hit::ring_contains_by(points.len(), |i| (points[i].x,points[i].y), (p.x,p.y))
 }
 
 #[cfg(test)]

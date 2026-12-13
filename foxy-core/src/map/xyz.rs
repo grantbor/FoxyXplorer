@@ -144,6 +144,63 @@ impl Projection {
     }
 }
 
+/// Project a geographic source point using the same domain as the XYZ camera.
+#[inline]
+pub fn project_world(lat: f64, lon: f64) -> Option<(f64, f64)> {
+    Camera::from_lat_lon(lat, lon, 0.0).map(Camera::world_position)
+}
+
+/// A contiguous run of original points. `first` is the index in the source
+/// segment, not a renumbered display vertex. No LOD or clipping is applied.
+pub struct SourceRun {
+    pub first: usize,
+    pub points: Vec<(f64, f64)>,
+}
+
+pub struct ProjectedSourceSegment {
+    pub runs: Vec<SourceRun>,
+    pub broken: bool,
+    pub skipped: usize,
+}
+
+/// The renderer closes only an unbroken run of at least three points,
+/// and never draws a closing chord across the antimeridian. Keep this
+/// predicate shared by scene assembly and source contour hit-testing.
+pub fn source_run_can_close(points: &[(f64, f64)], broken: bool) -> bool {
+    !broken && points.len() >= 3 && (points[0].0 - points[points.len()-1].0).abs() <= 0.5
+}
+
+/// Shared source projection for drawing and hit-testing. Break at invalid
+/// coordinates and at the antimeridian; never invent an intervening edge.
+pub fn project_source_segment(segment: impl IntoIterator<Item = (f64, f64)>) -> ProjectedSourceSegment {
+    let mut run: Vec<(f64, f64)> = Vec::new();
+    let mut first = 0;
+    let mut runs = Vec::new();
+    let mut broken = false;
+    let mut skipped = 0;
+    for (i, (lat, lon)) in segment.into_iter().enumerate() {
+        match project_world(lat, lon) {
+            Some(q) => {
+                if run.last().is_some_and(|last| (last.0 - q.0).abs() > 0.5) {
+                    runs.push(SourceRun { first, points: std::mem::take(&mut run) });
+                    broken = true;
+                }
+                if run.is_empty() { first = i; }
+                run.push(q);
+            }
+            None => {
+                skipped += 1;
+                broken = true;
+                if !run.is_empty() {
+                    runs.push(SourceRun { first, points: std::mem::take(&mut run) });
+                }
+            }
+        }
+    }
+    if !run.is_empty() { runs.push(SourceRun { first, points: run }); }
+    ProjectedSourceSegment { runs, broken, skipped }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Placement { pub id: TileId, pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
 

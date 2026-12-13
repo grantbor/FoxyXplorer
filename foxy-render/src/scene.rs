@@ -2,7 +2,7 @@
 //! transparent overlay. Scene assembly and drawing adapters use the shared
 //! foxy-render geometry preparation and display-only LOD. Editing continues
 //! to use the original session objects, not this projected scene.
-use foxy_core::map::xyz::{Camera, Viewport};
+use foxy_core::map::xyz::{Camera, Viewport, source_run_can_close};
 pub use crate::Raster;
 pub use crate::geometry::TRACK_LOD_PX;
 use crate::geometry::{Bounds, EdgeBlock, Point, ProjectedSegment, GRID_CLIP_PAD,
@@ -910,14 +910,14 @@ impl Geometry {
     fn add_segment(&mut self, segment: impl IntoIterator<Item = (f64, f64)>, style: Style, grid: bool) {
         let ProjectedSegment { runs, broken, skipped } = project_segment(segment);
         self.skipped += skipped;
-        for points in runs {
+        for run in runs {
+            let points = run.points;
             if points.len() == 1 {
                 self.markers.push(Marker { position: points[0], color: style.color, grid });
                 continue;
             }
             let Some(bounds) = Bounds::of(&points) else { continue; };
-            let closed = style.closed && !broken && points.len() >= 3
-                && (points[0].0 - points[points.len()-1].0).abs() <= 0.5;
+            let closed = style.closed && source_run_can_close(&points, broken);
             self.vertices += points.len();
             if grid { self.grid_parts += 1; }
             self.parts.push(Part { points, bounds, style: Style { closed, fill: if closed { style.fill } else { None }, ..style }, grid });

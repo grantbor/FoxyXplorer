@@ -528,24 +528,8 @@ impl WaypointAnchor {
     }
 }
 
-/// A source-vertex reference scoped to the supplied track version. Indices
-/// are NOT stable across structural edits: the caller must resolve them
-/// against its current revision. Never derive them from a simplified path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct VertexRef {
-    pub track_id: u64,
-    pub segment: usize,
-    pub point: usize,
-}
-
-/// Project one explicitly requested source vertex for a transient overlay.
-/// No LOD, no session mutation and no full-track traversal. Return logical
-/// pixels; the caller owns marker size, viewport clipping and styling.
-pub fn vertex_position(track: &Track, vertex: VertexRef, projection: Projection) -> Option<Point> {
-    if track.id != vertex.track_id || !track.visible { return None; }
-    let p = track.segments.get(vertex.segment)?.points.get(vertex.point)?;
-    Some(projection.world_to_screen(project(p.lat,p.lon)?))
-}
+// Compatibility API: source vertex references and projection live in core.
+pub use foxy_core::map::hit::{VertexRef, vertex_position};
 
 #[cfg(test)]
 mod tests {

@@ -1,7 +1,9 @@
 //! Display-only geometry preparation, independent of GUI and raster storage.
 //! World points are normalized Web Mercator; clipping takes screen points.
 //! Never use these simplified or clipped paths as editable source geometry.
-use foxy_core::map::xyz::{Camera, Viewport};
+use foxy_core::map::xyz::Viewport;
+pub use foxy_core::map::xyz::project_world as project;
+pub use foxy_core::map::xyz::{ProjectedSourceSegment as ProjectedSegment, project_source_segment as project_segment};
 
 pub type Point = (f64, f64);
 
@@ -26,42 +28,6 @@ impl Bounds {
     pub fn contains(self, (x,y): Point) -> bool {
         x >= self.min_x && x <= self.max_x && y >= self.min_y && y <= self.max_y
     }
-}
-
-#[inline]
-pub fn project(lat: f64, lon: f64) -> Option<Point> {
-    Camera::from_lat_lon(lat, lon, 0.0).map(Camera::world_position)
-}
-
-/// Project one source segment without joining across invalid points or the
-/// antimeridian. Runs keep source order; no editable vertex is modified.
-pub struct ProjectedSegment {
-    pub runs: Vec<Vec<Point>>,
-    pub broken: bool,
-    pub skipped: usize,
-}
-
-pub fn project_segment(segment: impl IntoIterator<Item = (f64, f64)>) -> ProjectedSegment {
-    // No phantom line between the two sides of the Mercator
-    // world, or across an unprojectable vertex. Broken polygons
-    // are drawn only as open lines in this experiment.
-    let mut run: Vec<Point> = Vec::new();
-    let mut runs = Vec::new();
-    let mut broken = false;
-    let mut skipped = 0;
-    for (lat, lon) in segment {
-        match project(lat, lon) {
-            Some(q) => {
-                if run.last().is_some_and(|last| (last.0 - q.0).abs() > 0.5) {
-                    runs.push(std::mem::take(&mut run)); broken = true;
-                }
-                run.push(q);
-            }
-            None => { skipped += 1; broken = true; if !run.is_empty() { runs.push(std::mem::take(&mut run)); } }
-        }
-    }
-    if !run.is_empty() { runs.push(run); }
-    ProjectedSegment { runs, broken, skipped }
 }
 
 // S3.4: simplify only display paths of open, non-grid tracks. Use f64 world
@@ -227,9 +193,10 @@ mod tests {
         let result = project_segment(source);
         assert!(result.broken);
         assert_eq!(result.skipped, 1);
-        assert_eq!(result.runs.iter().map(Vec::len).collect::<Vec<_>>(), vec![1,2,2]);
-        assert_eq!(result.runs[1][0], project(54.0, -179.0).unwrap());
-        assert_ne!(result.runs[2][0], result.runs[2][1]);
+        assert_eq!(result.runs.iter().map(|run| run.points.len()).collect::<Vec<_>>(), vec![1,2,2]);
+        assert_eq!(result.runs.iter().map(|run| run.first).collect::<Vec<_>>(), vec![0,1,4]);
+        assert_eq!(result.runs[1].points[0], project(54.0, -179.0).unwrap());
+        assert_ne!(result.runs[2].points[0], result.runs[2].points[1]);
         let valid = project_segment([(54.0, 83.0), (54.0, 84.0)]);
         assert!(!valid.broken);
         assert_eq!(valid.skipped, 0);

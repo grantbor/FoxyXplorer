@@ -8,33 +8,9 @@ use iced::{Color, Point, Rectangle, Renderer, Theme};
 use crate::util::geo::merc_of;
 use crate::{App, Message};
 
-// Cache bounds in the same coordinate system as the projected vertices. Blocks
-// contain consecutive EDGES, sharing one endpoint with the neighboring block.
-// This also retains a crossing edge whose two endpoints are off screen.
-const CULL_BLOCK_EDGES: usize = 128;
-
-#[derive(Clone, Copy, Debug)]
-struct ProjectedBounds {
-    min_x: f64,
-    max_x: f64,
-    min_y: f64,
-    max_y: f64,
-}
-
-impl ProjectedBounds {
-    fn of(points: &[(f64, f64)]) -> Option<Self> {
-        let &(x, y) = points.first()?;
-        let mut b = Self { min_x: x, max_x: x, min_y: y, max_y: y };
-        for &(x, y) in points {
-            if !x.is_finite() || !y.is_finite() { return None; }
-            b.min_x = b.min_x.min(x);
-            b.max_x = b.max_x.max(x);
-            b.min_y = b.min_y.min(y);
-            b.max_y = b.max_y.max(y);
-        }
-        Some(b)
-    }
-}
+use foxy_core::map::spatial::{CULL_BLOCK_EDGES, ProjectedBounds, SegmentIndex};
+use foxy_core::map::hit::NearestHit;
+pub(crate) use foxy_core::map::spatial::QueryRect;
 
 #[derive(Clone, Copy)]
 struct CullView {
@@ -147,41 +123,27 @@ impl LodTree {
     }
 }
 
-struct CullBlock {
-    range: Range<usize>,
-    bounds: ProjectedBounds,
-    lod: OnceCell<LodTree>,
-}
-
 struct SegmentCull {
-    bounds: Option<ProjectedBounds>,
-    blocks: Vec<CullBlock>,
+    spatial: SegmentIndex,
+    block_lod: Vec<OnceCell<LodTree>>,
     lod: OnceCell<LodTree>, // short segments have no separate culling blocks
 }
 
 impl SegmentCull {
     fn new(points: &[(f64, f64)]) -> Self {
-        let bounds = ProjectedBounds::of(points);
-        let mut blocks = Vec::new();
-        if bounds.is_some() && points.len() > CULL_BLOCK_EDGES + 1 {
-            for start in (0..points.len() - 1).step_by(CULL_BLOCK_EDGES) {
-                let end = (start + CULL_BLOCK_EDGES + 1).min(points.len());
-                // The complete segment has already been checked for finiteness.
-                let bounds = ProjectedBounds::of(&points[start..end]).unwrap();
-                blocks.push(CullBlock { range: start..end, bounds, lod: OnceCell::new() });
-            }
-        }
-        Self { bounds, blocks, lod: OnceCell::new() }
+        let spatial = SegmentIndex::new(points);
+        let block_lod = (0..spatial.blocks.len()).map(|_| OnceCell::new()).collect();
+        Self { spatial, block_lod, lod: OnceCell::new() }
     }
 
     fn visible_ranges(&self, len: usize, view: CullView, whole_path: bool) -> Vec<Range<usize>> {
         if len < 2 { return Vec::new(); }
-        if self.bounds.is_some_and(|b| !view.overlaps(b)) { return Vec::new(); }
+        if self.spatial.bounds.is_some_and(|b| !view.overlaps(b)) { return Vec::new(); }
         // Closed polygons and patterned strokes retain their complete path if
         // potentially visible. Never alter winding, closure or dash phase.
-        if whole_path || self.blocks.is_empty() { return vec![0..len]; }
+        if whole_path || self.spatial.blocks.is_empty() { return vec![0..len]; }
         let mut runs: Vec<Range<usize>> = Vec::new();
-        for block in &self.blocks {
+        for block in &self.spatial.blocks {
             if !view.overlaps(block.bounds) { continue; }
             if let Some(last) = runs.last_mut() {
                 if last.end - 1 == block.range.start {
@@ -201,11 +163,11 @@ impl SegmentCull {
             run.for_each(emit);
             return;
         };
-        if self.bounds.is_none() {
+        if self.spatial.bounds.is_none() {
             run.for_each(emit);
             return;
         }
-        if self.blocks.is_empty() {
+        if self.spatial.blocks.is_empty() {
             // A short segment has one cached tree, for its complete range.
             if run.start != 0 || run.end != points.len() {
                 run.for_each(emit);
@@ -225,8 +187,8 @@ impl SegmentCull {
         let first = run.start / CULL_BLOCK_EDGES;
         let last = (run.end - 2) / CULL_BLOCK_EDGES;
         emit(run.start);
-        for block in &self.blocks[first..=last] {
-            let tree = block.lod.get_or_init(|| LodTree::new(&points[block.range.clone()]));
+        for (block, lod) in self.spatial.blocks[first..=last].iter().zip(&self.block_lod[first..=last]) {
+            let tree = lod.get_or_init(|| LodTree::new(&points[block.range.clone()]));
             tree.visit_tail(block.range.start, tolerance2, &mut emit);
         }
     }
@@ -280,61 +242,17 @@ impl ProjectionCache {
     }
 }
 
-// A query rectangle in the caller's coordinate system (screen pixels or
-// cursor-relative pixels). Use the caller's original transform, preserving
-// its rounding and exact final hit tests.
-#[derive(Clone, Copy)]
-pub(crate) struct QueryRect {
-    pub(crate) min_x: f64,
-    pub(crate) max_x: f64,
-    pub(crate) min_y: f64,
-    pub(crate) max_y: f64,
-}
-
-impl QueryRect {
-    pub(crate) fn around(p: Point, radius: f32) -> Self {
-        let (x, y, r) = (p.x as f64, p.y as f64, radius as f64);
-        Self { min_x: x - r, max_x: x + r, min_y: y - r, max_y: y + r }
-    }
-
-    fn overlaps(self, b: ProjectedBounds, transform: &impl Fn((f64, f64)) -> (f64, f64)) -> bool {
-        let (ax, ay) = transform((b.min_x, b.min_y));
-        let (bx, by) = transform((b.max_x, b.max_y));
-        if ![ax, ay, bx, by, self.min_x, self.max_x, self.min_y, self.max_y]
-            .iter().all(|v| v.is_finite()) { return true; }
-        // Conservative rounding allowance for the existing f32 edge tests,
-        // including cancellation when the endpoints are far off screen.
-        let pad = 1.0 + 8.0 * f32::EPSILON as f64 * ax.abs().max(ay.abs()).max(bx.abs()).max(by.abs());
-        ax.min(bx) <= self.max_x + pad && ax.max(bx) >= self.min_x - pad
-            && ay.min(by) <= self.max_y + pad && ay.max(by) >= self.min_y - pad
-    }
-
-    fn contains(self, x: f64, y: f64) -> bool {
-        x >= self.min_x && x <= self.max_x && y >= self.min_y && y <= self.max_y
-    }
-}
-
-// Reuse the spatial blocks of the render cache, but always query ORIGINAL
-// vertices and edges, never LOD. Visit in original segment/point order.
-// A true callback result stops traversal. Shared endpoints are visited only
-// once for point queries; edge queries keep them to retain crossing edges.
+// The shared spatial index visits the same original points and blocks;
+// preserve the legacy adapter's transform, f32 margin and traversal order.
 fn visit_spatial_candidates(
     segments: &[Vec<(f64, f64)>], culling: &[SegmentCull], rect: QueryRect,
     transform: &impl Fn((f64, f64)) -> (f64, f64), edges: bool,
     mut visit: impl FnMut(usize, usize, &[(f64, f64)]) -> bool,
 ) -> bool {
     for (si, (points, cull)) in segments.iter().zip(culling).enumerate() {
-        if points.is_empty() || (edges && points.len() < 2) { continue; }
-        if cull.bounds.is_some_and(|b| !rect.overlaps(b, transform)) { continue; }
-        if cull.blocks.is_empty() {
-            if visit(si, 0, points) { return true; }
-            continue;
-        }
-        for block in &cull.blocks {
-            if !rect.overlaps(block.bounds, transform) { continue; }
-            let start = block.range.start + if !edges && block.range.start != 0 { 1 } else { 0 };
-            if visit(si, start, &points[start..block.range.end]) { return true; }
-        }
+        if cull.spatial.visit_candidates(points, edges,
+            |b| rect.overlaps_legacy(b, transform),
+            |start, points| visit(si, start, points)) { return true; }
     }
     false
 }
@@ -399,10 +317,8 @@ impl TrackRenderCache {
         for (points, cull) in segments.iter().zip(culling) {
             if points.is_empty() { continue; }
             has_points = true;
-            if let Some(b) = cull.bounds {
-                let (ax, ay) = transform((b.min_x, b.min_y));
-                let (bx, by) = transform((b.max_x, b.max_y));
-                if !rect.contains(ax, ay) || !rect.contains(bx, by) { return false; }
+            if let Some(b) = cull.spatial.bounds {
+                if !rect.contains_bounds(b, transform) { return false; }
             } else if !points.iter().all(|&p| { let (x, y) = transform(p); rect.contains(x, y) }) {
                 return false;
             }
@@ -414,21 +330,20 @@ impl TrackRenderCache {
         &self, app: &App, p: Point, threshold: f32,
         to_screen: impl Fn((f64, f64)) -> Point,
     ) -> Option<u64> {
-        let mut best = None;
-        let mut distance = threshold;
-        let rect = QueryRect::around(p, threshold);
+        let mut nearest = NearestHit::new(f64::from(threshold));
+        let rect = QueryRect::around((p.x as f64, p.y as f64), threshold as f64);
         let transform = |q| { let q = to_screen(q); (q.x as f64, q.y as f64) };
         for track in &app.tracks {
             if !track.visible { continue; }
             self.visit_candidates(app.perf.as_ref(), track, rect, &transform, true, |_, _, points| {
                 for edge in points.windows(2) {
                     let d = crate::util::geo::dist_to_segment(p, to_screen(edge[0]), to_screen(edge[1]));
-                    if d < distance { distance = d; best = Some(track.id); }
+                    nearest.consider(f64::from(d), track.id);
                 }
                 false
             });
         }
-        best
+        nearest.finish()
     }
 
     fn colors(&self, app: &App) -> Ref<'_, HashMap<u64, [u8; 3]>> {
@@ -1841,7 +1756,7 @@ mod render_lod_tests {
         let cull = SegmentCull::new(&points);
         let got = indices(&cull, &points, 0..n, 10.0);
         assert_eq!(got, vec![0, 128, 256, 384, n - 1]);
-        assert!(cull.blocks.iter().all(|block| block.lod.get().is_some()));
+        assert!(cull.block_lod.iter().all(|lod| lod.get().is_some()));
         assert_eq!(indices(&cull, &points, 128..257, 10.0), vec![128, 256]);
     }
 
@@ -1906,7 +1821,7 @@ mod render_lod_tests {
         assert_eq!(retained[1].first(), Some(&640));
         assert_eq!(retained[1].last(), Some(&(n - 1)));
         assert!(retained[0].contains(&1) && retained[1].contains(&(n - 2)));
-        assert!(cull.blocks[1..5].iter().all(|block| block.lod.get().is_none()));
+        assert!(cull.block_lod[1..5].iter().all(|lod| lod.get().is_none()));
     }
 }
 

@@ -3,9 +3,10 @@
 use iced::{Point, Size};
 use crate::util::geo::{lonlat_of, merc_of};
 
-const EARTH_RADIUS_M: f64 = 6_371_000.0;
-const RING_STEPS: usize = 128;
-const EDGE_TOLERANCE_PX: f32 = 12.0;
+use foxy_core::map::hit::{circle_ring, circle_area_m2, AREA_HANDLE_RADIUS_PX};
+#[cfg(test)]
+use foxy_core::map::hit::CIRCLE_RING_STEPS as RING_STEPS;
+const EDGE_TOLERANCE_PX: f32 = AREA_HANDLE_RADIUS_PX as f32;
 
 #[derive(Debug, Clone)]
 pub(crate) struct CircleDraft {
@@ -47,30 +48,12 @@ impl CircleDraft {
     }
 
     pub fn area_m2(&self) -> f64 {
-        4.0 * std::f64::consts::PI * EARTH_RADIUS_M.powi(2)
-            * (self.radius_m / (2.0 * EARTH_RADIUS_M)).sin().powi(2)
+        circle_area_m2(self.radius_m)
     }
 
     /// Clockwise geodesic destinations, closing at exactly the first point.
     pub fn ring(&self) -> Vec<(f64, f64)> {
-        if self.radius_m < 1.0 { return Vec::new(); }
-        let lat0 = self.center_lat.to_radians();
-        let lon0 = self.center_lon.to_radians();
-        let distance = self.radius_m / EARTH_RADIUS_M;
-        let mut result = Vec::with_capacity(RING_STEPS + 1);
-        for i in 0..RING_STEPS {
-            let angle = i as f64 * std::f64::consts::TAU / RING_STEPS as f64;
-            let lat = (lat0.sin() * distance.cos()
-                + lat0.cos() * distance.sin() * angle.cos()).clamp(-1.0, 1.0).asin();
-            let dl = (angle.sin() * distance.sin() * lat0.cos())
-                .atan2(distance.cos() - lat0.sin() * lat.sin());
-            // Keep longitudes unwrapped about the centre, including at the dateline.
-            let lon = (lon0 + dl).to_degrees();
-            // Mercator cannot represent a pole; protect the preview and output.
-            result.push((lon, lat.to_degrees().clamp(-85.051_128_78, 85.051_128_78)));
-        }
-        result.push(result[0]);
-        result
+        circle_ring(self.center_lon,self.center_lat,self.radius_m)
     }
 
     /// Closest position ON the circle outline, provided the pointer is close enough
