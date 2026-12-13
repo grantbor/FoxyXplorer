@@ -229,6 +229,65 @@ pub fn source_needs_simplification(source: &FileSource) -> bool {
     }
 }
 
+/// Only interior points can split a segment into two with a shared fix.
+pub fn can_split_segment_at_shared_point(segments: &[TrackSegment], seg: usize, point: usize) -> bool {
+    segments.get(seg).is_some_and(|s| point > 0 && point < s.points.len().saturating_sub(1))
+}
+
+/// Split one segment, preserving the complete original boundary fix on both
+/// sides (including time and receiver measurements). Other segments are untouched.
+pub fn split_segment_at_shared_point(segments: &mut Vec<TrackSegment>, seg: usize, point: usize) -> bool {
+    if !can_split_segment_at_shared_point(segments, seg, point) { return false; }
+    let segment = &mut segments[seg];
+    let boundary = segment.points[point].clone();
+    let mut right = segment.points.split_off(point + 1);
+    right.insert(0, boundary);
+    segments.insert(seg + 1, TrackSegment { points: right });
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentStitchError {
+    NotAdjacent,
+    MissingSegment,
+    NotLastPoint,
+    NotFirstPoint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SegmentStitch {
+    pub distance_m: f64,
+    pub deduplicated: bool,
+}
+
+/// Validate two selected endpoints in source order. Never jump across empty
+/// segments. Preserve the legacy strict 1.5 m deduplication threshold.
+pub fn inspect_segment_stitch(segments: &[TrackSegment], a: (usize, usize), b: (usize, usize))
+    -> Result<SegmentStitch, SegmentStitchError>
+{
+    use SegmentStitchError::*;
+    if a.0.checked_add(1) != Some(b.0) { return Err(NotAdjacent); }
+    let left = segments.get(a.0).ok_or(MissingSegment)?;
+    let right = segments.get(b.0).ok_or(MissingSegment)?;
+    if left.points.len().checked_sub(1) != Some(a.1) { return Err(NotLastPoint); }
+    if b.1 != 0 { return Err(NotFirstPoint); }
+    let first = right.points.first().ok_or(MissingSegment)?;
+    let last = &left.points[a.1];
+    let distance_m = haversine_m(last.lat, last.lon, first.lat, first.lon);
+    Ok(SegmentStitch { distance_m, deduplicated: distance_m < 1.5 })
+}
+
+/// Stitch differs from Join: only the second boundary fix is removed if
+/// the endpoints are close enough. The first fix is retained unchanged.
+pub fn stitch_segments_at_points(segments: &mut Vec<TrackSegment>, a: (usize, usize), b: (usize, usize))
+    -> Result<SegmentStitch, SegmentStitchError>
+{
+    let result = inspect_segment_stitch(segments, a, b)?;
+    let right = segments.remove(b.0);
+    segments[a.0].points.extend(right.points.into_iter().skip(if result.deduplicated { 1 } else { 0 }));
+    Ok(result)
+}
+
 /// Remove zero-based point indices from their original segments.
 ///
 /// With `leave_gap = true`, every contiguous run of retained points becomes a

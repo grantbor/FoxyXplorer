@@ -1,5 +1,5 @@
-// D6.3c: a separate read-only window. ListView creates only visible rows;
-// the Rust Model supplies their text on demand from the shared TrackTable.
+// D6.3e.3: source selection, structural commands and shared history shortcuts.
+// ListView virtualizes rows; the Rust Model formats source data on demand.
 import { Button, ListView, Palette } from "std-widgets.slint";
 
 export struct TrackListRow {
@@ -17,6 +17,8 @@ export struct TrackListRow {
     hdop-colored: bool,
     hdop-light: color,
     hdop-dark: color,
+    hdop-selected-light: color,
+    hdop-selected-dark: color,
 }
 
 component TrackCell inherits Rectangle {
@@ -38,35 +40,43 @@ component TrackCell inherits Rectangle {
     Rectangle { x: parent.width - 1px; y: 0px; width: 1px; height: parent.height; background: Palette.border; }
 }
 
-// Header and body use exactly the same column component and fixed widths.
-// Total width is 1024 logical px. The header scrolls with the body in X only.
+// Header and body share the same column proportions and content width.
+// 1024 logical px is the minimum readable width; wider views fill the space.
 component TrackListCells inherits Rectangle {
     in property <TrackListRow> data;
     in property <bool> heading;
     in property <bool> dark-mode;
-    width: 1024px;
+    in property <bool> selected;
+    in property <bool> active;
+    property <brush> row-foreground: root.heading ? Palette.alternate-foreground :
+        (root.selected ? (root.dark-mode ? #ffffff : #142338) : Palette.foreground);
+    preferred-width: 1024px;
     height: 24px;
-    background: root.heading ? Palette.alternate-background : (root.dark-mode ? #202020 : #fafafa);
-    HorizontalLayout {
-        spacing: 0px;
-        TrackCell { width: 76px; value: root.data.number; heading: root.heading; }
-        TrackCell { width: 54px; value: root.data.section; heading: root.heading; }
-        TrackCell { width: 112px; value: root.data.latitude; heading: root.heading; }
-        TrackCell { width: 116px; value: root.data.longitude; heading: root.heading; }
-        TrackCell { width: 86px; value: root.data.elevation; heading: root.heading; }
-        TrackCell { width: 112px; value: root.data.date; heading: root.heading; }
-        TrackCell { width: 96px; value: root.data.time; heading: root.heading; }
-        TrackCell { width: 100px; value: root.data.distance; heading: root.heading; }
-        TrackCell { width: 90px; value: root.data.calculated-speed; heading: root.heading; }
-        TrackCell { width: 106px; value: root.data.gps-speed; heading: root.heading; }
-        TrackCell {
-            width: 76px; value: root.data.hdop; heading: root.heading;
-            foreground: !root.heading && root.data.hdop-colored ?
-                (root.dark-mode ? root.data.hdop-dark : root.data.hdop-light) :
-                (root.heading ? Palette.alternate-foreground : Palette.foreground);
-        }
+    background: root.heading ? Palette.alternate-background :
+        (root.selected ? (root.dark-mode ? #283e5c : #dceaff) : (root.dark-mode ? #202020 : #fafafa));
+    TrackCell { x: root.width * 0 / 1024; y: 0px; height: root.height; width: root.width * 76 / 1024; value: root.data.number; heading: root.heading; foreground: root.row-foreground; }
+    TrackCell { x: root.width * 76 / 1024; y: 0px; height: root.height; width: root.width * 54 / 1024; value: root.data.section; heading: root.heading; foreground: root.row-foreground; }
+    TrackCell { x: root.width * 130 / 1024; y: 0px; height: root.height; width: root.width * 112 / 1024; value: root.data.latitude; heading: root.heading; foreground: root.row-foreground; }
+    TrackCell { x: root.width * 242 / 1024; y: 0px; height: root.height; width: root.width * 116 / 1024; value: root.data.longitude; heading: root.heading; foreground: root.row-foreground; }
+    TrackCell { x: root.width * 358 / 1024; y: 0px; height: root.height; width: root.width * 86 / 1024; value: root.data.elevation; heading: root.heading; foreground: root.row-foreground; }
+    TrackCell { x: root.width * 444 / 1024; y: 0px; height: root.height; width: root.width * 112 / 1024; value: root.data.date; heading: root.heading; foreground: root.row-foreground; }
+    TrackCell { x: root.width * 556 / 1024; y: 0px; height: root.height; width: root.width * 96 / 1024; value: root.data.time; heading: root.heading; foreground: root.row-foreground; }
+    TrackCell { x: root.width * 652 / 1024; y: 0px; height: root.height; width: root.width * 100 / 1024; value: root.data.distance; heading: root.heading; foreground: root.row-foreground; }
+    TrackCell { x: root.width * 752 / 1024; y: 0px; height: root.height; width: root.width * 90 / 1024; value: root.data.calculated-speed; heading: root.heading; foreground: root.row-foreground; }
+    TrackCell { x: root.width * 842 / 1024; y: 0px; height: root.height; width: root.width * 106 / 1024; value: root.data.gps-speed; heading: root.heading; foreground: root.row-foreground; }
+    TrackCell {
+        x: root.width * 948 / 1024; y: 0px; height: root.height; width: root.width * 76 / 1024; value: root.data.hdop; heading: root.heading;
+        foreground: !root.heading && root.data.hdop-colored ?
+            (root.selected ? (root.dark-mode ? root.data.hdop-selected-dark : root.data.hdop-selected-light)
+                           : (root.dark-mode ? root.data.hdop-dark : root.data.hdop-light)) : root.row-foreground;
     }
     Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: Palette.border; }
+    Rectangle {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        visible: root.active && !root.heading;
+        background: transparent; border-width: 1px;
+        border-color: root.dark-mode ? #79b4ff : #2766b0;
+    }
 }
 
 export component TrackListWindow inherits Window {
@@ -74,14 +84,54 @@ export component TrackListWindow inherits Window {
     preferred-width: 1120px;
     preferred-height: 600px;
     min-width: 520px;
-    min-height: 260px;
+    min-height: 320px;
     background: Palette.background;
     in property <bool> english;
     in property <bool> dark-mode;
     in property <string> track-name;
     in property <string> statistics;
     in property <[TrackListRow]> rows;
+    // Model revision changes on source replacement or history restore. Selection revision
+    // invalidates visible bindings without rebuilding rows or the ListView.
+    in property <string> model-revision;
+    in property <int> selection-revision;
+    in property <int> selected-count;
+    in property <int> anchor-row: -1;
+    in property <bool> can-split;
+    in property <bool> can-stitch;
+    in property <bool> can-break-links;
+    in property <bool> can-join-links;
+    in property <bool> can-delete-points;
+    in property <bool> can-select-outside-grid;
+    in property <bool> protected-track;
+    in property <bool> interaction-blocked;
+    in property <string> edit-status;
+    out property <length> scroll-x: body.content-x;
+    out property <length> scroll-y: body.content-y;
+    // 0 Split, 1 Stitch, 2 Break, 3 Join, 4 Delete, 5 Delete and split.
+    callback edit-action(string, int);
+    // Same application-wide history as the main window, not a local stack.
+    callback history-action(string, bool);
+    pure callback row-is-selected(int, int) -> bool;
+    // action: 0 click, 1 up, 2 down, 3 select all, 4 clear global selection, 5 outside grid.
+    callback row-action(string, int, int, bool, bool);
     callback close-table();
+    callback reveal-row(int, bool);
+    reveal-row(row, center) => {
+        if (row >= 0 && row < root.rows.length) {
+            if (center) {
+                // All rows have the same height, so a direct virtual-list
+                // offset is sufficient. ensure-row-visible queues a later
+                // edge-aligned seek that would override this centering.
+                body.content-y = -min(max(0px, row * 24px - (body.visible-height - 24px) / 2),
+                    max(0px, root.rows.length * 24px - body.visible-height));
+            } else {
+                body.ensure-row-visible(row, ScrollBehavior.instant);
+            }
+        }
+    }
+    callback focus-table();
+    focus-table => { table-keys.focus(); }
     init => { Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light; }
     changed dark-mode => { Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light; }
     forward-focus: table-keys;
@@ -90,12 +140,59 @@ export component TrackListWindow inherits Window {
         body.content-x = 0px;
         body.content-y = 0px;
     }
+    // On same-track geometry replacement keep the location, clamped to the
+    // new data bounds. Opening a different track still resets both axes.
+    callback restore-scroll(length, length);
+    restore-scroll(x, y) => {
+        body.content-x = min(0px, max(x, body.visible-width - body.content-width));
+        body.content-y = min(0px, max(y, body.visible-height - root.rows.length * 24px));
+    }
     table-keys := FocusScope {
+        x: 0px; y: 0px;
+        width: root.width; height: root.height;
         key-pressed(event) => {
             if (event.text == Key.Escape) { root.close-table(); return accept; }
+            // Scrolling and closing remain possible; no source selection or
+            // edit/history gestures through a parent's modal operation.
+            if (root.interaction-blocked) { return reject; }
+            if (!event.modifiers.alt && (event.text == Key.UpArrow || event.text == Key.DownArrow)) {
+                root.row-action(root.model-revision, event.text == Key.UpArrow ? 1 : 2, -1, false, event.modifiers.shift);
+                return accept;
+            }
+            if ((event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt) {
+                if (event.text == "z" || event.text == "Z" || event.text == "я" || event.text == "Я") {
+                    if (!event.repeat) { root.history-action(root.model-revision, event.modifiers.shift); }
+                    return accept;
+                }
+                if (!event.modifiers.shift && (event.text == "y" || event.text == "Y" || event.text == "н" || event.text == "Н")) {
+                    if (!event.repeat) { root.history-action(root.model-revision, true); }
+                    return accept;
+                }
+            }
+            if (event.modifiers.alt && !event.modifiers.control && !event.modifiers.meta && !event.modifiers.shift) {
+                if (event.text == Key.Delete) {
+                    if (!event.repeat && root.can-break-links) { root.edit-action(root.model-revision, 2); }
+                    return accept;
+                }
+                if (event.text == Key.Backspace) {
+                    if (!event.repeat && root.can-join-links) { root.edit-action(root.model-revision, 3); }
+                    return accept;
+                }
+            }
+            if ((event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt && !event.modifiers.shift) {
+                if (event.text == "a" || event.text == "A" || event.text == "ф" || event.text == "Ф") {
+                    if (!event.repeat) { root.row-action(root.model-revision, 3, -1, false, false); }
+                    return accept;
+                }
+                if (event.text == "d" || event.text == "D" || event.text == "в" || event.text == "В") {
+                    if (!event.repeat) { root.row-action(root.model-revision, 4, -1, false, false); }
+                    return accept;
+                }
+            }
             return reject;
         }
         VerticalLayout {
+            width: parent.width; height: parent.height;
             padding: 8px;
             spacing: 5px;
             Text {
@@ -108,10 +205,12 @@ export component TrackListWindow inherits Window {
             // the sole repeater of rows and uses the lazy Rust Model.
             Rectangle {
                 height: 30px;
+                horizontal-stretch: 1; min-width: 0px;
                 clip: true;
                 background: Palette.alternate-background;
                 TrackListCells {
                     x: body.content-x; y: 0px; height: parent.height;
+                    width: body.content-width;
                     heading: true; dark-mode: root.dark-mode;
                     data: {
                         number: "#", section: root.english ? "Seg" : "Сег",
@@ -123,6 +222,7 @@ export component TrackListWindow inherits Window {
                         calculated-speed: root.english ? "KPH" : "Км/ч",
                         gps-speed: root.english ? "GPS km/h" : "GPS км/ч", hdop: "HDOP",
                         hdop-colored: false, hdop-light: #000000, hdop-dark: #ffffff,
+                        hdop-selected-light: #000000, hdop-selected-dark: #ffffff,
                     };
                 }
                 // Match the visible content width even when a vertical
@@ -135,13 +235,46 @@ export component TrackListWindow inherits Window {
             }
             body := ListView {
                 vertical-stretch: 1;
+                horizontal-stretch: 1;
                 min-height: 60px;
                 min-width: 0px;
-                content-width: 1024px;
+                content-width: max(1024px, self.visible-width);
                 mouse-drag-pan-enabled: false;
-                for item in root.rows : TrackListCells {
-                    data: item;
-                    dark-mode: root.dark-mode;
+                for item[index] in root.rows : Rectangle {
+                    width: body.content-width; height: 24px;
+                    TrackListCells {
+                        x: 0px; y: 0px; width: parent.width; height: parent.height;
+                        data: item;
+                        dark-mode: root.dark-mode;
+                        selected: root.row-is-selected(index, root.selection-revision);
+                        active: index == root.anchor-row;
+                    }
+                    TouchArea {
+                        x: 0px; y: 0px; width: parent.width; height: parent.height;
+                        enabled: !root.interaction-blocked;
+                        property <string> pressed-revision;
+                        property <int> pressed-row: -1;
+                        property <bool> click-ctrl;
+                        property <bool> click-shift;
+                        pointer-event(event) => {
+                            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                table-keys.focus();
+                                self.pressed-row = index;
+                                self.pressed-revision = root.model-revision;
+                                self.click-ctrl = event.modifiers.control || event.modifiers.meta;
+                                self.click-shift = event.modifiers.shift;
+                            } else if (event.kind == PointerEventKind.cancel) {
+                                self.pressed-row = -1;
+                            }
+                        }
+                        scroll-event(event) => { return reject; }
+                        clicked => {
+                            if (!root.interaction-blocked && self.pressed-row == index && self.pressed-revision == root.model-revision) {
+                                root.row-action(self.pressed-revision, 0, index, self.click-ctrl, self.click-shift);
+                            }
+                            self.pressed-row = -1;
+                        }
+                    }
                 }
             }
             if root.rows.length == 0 : Text {
@@ -149,10 +282,35 @@ export component TrackListWindow inherits Window {
                 color: Palette.foreground;
             }
             HorizontalLayout {
+                spacing: 5px;
+                Button { text: root.english ? "Split" : "Разделить"; enabled: root.can-split;
+                    clicked => { root.edit-action(root.model-revision, 0); root.focus-table(); } }
+                Button { text: root.english ? "Stitch" : "Сшить"; enabled: root.can-stitch;
+                    clicked => { root.edit-action(root.model-revision, 1); root.focus-table(); } }
+                Button { text: root.english ? "Break" : "Разорвать"; enabled: root.can-break-links;
+                    clicked => { root.edit-action(root.model-revision, 2); root.focus-table(); } }
+                Button { text: root.english ? "Join" : "Соединить"; enabled: root.can-join-links;
+                    clicked => { root.edit-action(root.model-revision, 3); root.focus-table(); } }
+            }
+            HorizontalLayout {
+                spacing: 5px;
+                Button { text: root.english ? "Delete" : "Удалить"; enabled: root.can-delete-points;
+                    clicked => { root.edit-action(root.model-revision, 4); root.focus-table(); } }
+                Button { text: root.english ? "Delete and split" : "Удалить с разрывом"; enabled: root.can-delete-points;
+                    clicked => { root.edit-action(root.model-revision, 5); root.focus-table(); } }
+                Button { text: root.english ? "Outside grid" : "Вне сетки"; enabled: root.can-select-outside-grid;
+                    clicked => { root.row-action(root.model-revision, 5, -1, false, false); root.focus-table(); } }
                 Text {
                     horizontal-stretch: 1; min-width: 0px;
-                    text: root.english ? "Read-only view • row selection and editing in D6.3d–e"
-                        : "Просмотр • выделение строк и операции на D6.3d–e";
+                    text: root.protected-track ? (root.english ? "FoxySync: read only" : "FoxySync: только просмотр") : root.edit-status;
+                    color: Palette.foreground; font-size: 12px; overflow: elide; vertical-alignment: center;
+                }
+            }
+            HorizontalLayout {
+                Text {
+                    horizontal-stretch: 1; min-width: 0px;
+                    text: root.english ? "Selected: " + root.selected-count + " / " + root.rows.length
+                        : "Выбрано: " + root.selected-count + " / " + root.rows.length;
                     color: Palette.foreground; font-size: 12px; overflow: elide; vertical-alignment: center;
                 }
                 Button { text: root.english ? "Close" : "Закрыть"; clicked => { root.close-table(); } }

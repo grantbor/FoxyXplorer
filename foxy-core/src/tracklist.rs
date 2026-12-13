@@ -3,6 +3,12 @@ use crate::domain::{Track, TrackPoint, haversine_m};
 use crate::map::hit::VertexRef;
 use std::{ops::Range, sync::Arc};
 
+mod edit;
+pub use edit::{prepare_tracklist_edit, tracklist_edit_availability, PreparedTrackListEdit, TrackListEditAvailability, TrackListEditCommand, TrackListEditError};
+
+mod selection;
+pub use selection::{TrackListAction, TrackListSelection, TrackListUpdate};
+
 /// One row, materialized on demand. `pid` and `sect` are one-based display
 /// numbers; `pt_idx` is the zero-based index in the original segment.
 #[derive(Debug, Clone, Copy)]
@@ -114,6 +120,18 @@ impl TrackTable {
             lat: pt.lat, lon: pt.lon, ele: pt.ele, time: pt.time,
             dist_m: metrics.dist_m, kph: metrics.kph, speed_m_s: pt.speed_m_s, hdop: pt.hdop,
         }
+    }
+
+    /// The Iced Outside grid command selects original fixes farther than
+    /// 500 m from their nearest reference node. No grid/no nodes means no
+    /// matches, not all points. The distance is independent of declination.
+    pub fn outside_grid_vertices<'a>(&'a self, grid: Option<&'a grid::Grid>, declination: f64)
+        -> impl Iterator<Item = VertexRef> + 'a {
+        grid.into_iter().flat_map(move |grid| self.rows().filter_map(move |row| {
+            grid.nearest(row.lat, row.lon, declination)
+                .filter(|node| node.distance_m > 500.0)
+                .map(|_| VertexRef { track_id: self.source.id, segment: row.sect - 1, point: row.pt_idx })
+        }))
     }
 
     /// Only requested rows are materialized. GUI virtualization can use a

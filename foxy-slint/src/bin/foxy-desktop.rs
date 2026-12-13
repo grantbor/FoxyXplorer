@@ -61,13 +61,14 @@ mod desktop_window_owner;
 
 use foxy_core::{
     commands::{VisibilityCommand, apply_track_visibility, apply_waypoint_visibility, move_to_index, single_selected_index, sidebar_gap_target, unique_track_copy_name, independent_track_copy, next_object_id, remove_objects_by_ids},
-    domain::{FileSource, Track, Waypoint},
+    domain::{FileSource, SegmentStitch, Track, Waypoint},
     map::{MercatorView, XyzView, hit::{TrackLineIndex, TrackHit, SessionObjectHit, hit_session_object, hit_context, ContextHit, MarqueeMode},
         spatial::QueryRect, xyz::{Camera, TileId, Viewport, visible}},
     search_text::NameQuery,
     selection::{Selection, select_map_object, select_map_marquee, select_sidebar_click, selection_for_visible_objects},
     session::{KitOverlays, Session, WikiPoint, load_session_from, write_session_to},
     undo::{self, HistoryEntry, UndoState, UndoStorage},
+    tracklist::{TrackTable, TrackListEditCommand, TrackListEditError, prepare_tracklist_edit},
 };
 use slint::{CloseRequestResponse, ComponentHandle, LogicalSize, Model, Timer, TimerMode, VecModel};
 use std::{cell::{Cell, RefCell}, collections::HashSet, ffi::OsString, io::{self, Write}, path::{Path, PathBuf}, rc::Rc, sync::Arc, time::{Duration, Instant}};
@@ -189,6 +190,8 @@ struct Options {
     help: bool,
     img_perf: bool,
     autosave_test: bool,
+    tracklist_bench: Option<usize>,
+    tracklist_fixture: Option<PathBuf>,
     // Event-driven IMG camera presentation is the default.
     img_timer_camera: bool,
 }
@@ -203,6 +206,16 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
             Some("--autosave-test") => opts.autosave_test = true,
             Some("--img-event-camera") => opts.img_timer_camera = false,
             Some("--img-timer-camera") => opts.img_timer_camera = true,
+            Some("--tracklist-bench") if opts.tracklist_bench.is_none() => {
+                let count = args.next().and_then(|n| n.to_str()?.parse::<usize>().ok())
+                    .filter(|n| (3..=1_000_000).contains(n))
+                    .ok_or("--tracklist-bench requires a point count between 3 and 1000000")?;
+                opts.tracklist_bench = Some(count);
+            }
+            Some("--tracklist-fixture") if opts.tracklist_fixture.is_none() => {
+                opts.tracklist_fixture = Some(args.next().filter(|x| !x.is_empty())
+                    .ok_or("--tracklist-fixture requires a new directory")?.into());
+            }
             Some("--cache") if opts.cache.is_none() => {
                 opts.cache = Some(args.next().filter(|x| !x.is_empty()).ok_or("--cache requires a directory")?.into());
             }
@@ -211,6 +224,13 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
             }
             _ => return Err(format!("unknown or repeated argument: {}", arg.to_string_lossy())),
         }
+    }
+    if opts.tracklist_fixture.is_some() && opts.tracklist_bench.is_none() {
+        return Err("--tracklist-fixture requires --tracklist-bench".into());
+    }
+    if opts.tracklist_bench.is_some() && (opts.cache.is_some() || opts.session.is_some()
+        || opts.img_perf || opts.img_timer_camera || opts.autosave_test) {
+        return Err("--tracklist-bench cannot be combined with desktop/session options".into());
     }
     Ok(opts)
 }
@@ -400,6 +420,7 @@ impl PreviewState {
             .flat_map(|seg| seg.points.iter()).map(|p| (p.lat, p.lon)))).collect();
         self.waypoint_centers = self.waypoints.iter().map(|w| center_of([(w.lat, w.lon)])).collect();
         self.selection.prune_after_history_restore(&self.tracks, &self.waypoints);
+        self.tracklist.after_history_restore(&self.tracks, &mut self.selection);
         self.last_track_clicked = None;
         self.last_waypoint_clicked = None;
         self.sidebar_double_click.reset();
@@ -471,6 +492,41 @@ impl PreviewState {
         self.tracks.iter().find(|t| t.id == id && desktop_tracklist::available(t)).cloned()
     }
 
+    fn tracklist_slot_protected(&self, id: u64) -> bool {
+        self.session_metadata.as_ref().is_some_and(|s| s.sync_track_slots.contains_key(&id))
+    }
+
+    fn publish_tracklist_edit_controls(&self, ui: &DesktopWindow) {
+        let locked = self.tracklist.active_track_id().is_some_and(|id| self.tracklist_slot_protected(id));
+        self.tracklist.edit_controls(&self.tracks, locked, tracklist_busy(ui));
+    }
+
+    fn sync_tracklist(&mut self, ui: &DesktopWindow) {
+        self.tracklist.sync(&self.tracks, &mut self.selection, ui.get_english(), ui.get_dark_mode());
+        self.publish_tracklist_edit_controls(ui);
+    }
+
+    /// The caller validates the live window/revision and parent operation
+    /// guard. The transaction is synchronous; no prepared geometry is kept.
+    fn apply_tracklist_edit(&mut self, table: &TrackTable, command: TrackListEditCommand)
+        -> Result<(usize, Option<SegmentStitch>), TrackListEditError> {
+        let id = table.source_track().id;
+        let index = self.tracks.iter().position(|t| t.id == id).ok_or(TrackListEditError::StaleGeometry)?;
+        if self.tracklist_slot_protected(id) { return Err(TrackListEditError::ProtectedTrack); }
+        if self.track_centers.len() != self.tracks.len() { return Err(TrackListEditError::StaleGeometry); }
+        let prepared = prepare_tracklist_edit(table, &self.tracks[index], &self.selection, command)?;
+        let center = center_of(prepared.track.segments.iter()
+            .flat_map(|seg| seg.points.iter()).map(|p| (p.lat, p.lon)));
+        let before = self.history_snapshot(tracklist_history_key(command));
+        self.tracks[index] = Arc::new(prepared.track);
+        self.track_centers[index] = center;
+        // Source indices have changed even if some still fall in range.
+        // Preserve selections on unrelated objects and tracks.
+        self.selection.points.retain(|&(track, _, _)| track != id);
+        self.record_history(before);
+        Ok((prepared.affected, prepared.stitch))
+    }
+
     fn single_selected_index(&self, track: bool) -> Option<usize> {
         if track { single_selected_index(self.tracks.iter().map(|t| t.id), &self.selection.tracks) }
         else { single_selected_index(self.waypoints.iter().map(|w| w.id), &self.selection.waypoints) }
@@ -511,6 +567,11 @@ impl PreviewState {
     }
 
     fn publish_selection(&mut self) {
+        self.tracklist.reconcile(&self.tracks, &self.selection);
+        self.publish_object_selection();
+    }
+
+    fn publish_object_selection(&mut self) {
         self.selection_layer.sync(&self.selection.tracks,&self.tracks,self.track_edit.as_ref());
         self.waypoint_labels.set_selected(&self.selection.waypoints);
         publish_selected_rows(&self.track_rows, &self.selection.tracks);
@@ -625,6 +686,7 @@ impl PreviewState {
 
     fn select_all_or_clear(&mut self, all: bool) {
         self.sidebar_double_click.reset();
+        self.tracklist.reset_anchor();
         self.selection = if all { selection_for_visible_objects(&self.tracks, &self.waypoints) }
             else { Selection::default() };
         self.last_track_clicked = None;
@@ -770,6 +832,7 @@ impl PreviewState {
         self.selection.tracks.retain(|id| !tracks.contains(id));
         self.selection.waypoints.retain(|id| !waypoints.contains(id));
         self.selection.points.retain(|(id, _, _)| !tracks.contains(id));
+        self.tracklist.retire_unavailable(&self.tracks, &mut self.selection);
         if nt > 0 { self.last_track_clicked = None; }
         if nw > 0 { self.last_waypoint_clicked = None; self.waypoint_labels.invalidate(); }
         self.sidebar_double_click.reset();
@@ -854,6 +917,78 @@ impl PreviewState {
     }
 }
 
+// Native dialogs can run a nested event loop on some platforms. A dialog
+// parented to the main window is not necessarily modal for TrackList.
+// This GUI-thread guard also covers the interval before import/export stages
+// are set, and releases on cancellation, failure or an early return.
+thread_local! {
+    static NATIVE_DIALOG_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct NativeDialogGuard(std::marker::PhantomData<Rc<()>>);
+
+impl NativeDialogGuard {
+    fn enter() -> Option<Self> {
+        NATIVE_DIALOG_ACTIVE.with(|active| {
+            if active.get() { return None; }
+            active.set(true);
+            Some(Self(std::marker::PhantomData))
+        })
+    }
+
+    fn active() -> bool { NATIVE_DIALOG_ACTIVE.with(Cell::get) }
+}
+
+impl Drop for NativeDialogGuard {
+    fn drop(&mut self) { NATIVE_DIALOG_ACTIVE.with(|active| active.set(false)); }
+}
+
+fn tracklist_busy(ui: &DesktopWindow) -> bool {
+    NativeDialogGuard::active() || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
+        || ui.get_prop_active() || ui.get_prop_saving() || ui.get_wm_selected()
+}
+
+fn tracklist_history_key(command: TrackListEditCommand) -> &'static str {
+    use TrackListEditCommand::*;
+    match command {
+        Split { .. } => "tracklist-split", Stitch => "tracklist-stitch",
+        Break => "tracklist-break", Join => "tracklist-join",
+        Delete { leave_gap: false } => "tracklist-delete",
+        Delete { leave_gap: true } => "tracklist-delete-gap",
+    }
+}
+
+fn tracklist_edit_message(command: TrackListEditCommand, affected: usize,
+    stitch: Option<SegmentStitch>, english: bool) -> String {
+    if let Some(result) = stitch {
+        let distance = result.distance_m;
+        return match (english, result.deduplicated) {
+            (true, true) => format!("Stitched: {distance:.1} m, duplicate removed"),
+            (true, false) => format!("Stitched: {distance:.1} m, both points kept"),
+            (false, true) => format!("Сшито: {distance:.1} м, дубль удалён"),
+            (false, false) => format!("Сшито: {distance:.1} м, обе точки сохранены"),
+        };
+    }
+    let label = history_label(tracklist_history_key(command), english);
+    format!("{label}: {affected}")
+}
+
+fn tracklist_edit_error(error: TrackListEditError, english: bool) -> &'static str {
+    use TrackListEditError::*;
+    match (error, english) {
+        (StaleGeometry, true) => "Track has changed; try again",
+        (StaleGeometry, false) => "Трек изменился; повторите операцию",
+        (ProtectedTrack, true) => "Protected track: read only",
+        (ProtectedTrack, false) => "Защищённый трек: только просмотр",
+        (RequiresLine, true) => "Requires a line track",
+        (RequiresLine, false) => "Требуется линейный трек",
+        (InvalidSelection | InvalidStitch(_), true) => "Invalid point selection",
+        (InvalidSelection | InvalidStitch(_), false) => "Недопустимый выбор точек",
+        (NoEffect, true) => "No changes",
+        (NoEffect, false) => "Нет изменений",
+    }
+}
+
 fn history_label(label: &str, english: bool) -> &str {
     match (label, english) {
         ("import", true) => "Import", ("import", false) => "Импорт",
@@ -863,6 +998,12 @@ fn history_label(label: &str, english: bool) -> &str {
         ("remove", true) => "Remove objects", ("remove", false) => "Удаление объектов",
         ("track-properties", true) => "Track properties", ("track-properties", false) => "Свойства трека",
         ("waypoint-properties", true) => "Waypoint properties", ("waypoint-properties", false) => "Свойства точки",
+        ("tracklist-split", true) => "Split", ("tracklist-split", false) => "Разделить",
+        ("tracklist-stitch", true) => "Stitch", ("tracklist-stitch", false) => "Сшить",
+        ("tracklist-break", true) => "Break", ("tracklist-break", false) => "Разорвать",
+        ("tracklist-join", true) => "Join", ("tracklist-join", false) => "Соединить",
+        ("tracklist-delete", true) => "Delete track points", ("tracklist-delete", false) => "Удалить точки трека",
+        ("tracklist-delete-gap", true) => "Delete and split", ("tracklist-delete-gap", false) => "Удалить с разрывом",
         _ => label,
     }
 }
@@ -874,6 +1015,12 @@ fn read_preview(path: &Path) -> io::Result<SessionPreview> {
 }
 
 fn preview_from_session(path: &Path, mut session: Session) -> SessionPreview {
+    // The portable codec deliberately skips derived statistics. Restore
+    // them on every desktop session load/recovery, just as Iced does.
+    // This updates only metadata, not the shared original segments.
+    for track in &mut session.tracks {
+        foxy_core::domain::recompute_track_stats(Arc::make_mut(track));
+    }
     SessionPreview {
         next_id: session.next_id,
         camera: Camera::from_mercator(MercatorView {
@@ -899,6 +1046,7 @@ fn preview_from_session(path: &Path, mut session: Session) -> SessionPreview {
 }
 
 fn delete_objects(ui: &DesktopWindow, state: &RefCell<PreviewState>, tracks: HashSet<u64>, waypoints: HashSet<u64>) {
+    let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
     let english = ui.get_english();
     let (local_tracks, local_waypoints, blocked) = state.borrow().deletion_targets(&tracks, &waypoints);
     let count = local_tracks.len() + local_waypoints.len();
@@ -985,7 +1133,11 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D6.2a-b\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Track name and basic style editing are available; geometry editing is not yet available.");
+        println!("FoxyXplorer Desktop D6.3g\n--tracklist-bench N    headless TrackList benchmark (3..1000000 points)\n--tracklist-fixture DIR    optionally write a synthetic tracklist.foxy into a NEW directory; requires --tracklist-bench\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. TrackList supports source point/segment edits and global Undo/Redo; interactive map editing is not yet available.");
+        return Ok(());
+    }
+    if let Some(count) = opts.tracklist_bench {
+        desktop_tracklist::run_benchmark(count, opts.tracklist_fixture.as_deref())?;
         return Ok(());
     }
     let profile = dirs::config_dir().ok_or_else(|| io::Error::other("no system config directory"))?.join("foxy-slint-dev");
@@ -1199,6 +1351,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_open_session(move || {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new()
                 .set_parent(&parent)
@@ -1244,6 +1397,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_open_kit(move || {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new().set_parent(&parent)
                 .set_title(if ui.get_english() { "Open map kit (read-only)" } else { "Открыть комплект (только чтение)" });
@@ -1279,6 +1433,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_save_session(move || {
             let Some(ui) = weak.upgrade() else { return; };
             if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let previous = state.borrow().session_path.clone();
             let kit_path = export_kit.borrow().clone();
             let result = (|| -> io::Result<Option<PathBuf>> {
@@ -1330,6 +1485,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let last_dir=RefCell::new(map_preferences.garmin_path.as_deref().and_then(Path::parent).map(Path::to_path_buf));
         ui.on_open_garmin(move || {
             let Some(ui)=weak.upgrade() else { return };
+            let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let parent=ui.window().window_handle();
             let mut dialog=rfd::FileDialog::new().set_parent(&parent)
                 .set_title(if ui.get_english() { "Open Garmin IMG" } else { "Открыть карту Garmin IMG" })
@@ -1442,6 +1598,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state = preview_state.clone();
         let weak = ui.as_weak();
         let camera = camera.clone();
+        let autosave = autosave.clone();
+        let grids = grids.clone();
         ui.on_object_menu_action(move |track, object_id, action| {
             let Some(ui) = weak.upgrade() else { return; };
             if track && action == 3 { eprintln!("Track copy: menu command received"); }
@@ -1461,11 +1619,93 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             };
             if track && action == 5 {
+                if tracklist_busy(&ui) { return; }
+                let weak_state = Rc::downgrade(&state);
+                let weak_parent = ui.as_weak();
                 let mut state = state.borrow_mut();
                 let Some(source) = state.tracklist_target(id) else { return; };
-                if let Err(error) = state.tracklist.open(&ui, source, ui.get_english(), ui.get_dark_mode()) {
+                let PreviewState { tracklist, tracks, selection, .. } = &mut *state;
+                tracklist.sync(tracks, selection, ui.get_english(), ui.get_dark_mode());
+                if let Err(error) = tracklist.open(&ui, source, selection, ui.get_english(), ui.get_dark_mode()) {
                     ui.set_object_action_status(format!("{}: {error}", if ui.get_english() { "Cannot open TrackList" } else { "Не удалось открыть TrackList" }).into());
+                } else {
+                    let edit_state = weak_state.clone();
+                    let edit_parent = weak_parent.clone();
+                    let edit_autosave = autosave.clone();
+                    tracklist.bind_edit_actions(move |revision, action| {
+                        let (Some(state), Some(ui)) = (edit_state.upgrade(), edit_parent.upgrade()) else { return; };
+                        let Ok(mut state) = state.try_borrow_mut() else { return; };
+                        if tracklist_busy(&ui) { return; }
+                        let Some((table, command)) = state.tracklist.edit_request(&state.tracks, revision.as_str(), action) else { return; };
+                        let _span = desktop_tracklist::GuiSpan::new("edit", action, table.len());
+                        let english = ui.get_english();
+                        match state.apply_tracklist_edit(&table, command) {
+                            Ok((affected, stitch)) => {
+                                state.sync_tracklist(&ui);
+                                state.publish_selection();
+                                state.publish_list(&ui, true);
+                                state.publish_list_controls(&ui, false);
+                                state.invalidate_geometry(&ui);
+                                ui.set_import_dirty(true);
+                                ui.set_session_save_status("".into());
+                                edit_autosave.borrow_mut().request_soon();
+                                let message = tracklist_edit_message(command, affected, stitch, english);
+                                state.tracklist.edit_status(&message);
+                                ui.set_object_action_status(message.into());
+                            }
+                            Err(error) => {
+                                state.tracklist.edit_status(tracklist_edit_error(error, english));
+                                state.publish_tracklist_edit_controls(&ui);
+                            }
+                        }
+                    });
+                    let history_state = weak_state.clone();
+                    let history_parent = weak_parent.clone();
+                    tracklist.bind_history_actions(move |revision, redo| {
+                        let (Some(state), Some(ui)) = (history_state.upgrade(), history_parent.upgrade()) else { return; };
+                        if tracklist_busy(&ui) { return; }
+                        {
+                            let Ok(state) = state.try_borrow() else { return; };
+                            if !state.tracklist.action_is_current(&state.tracks, revision.as_str()) { return; }
+                        }
+                        // Release the state borrow before forwarding to the
+                        // existing global handler; no focus/raise or remap.
+                        ui.invoke_history_action(redo);
+                    });
+                    let table_grids = grids.clone();
+                    tracklist.bind_actions(move |revision, action, row, ctrl, shift| {
+                        let (Some(state), Some(ui)) = (weak_state.upgrade(), weak_parent.upgrade()) else { return; };
+                        // A non-modal table must not dispatch selection into
+                        // a parent session being replaced or a modal editor.
+                        if tracklist_busy(&ui) { return; }
+                        let Ok(mut state) = state.try_borrow_mut() else { return; };
+                        let previous_track_count = state.selection.tracks.len();
+                        let PreviewState { tracklist, tracks, selection, .. } = &mut *state;
+                        let changed = if action == 5 {
+                            let Ok(grids) = table_grids.try_borrow() else { return; };
+                            // Nearest-node distances do not depend on magnetic
+                            // declination; only the unused azimuth does.
+                            tracklist.select_outside_grid(tracks, selection, revision.as_str(), grids.active_grid(), 0.0)
+                        } else {
+                            tracklist.selection_action(tracks, selection, revision.as_str(), action, row, ctrl, shift)
+                        };
+                        if !changed { return; }
+                        // The row projection is already current. Do not scan
+                        // a large point selection again on every Ctrl-click.
+                        if action == 4 {
+                            state.last_track_clicked = None;
+                            state.last_waypoint_clicked = None;
+                            state.sidebar_double_click.reset();
+                        }
+                        if action == 4 || state.selection.tracks.len() != previous_track_count {
+                            state.publish_object_selection();
+                            state.publish_list_controls(&ui, true);
+                            state.publish_list_controls(&ui, false);
+                        }
+                        state.publish_tracklist_edit_controls(&ui);
+                    });
                 }
+                state.publish_tracklist_edit_controls(&ui);
                 return;
             }
             // Do not silently discard a copy request during the generic menu
@@ -1574,14 +1814,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let autosave = autosave.clone();
         ui.on_history_action(move |redo| {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0
-                || ui.get_prop_active() || ui.get_prop_saving() || ui.get_wm_selected() { return; }
-            let mut state = state.borrow_mut();
+            if tracklist_busy(&ui) { return; }
+            let Ok(mut state) = state.try_borrow_mut() else { return; };
             match state.history_step(redo) {
                 Ok(Some(label)) => {
+                    state.sync_tracklist(&ui);
                     state.publish_list(&ui, true);
                     state.publish_list(&ui, false);
                     state.publish_selection();
+                    state.publish_tracklist_edit_controls(&ui);
                     state.invalidate_geometry(&ui);
                     ui.set_import_dirty(true);
                     ui.set_session_save_status("".into());
@@ -1591,11 +1832,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         (true, false) => "Undo", (true, true) => "Redo",
                         (false, false) => "Отмена", (false, true) => "Повтор",
                     };
-                    ui.set_object_action_status(format!("{action}: {}", history_label(&label, english)).into());
+                    let message = format!("{action}: {}", history_label(&label, english));
+                    state.tracklist.edit_status(&message);
+                    ui.set_object_action_status(message.into());
                 }
                 Ok(None) => state.publish_history(&ui),
-                Err(error) => ui.set_object_action_status(format!("{}: {error}",
-                    if ui.get_english() { "Cannot restore history" } else { "Не удалось восстановить историю" }).into()),
+                Err(error) => {
+                    let message = format!("{}: {error}",
+                        if ui.get_english() { "Cannot restore history" } else { "Не удалось восстановить историю" });
+                    state.tracklist.edit_status(&message);
+                    ui.set_object_action_status(message.into());
+                }
             }
         });
     }
@@ -1727,6 +1974,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let tracks = kit.join("10-Tracks");
                 if tracks.is_dir() { Some(tracks) } else if kit.is_dir() { Some(kit.clone()) } else { None }
             });
+            let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             ui.set_prop_save_error("".into());
             ui.set_prop_saving(true);
             // No RefCell borrow may survive a native modal dialog.
@@ -1833,6 +2081,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_import_files(move || {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new().set_parent(&parent)
                 .set_title(if ui.get_english() { "Import geodata" } else { "Импорт геоданных" })
@@ -1905,6 +2154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if tracks.is_dir() { tracks } else { kit.clone() }
             }).or_else(|| exporter.borrow().directory());
             // Do not hold an exporter borrow across a native modal dialog.
+            let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             match desktop_export::choose_destination(&ui, &plan, directory.as_deref()) {
                 Ok(Some(path)) => exporter.borrow_mut().start(&ui, plan, path),
                 Ok(None) => {},
@@ -2020,7 +2270,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state = preview_state.clone();
         ui.window().on_close_requested(move || {
             if let Some(ui) = weak.upgrade() {
-                if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return CloseRequestResponse::KeepWindowShown; }
+                if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() || ui.get_prop_saving() { return CloseRequestResponse::KeepWindowShown; }
+                let Some(_dialog_guard) = NativeDialogGuard::enter() else { return CloseRequestResponse::KeepWindowShown; };
                 let maps = MapPreferences::capture(&ui, &garmin_cache.borrow());
                 let result = autosave.borrow_mut().flush(&ui, capture_session(&ui, true), maps);
                 if let Err(error) = result {
@@ -2078,6 +2329,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    // Also retire the auxiliary window if the platform event loop exits
+    // without going through the normal main-window close callback.
+    let shutdown_state = preview_state.clone();
     let timer = Timer::default();
     let weak = ui.as_weak();
     let sampled_size = normal_size.clone();
@@ -2134,12 +2388,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 autosave.start(&ui, capture_session(&ui, true), maps);
             }
         }
-        // A table follows the live session, including history, without
-        // mutating selection or waiting for the map to redraw.
+        // A table follows the live session, including history. Only a source
+        // geometry replacement retires obsolete vertex indices here; normal
+        // scrolling and timer ticks never scan or mutate the selection.
         {
             let mut state = preview_state.borrow_mut();
-            let PreviewState { tracklist, tracks, .. } = &mut *state;
-            tracklist.sync(tracks, ui.get_english(), ui.get_dark_mode());
+            state.sync_tracklist(&ui);
         }
         garmin_cache.borrow_mut().update_index();
         search_display.borrow_mut().tick(&ui, &preview_state.borrow(), &grids.borrow(), camera.get(), viewport(&ui), &garmin_cache.borrow().search);
@@ -2241,9 +2495,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (lat, lon) = c.lat_lon();
         ui.set_camera_info(format!("{lat:.6}, {lon:.6} · z {:.2} (XYZ {z}) · DPI {:.2}×", c.zoom, v.dpi).into());
     });
-    ui.run()?;
+    let run_result = ui.run();
     timer.stop();
+    shutdown_state.borrow_mut().tracklist.close();
     drop(timer);
+    run_result?;
     let next = closing.get().unwrap_or_else(|| capture_preferences(&ui, normal_size.get(), prefs.maximized));
     if next != prefs { next.save(&profile)?; }
     Ok(())
@@ -2252,6 +2508,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_dialog_guard_blocks_nested_dialogs_and_releases_on_return() {
+        assert!(!NativeDialogGuard::active());
+        {
+            let _guard = NativeDialogGuard::enter().unwrap();
+            assert!(NativeDialogGuard::active());
+            assert!(NativeDialogGuard::enter().is_none());
+            assert!(NativeDialogGuard::active());
+        }
+        assert!(!NativeDialogGuard::active());
+        let early_return = || -> Option<()> {
+            let _guard = NativeDialogGuard::enter()?;
+            None
+        };
+        assert!(early_return().is_none());
+        assert!(!NativeDialogGuard::active());
+    }
 
     fn history_fixture() -> PreviewState {
         let mut state = PreviewState::default();
@@ -2284,6 +2558,114 @@ mod tests {
         publish_rows(&state.track_rows, filtered_rows(state.tracks.iter().map(|t| (t.id,t.name.as_str(),t.visible)), "", &state.selection.tracks));
         publish_rows(&state.waypoint_rows, filtered_rows(state.waypoints.iter().map(|w| (w.id,w.name.as_str(),w.visible)), "", &state.selection.waypoints));
         (state, Viewport::new(800.0,600.0,1.25).unwrap(), Camera::from_lat_lon(0.0,0.0,13.0).unwrap())
+    }
+
+    fn tracklist_edit_fixture() -> PreviewState {
+        use foxy_core::domain::{TrackPoint, TrackSegment, recompute_track_stats};
+        let mut state = history_fixture();
+        let segment = |indices: &[usize]| TrackSegment { points: indices.iter().map(|&i| TrackPoint {
+            lat: 55.123456789, lon: 82.123456789 + i as f64 * 0.001,
+            ele: Some(i as f64 + 0.125), time: Some(1000.25 + i as f64), hdop: Some(0.75), speed_m_s: Some(2.5),
+        }).collect() };
+        let t = Arc::make_mut(&mut state.tracks[0]);
+        t.segments = [segment(&[0,1,2]), segment(&[2,3])].into_iter().collect();
+        recompute_track_stats(t);
+        let t = Arc::make_mut(&mut state.tracks[1]);
+        t.segments = [segment(&[7])].into_iter().collect();
+        recompute_track_stats(t);
+        state.track_centers = state.tracks.iter().map(|t| center_of(t.segments.iter()
+            .flat_map(|seg| seg.points.iter()).map(|p| (p.lat,p.lon)))).collect();
+        state.selection.tracks.extend([1,2]);
+        state.selection.points.insert((2,0,0));
+        state
+    }
+
+    #[test]
+    fn tracklist_edit_transactions_refresh_centers_and_use_one_global_undo_step() {
+        use TrackListEditCommand::*;
+        let cases: [(TrackListEditCommand, &[(usize,usize)], &[usize]); 6] = [
+            (Split { anchor: (1,0,1).into() }, &[(0,1)], &[2,2,2]),
+            (Stitch, &[(0,2),(1,0)], &[4]),
+            (Break, &[(0,0),(0,1)], &[1,2,2]),
+            (Join, &[(0,2),(1,0)], &[5]),
+            (Delete { leave_gap: false }, &[(0,1)], &[2,2]),
+            (Delete { leave_gap: true }, &[(0,1)], &[1,1,2]),
+        ];
+        for (command, selected, expected) in cases {
+            let mut state = tracklist_edit_fixture();
+            let original = state.tracks[0].clone();
+            let table = TrackTable::new(original.clone());
+            let original_data = serde_json::to_vec(&original.segments).unwrap();
+            let other = state.tracks[1].clone();
+            state.selection.points.extend(selected.iter().map(|&(s,p)| (1,s,p)));
+            let (affected, stitch) = state.apply_tracklist_edit(&table, command).unwrap();
+            assert!(affected > 0);
+            assert_eq!(stitch.is_some(), command == Stitch);
+            assert_eq!(state.undo_stack.len(), 1);
+            assert!(state.redo_stack.is_empty());
+            assert_eq!(state.selection.points, HashSet::from([(2,0,0)]));
+            assert_eq!(state.selection.tracks, HashSet::from([1,2]));
+            assert!(Arc::ptr_eq(&state.tracks[1], &other));
+            let t = &state.tracks[0];
+            assert_eq!(t.segments.iter().map(|s| s.points.len()).collect::<Vec<_>>().as_slice(), expected);
+            assert_eq!(t.cached_points, expected.iter().sum::<usize>());
+            assert_eq!(t.id, original.id);
+            assert_eq!(t.source, original.source);
+            assert_eq!(t.props, original.props);
+            assert_eq!(state.next_id, 3);
+            assert_eq!(state.track_centers[0], center_of(t.segments.iter()
+                .flat_map(|s| s.points.iter()).map(|p| (p.lat,p.lon))));
+            let changed_data = serde_json::to_vec(&t.segments).unwrap();
+            assert_eq!(state.apply_tracklist_edit(&table, command), Err(TrackListEditError::StaleGeometry));
+            assert_eq!(state.undo_stack.len(), 1);
+            assert_eq!(state.history_step(false).unwrap().as_deref(), Some(tracklist_history_key(command)));
+            assert_eq!(serde_json::to_vec(&state.tracks[0].segments).unwrap(), original_data);
+            assert!(state.selection.points.is_empty());
+            assert!(state.undo_stack.is_empty());
+            // No-op edits must not consume the available Redo branch.
+            let restored = TrackTable::new(state.tracks[0].clone());
+            assert_eq!(state.apply_tracklist_edit(&restored, Delete { leave_gap:false }), Err(TrackListEditError::NoEffect));
+            assert_eq!(state.redo_stack.len(), 1);
+            assert_eq!(state.history_step(true).unwrap().as_deref(), Some(tracklist_history_key(command)));
+            assert_eq!(serde_json::to_vec(&state.tracks[0].segments).unwrap(), changed_data);
+        }
+    }
+
+    #[test]
+    fn tracklist_edit_guards_live_sync_slots_stale_selection_and_all_points_removed() {
+        use TrackListEditCommand::*;
+        use TrackListEditError::*;
+        let mut state = tracklist_edit_fixture();
+        let table = TrackTable::new(state.tracks[0].clone());
+        let flags = desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false };
+        let mut metadata = desktop_session::snapshot(&state, default_camera(), flags, None, None).unwrap();
+        metadata.sync_track_slots.insert(1,0);
+        state.session_metadata = Some(metadata);
+        state.selection.points.insert((1,0,1));
+        let identity = state.tracks[0].segments.identity();
+        assert_eq!(state.apply_tracklist_edit(&table, Delete { leave_gap: false }), Err(ProtectedTrack));
+        assert_eq!(state.tracks[0].segments.identity(), identity);
+        assert!(state.selection.points.contains(&(1,0,1)));
+        assert!(state.undo_stack.is_empty());
+        assert_eq!(state.session_metadata.as_ref().unwrap().sync_track_slots.get(&1), Some(&0));
+        state.session_metadata.as_mut().unwrap().sync_track_slots.clear();
+        Arc::make_mut(&mut state.tracks[0]).source = FileSource::Synced { path: "managed.plt".into() };
+        assert_eq!(state.apply_tracklist_edit(&table, Delete { leave_gap: false }), Err(ProtectedTrack));
+        Arc::make_mut(&mut state.tracks[0]).source = table.source_track().source.clone();
+        state.selection.points.insert((1,0,999));
+        assert_eq!(state.apply_tracklist_edit(&table, Delete { leave_gap: true }), Err(InvalidSelection));
+        assert_eq!(state.tracks[0].segments.identity(), identity);
+        assert!(state.undo_stack.is_empty());
+        state.selection.points.remove(&(1,0,999));
+        state.selection.points.extend((0..table.len()).map(|r| {
+            let vertex = table.vertex_at(r).unwrap();
+            (vertex.track_id, vertex.segment, vertex.point)
+        }));
+        assert_eq!(state.apply_tracklist_edit(&table, Delete { leave_gap:true }).unwrap().0, 5);
+        assert!(state.tracks[0].segments.is_empty());
+        assert_eq!(state.track_centers[0], None);
+        assert_eq!(state.tracks.len(), 2);
+        assert_eq!(state.undo_stack.len(), 1);
     }
 
     #[test]
@@ -2732,6 +3114,14 @@ mod tests {
         assert_eq!(preview.tracks.len(), 4);
         assert_eq!(preview.tracks[0].name.as_str(), "Маршрут");
         assert!(!preview.tracks[0].visible);
+        assert_eq!(preview.tracks[0].cached_points, 0);
+        assert_eq!(preview.tracks[0].cached_distance_m, 0.0);
+        assert_eq!(preview.tracks[1].cached_points, 2);
+        let expected_distance = foxy_core::domain::haversine_m(55.0, 59.0, 55.1, 59.1);
+        assert_eq!(preview.tracks[1].cached_distance_m, expected_distance);
+        assert_eq!(preview.tracks[2].cached_points, 2); // hidden track too
+        assert_eq!(preview.tracks[2].cached_distance_m, expected_distance);
+        assert_eq!(preview.tracks[3].cached_points, 3);
         assert_eq!(preview.waypoints.len(), 2);
         assert_eq!(preview.waypoints[0].name.as_str(), "Точка");
         assert!(preview.waypoints[0].visible);
@@ -3002,6 +3392,20 @@ mod tests {
         assert!(options([OsString::from("--online")]).is_err());
         assert!(options([OsString::from("--img-perf")]).unwrap().img_perf);
         assert!(options([OsString::from("--autosave-test")]).unwrap().autosave_test);
+    }
+
+    #[test]
+    fn tracklist_benchmark_requires_explicit_count_and_isolated_options() {
+        let parse = |args: &[&str]| options(args.iter().copied().map(OsString::from));
+        let opts = parse(&["--tracklist-bench", "30000", "--tracklist-fixture", "new dir"]).unwrap();
+        assert_eq!(opts.tracklist_bench, Some(30_000));
+        assert_eq!(opts.tracklist_fixture, Some(PathBuf::from("new dir")));
+        for args in [
+            &["--tracklist-bench"][..], &["--tracklist-bench", "0"],
+            &["--tracklist-bench", "1000001"], &["--tracklist-fixture", "dir"],
+            &["--tracklist-bench", "1000", "--session", "existing.foxy"],
+            &["--tracklist-bench", "1000", "--tracklist-bench", "1001"],
+        ] { assert!(parse(args).is_err(), "{args:?}"); }
     }
 
     #[test]

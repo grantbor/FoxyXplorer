@@ -148,27 +148,6 @@ pub(crate) fn is_map_object_shortcut(key: &iced::keyboard::Key) -> bool {
         || track_processing_shortcut(key).is_some()
 }
 
-/// Split one segment, preserving the chosen recorded fix as the common
-/// endpoint of both resulting segments. The neighbouring segments are untouched.
-/// Like the previous Tracklist command, this only accepts interior points.
-fn split_segment_at_shared_point(
-    segments: &mut Vec<domain::TrackSegment>,
-    seg_idx: usize,
-    pt_idx: usize,
-) -> bool {
-    let Some(segment) = segments.get_mut(seg_idx) else { return false; };
-    if pt_idx == 0 || pt_idx >= segment.points.len().saturating_sub(1) {
-        return false;
-    }
-
-    // Clone the complete original fix: coordinates, timestamp, HDOP and speed.
-    let boundary = segment.points[pt_idx].clone();
-    let mut right = segment.points.split_off(pt_idx + 1);
-    right.insert(0, boundary);
-    segments.insert(seg_idx + 1, domain::TrackSegment { points: right });
-    true
-}
-
 /// Construct an ordinary, editable waypoint (the same defaults as AddWaypointAt).
 fn new_user_waypoint(id: u64, name: String, lon: f64, lat: f64) -> domain::Waypoint {
     domain::Waypoint {
@@ -6165,14 +6144,13 @@ impl App {
                 let Some(seg_idx) = sect.checked_sub(1) else { return Task::none(); };
                 let can_split = self.tracks.iter()
                     .find(|track| track.id == id)
-                    .and_then(|track| track.segments.get(seg_idx))
-                    .is_some_and(|seg| pt_idx > 0 && pt_idx < seg.points.len().saturating_sub(1));
+                    .is_some_and(|track| domain::can_split_segment_at_shared_point(&track.segments, seg_idx, pt_idx));
                 if !can_split { return Task::none(); }
 
                 self.push_undo(t!("msg_0053"));
                 if let Some(t_mut) = self.tracks.iter_mut().find(|track| track.id == id) {
                     let track = Arc::make_mut(t_mut);
-                    if split_segment_at_shared_point(&mut track.segments, seg_idx, pt_idx) {
+                    if domain::split_segment_at_shared_point(&mut track.segments, seg_idx, pt_idx) {
                         domain::recompute_track_stats(track);
                     }
                 }
@@ -6193,54 +6171,34 @@ impl App {
                 points.sort();
                 let (sect_a, pt_a) = points[0];
                 let (sect_b, pt_b) = points[1];
-
-                if sect_b != sect_a + 1 {
-                    self.status = t!("msg_0068").into();
+                let (Some(seg_a), Some(seg_b)) = (sect_a.checked_sub(1), sect_b.checked_sub(1)) else {
                     return Task::none();
-                }
-
-                let seg_a_idx = sect_a - 1;
-                let seg_b_idx = sect_b - 1;
-
-                // Валидация + расстояние — до мутации, чтобы не держать заимствование
-                let (dist, err) = {
-                    let Some(t) = self.tracks.iter().find(|t| t.id == id) else { return  Task::none() };
-                    if seg_a_idx >= t.segments.len() || seg_b_idx >= t.segments.len() {
-                        (0.0, Some(t!("msg_0069")))
-                    } else if pt_a + 1 != t.segments[seg_a_idx].points.len() {
-                        (0.0, Some(t!("msg_0070")))
-                    } else if pt_b != 0 {
-                        (0.0, Some(t!("msg_0071")))
-                    } else {
-                        let last_a = &t.segments[seg_a_idx].points[pt_a];
-                        let first_b = &t.segments[seg_b_idx].points[pt_b];
-                        let d = domain::haversine_m(last_a.lat, last_a.lon, first_b.lat, first_b.lon);
-                        (d, None)
+                };
+                let a = (seg_a, pt_a);
+                let b = (seg_b, pt_b);
+                let Some(t) = self.tracks.iter().find(|t| t.id == id) else { return Task::none(); };
+                let stitch = match domain::inspect_segment_stitch(&t.segments, a, b) {
+                    Ok(result) => result,
+                    Err(err) => {
+                        use domain::SegmentStitchError::*;
+                        self.status = match err {
+                            NotAdjacent => t!("msg_0068"),
+                            MissingSegment => t!("msg_0069"),
+                            NotLastPoint => t!("msg_0070"),
+                            NotFirstPoint => t!("msg_0071"),
+                        }.into();
+                        return Task::none();
                     }
                 };
-                if let Some(msg) = err {
-                    self.status = msg.into();
-                    return Task::none();
-                }
-
                 self.push_undo(t!("msg_0072"));
-
-                // Допуск «это одна и та же точка» — 1.5 метра. Увеличить — если
-                // на стыках бывают более заметные GPS-расхождения, которые
-                // пользователь всё равно хочет схлопнуть.
-                const DUP_TOLERANCE_M: f64 = 1.5;
-                let dedup = dist < DUP_TOLERANCE_M;
-
                 if let Some(t_mut) = self.tracks.iter_mut().find(|t| t.id == id) {
-                    let t_m = Arc::make_mut(t_mut);
-                    let mut seg_b_points = t_m.segments[seg_b_idx].points.clone();
-                    if dedup {
-                        seg_b_points.remove(0);
+                    let track = Arc::make_mut(t_mut);
+                    if domain::stitch_segments_at_points(&mut track.segments, a, b).is_ok() {
+                        domain::recompute_track_stats(track);
                     }
-                    t_m.segments[seg_a_idx].points.extend(seg_b_points);
-                    t_m.segments.remove(seg_b_idx);
-                    domain::recompute_track_stats(t_m);
                 }
+                let dist = stitch.distance_m;
+                let dedup = stitch.deduplicated;
 
                 // Segment indices changed: discard invalid selections before rebuilding.
                 self.clear_track_point_selection(id);
@@ -6258,16 +6216,8 @@ impl App {
             Message::SelectPointsOutsideGrid => {
                 if let Some(Modal::TrackList(state)) = &mut self.modal {
                     state.selected_points.clear();
-                    if let Some(g) = &self.grid {
-                        for r in state.table.rows() {
-                            // Простейшая эвристика: если дальше 500 метров от ближайшего узла сетки
-                            if let Some(n) = g.nearest(r.lat, r.lon, self.declination) {
-                                if n.distance_m > 500.0 {
-                                    state.selected_points.insert((r.sect, r.pt_idx));
-                                }
-                            }
-                        }
-                    }
+                    state.selected_points.extend(state.table.outside_grid_vertices(self.grid.as_ref(), self.declination)
+                        .map(|vertex| (vertex.segment + 1, vertex.point)));
                 }
                 self.sync_tracklist_selection();
             }
@@ -6546,7 +6496,7 @@ mod tracklist_shared_boundary_split_tests {
         let mut segments = vec![domain::TrackSegment {
             points: (0..5).map(point).collect(),
         }];
-        assert!(split_segment_at_shared_point(&mut segments, 0, 2));
+        assert!(domain::split_segment_at_shared_point(&mut segments, 0, 2));
         assert_eq!(segments.len(), 2);
         assert_eq!(segments[0].points.iter().map(|p| p.lon).collect::<Vec<_>>(), vec![0.0, 1.0, 2.0]);
         assert_eq!(segments[1].points.iter().map(|p| p.lon).collect::<Vec<_>>(), vec![2.0, 3.0, 4.0]);
@@ -6555,10 +6505,11 @@ mod tracklist_shared_boundary_split_tests {
         let right = segments[1].points.first().unwrap();
         assert_eq!((left.lat, left.lon, left.ele, left.time, left.hdop, left.speed_m_s),
                    (right.lat, right.lon, right.ele, right.time, right.hdop, right.speed_m_s));
-        // The existing StitchSegments deduplicates coincident endpoints.
-        let mut joined = segments[0].points.clone();
-        joined.extend(segments[1].points.iter().skip(1).cloned());
-        assert_eq!(joined.iter().map(|p| p.lon).collect::<Vec<_>>(),
+        // The shared Stitch implementation deduplicates coincident endpoints.
+        let result = domain::stitch_segments_at_points(&mut segments, (0, 2), (1, 0)).unwrap();
+        assert!(result.deduplicated);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].points.iter().map(|p| p.lon).collect::<Vec<_>>(),
                    vec![0.0, 1.0, 2.0, 3.0, 4.0]);
     }
 
@@ -6568,7 +6519,7 @@ mod tracklist_shared_boundary_split_tests {
             domain::TrackSegment { points: vec![point(10), point(11)] },
             domain::TrackSegment { points: vec![point(20), point(21), point(22), point(23)] },
         ];
-        assert!(split_segment_at_shared_point(&mut segments, 1, 1));
+        assert!(domain::split_segment_at_shared_point(&mut segments, 1, 1));
         assert_eq!(segments.len(), 3);
         assert_eq!(segments[0].points.iter().map(|p| p.lon).collect::<Vec<_>>(), vec![10.0, 11.0]);
         assert_eq!(segments[1].points.iter().map(|p| p.lon).collect::<Vec<_>>(), vec![20.0, 21.0]);
@@ -6578,10 +6529,10 @@ mod tracklist_shared_boundary_split_tests {
     #[test]
     fn tracklist_split_at_endpoints_or_missing_segment_is_noop() {
         let mut segments = vec![domain::TrackSegment { points: (0..4).map(point).collect() }];
-        assert!(!split_segment_at_shared_point(&mut segments, 0, 0));
-        assert!(!split_segment_at_shared_point(&mut segments, 0, 3));
-        assert!(!split_segment_at_shared_point(&mut segments, 0, usize::MAX));
-        assert!(!split_segment_at_shared_point(&mut segments, 1, 1));
+        assert!(!domain::split_segment_at_shared_point(&mut segments, 0, 0));
+        assert!(!domain::split_segment_at_shared_point(&mut segments, 0, 3));
+        assert!(!domain::split_segment_at_shared_point(&mut segments, 0, usize::MAX));
+        assert!(!domain::split_segment_at_shared_point(&mut segments, 1, 1));
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].points.len(), 4);
     }

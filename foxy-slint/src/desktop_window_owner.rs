@@ -4,7 +4,7 @@
 //! Do not use Winit's raw parent-window attribute: it is not an XDG toplevel
 //! parent and on X11 would create an embedded child, not a resizable window.
 use crate::{DesktopWindow, TrackListWindow};
-use slint::{ComponentHandle, Window};
+use slint::{ComponentHandle, PlatformError, Window};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use winit::platform::wayland::WindowExtWayland;
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -123,6 +123,39 @@ pub(crate) fn attach_tracklist(parent: &DesktopWindow, child: &TrackListWindow) 
         match attach(parent.window(), child.window()) {
             Some(result) => report(result),
             None => eprintln!("[tracklist-window] owner_request=failed: native windows not ready"),
+        }
+    });
+}
+
+/// Standard Wayland has no query or inverse request for minimization, and
+/// Winit 0.30 cannot unminimize a Wayland window. Slint's hide/show destroys
+/// and recreates the native Wayland surface while retaining the component.
+/// Do this only on explicit reopen, never on sync or when the parent gains
+/// focus. Release the borrowed native window before calling hide().
+pub(crate) fn prepare_tracklist_reopen(child: &TrackListWindow) -> Result<(), PlatformError> {
+    if !child.window().is_visible() { return Ok(()); }
+    let wayland = child.window().with_winit_window(|window| {
+        window.display_handle().is_ok_and(|handle| {
+            matches!(handle.as_raw(), RawDisplayHandle::Wayland(_))
+        })
+    });
+    if wayland == Some(true) {
+        child.hide()?;
+        eprintln!("[tracklist-window] backend=wayland reopen=remap");
+    }
+    Ok(())
+}
+
+/// X11 has a native restore operation; don't recreate that window. Ask for
+/// focus only in response to the explicit TrackList command.
+pub(crate) fn focus_tracklist_x11(child: &TrackListWindow) {
+    let _ = child.window().with_winit_window(|window| {
+        if window.display_handle().is_ok_and(|handle| {
+            matches!(handle.as_raw(), RawDisplayHandle::Xlib(_))
+        }) {
+            window.set_minimized(false);
+            window.focus_window();
+            eprintln!("[tracklist-window] backend=x11 reopen=restore_request");
         }
     });
 }
