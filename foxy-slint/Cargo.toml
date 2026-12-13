@@ -33,5 +33,13 @@ keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sy
 serde_json = "1.0"
 open = "5"
 
+# Linux auxiliary windows: reuse Winit's already resolved native libraries.
+# Dynamic loading preserves both Wayland and X11 support without link-time
+# requirements for the other window system.
+[target.'cfg(target_os = "linux")'.dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["unstable-winit-030"] }
+wayland-sys = { version = "=0.31.11", features = ["client", "dlopen"] }
+x11-dl = "=2.21.0"
+
 [build-dependencies]
 slint-build = "=1.19.1"

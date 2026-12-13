@@ -244,6 +244,9 @@ component ObjectList inherits Rectangle {
     in-out property <string> query;
     in property <bool> editable: false;
     in property <bool> track-list;
+    in property <bool> selected-tracklist-available;
+    callback tracklist-available(string) -> bool;
+    property <bool> menu-tracklist-available;
     property <string> center-hint: root.english ? "Center on map" : "На карту";
     property <string> solo-hint: root.english ? "Show only the selected object" : "Показать только выбранный объект";
     property <string> up-hint: root.english ? "Move selected object up" : "Переместить выбранный объект вверх";
@@ -267,6 +270,7 @@ component ObjectList inherits Rectangle {
         root.clear-drag();
         root.menu-id = id;
         root.menu-name = name;
+        root.menu-tracklist-available = root.track-list && root.tracklist-available(id);
         root.menu-x = px;
         root.menu-y = py;
         object-menu.show();
@@ -279,7 +283,7 @@ component ObjectList inherits Rectangle {
     }
     object-menu := PopupWindow {
         x: root.menu-x; y: root.menu-y;
-        width: 240px; height: root.track-list ? 210px : 172px;
+        width: 240px; height: root.track-list ? 248px : 172px;
         close-policy: close-on-click-outside;
         Rectangle {
             width: parent.width; height: parent.height;
@@ -307,6 +311,13 @@ component ObjectList inherits Rectangle {
                     height: root.track-list ? 34px : 0px;
                     text: root.english ? "Copy track" : "Копировать трек";
                     clicked => { root.dispatch-context(root.menu-id, 3); }
+                }
+                Button {
+                    visible: root.track-list;
+                    height: root.track-list ? 34px : 0px;
+                    text: "TrackList";
+                    enabled: root.menu-tracklist-available;
+                    clicked => { root.dispatch-context(root.menu-id, 5); }
                 }
                 Button {
                     text: root.english ? "Remove from session" : "Удалить из сессии";
@@ -402,6 +413,11 @@ component ObjectList inherits Rectangle {
                 enabled: root.query != "";
                 clicked => { root.query = ""; root.filter-changed(""); }
             }
+        }
+        if root.track-list : Button {
+            text: "TrackList";
+            enabled: root.selected-tracklist-available;
+            clicked => { root.reset-click(); root.context-action(root.selected-id, 5); }
         }
         if root.items.length == 0 : Text {
             text: root.query == "" ? root.empty-text : (root.english ? "No matches" : "Нет совпадений");
@@ -564,7 +580,7 @@ component ObjectList inherits Rectangle {
 }
 
 export component DesktopWindow inherits Window {
-    title: "FoxyXplorer — Desktop / D6.2e";
+    title: "FoxyXplorer — Desktop / D6.3c";
     preferred-width: 1200px;
     preferred-height: 800px;
     min-width: 860px;
@@ -632,6 +648,7 @@ export component DesktopWindow inherits Window {
     in-out property <string> waypoints-query;
     in property <int> tracks-count;
     in property <int> waypoints-count;
+    in property <bool> tracks-selected-tracklist-available;
     in property <int> tracks-selected-index: -1;
     in property <int> waypoints-selected-index: -1;
     in property <string> tracks-selected-id;
@@ -859,6 +876,7 @@ export component DesktopWindow inherits Window {
     callback select-object(bool, string, bool, bool);
     callback reset-sidebar-click();
     callback object-menu-action(bool, string, int);
+    callback tracklist-available(string) -> bool;
     callback waypoint-coordinate-text(string) -> string;
     callback select-all-or-clear(bool);
     callback delete-selected-objects();
@@ -1839,6 +1857,8 @@ export component DesktopWindow inherits Window {
                         items: root.tracks;
                         editable: true;
                         track-list: true;
+                        selected-tracklist-available: root.tracks-selected-tracklist-available;
+                        tracklist-available(id) => { return root.tracklist-available(id); }
                         reset-click => { root.reset-sidebar-click(); }
                         context-action(id, action) => { selection-keys.focus(); root.object-menu-action(true, id, action); }
                         edit-item(index) => { root.reset-sidebar-click(); root.open-track-properties(index); }
@@ -1955,7 +1975,7 @@ export component DesktopWindow inherits Window {
                 text: (root.geometry-raster ? (root.english ? "Raster · " : "Растр · ") : (root.english ? "Geometry · " : "Гео · ")) + root.geometry-info + (root.geometry-waiting ? " · …" : "");
                 color: Palette.foreground; font-size: 12px;
             }
-            Text { text: "FoxyXplorer · D6.2e"; color: Palette.foreground; font-size: 12px; }
+            Text { text: "FoxyXplorer · D6.3c"; color: Palette.foreground; font-size: 12px; }
         }
         Text { text: root.attribution; color: Palette.foreground; font-size: 11px; wrap: word-wrap; }
     }

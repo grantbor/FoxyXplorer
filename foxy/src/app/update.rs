@@ -29,7 +29,7 @@ use foxy_core::undo::{track_properties_before, waypoint_properties_before};
 use crate::{AppTheme, theme_for};
 
 use std::collections::HashSet; 
-use crate::{TrackRowData, TrackListState}; 
+use crate::{TrackRowData, TrackListState, TrackTable};
 use crate::util::geo::merc_of; 
 use crate::canvas::tracks::QueryRect;
 use crate::t;
@@ -49,7 +49,7 @@ fn is_session_removal_message(message: &Message) -> bool {
 /// viewport edge. Do not change selection or create a marker; zoom in or out
 /// regardless of the previous map scale.
 fn viewport_for_selected_track_points(
-    rows: &[TrackRowData],
+    rows: impl IntoIterator<Item = TrackRowData>,
     selected: &HashSet<(usize, usize)>,
     viewport: iced::Size,
 ) -> Option<(f64, f64, f64)> {
@@ -829,7 +829,7 @@ impl App {
         // while its table is open. Do not retain obsolete row indices.
         let stale_tracklist = match &self.modal {
             Some(Modal::TrackList(state)) if !self.tracks.iter().any(|track|
-                track.id == state.track_id && Arc::ptr_eq(track, &state.source_track)) =>
+                track.id == state.track_id && Arc::ptr_eq(track, state.table.source_track())) =>
                 Some(state.track_id),
             _ => None,
         };
@@ -3026,7 +3026,7 @@ impl App {
                         {
                             if let Some(Modal::TrackList(state)) = &mut self.modal {
                                 state.selected_points.clear();
-                                for r in &state.rows {
+                                for r in state.table.rows() {
                                     state.selected_points.insert((r.sect, r.pt_idx));
                                 }
                                 self.sync_tracklist_selection();
@@ -5962,61 +5962,29 @@ impl App {
                             (state.scroll_y, state.viewport_height),
                         _ => (0.0, crate::TRACK_LIST_VIEW_HEIGHT),
                     };
-                    let mut rows = Vec::with_capacity(t.segments.iter().map(|s| s.points.len()).sum());
-                    let mut segment_offsets = Vec::with_capacity(t.segments.len() + 1);
-                    let mut pid = 1;
-                    
-                    for (sect_idx, seg) in t.segments.iter().enumerate() {
-                        segment_offsets.push(rows.len());
-                        let mut prev_pt: Option<&domain::TrackPoint> = None;
-                        for (pt_idx, pt) in seg.points.iter().enumerate() {
-                            let mut dist_m = 0.0;
-                            let mut kph = 0.0;
-                            if let Some(prev) = prev_pt {
-                                dist_m = domain::haversine_m(prev.lat, prev.lon, pt.lat, pt.lon);
-                                if let (Some(t1), Some(t2)) = (prev.time, pt.time) {
-                                    let dt = t2 - t1;
-                                    if dt > 0.0 {
-                                        kph = (dist_m / dt) * 3.6;
-                                    }
-                                }
-                            }
-                            rows.push(TrackRowData {
-                                pid, sect: sect_idx + 1, pt_idx,
-                                lat: pt.lat, lon: pt.lon, ele: pt.ele, time: pt.time,
-                                dist_m, kph,
-                                speed_m_s: pt.speed_m_s, hdop: pt.hdop,
-                            });
-                            pid += 1;
-                            prev_pt = Some(pt);
-                        }
-                    }
-
-                    segment_offsets.push(rows.len());
+                    let table = TrackTable::new(Arc::clone(t));
                     // Reuse map selections instead of starting with an empty list.
                     let selected_points: HashSet<(usize, usize)> = self.selection.points
                         .iter()
                         .filter_map(|&(track_id, seg_idx, pt_idx)| {
                             if track_id != id { return None; }
                             let sect = seg_idx.checked_add(1)?;
-                            crate::track_list_row_index(&segment_offsets, sect, pt_idx)?;
+                            crate::track_list_row_index(&table, sect, pt_idx)?;
                             Some((sect, pt_idx))
                         }).collect();
                     let first_selected = selected_points.iter().filter_map(|&(sect, point)| {
-                        crate::track_list_row_index(&segment_offsets, sect, point)
+                        crate::track_list_row_index(&table, sect, point)
                             .map(|index| (index, (sect, point)))
                     }).min_by_key(|&(index, _)| index);
                     let scroll_y = if let Some((index, _)) = first_selected {
-                        crate::track_list_center_offset(rows.len(), index, viewport_height)
+                        crate::track_list_center_offset(table.len(), index, viewport_height)
                     } else {
-                        crate::track_list_clamp_offset(rows.len(), old_y, viewport_height)
+                        crate::track_list_clamp_offset(table.len(), old_y, viewport_height)
                     };
 
                     let mut state = TrackListState {
                         track_id: id,
-                        source_track: Arc::clone(t),
-                        rows,
-                        segment_offsets,
+                        table,
                         scroll_y,
                         viewport_height,
                         selected_points,
@@ -6043,7 +6011,7 @@ impl App {
             Message::TrackListScrollTo { track_id, y } => {
                 if let Some(Modal::TrackList(state)) = &mut self.modal {
                     if state.track_id == track_id {
-                        let y = crate::track_list_clamp_offset(state.rows.len(), y, state.viewport_height);
+                        let y = crate::track_list_clamp_offset(state.table.len(), y, state.viewport_height);
                         state.scroll_y = y;
                         return iced::widget::operation::scroll_to(
                             crate::TRACK_LIST_SCROLL_ID,
@@ -6056,7 +6024,7 @@ impl App {
                 if let Some(Modal::TrackList(state)) = &mut self.modal {
                     if state.track_id == track_id && height.is_finite() && height > 0.0 {
                         state.viewport_height = height.min(crate::TRACK_LIST_VIEW_HEIGHT);
-                        state.scroll_y = crate::track_list_clamp_offset(state.rows.len(), y, state.viewport_height);
+                        state.scroll_y = crate::track_list_clamp_offset(state.table.len(), y, state.viewport_height);
                     }
                 }
                 // Scrolling only changes the virtual row window, not the map.
@@ -6073,7 +6041,7 @@ impl App {
                     if shift {
                         if let Some(start) = state.last_clicked.and_then(|(s, p)| state.row_index(s, p)) {
                             for i in start.min(end)..=start.max(end) {
-                                let row = &state.rows[i];
+                                let Some(row) = state.table.row(i) else { continue; };
                                 let point = (row.sect, row.pt_idx);
                                 state.set_point_selected(point, true);
                                 self.selection.points.insert((id, point.0 - 1, point.1));
@@ -6158,7 +6126,7 @@ impl App {
             }
             Message::CenterOnTrackPoint(sect, pt_idx) => {
                 if let Some(Modal::TrackList(state)) = &self.modal {
-                    if let Some(row) = state.row_index(sect, pt_idx).and_then(|i| state.rows.get(i)) {
+                    if let Some(row) = state.row_index(sect, pt_idx).and_then(|i| state.table.row(i)) {
                         let (cx, cy) = merc_of(row.lon, row.lat);
                         self.cx = cx;
                         self.cy = cy;
@@ -6174,7 +6142,7 @@ impl App {
                 let target = match &self.modal {
                     Some(Modal::TrackList(state)) if state.selected_points.len() > 1 => {
                         viewport_for_selected_track_points(
-                            &state.rows, &state.selected_points,
+                            state.table.rows(), &state.selected_points,
                             self.last_bounds.get(),
                         )
                     }
@@ -6291,7 +6259,7 @@ impl App {
                 if let Some(Modal::TrackList(state)) = &mut self.modal {
                     state.selected_points.clear();
                     if let Some(g) = &self.grid {
-                        for r in &state.rows {
+                        for r in state.table.rows() {
                             // Простейшая эвристика: если дальше 500 метров от ближайшего узла сетки
                             if let Some(n) = g.nearest(r.lat, r.lon, self.declination) {
                                 if n.distance_m > 500.0 {
@@ -6306,14 +6274,14 @@ impl App {
             Message::TrackListUp | Message::TrackListDown => {
                 let mut scroll_target = None;
                 if let Some(Modal::TrackList(state)) = &mut self.modal {
-                    if state.rows.is_empty() { return Task::none(); }
+                    if state.table.is_empty() { return Task::none(); }
                     let current_idx = state.last_clicked.and_then(|(s, p)| state.row_index(s, p));
                     let next_idx = match current_idx {
                         None => 0,
                         Some(idx) if matches!(m, Message::TrackListUp) => idx.saturating_sub(1),
-                        Some(idx) => (idx + 1).min(state.rows.len() - 1),
+                        Some(idx) => (idx + 1).min(state.table.len() - 1),
                     };
-                    let row = &state.rows[next_idx];
+                    let Some(row) = state.table.row(next_idx) else { return Task::none(); };
                     let new_clicked = (row.sect, row.pt_idx);
                     let id = state.track_id;
                     if !self.modifiers.shift() {
@@ -6323,7 +6291,7 @@ impl App {
                     state.set_point_selected(new_clicked, true);
                     self.selection.points.insert((id, new_clicked.0 - 1, new_clicked.1));
                     state.last_clicked = Some(new_clicked);
-                    let y = crate::track_list_reveal_offset(state.rows.len(), next_idx,
+                    let y = crate::track_list_reveal_offset(state.table.len(), next_idx,
                         state.scroll_y, state.viewport_height);
                     if y != state.scroll_y {
                         state.scroll_y = y;
@@ -6643,7 +6611,7 @@ mod tracklist_center_tests {
         let selected = HashSet::from([(1, 0), (1, 1)]);
         let viewport = iced::Size::new(900.0, 600.0);
         let (cx, cy, scale) = viewport_for_selected_track_points(
-            &rows, &selected, viewport,
+            rows.iter().copied(), &selected, viewport,
         ).unwrap();
         let (x1, y1) = merc_of(11.35, 47.25);
         let (x2, y2) = merc_of(11.40, 47.27);
@@ -6665,7 +6633,7 @@ mod tracklist_center_tests {
         let rows = [row(1, 0, 47.2, 11.4), row(1, 1, 47.2005, 11.4005)];
         let selected = HashSet::from([(1, 0), (1, 1)]);
         let (_, _, scale) = viewport_for_selected_track_points(
-            &rows, &selected, iced::Size::new(800.0, 600.0),
+            rows.iter().copied(), &selected, iced::Size::new(800.0, 600.0),
         ).unwrap();
         // Previous zoom was 20 m/pixel: the former algorithm kept it.
         // This must fit the selection closely, not preserve the old zoom.
@@ -6683,7 +6651,7 @@ mod tracklist_center_tests {
         let rows = [row(1, 0, 47.25, 11.35), row(1, 1, 47.27, 11.40)];
         let selected = HashSet::from([(1, 0), (1, 1)]);
         let (cx, cy, scale) = viewport_for_selected_track_points(
-            &rows, &selected, iced::Size::new(600.0, 900.0),
+            rows.iter().copied(), &selected, iced::Size::new(600.0, 900.0),
         ).unwrap();
         for row in &rows {
             let (x, y) = merc_of(row.lon, row.lat);
@@ -6697,7 +6665,7 @@ mod tracklist_center_tests {
         let rows = [row(1, 0, 47.25, 11.35), row(1, 1, 47.27, 11.40)];
         let selected = HashSet::from([(1, 0), (1, 1)]);
         let (cx, cy, scale) = viewport_for_selected_track_points(
-            &rows, &selected, iced::Size::new(250.0, 180.0),
+            rows.iter().copied(), &selected, iced::Size::new(250.0, 180.0),
         ).unwrap();
         assert!(scale.is_finite() && scale > 0.0);
         for row in &rows {
@@ -6712,7 +6680,7 @@ mod tracklist_center_tests {
         let rows = [row(1, 0, 47.2, 11.4), row(1, 1, 47.2, 11.4)];
         let selected = HashSet::from([(1, 0), (1, 1)]);
         let (_, _, scale) = viewport_for_selected_track_points(
-            &rows, &selected, iced::Size::new(800.0, 600.0),
+            rows.iter().copied(), &selected, iced::Size::new(800.0, 600.0),
         ).unwrap();
         assert_eq!(scale, 0.1);
     }
@@ -6723,10 +6691,10 @@ mod tracklist_center_tests {
         let empty = HashSet::new();
         let selected = HashSet::from([(1, 0)]);
         let viewport = iced::Size::new(800.0, 600.0);
-        assert!(viewport_for_selected_track_points(&rows, &empty, viewport).is_none());
-        assert!(viewport_for_selected_track_points(&rows, &selected, iced::Size::new(0.0, 600.0)).is_none());
+        assert!(viewport_for_selected_track_points(rows.iter().copied(), &empty, viewport).is_none());
+        assert!(viewport_for_selected_track_points(rows.iter().copied(), &selected, iced::Size::new(0.0, 600.0)).is_none());
         let invalid = [row(1, 0, f64::NAN, 11.4)];
-        assert!(viewport_for_selected_track_points(&invalid, &selected, viewport).is_none());
+        assert!(viewport_for_selected_track_points(invalid.iter().copied(), &selected, viewport).is_none());
     }
 }
 

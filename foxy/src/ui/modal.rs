@@ -156,61 +156,16 @@ mod readme_legal_tests {
     }
 }
 
-// =========================================================
-// Хелпер для форматирования даты/времени в таблице точек
-// =========================================================
-fn format_date_time(unix: Option<f64>) -> (String, String) {
-    if let Some(t) = unix {
-        let (y, m, d, h, min, sec, _) = geoio::time::parts_local(t);
-        
-        // Добавлено ключевое слово `let` и явная типизация
-        let months: [&str; 12] = [
-            crate::t!("msg_0339"), crate::t!("msg_0340"), crate::t!("msg_0341"), crate::t!("msg_0342"), crate::t!("msg_0343"), crate::t!("msg_0344"), crate::t!("msg_0345"), crate::t!("msg_0346"), crate::t!("msg_0347"), crate::t!("msg_0348"), crate::t!("msg_0349"), crate::t!("msg_0350")
-        ];
-        
-        // .copied() превращает Option<&&str> в Option<&str>, 
-        // а unwrap_or("???") корректно подставляет срез строки
-        let month_str = months.get((m - 1) as usize).copied().unwrap_or("???");
-        
-        let date = format!("{:02}-{}-{:02}", d, month_str, y % 100);
-        let time = format!("{:02}:{:02}:{:02}", h, min, sec);
-        (date, time)
-    } else {
-        ("-".into(), "-".into())
-    }
-}
-
-// Missing receiver measurements must not look like a recorded zero.
-fn format_tracklist_measurement(value: Option<f64>, scale: f64, decimals: usize) -> String {
-    value.filter(|v| v.is_finite() && *v >= 0.0)
-        .map(|v| v * scale)
-        .filter(|v| v.is_finite())
-        .map(|v| format!("{:.*}", decimals, v))
-        .unwrap_or_else(|| "—".into())
-}
-
-// Choose the more legible shade against the actual row background, including
-// selected rows. HDOP bands are presentation only, not cleanup criteria.
-fn tracklist_hdop_band(value: Option<f64>) -> Option<usize> {
-    let value = value.filter(|v| v.is_finite() && *v >= 0.0)?;
-    Some(if value < 2.0 { 0 } else if value < 5.0 { 1 }
-        else if value < 10.0 { 2 } else if value < 20.0 { 3 } else { 4 })
-}
+use foxy_core::tracklist::{format_tracklist_distance, tracklist_hdop_band, tracklist_hdop_fraction};
 
 fn tracklist_hdop_color(value: Option<f64>, background: Color) -> Option<Color> {
-    let fraction = match tracklist_hdop_band(value)? {
-        0 => 0.0,  // green
-        2 => 0.5,  // yellow
-        3 => 0.75, // orange
-        4 => 1.0,  // red
-        _ => return None,
-    };
-    Some(crate::ui::styles::measurement_color(fraction, background))
+    Some(crate::ui::styles::measurement_color(tracklist_hdop_fraction(value)?, background))
 }
 
 #[cfg(test)]
 mod tracklist_measurement_tests {
-    use super::{format_tracklist_measurement, tracklist_hdop_color};
+    use super::tracklist_hdop_color;
+    use foxy_core::tracklist::format_tracklist_measurement;
     use iced::Color;
 
     #[test]
@@ -427,15 +382,10 @@ impl App {
         &'a self,
         state: &'a crate::TrackListState,
     ) -> Element<'a, Message> {
-        let track_name = state.source_track.name.as_str();
-        let distance_m = state.source_track.cached_distance_m;
-        let distance = if distance_m >= 1000.0 {
-            format!("{:.1} {}", distance_m / 1000.0, t!("msg_0259"))
-        } else {
-            format!("{:.0} {}", distance_m, t!("msg_0258"))
-        };
+        let track_name = state.table.source_track().name.as_str();
+        let distance = format_tracklist_distance(state.table.distance_m(), t!("msg_0258"), t!("msg_0259"));
         let title = format!("{} - {}    |    {} - {}    |    {} - {}",
-            t!("msg_0207"), track_name, t!("msg_0084"), state.rows.len(),
+            t!("msg_0207"), track_name, t!("msg_0084"), state.table.len(),
             t!("tracklist_distance"), distance);
         let modal_width = (self.window_size.width - 32.0).min(1240.0).max(1.0);
         // Header and body share exact column widths, including when the body
@@ -489,10 +439,15 @@ impl App {
             .map(|background| [1.0, 3.0, 7.0, 15.0, 25.0]
                 .map(|value| tracklist_hdop_color(Some(value), background)));
         let visible = state.visible_rows();
-        for r in &state.rows[visible.clone()] {
+        let months: [&str; 12] = [
+            crate::t!("msg_0339"), crate::t!("msg_0340"), crate::t!("msg_0341"), crate::t!("msg_0342"),
+            crate::t!("msg_0343"), crate::t!("msg_0344"), crate::t!("msg_0345"), crate::t!("msg_0346"),
+            crate::t!("msg_0347"), crate::t!("msg_0348"), crate::t!("msg_0349"), crate::t!("msg_0350"),
+        ];
+        for r in state.table.rows_in(visible.clone()) {
             let selected = state.selected_points.contains(&(r.sect, r.pt_idx));
-            let (d_str, t_str) = format_date_time(r.time);
-            let hdop_text = text(format_tracklist_measurement(r.hdop, 1.0, 2))
+            let cells = r.format(&months, geoio::time::parts_local);
+            let hdop_text = text(cells.hdop)
                 .size(14).width(col_width(10)).wrapping(iced::widget::text::Wrapping::None);
             let hdop_color = tracklist_hdop_band(r.hdop)
                 .and_then(|band| hdop_palette[if selected { 1 } else { 0 }][band]);
@@ -517,16 +472,16 @@ impl App {
             let r_ui = container(
                 mouse_area(
                     row![
-                        text(r.pid.to_string()).size(14).width(col_width(0)).wrapping(iced::widget::text::Wrapping::None),
-                        text(r.sect.to_string()).size(14).width(col_width(1)).wrapping(iced::widget::text::Wrapping::None),
-                        text(format!("{:.6}", r.lat)).size(14).width(col_width(2)).wrapping(iced::widget::text::Wrapping::None),
-                        text(format!("{:.6}", r.lon)).size(14).width(col_width(3)).wrapping(iced::widget::text::Wrapping::None),
-                        text(r.ele.map(|e| format!("{:.1}", e)).unwrap_or_default()).size(14).width(col_width(4)).wrapping(iced::widget::text::Wrapping::None),
-                        text(d_str).size(14).width(col_width(5)).wrapping(iced::widget::text::Wrapping::None),
-                        text(t_str).size(14).width(col_width(6)).wrapping(iced::widget::text::Wrapping::None),
-                        text(format!("{:.1}", r.dist_m)).size(14).width(col_width(7)).wrapping(iced::widget::text::Wrapping::None),
-                        text(format!("{:.1}", r.kph)).size(14).width(col_width(8)).wrapping(iced::widget::text::Wrapping::None),
-                        text(format_tracklist_measurement(r.speed_m_s, 3.6, 1)).size(14).width(col_width(9)).wrapping(iced::widget::text::Wrapping::None),
+                        text(cells.number).size(14).width(col_width(0)).wrapping(iced::widget::text::Wrapping::None),
+                        text(cells.section).size(14).width(col_width(1)).wrapping(iced::widget::text::Wrapping::None),
+                        text(cells.latitude).size(14).width(col_width(2)).wrapping(iced::widget::text::Wrapping::None),
+                        text(cells.longitude).size(14).width(col_width(3)).wrapping(iced::widget::text::Wrapping::None),
+                        text(cells.elevation).size(14).width(col_width(4)).wrapping(iced::widget::text::Wrapping::None),
+                        text(cells.date).size(14).width(col_width(5)).wrapping(iced::widget::text::Wrapping::None),
+                        text(cells.time).size(14).width(col_width(6)).wrapping(iced::widget::text::Wrapping::None),
+                        text(cells.distance).size(14).width(col_width(7)).wrapping(iced::widget::text::Wrapping::None),
+                        text(cells.calculated_speed).size(14).width(col_width(8)).wrapping(iced::widget::text::Wrapping::None),
+                        text(cells.gps_speed).size(14).width(col_width(9)).wrapping(iced::widget::text::Wrapping::None),
                         hdop_text,
                     ].spacing(4).padding([2, 4])
                 ).on_press(Message::SelectTrackPoint(r.sect, r.pt_idx))
@@ -544,7 +499,7 @@ impl App {
         let virtual_list = column![
             Space::new().height(Length::Fixed(visible.start as f32 * step)),
             list,
-            Space::new().height(Length::Fixed((state.rows.len() - visible.end) as f32 * step)),
+            Space::new().height(Length::Fixed((state.table.len() - visible.end) as f32 * step)),
         ].width(Length::Fill);
         let track_id = state.track_id;
         let table = column![
@@ -562,7 +517,7 @@ impl App {
                     .height(Length::Fixed(crate::TRACK_LIST_VIEW_HEIGHT)),
                 iced::widget::canvas::Canvas::new(TracklistScrollbar {
                     track_id,
-                    content_height: crate::track_list_height(state.rows.len()),
+                    content_height: crate::track_list_height(state.table.len()),
                     viewport_height: state.viewport_height,
                     scroll_y: state.scroll_y,
                 }).width(Length::Fixed(TRACKLIST_SCROLLBAR_WIDTH))

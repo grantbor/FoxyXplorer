@@ -79,7 +79,7 @@ impl Menu {
         menu.add_waypoint(en,false);
         menu.properties(en);
         if t.area.is_none() {
-            menu.add(Command::TrackList,en,"TrackList (D6.3)","TrackList (D6.3)",false);
+            menu.add(Command::TrackList,en,"TrackList","TrackList",true);
             menu.add(Command::Inspect,en,"Inspect track (D6.4)","Инспекция трека (D6.4)",false);
         }
         menu.add(Command::Fit,en,"Fit to screen","Вместить в экран",true);

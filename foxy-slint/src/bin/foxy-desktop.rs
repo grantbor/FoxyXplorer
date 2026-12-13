@@ -53,6 +53,11 @@ mod desktop_selection_layer;
 mod desktop_search;
 #[path = "../desktop_context.rs"]
 mod desktop_context;
+#[path = "../desktop_tracklist.rs"]
+mod desktop_tracklist;
+#[cfg(target_os = "linux")]
+#[path = "../desktop_window_owner.rs"]
+mod desktop_window_owner;
 
 use foxy_core::{
     commands::{VisibilityCommand, apply_track_visibility, apply_waypoint_visibility, move_to_index, single_selected_index, sidebar_gap_target, unique_track_copy_name, independent_track_copy, next_object_id, remove_objects_by_ids},
@@ -347,6 +352,7 @@ struct PreviewState {
     selection: Selection,
     map_hit_index: TrackLineIndex,
     map_context: Option<desktop_context::Menu>,
+    tracklist: desktop_tracklist::TrackListDisplay,
     undo_stack: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
     undo_storage: UndoStorage,
@@ -461,6 +467,10 @@ impl PreviewState {
         Some(camera)
     }
 
+    fn tracklist_target(&self, id: u64) -> Option<Arc<Track>> {
+        self.tracks.iter().find(|t| t.id == id && desktop_tracklist::available(t)).cloned()
+    }
+
     fn single_selected_index(&self, track: bool) -> Option<usize> {
         if track { single_selected_index(self.tracks.iter().map(|t| t.id), &self.selection.tracks) }
         else { single_selected_index(self.waypoints.iter().map(|w| w.id), &self.selection.waypoints) }
@@ -469,6 +479,9 @@ impl PreviewState {
     fn publish_list_controls(&self, ui: &DesktopWindow, track: bool) {
         ui.set_objects_selected(!self.selection.tracks.is_empty() || !self.selection.waypoints.is_empty());
         let index = self.single_selected_index(track);
+        if track {
+            ui.set_tracks_selected_tracklist_available(index.is_some_and(|i| desktop_tracklist::available(&self.tracks[i])));
+        }
         let id = index.map(|i| if track { self.tracks[i].id } else { self.waypoints[i].id });
         let index = index.and_then(|i| i32::try_from(i).ok()).unwrap_or(-1);
         let id = id.map(|id| id.to_string()).unwrap_or_default();
@@ -919,6 +932,8 @@ fn delete_objects(ui: &DesktopWindow, state: &RefCell<PreviewState>, tracks: Has
 }
 
 fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut PreviewState, grids: &mut GridDisplay) -> Camera {
+    // IDs may repeat across sessions; never retain a table from the old one.
+    state.tracklist.close();
     grids.set_session(preview.kit_overlays);
     ui.set_show_grid(preview.show_grid);
     ui.set_show_utm_grid(preview.show_utm_grid);
@@ -978,6 +993,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = opts.cache.unwrap_or_else(|| system_cache.join("foxy"));
     let extra = system_cache.join("foxy-slint");
     let prefs = Preferences::load(&profile);
+    // D6.3c.1: identify every native desktop window as the same application.
+    // Slint 1.19.1 requires an existing platform context for set_xdg_app_id;
+    // select the default backend before creating either Window. The selector
+    // still honors SLINT_BACKEND. Keep the experiment distinct from Iced's
+    // foxyxplorer.desktop until the production packaging switch.
+    #[cfg(target_os = "linux")]
+    {
+        slint::BackendSelector::new().select()?;
+        slint::set_xdg_app_id("foxy-desktop")?;
+    }
     let ui = DesktopWindow::new()?;
     let img_perf = opts.img_perf.then(|| Rc::new(RefCell::new(desktop_img_perf::ImgPerf::default())));
     if let Some(perf) = &img_perf {
@@ -1435,6 +1460,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return;
             };
+            if track && action == 5 {
+                let mut state = state.borrow_mut();
+                let Some(source) = state.tracklist_target(id) else { return; };
+                if let Err(error) = state.tracklist.open(&ui, source, ui.get_english(), ui.get_dark_mode()) {
+                    ui.set_object_action_status(format!("{}: {error}", if ui.get_english() { "Cannot open TrackList" } else { "Не удалось открыть TrackList" }).into());
+                }
+                return;
+            }
             // Do not silently discard a copy request during the generic menu
             // index lookup. Report its actual failure, if any.
             if track && action == 3 {
@@ -1488,6 +1521,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => {}
             }
         });
+    }
+    {
+        let state = preview_state.clone();
+        ui.on_tracklist_available(move |id| id.as_str().parse::<u64>().ok()
+            .is_some_and(|id| state.borrow().tracklist_target(id).is_some()));
     }
     {
         let state = preview_state.clone();
@@ -1933,9 +1971,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     return text.into();
                 }
-                Command::Properties|Command::Fit|Command::Delete => {
+                Command::Properties|Command::Fit|Command::Delete|Command::TrackList => {
                     if let Target::Object{track,id}=menu.target {
-                        let action=match command { Command::Properties=>0,Command::Fit=>2,_=>4 };
+                        let action=match command { Command::Properties=>0,Command::Fit=>2,Command::TrackList=>5,_=>4 };
                         ui.invoke_object_menu_action(track,id.to_string().into(),action);
                     }
                 }
@@ -1979,6 +2017,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let capture_session = capture_session.clone();
         let autosave = autosave.clone();
         let garmin_cache = garmin_cache.clone();
+        let state = preview_state.clone();
         ui.window().on_close_requested(move || {
             if let Some(ui) = weak.upgrade() {
                 if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return CloseRequestResponse::KeepWindowShown; }
@@ -1994,6 +2033,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if response != rfd::MessageDialogResult::Ok { return CloseRequestResponse::KeepWindowShown; }
                 }
                 importer.borrow_mut().cancel();
+                state.borrow_mut().tracklist.close();
                 remember_normal_size(&ui, &normal_size);
                 closing.set(Some(capture_preferences(&ui, normal_size.get(), ui.window().is_maximized())));
             }
@@ -2093,6 +2133,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let maps = MapPreferences::capture(&ui, &garmin_cache.borrow());
                 autosave.start(&ui, capture_session(&ui, true), maps);
             }
+        }
+        // A table follows the live session, including history, without
+        // mutating selection or waiting for the map to redraw.
+        {
+            let mut state = preview_state.borrow_mut();
+            let PreviewState { tracklist, tracks, .. } = &mut *state;
+            tracklist.sync(tracks, ui.get_english(), ui.get_dark_mode());
         }
         garmin_cache.borrow_mut().update_index();
         search_display.borrow_mut().tick(&ui, &preview_state.borrow(), &grids.borrow(), camera.get(), viewport(&ui), &garmin_cache.borrow().search);
@@ -2240,6 +2287,20 @@ mod tests {
     }
 
     #[test]
+    fn tracklist_target_uses_full_id_and_rejects_missing_or_area_objects() {
+        let mut state = history_fixture();
+        let id = u64::MAX - 1;
+        Arc::make_mut(&mut state.tracks[0]).id = id;
+        Arc::make_mut(&mut state.tracks[0]).visible = false;
+        assert!(Arc::ptr_eq(&state.tracklist_target(id).unwrap(), &state.tracks[0]));
+        assert!(state.tracklist_target(999).is_none());
+        Arc::make_mut(&mut state.tracks[0]).area = Some(foxy_core::domain::AreaKind::Polygon);
+        assert!(state.tracklist_target(id).is_none());
+        assert!(state.selection.tracks.is_empty());
+        assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
     fn context_pick_is_nearest_wpt_then_reference_then_track_and_never_selects() {
         use desktop_context::{Command,Target};
         let (mut state,v,c)=map_selection_fixture();
@@ -2268,7 +2329,7 @@ mod tests {
         assert_eq!(menu.target,Target::Object{track:true,id:1});
         assert_eq!(menu.coordinates,desktop_context::map_coordinates(v,c,(400.0,303.0)));
         assert_ne!(menu.coordinate_text(),"0.000000 0.000000");
-        assert_eq!(menu.allowed(Command::TrackList as i32),None);
+        assert_eq!(menu.allowed(Command::TrackList as i32),Some(Command::TrackList));
         assert_eq!(menu.allowed(Command::Fit as i32),Some(Command::Fit));
         assert!(state.selection.tracks.is_empty() && state.selection.waypoints.is_empty());
         assert!(state.undo_stack.is_empty());

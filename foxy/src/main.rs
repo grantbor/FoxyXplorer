@@ -115,19 +115,7 @@ pub(crate) use foxy_services::local_kit::Layer;
 
 pub(crate) use foxy_core::session::GridData;
 
-pub(crate) struct TrackRowData {
-    pub pid: usize,
-    pub sect: usize,
-    pub pt_idx: usize,
-    pub lat: f64,
-    pub lon: f64,
-    pub ele: Option<f64>,
-    pub time: Option<f64>,
-    pub dist_m: f64,
-    pub kph: f64,
-    pub speed_m_s: Option<f64>,
-    pub hdop: Option<f64>,
-}
+pub(crate) use foxy_core::tracklist::{TrackRowData, TrackTable};
 
 // Fixed row geometry allows scroll_to to center a selected table row reliably.
 pub(crate) const TRACK_LIST_ROW_HEIGHT: f32 = 28.0;
@@ -172,15 +160,6 @@ fn track_list_reveal_offset(len: usize, row: usize, y: f32, viewport_height: f32
         bottom - viewport_height
     } else { y };
     track_list_clamp_offset(len, y, viewport_height)
-}
-
-// One prefix offset per segment plus a final sentinel. Empty segments are
-// represented too, so one-based section numbers never shift.
-fn track_list_row_index(offsets: &[usize], sect: usize, point: usize) -> Option<usize> {
-    let seg = sect.checked_sub(1)?;
-    let start = *offsets.get(seg)?;
-    let end = *offsets.get(seg.checked_add(1)?)?;
-    (point < end.saturating_sub(start)).then(|| start + point)
 }
 
 #[cfg(test)]
@@ -242,14 +221,8 @@ mod tracklist_virtual_tests {
             source: domain::FileSource::New, props: domain::TrackProps::default(),
             area: None, needs_simplification: false, cached_points: 5, cached_distance_m: 0.0,
         });
-        let rows = source.segments.iter().enumerate().flat_map(|(seg, segment)|
-            segment.points.iter().enumerate().map(move |(point, p)| TrackRowData {
-                pid: if seg == 0 { point + 1 } else { point + 4 },
-                sect: seg + 1, pt_idx: point, lat: p.lat, lon: p.lon,
-                ele: None, time: None, dist_m: 0.0, kph: 0.0, speed_m_s: None, hdop: None,
-            })).collect();
         let mut state = TrackListState {
-            track_id: 1, source_track: source, rows, segment_offsets: vec![0, 3, 3, 5],
+            track_id: 1, table: TrackTable::new(source),
             scroll_y: 0.0, viewport_height: TRACK_LIST_VIEW_HEIGHT,
             selected_points: HashSet::new(), selected_links: 0, selected_joins: 0, last_clicked: None,
         };
@@ -263,7 +236,7 @@ mod tracklist_virtual_tests {
             state.refresh_selected_links();
             assert_eq!(state.selected_links, expected);
         }
-        state.selected_points = state.rows.iter().map(|r| (r.sect, r.pt_idx)).collect();
+        state.selected_points = state.table.rows().map(|r| (r.sect, r.pt_idx)).collect();
         state.refresh_selected_links();
         assert_eq!(state.selected_links, 3);
         state.clear_selected_points();
@@ -284,13 +257,8 @@ mod tracklist_virtual_tests {
             props: domain::TrackProps::default(), area: None,
             needs_simplification: false, cached_points: 6, cached_distance_m: 0.0,
         });
-        let rows = source.segments.iter().enumerate().flat_map(|(seg, segment)|
-            segment.points.iter().enumerate().map(move |(point, p)| TrackRowData {
-                pid: 0, sect: seg + 1, pt_idx: point, lat: p.lat, lon: p.lon,
-                ele: None, time: None, dist_m: 0.0, kph: 0.0, speed_m_s: None, hdop: None,
-            })).collect();
         let mut state = TrackListState {
-            track_id: 1, source_track: source, rows, segment_offsets: vec![0, 2, 3, 5, 5, 6],
+            track_id: 1, table: TrackTable::new(source),
             scroll_y: 0.0, viewport_height: TRACK_LIST_VIEW_HEIGHT,
             selected_points: HashSet::new(), selected_links: 0, selected_joins: 0, last_clicked: None,
         };
@@ -302,7 +270,7 @@ mod tracklist_virtual_tests {
             state.set_point_selected(point, selected);
             let domain_selection = state.selected_points.iter().map(|&(s, p)| (s - 1, p)).collect();
             assert_eq!(state.selected_joins, expected);
-            assert_eq!(domain::selected_segment_joins(&state.source_track.segments, &domain_selection).len(), expected);
+            assert_eq!(domain::selected_segment_joins(&state.table.source_track().segments, &domain_selection).len(), expected);
             state.refresh_selected_links();
             assert_eq!(state.selected_joins, expected);
         }
@@ -312,13 +280,24 @@ mod tracklist_virtual_tests {
 
     #[test]
     fn row_lookup_preserves_empty_segments_and_rejects_invalid_points() {
-        let offsets = [0, 3, 3, 5];
-        assert_eq!(track_list_row_index(&offsets, 1, 2), Some(2));
-        assert_eq!(track_list_row_index(&offsets, 2, 0), None);
-        assert_eq!(track_list_row_index(&offsets, 3, 0), Some(3));
-        assert_eq!(track_list_row_index(&offsets, 3, 1), Some(4));
+        let source = Arc::new(domain::Track {
+            id: 1, name: "lookup-test".into(), color: [0; 3], visible: true,
+            segments: [3, 0, 2].into_iter().map(|n| domain::TrackSegment {
+                points: (0..n).map(|_| domain::TrackPoint {
+                    lat: 55.0, lon: 37.0, ele: None, time: None,
+                    hdop: None, speed_m_s: None,
+                }).collect(),
+            }).collect(), source: domain::FileSource::New,
+            props: domain::TrackProps::default(), area: None,
+            needs_simplification: false, cached_points: 5, cached_distance_m: 0.0,
+        });
+        let table = TrackTable::new(source);
+        assert_eq!(track_list_row_index(&table, 1, 2), Some(2));
+        assert_eq!(track_list_row_index(&table, 2, 0), None);
+        assert_eq!(track_list_row_index(&table, 3, 0), Some(3));
+        assert_eq!(track_list_row_index(&table, 3, 1), Some(4));
         for (sect, pt) in [(0, 0), (1, 3), (3, 2), (4, 0), (usize::MAX, usize::MAX)] {
-            assert_eq!(track_list_row_index(&offsets, sect, pt), None);
+            assert_eq!(track_list_row_index(&table, sect, pt), None);
         }
     }
 }
@@ -331,10 +310,7 @@ pub(crate) const WAYPOINTS_SIDEBAR_SCROLL_ID: &str = "sidebar-waypoints";
 
 pub(crate) struct TrackListState {
     pub track_id: u64,
-    // Keep the exact source revision alive while the row indices are in use.
-    pub source_track: Arc<domain::Track>,
-    pub rows: Vec<TrackRowData>,
-    pub segment_offsets: Vec<usize>,
+    pub table: TrackTable,
     pub scroll_y: f32,
     pub viewport_height: f32,
     pub selected_points: HashSet<(usize, usize)>, // (sect, pt_idx)
@@ -343,13 +319,20 @@ pub(crate) struct TrackListState {
     pub last_clicked: Option<(usize, usize)>,
 }
 
+// The Iced UI uses one-based section numbers; the common table uses VertexRef.
+fn track_list_row_index(table: &TrackTable, sect: usize, point: usize) -> Option<usize> {
+    table.row_index(foxy_core::map::hit::VertexRef {
+        track_id: table.source_track().id, segment: sect.checked_sub(1)?, point,
+    })
+}
+
 impl TrackListState {
     fn row_index(&self, sect: usize, point: usize) -> Option<usize> {
-        track_list_row_index(&self.segment_offsets, sect, point)
+        track_list_row_index(&self.table, sect, point)
     }
 
     fn visible_rows(&self) -> std::ops::Range<usize> {
-        track_list_visible_rows(self.rows.len(), self.scroll_y, self.viewport_height)
+        track_list_visible_rows(self.table.len(), self.scroll_y, self.viewport_height)
     }
 
     fn clear_selected_points(&mut self) {
@@ -371,7 +354,7 @@ impl TrackListState {
     fn join_neighbors(&self, (sect, point): (usize, usize)) -> (Option<(usize, usize)>, Option<(usize, usize)>) {
         if self.row_index(sect, point).is_none() { return (None, None); }
         let left = if point == 0 && sect > 1 {
-            let len = self.segment_offsets[sect - 1] - self.segment_offsets[sect - 2];
+            let len = self.table.segment_len(sect - 2).unwrap_or(0);
             len.checked_sub(1).map(|last| (sect - 1, last))
         } else { None };
         let right = if self.row_index(sect, point + 1).is_none()

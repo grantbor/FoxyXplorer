@@ -21,3 +21,5 @@ pub mod waypoint_label;
 pub mod global_search;
 
 pub mod measurement_color;
+
+pub mod tracklist;
