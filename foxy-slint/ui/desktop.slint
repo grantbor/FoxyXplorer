@@ -26,6 +26,12 @@ export struct DesktopWaypointLabel {
     selected: bool,
 }
 
+export struct DesktopMapMenuItem {
+    label: string,
+    action: int,
+    available: bool,
+}
+
 export struct DesktopWaypointSwatch {
     shade: color,
     code: string,
@@ -558,7 +564,7 @@ component ObjectList inherits Rectangle {
 }
 
 export component DesktopWindow inherits Window {
-    title: "FoxyXplorer — Desktop / D6.0f";
+    title: "FoxyXplorer — Desktop / D6.2e";
     preferred-width: 1200px;
     preferred-height: 800px;
     min-width: 860px;
@@ -683,14 +689,95 @@ export component DesktopWindow inherits Window {
     in property <string> garmin-name;
     in property <string> garmin-error;
     in property <string> garmin-hover-text;
-    out property <bool> map-panning: map-touch.panning;
-    out property <bool> map-hover: map-touch.has-hover && !map-touch.panning;
+    // Session-local tool, deliberately not serialized. 0 Pan, 1 SelectObjects.
+    in-out property <int> map-tool: 0;
+    property <bool> space-pan: false;
+    property <bool> map-input-allowed: root.import-stage == 0 && root.export-stage == 0 && !root.prop-active;
+    property <bool> map-tools-allowed: root.map-input-allowed && !root.wm-selected;
+    out property <bool> map-panning: map-touch.gesture == 1;
+    out property <bool> map-hover: root.map-input-allowed && !root.map-context-open && map-touch.has-hover && map-touch.gesture == 0;
+    // -1 ignored, 0 valid empty map, 1 hit (including Ctrl deselection).
+    callback map-select-at(float, float, bool, bool) -> int;
+    // Start/end in logical pixels; append (Ctrl/Shift) and subtract (latched Alt).
+    callback map-select-rect(float, float, float, float, bool, bool);
+    // A window-local overlay, not a second selection state. Rust captures
+    // the immutable menu target before this overlay becomes visible.
+    in-out property <bool> map-context-open: false;
+    in property <string> map-context-title;
+    in property <[DesktopMapMenuItem]> map-context-items;
+    property <length> map-context-x;
+    property <length> map-context-y;
+    property <int> map-context-active: -1;
+    callback map-context-at(float, float) -> bool;
+    // Command IDs, not row indices. +/-1 wraps, -2/2 selects first/last.
+    callback map-context-step(int, int) -> int;
+    callback map-context-action(int) -> string;
+    callback map-context-cancel();
+    // Same unconstrained native Text font as MapPointLabel. Invoked only
+    // for a plausible Wiki label candidate, never on every mouse move.
+    callback measure-wiki-label(string) -> float;
+    measure-wiki-label(name) => {
+        wiki-measure.text = name;
+        return wiki-measure.width / 1px;
+    }
+    function close-map-context() {
+        if (root.map-context-open) {
+            root.map-context-open = false;
+            root.map-context-active = -1;
+            root.map-context-cancel();
+        }
+    }
+    function open-map-context(x: float, y: float) {
+        root.close-map-context();
+        if (root.map-context-at(x,y)) {
+            root.map-context-x = viewport.absolute-position.x + x * 1px;
+            root.map-context-y = viewport.absolute-position.y + y * 1px;
+            root.space-pan = false;
+            selection-keys.focus();
+            root.map-context-active = root.map-context-step(-1, -2);
+            root.map-context-open = true;
+        }
+    }
+    function dispatch-map-context(action: int) {
+        if (!root.map-context-open || action < 0) { return; }
+        // Unlike cancellation, dispatch consumes the captured Rust menu.
+        // Close before invoking an action that can open a modal dialog.
+        root.map-context-open = false;
+        root.map-context-active = -1;
+        selection-keys.focus();
+        let text = root.map-context-action(action);
+        if (text != "") {
+            clipboard-helper.text = text;
+            clipboard-helper.select-all();
+            clipboard-helper.copy();
+            clipboard-helper.clear-selection();
+        }
+    }
+    function cancel-map-gesture() {
+        map-touch.gesture = 0;
+        map-touch.dragged = false;
+        map-touch.marquee-subtract = false;
+    }
+    function choose-map-tool(tool: int) {
+        if (!root.map-tools-allowed) { return; }
+        root.cancel-map-gesture();
+        root.space-pan = false;
+        if (root.search-open) { root.search-close(); }
+        root.map-tool = tool;
+        selection-keys.focus();
+    }
+    changed map-tool => { root.close-map-context(); root.cancel-map-gesture(); root.space-pan = false; }
+    changed map-tools-allowed => {
+        if (!root.map-tools-allowed) { root.close-map-context(); root.cancel-map-gesture(); root.space-pan = false; }
+    }
     out property <float> map-mouse-x: map-touch.mouse-x / 1px;
     out property <float> map-mouse-y: map-touch.mouse-y / 1px;
     out property <float> viewport-width: viewport.width / 1px;
     out property <float> viewport-height: viewport.height / 1px;
+    // A changed viewport invalidates the screen-space gesture origin.
+    changed viewport-width => { root.close-map-context(); if (map-touch.gesture == 3) { root.cancel-map-gesture(); } }
+    changed viewport-height => { root.close-map-context(); if (map-touch.gesture == 3) { root.cancel-map-gesture(); } }
 
-    callback wm-select(float, float);
     callback wm-info();
     callback wm-open();
     callback wm-close();
@@ -839,6 +926,7 @@ export component DesktopWindow inherits Window {
     // including the asynchronous Save path. Keep text shortcuts local while
     // the dialog remains open (invalid input, cancelled save, or save error).
     changed search-open => {
+        if (root.search-open) { root.close-map-context(); root.cancel-map-gesture(); root.space-pan = false; }
         if (!root.search-open && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected) { selection-keys.focus(); }
     }
     changed prop-active => {
@@ -851,34 +939,109 @@ export component DesktopWindow inherits Window {
     // Clipboard adapter: use Slint's own TextInput clipboard support rather
     // than a second clipboard backend (particularly important on Wayland).
     clipboard-helper := TextInput { visible: false; width: 0px; height: 0px; }
+    Rectangle {
+        x: -10000px; y: -10000px; width: 0px; height: 0px; clip: true;
+        wiki-measure := Text { x: 0px; y: 0px; height: 24px; font-size: 14px; }
+    }
     forward-focus: selection-keys;
     selection-keys := FocusScope {
         width: 0px; height: 0px;
+        changed has-focus => {
+            if (!self.has-focus) { root.close-map-context(); root.space-pan = false; root.cancel-map-gesture(); }
+        }
+        key-released(event) => {
+            if (map-touch.gesture == 3 && (event.modifiers.alt || event.text == Key.Alt)) {
+                map-touch.marquee-subtract = true;
+            }
+            if (event.text == " ") { root.space-pan = false; return accept; }
+            return reject;
+        }
         key-pressed(event) => {
+            if (root.map-context-open) {
+                // The menu owns keys until closed. Never invoke a map/list
+                // shortcut or temporary Pan through an open menu.
+                if (event.text == Key.Escape) { root.close-map-context(); }
+                else if (!event.modifiers.control && !event.modifiers.meta && !event.modifiers.alt) {
+                    if (event.text == Key.DownArrow || event.text == Key.UpArrow) {
+                        root.map-context-active = root.map-context-step(root.map-context-active,
+                            event.text == Key.DownArrow ? 1 : -1);
+                    } else if (event.text == Key.Home || event.text == Key.End) {
+                        root.map-context-active = root.map-context-step(root.map-context-active,
+                            event.text == Key.Home ? -2 : 2);
+                    } else if (event.text == Key.Return || event.text == " ") {
+                        if (!event.repeat) { root.dispatch-map-context(root.map-context-active); }
+                    }
+                }
+                return accept;
+            }
             if (root.import-stage != 0 || root.export-stage != 0 || root.prop-active || root.wm-selected) {
                 return reject;
             }
-            if (event.modifiers.control && !event.modifiers.alt) {
-                if (event.text == "z" || event.text == "Z" || event.text == "я" || event.text == "Я") {
-                    if (!event.repeat) { root.history-action(event.modifiers.shift); }
+            if (event.text == Key.Escape && map-touch.gesture != 0) {
+                root.cancel-map-gesture(); root.space-pan = false;
+                return accept;
+            }
+            if (map-touch.gesture == 3 && (event.modifiers.alt || event.text == Key.Alt)) {
+                map-touch.marquee-subtract = true;
+            }
+            if (!event.modifiers.control && !event.modifiers.meta && !event.modifiers.alt) {
+                if (event.text == Key.Tab && !event.modifiers.shift) {
+                    if (!event.repeat) {
+                        root.cancel-map-gesture(); root.space-pan = false;
+                        root.sidebar-visible = !root.sidebar-visible;
+                        root.reset-sidebar-click();
+                    }
                     return accept;
                 }
-                if (!event.modifiers.shift && (event.text == "y" || event.text == "Y" || event.text == "н" || event.text == "Н")) {
-                    if (!event.repeat) { root.history-action(true); }
+                if (event.text == " ") {
+                    if (!event.repeat) { root.space-pan = true; }
+                    return accept;
+                }
+                if (event.text == "q" || event.text == "Q" || event.text == "й" || event.text == "Й") {
+                    if (!event.repeat) { root.choose-map-tool(0); }
+                    return accept;
+                }
+                if (event.text == "s" || event.text == "S" || event.text == "ы" || event.text == "Ы") {
+                    if (!event.repeat) { root.choose-map-tool(1); }
                     return accept;
                 }
             }
-            if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.shift) {
+            if ((event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt) {
+                if (event.text == "z" || event.text == "Z" || event.text == "я" || event.text == "Я") {
+                    if (!event.repeat) { if (map-touch.gesture == 3) { root.cancel-map-gesture(); } root.history-action(event.modifiers.shift); }
+                    return accept;
+                }
+                if (!event.modifiers.shift && (event.text == "y" || event.text == "Y" || event.text == "н" || event.text == "Н")) {
+                    if (!event.repeat) { if (map-touch.gesture == 3) { root.cancel-map-gesture(); } root.history-action(true); }
+                    return accept;
+                }
+            }
+            if ((event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt && !event.modifiers.shift) {
+                // Same live commands as the existing toolbar/footer buttons.
+                // Text editors keep their native keys because only the map/
+                // list FocusScope owns these shortcuts.
+                if (event.text == "g" || event.text == "G" || event.text == "п" || event.text == "П") {
+                    if (!event.repeat) { root.cancel-map-gesture(); root.space-pan = false; root.import-files(); }
+                    return accept;
+                }
+                if (event.text == "o" || event.text == "O" || event.text == "щ" || event.text == "Щ") {
+                    if (!event.repeat) { root.cancel-map-gesture(); root.space-pan = false; root.open-session(); }
+                    return accept;
+                }
+                if (event.text == "s" || event.text == "S" || event.text == "ы" || event.text == "Ы") {
+                    if (!event.repeat) { root.cancel-map-gesture(); root.space-pan = false; root.save-session(); }
+                    return accept;
+                }
                 if (event.text == Key.Delete) {
-                    if (!event.repeat) { root.delete-selected-objects(); }
+                    if (!event.repeat) { if (map-touch.gesture == 3) { root.cancel-map-gesture(); } root.delete-selected-objects(); }
                     return accept;
                 }
                 if (event.text == "a" || event.text == "A" || event.text == "ф" || event.text == "Ф") {
-                    root.select-all-or-clear(true);
+                    if (!event.repeat) { if (map-touch.gesture == 3) { root.cancel-map-gesture(); } root.select-all-or-clear(true); }
                     return accept;
                 }
                 if (event.text == "d" || event.text == "D" || event.text == "в" || event.text == "В") {
-                    root.select-all-or-clear(false);
+                    if (!event.repeat) { if (map-touch.gesture == 3) { root.cancel-map-gesture(); } root.select-all-or-clear(false); }
                     return accept;
                 }
             }
@@ -923,7 +1086,12 @@ export component DesktopWindow inherits Window {
                 VerticalLayout {
                     padding: 4px;
                     spacing: 4px;
-                    Text { text: root.english ? "Pan" : "Карта"; font-weight: 600; color: Palette.alternate-foreground; horizontal-alignment: center; }
+                    Button {
+                        text: (root.map-tool == 0 || root.space-pan || root.map-panning ? "● " : "") + (root.english ? "Pan" : "Карта");
+                        enabled: root.map-tools-allowed;
+                        clicked => { root.choose-map-tool(0); }
+                        Tooltip { text: root.english ? @markdown("Pan (Q / Space)") : @markdown("Панорамирование (Q / Пробел)"); }
+                    }
                     Button { text: "+"; clicked => { root.zoom-at(root.viewport-width / 2, root.viewport-height / 2, 40); } }
                     Button { text: "−"; clicked => { root.zoom-at(root.viewport-width / 2, root.viewport-height / 2, -40); } }
                     Button { text: root.english ? "Reset" : "Сброс"; clicked => { root.reset-view(); } }
@@ -935,7 +1103,12 @@ export component DesktopWindow inherits Window {
                             else { root.open-search(); search-input.focus(); }
                         }
                     }
-                    Button { text: root.english ? "Select" : "Выбор"; enabled: false; }
+                    Button {
+                        text: (root.map-tool == 1 && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Select" : "Выбор");
+                        enabled: root.map-tools-allowed;
+                        clicked => { root.choose-map-tool(1); }
+                        Tooltip { text: root.english ? @markdown("Select objects (S)") : @markdown("Выбор объектов (S)"); }
+                    }
                     Button { text: root.english ? "Vertex" : "Вершина"; enabled: false; }
                     Button { text: root.english ? "Track" : "Трек"; enabled: false; }
                     Button { text: root.english ? "Point" : "Точка"; enabled: false; }
@@ -1165,40 +1338,112 @@ export component DesktopWindow inherits Window {
                         overflow: elide;
                     }
                 }
+                // This is a cheap UI overlay, independent of geometry and
+                // raster caches. Put it below the input owner; viewport clips
+                // it and the clamped end matches the final query rectangle.
+                if map-touch.gesture == 3 && map-touch.dragged : Rectangle {
+                    x: min(map-touch.start-x, map-touch.end-x) * 1px;
+                    y: min(map-touch.start-y, map-touch.end-y) * 1px;
+                    width: (max(map-touch.start-x, map-touch.end-x) - min(map-touch.start-x, map-touch.end-x)) * 1px;
+                    height: (max(map-touch.start-y, map-touch.end-y) - min(map-touch.start-y, map-touch.end-y)) * 1px;
+                    border-width: 1px;
+                    border-color: map-touch.marquee-subtract ? #e59b29 : #2a7fff;
+                    background: map-touch.marquee-subtract ? #e59b2926 : #2a7fff26;
+                }
                 map-touch := TouchArea {
                     width: parent.width;
                     height: parent.height;
+                    enabled: root.map-input-allowed;
+                    // 0 idle, 1 pan (left or middle), 2 handled select press,
+                    // 3 marquee candidate, 4 context-menu right.
+                    // Capture the route at down, never reinterpret a release
+                    // after Space, tool, or modifier changes.
+                    property <int> gesture: 0;
                     property <float> last-x;
                     property <float> last-y;
-                    // TouchArea.pressed is left-button only, but pointer-event
-                    // and moved also work with the middle-button mouse grab.
-                    property <bool> panning: false;
+                    property <float> start-x;
+                    property <float> start-y;
+                    property <bool> dragged;
+                    property <bool> marquee-subtract;
+                    property <float> end-x: max(0, min(self.width / 1px, self.mouse-x / 1px));
+                    property <float> end-y: max(0, min(self.height / 1px, self.mouse-y / 1px));
+                    property <bool> inside-map: self.mouse-x >= 0px && self.mouse-x < self.width && self.mouse-y >= 0px && self.mouse-y < self.height;
+                    property <float> dx: self.mouse-x / 1px - self.start-x;
+                    property <float> dy: self.mouse-y / 1px - self.start-y;
+                    property <bool> beyond-threshold: self.dx * self.dx + self.dy * self.dy > 9;
+                    mouse-cursor: self.gesture == 1 ? MouseCursor.grabbing : MouseCursor.default;
                     pointer-event(event) => {
-                        if (event.kind == PointerEventKind.down) {
+                        if (event.kind == PointerEventKind.cancel) {
+                            root.cancel-map-gesture(); root.space-pan = false;
+                        } else if (event.kind == PointerEventKind.down) {
+                            if (!root.map-input-allowed || !self.inside-map) { return; }
+                            // Slint's grab can end on any button release. Do
+                            // not start a second action during an active one.
+                            if (self.gesture != 0) { root.cancel-map-gesture(); return; }
                             if (root.search-open) { root.search-close(); }
-                            self.panning = event.button == PointerEventButton.left || event.button == PointerEventButton.middle;
-                            if (self.panning) {
-                                selection-keys.focus();
-                                self.last-x = self.mouse-x / 1px;
-                                self.last-y = self.mouse-y / 1px;
+                            selection-keys.focus();
+                            self.start-x = self.mouse-x / 1px;
+                            self.start-y = self.mouse-y / 1px;
+                            self.last-x = self.start-x;
+                            self.last-y = self.start-y;
+                            self.dragged = false;
+                            self.marquee-subtract = false;
+                            if (event.button == PointerEventButton.middle || (event.button == PointerEventButton.left &&
+                                (root.map-tool == 0 || root.space-pan || root.wm-selected))) {
+                                self.gesture = 1;
+                            } else if (event.button == PointerEventButton.left && root.map-tool == 1) {
+                                self.gesture = 2;
+                                // Alt always starts a subtractive rectangle,
+                                // even above a WPT, line or Area interior.
+                                if (event.modifiers.alt) {
+                                    self.marquee-subtract = true;
+                                    self.gesture = 3;
+                                } else {
+                                    let ctrl = event.modifiers.control || event.modifiers.meta;
+                                    let hit = root.map-select-at(self.start-x, self.start-y, ctrl, event.modifiers.shift);
+                                    if (hit == 0) { self.gesture = 3; }
+                                }
+                            } else if (event.button == PointerEventButton.right) {
+                                self.gesture = 4;
                             }
-                        } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
-                            // Slint releases its grab on any button-up event.
-                            self.panning = false;
-                            if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right && root.show-wikimapia) {
-                                root.wm-select(self.mouse-x / 1px, self.mouse-y / 1px);
+                        } else if (event.kind == PointerEventKind.up) {
+                            let gesture = self.gesture;
+                            let drag = self.dragged || self.beyond-threshold;
+                            let click = self.inside-map && !drag;
+                            let subtract = self.marquee-subtract || event.modifiers.alt;
+                            let append = event.modifiers.control || event.modifiers.meta || event.modifiers.shift;
+                            let x0 = self.start-x;
+                            let y0 = self.start-y;
+                            let x1 = self.end-x;
+                            let y1 = self.end-y;
+                            root.cancel-map-gesture();
+                            if (!root.map-input-allowed) { return; }
+                            if (gesture == 3 && event.button == PointerEventButton.left && root.map-tools-allowed) {
+                                if (drag) {
+                                    root.map-select-rect(x0,y0,x1,y1,append,subtract);
+                                } else if (click && !append && !subtract) {
+                                    root.select-all-or-clear(false);
+                                }
+                            } else if (gesture == 4 && event.button == PointerEventButton.right && click) {
+                                root.open-map-context(self.mouse-x / 1px, self.mouse-y / 1px);
                             }
                         }
                     }
                     moved => {
-                        if (self.panning) {
+                        if (!root.map-input-allowed) { root.cancel-map-gesture(); return; }
+                        if (self.gesture == 1) {
                             root.pan-by(self.mouse-x / 1px - self.last-x, self.mouse-y / 1px - self.last-y);
                             self.last-x = self.mouse-x / 1px;
                             self.last-y = self.mouse-y / 1px;
+                        } else if (self.gesture != 0 && self.beyond-threshold) {
+                            self.dragged = true;
                         }
                     }
                     scroll-event(event) => {
-                        root.zoom-at(self.mouse-x / 1px, self.mouse-y / 1px, event.delta-y / 1px);
+                        if (root.map-input-allowed) {
+                            if (self.gesture != 1) { root.cancel-map-gesture(); }
+                            root.zoom-at(self.mouse-x / 1px, self.mouse-y / 1px, event.delta-y / 1px);
+                        }
                         return accept;
                     }
                 }
@@ -1418,8 +1663,8 @@ export component DesktopWindow inherits Window {
                         }
                     }
                 }
-                // Right click only selects the object. Request details only
-                // after the explicit Info action, as in the Iced context menu.
+                // The context menu opens this card only on explicit Info.
+                // No details request is made just by right-clicking a place.
                 if root.show-wikimapia && root.wm-selected : Rectangle {
                     x: 8px; y: 8px;
                     width: min(440px, parent.width - 16px);
@@ -1710,9 +1955,73 @@ export component DesktopWindow inherits Window {
                 text: (root.geometry-raster ? (root.english ? "Raster · " : "Растр · ") : (root.english ? "Geometry · " : "Гео · ")) + root.geometry-info + (root.geometry-waiting ? " · …" : "");
                 color: Palette.foreground; font-size: 12px;
             }
-            Text { text: "FoxyXplorer · D6.0f"; color: Palette.foreground; font-size: 12px; }
+            Text { text: "FoxyXplorer · D6.2e"; color: Palette.foreground; font-size: 12px; }
         }
         Text { text: root.attribution; color: Palette.foreground; font-size: 11px; wrap: word-wrap; }
+    }
+    // Window-wide input shield: dismiss without forwarding the click to
+    // the map, sidebar, toolbar or an object under the menu. The menu is
+    // clamped to window edges, independent of sidebar width and map DPI.
+    if root.map-context-open : Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        background: transparent;
+        TouchArea {
+            width: parent.width; height: parent.height;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.up) { root.close-map-context(); }
+            }
+            scroll-event(event) => { root.close-map-context(); return accept; }
+        }
+        Rectangle {
+            width: min(310px, parent.width - 8px);
+            height: 42px + root.map-context-items.length * 30px;
+            x: max(4px, min(parent.width - self.width - 4px, root.map-context-x));
+            y: max(4px, min(parent.height - self.height - 4px, root.map-context-y));
+            background: Palette.background;
+            border-width: 1px; border-color: Palette.border;
+            border-radius: 4px;
+            TouchArea {
+                width: parent.width; height: parent.height;
+                scroll-event(event) => { return accept; }
+            }
+            VerticalLayout {
+                padding: 5px; spacing: 0px;
+                Text {
+                    height: 26px; text: root.map-context-title;
+                    color: Palette.foreground; font-weight: 600; overflow: elide;
+                    vertical-alignment: center;
+                }
+                Rectangle { height: 1px; background: Palette.border; }
+                Rectangle { height: 5px; background: transparent; }
+                for entry in root.map-context-items : Rectangle {
+                    height: 30px;
+                    property <bool> active-command: entry.available && entry.action == root.map-context-active;
+                    background: self.active-command ? Palette.alternate-background : transparent;
+                    border-width: self.active-command ? 1px : 0px;
+                    border-color: #368bff;
+                    border-radius: 2px;
+                    Text {
+                        x: 7px; width: parent.width - 14px; height: parent.height;
+                        text: entry.label; font-size: 13px;
+                        color: entry.available ? Palette.foreground : (root.dark-mode ? #8a8a8a : #737373);
+                        vertical-alignment: center; overflow: elide;
+                    }
+                    menu-row := TouchArea {
+                        width: parent.width; height: parent.height;
+                        enabled: entry.available;
+                        // Select on entering a row or actual pointer movement,
+                        // not continuously while the pointer is stationary.
+                        changed has-hover => {
+                            if (self.has-hover && entry.available && root.map-context-open) {
+                                root.map-context-active = entry.action;
+                            }
+                        }
+                        moved => { if (entry.available) { root.map-context-active = entry.action; } }
+                        clicked => { root.dispatch-map-context(entry.action); }
+                    }
+                }
+            }
+        }
     }
     // Block pointer interaction with the underlying view until parsing or
     // duplicate resolution is complete. Short imports do not flash a dialog.

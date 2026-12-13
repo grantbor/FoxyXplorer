@@ -51,14 +51,17 @@ mod desktop_waypoint_labels;
 mod desktop_selection_layer;
 #[path = "../desktop_search.rs"]
 mod desktop_search;
+#[path = "../desktop_context.rs"]
+mod desktop_context;
 
 use foxy_core::{
     commands::{VisibilityCommand, apply_track_visibility, apply_waypoint_visibility, move_to_index, single_selected_index, sidebar_gap_target, unique_track_copy_name, independent_track_copy, next_object_id, remove_objects_by_ids},
     domain::{FileSource, Track, Waypoint},
-    map::{MercatorView, XyzView, xyz::{Camera, TileId, Viewport, visible}},
+    map::{MercatorView, XyzView, hit::{TrackLineIndex, TrackHit, SessionObjectHit, hit_session_object, hit_context, ContextHit, MarqueeMode},
+        spatial::QueryRect, xyz::{Camera, TileId, Viewport, visible}},
     search_text::NameQuery,
-    selection::{Selection, select_sidebar_click, selection_for_visible_objects},
-    session::{KitOverlays, Session, load_session_from, write_session_to},
+    selection::{Selection, select_map_object, select_map_marquee, select_sidebar_click, selection_for_visible_objects},
+    session::{KitOverlays, Session, WikiPoint, load_session_from, write_session_to},
     undo::{self, HistoryEntry, UndoState, UndoStorage},
 };
 use slint::{CloseRequestResponse, ComponentHandle, LogicalSize, Model, Timer, TimerMode, VecModel};
@@ -278,6 +281,15 @@ fn publish_rows(model: &VecModel<DesktopObject>, rows: Vec<DesktopObject>) {
     } else { model.set_vec(rows); }
 }
 
+// Reveal an actual hit in filtered list order, not an earlier selection
+// that happened to be above the new marquee hits. IDs remain full u64.
+fn first_hit_row(model: &VecModel<DesktopObject>, hits: &[u64]) -> Option<i32> {
+    if hits.is_empty() { return None; }
+    let hits: HashSet<_> = hits.iter().copied().collect();
+    model.iter().position(|r| r.object_id.as_str().parse::<u64>().ok()
+        .is_some_and(|id| hits.contains(&id))).and_then(|i| i32::try_from(i).ok())
+}
+
 // Update only changed rows, leaving filter, scroll position and camera alone.
 fn publish_selected_rows(model: &VecModel<DesktopObject>, selected: &HashSet<u64>) {
     for i in 0..model.row_count() {
@@ -333,6 +345,8 @@ struct PreviewState {
     tracks_query: String,
     waypoints_query: String,
     selection: Selection,
+    map_hit_index: TrackLineIndex,
+    map_context: Option<desktop_context::Menu>,
     undo_stack: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
     undo_storage: UndoStorage,
@@ -499,6 +513,101 @@ impl PreviewState {
         else { self.last_waypoint_clicked = Some(id); }
         self.publish_selection();
         true
+    }
+
+    // Hit the complete current session, not the filtered sidebar model or
+    // a stale rendered frame. None means empty space; the gesture owner
+    // may start a marquee.
+    fn select_map_at(&mut self, v: Viewport, c: Camera, x: f64, y: f64,
+        ctrl: bool, shift: bool) -> Option<(bool, u64, bool)> {
+        if !(x >= 0.0 && x < v.w && y >= 0.0 && y < v.h) { return None; }
+        self.sidebar_double_click.reset();
+        let hit = hit_session_object(&mut self.map_hit_index, &self.tracks,
+            &self.waypoints, c.projection(v), (x, y))?;
+        let (track, id) = match hit {
+            SessionObjectHit::Waypoint(w) => (false, w.id),
+            SessionObjectHit::Track(TrackHit::Line(h)) => (true, h.track_id),
+            SessionObjectHit::Track(TrackHit::AreaInterior { track_id }) => (true, track_id),
+        };
+        let selected = select_map_object(&mut self.selection, !track, id, ctrl, shift);
+        // A map click must not become a sidebar double click or introduce a
+        // hidden filter-dependent range anchor.
+        self.last_track_clicked = None;
+        self.last_waypoint_clicked = None;
+        self.publish_selection();
+        Some((track, id, selected))
+    }
+
+    /// Commit a completed gesture, not a moving preview. Both corners are
+    /// viewport-local logical pixels. A grabbed pointer may end outside the
+    /// map; clamp to the same viewport edge as the visible rectangle.
+    fn select_map_rect(&mut self, v: Viewport, c: Camera, start: (f64,f64), end: (f64,f64),
+        append: bool, subtract: bool) -> Option<(Option<i32>,Option<i32>)> {
+        if ![start.0,start.1,end.0,end.1].iter().all(|p| p.is_finite())
+            || !(start.0 >= 0.0 && start.0 < v.w && start.1 >= 0.0 && start.1 < v.h) { return None; }
+        let end = (end.0.clamp(0.0,v.w),end.1.clamp(0.0,v.h));
+        let rect = QueryRect::from_corners(start,end)?;
+        let projection = c.projection(v);
+        let hits = if subtract {
+            self.map_hit_index.selected_objects_in_rect(&self.tracks,&self.waypoints,projection,rect,
+                &self.selection.tracks,&self.selection.waypoints)
+        } else {
+            self.map_hit_index.objects_in_rect(&self.tracks,&self.waypoints,projection,rect,MarqueeMode::Contained)
+        };
+        select_map_marquee(&mut self.selection,&hits.tracks,&hits.waypoints,append,subtract);
+        self.sidebar_double_click.reset();
+        self.last_track_clicked = None;
+        self.last_waypoint_clicked = None;
+        self.publish_selection();
+        // A subtractive gesture never reveals a row. A filtered-out hit
+        // must not redirect scrolling to an unrelated selected object.
+        Some(if subtract { (None,None) } else {
+            (first_hit_row(&self.track_rows,&hits.tracks),
+             first_hit_row(&self.waypoint_rows,&hits.waypoints))
+        })
+    }
+
+    fn context_at(&mut self, v:Viewport, c:Camera, pointer:(f64,f64), english:bool,
+        grid:impl FnOnce()->Option<WikiPoint>, wiki:impl FnOnce()->Option<WikiPoint>,
+        place:impl FnOnce()->Option<desktop_context::PlaceTarget>) -> Option<desktop_context::Menu> {
+        use desktop_context::{Menu, map_coordinates};
+        if !(pointer.0>=0.0 && pointer.0<v.w && pointer.1>=0.0 && pointer.1<v.h) { return None; }
+        let hit=hit_context(&mut self.map_hit_index,&self.tracks,&self.waypoints,
+            c.projection(v),pointer,grid,wiki)?;
+        let point=map_coordinates(v,c,pointer);
+        Some(match hit {
+            ContextHit::Waypoint(w) => {
+                let w=self.waypoints.iter().find(|p|p.id==w.id && p.visible)?;
+                let removable=self.deletion_targets(&HashSet::new(),&HashSet::from([w.id])).2==0;
+                Menu::waypoint(w,english,removable)
+            }
+            ContextHit::Track(hit) => {
+                let id=match hit { TrackHit::Line(h)=>h.track_id, TrackHit::AreaInterior{track_id}=>track_id };
+                let t=self.tracks.iter().find(|t|t.id==id && t.visible)?;
+                let removable=self.deletion_targets(&HashSet::from([id]),&HashSet::new()).2==0;
+                Menu::track(t,point,english,removable)
+            }
+            ContextHit::Grid(p)|ContextHit::Wiki(p)=>Menu::reference(p,english),
+            ContextHit::EmptyMap=>Menu::map(point,place(),english),
+        })
+    }
+
+    fn take_map_context(&mut self, action:i32) -> Option<(desktop_context::Menu,desktop_context::Command)> {
+        let menu=self.map_context.take()?;
+        let command=menu.allowed(action)?;
+        if let desktop_context::Target::Object{track,id}=&menu.target {
+            let visible=if *track { self.tracks.iter().any(|t|t.id==*id && t.visible) }
+                else { self.waypoints.iter().any(|w|w.id==*id && w.visible) };
+            if !visible { return None; }
+            // Revalidate protection at dispatch as well as when opening the
+            // menu. The final deletion handler still checks it independently.
+            if command == desktop_context::Command::Delete {
+                let (tracks,waypoints) = if *track { (HashSet::from([*id]),HashSet::new()) }
+                    else { (HashSet::new(),HashSet::from([*id])) };
+                if self.deletion_targets(&tracks,&waypoints).2 != 0 { return None; }
+            }
+        }
+        Some((menu,command))
     }
 
     fn select_all_or_clear(&mut self, all: bool) {
@@ -681,6 +790,9 @@ impl PreviewState {
     }
 
     fn invalidate_geometry(&mut self, ui: &DesktopWindow) {
+        // Retire changed/deleted source versions promptly, but keep the
+        // scale-independent index for unchanged tracks (including hidden ones).
+        if self.map_hit_index.cached_tracks() != 0 { self.map_hit_index.retain_current(&self.tracks); }
         self.selection_layer.sync(&self.selection.tracks,&self.tracks,self.track_edit.as_ref());
         // Keep the published geometry, including the old visibility of the
         // changed objects, until the replacement covers the current view.
@@ -833,6 +945,10 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
     state.tracks = preview.tracks;
     state.waypoints = preview.waypoints;
     state.selection = Selection::default();
+    state.map_hit_index.clear();
+    state.map_context=None;
+    ui.set_map_context_open(false);
+    ui.set_map_tool(0);
     state.last_track_clicked = None;
     state.last_waypoint_clicked = None;
     state.sidebar_double_click.reset();
@@ -854,7 +970,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D6.0f\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Track name and basic style editing are available; geometry editing is not yet available.");
+        println!("FoxyXplorer Desktop D6.2a-b\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Track name and basic style editing are available; geometry editing is not yet available.");
         return Ok(());
     }
     let profile = dirs::config_dir().ok_or_else(|| io::Error::other("no system config directory"))?.join("foxy-slint-dev");
@@ -1220,6 +1336,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let preview_state = preview_state.clone();
         ui.on_center_object(move |track,index| {
             if let Some(next) = preview_state.borrow().center(track,index,camera.get()) { camera.set(next); }
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let camera = camera.clone();
+        let weak = ui.as_weak();
+        ui.on_map_select_at(move |x, y, ctrl, shift| {
+            let Some(ui) = weak.upgrade() else { return -1; };
+            if ui.get_map_tool() != 1 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
+                || ui.get_prop_active() || ui.get_wm_selected() { return -1; }
+            let Some(v) = viewport(&ui) else { return -1; };
+            let (x,y) = (f64::from(x),f64::from(y));
+            if !(x >= 0.0 && x < v.w && y >= 0.0 && y < v.h) { return -1; }
+            let mut state = state.borrow_mut();
+            let Some((track,id,selected)) = state.select_map_at(v,camera.get(),x,y,ctrl,shift)
+                else { return 0; };
+            state.publish_list_controls(&ui, true);
+            state.publish_list_controls(&ui, false);
+            if selected {
+                // Reveal a currently listed row by stable ID, without clearing
+                // the user's filter or changing the camera.
+                let model = if track { &state.track_rows } else { &state.waypoint_rows };
+                let id = id.to_string();
+                if let Some(row) = model.iter().position(|r| r.object_id.as_str() == id.as_str()) {
+                    if let Ok(row) = i32::try_from(row) { ui.invoke_reveal_search_object(track, row); }
+                }
+            }
+            1
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let camera = camera.clone();
+        let weak = ui.as_weak();
+        ui.on_map_select_rect(move |x0,y0,x1,y1,append,subtract| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_map_tool() != 1 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
+                || ui.get_prop_active() || ui.get_wm_selected() { return; }
+            let Some(v) = viewport(&ui) else { return; };
+            let mut state = state.borrow_mut();
+            let Some((track_row,waypoint_row)) = state.select_map_rect(v,camera.get(),
+                (f64::from(x0),f64::from(y0)),(f64::from(x1),f64::from(y1)),append,subtract) else { return; };
+            state.publish_list_controls(&ui,true);
+            state.publish_list_controls(&ui,false);
+            for (track,row) in [(true,track_row),(false,waypoint_row)] {
+                if let Some(row) = row { ui.invoke_reveal_search_object(track,row); }
+            }
         });
     }
     {
@@ -1712,10 +1875,83 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     {
-        let wm=wikimapia.clone(); let camera=camera.clone(); let weak=ui.as_weak();
-        ui.on_wm_select(move |x,y| {
-            let Some(ui)=weak.upgrade() else {return;}; let Some(v)=viewport(&ui) else {return;};
-            wm.borrow_mut().select(&ui,v,camera.get(),x,y);
+        let state=preview_state.clone(); let grids=grids.clone(); let wm=wikimapia.clone();
+        let camera=camera.clone(); let weak=ui.as_weak();
+        ui.on_map_context_at(move |x,y| {
+            let Some(ui)=weak.upgrade() else { return false; };
+            if ui.get_import_stage()!=0 || ui.get_export_stage()!=0 || ui.get_prop_active() { return false; }
+            let Some(v)=viewport(&ui) else { return false; };
+            let c=camera.get(); let pointer=(f64::from(x),f64::from(y));
+            // Right click does not select or deselect session objects. Close
+            // the old reference card before creating the next context.
+            if ui.get_wm_selected() { wm.borrow_mut().close(&ui); }
+            let mut s=state.borrow_mut();
+            s.sidebar_double_click.reset();
+            s.map_context=None;
+            let grids=grids.borrow();
+            let Some(menu)=s.context_at(v,c,pointer,ui.get_english(),
+                || (ui.get_show_grid() && ui.get_grid_available()).then(||
+                    grids.context_grid(v,c,pointer,ui.get_show_grid_labels())).flatten(),
+                || (ui.get_show_wiki() && ui.get_wiki_available()).then(||
+                    grids.context_wiki(v,c,pointer,|name|ui.invoke_measure_wiki_label(name.into()))).flatten(),
+                || wm.borrow().context_place(&ui,v,c,pointer)) else { return false; };
+            ui.set_map_context_title(menu.title.as_str().into());
+            ui.set_map_context_items(Rc::new(VecModel::from(menu.rows())).into());
+            s.map_context=Some(menu);
+            true
+        });
+    }
+    {
+        let state=preview_state.clone();
+        ui.on_map_context_step(move |current,step| {
+            state.borrow().map_context.as_ref().map_or(-1, |menu| menu.navigate(current,step))
+        });
+    }
+    {
+        let state=preview_state.clone();
+        ui.on_map_context_cancel(move || {
+            if let Ok(mut s)=state.try_borrow_mut() { s.map_context=None; }
+        });
+    }
+    {
+        let state=preview_state.clone(); let wm=wikimapia.clone(); let weak=ui.as_weak();
+        ui.on_map_context_action(move |action| {
+            use desktop_context::{Command,Target};
+            let Some(ui)=weak.upgrade() else {return Default::default();};
+            if ui.get_import_stage()!=0 || ui.get_export_stage()!=0 || ui.get_prop_active() {
+                state.borrow_mut().map_context=None; return Default::default();
+            }
+            // Consume the menu exactly once, and release the state borrow
+            // before reusing existing properties/fit/delete callbacks.
+            let chosen=state.borrow_mut().take_map_context(action);
+            let Some((menu,command))=chosen else {return Default::default();};
+            match command {
+                Command::CopyCoordinates => {
+                    let text=menu.coordinate_text();
+                    if !text.is_empty() {
+                        ui.set_object_action_status(format!("{}: {text}",if ui.get_english() {"Copied"} else {"Скопировано"}).into());
+                    }
+                    return text.into();
+                }
+                Command::Properties|Command::Fit|Command::Delete => {
+                    if let Target::Object{track,id}=menu.target {
+                        let action=match command { Command::Properties=>0,Command::Fit=>2,_=>4 };
+                        ui.invoke_object_menu_action(track,id.to_string().into(),action);
+                    }
+                }
+                Command::WikimapiaInfo|Command::WikimapiaOpen => {
+                    if let Target::Map(Some(place))=menu.target {
+                        if ui.get_show_wikimapia() {
+                            if command==Command::WikimapiaInfo { wm.borrow_mut().context_info(&ui,place); }
+                            else { let _=open::that(foxy_services::wikimapia::place_url(place.id)); }
+                        }
+                    }
+                }
+                // Pending commands are not dispatchable until their editor
+                // stage enables them and supplies the actual action.
+                _=>{}
+            }
+            Default::default()
         });
     }
     {
@@ -1981,6 +2217,237 @@ mod tests {
         state.track_centers = vec![None; 2];
         state.next_id = 3;
         state
+    }
+
+    fn map_selection_fixture() -> (PreviewState, Viewport, Camera) {
+        use foxy_core::domain::{TrackPoint, TrackSegment};
+        let mut state = history_fixture();
+        let points = |lat| TrackSegment { points: [-0.02, 0.02].into_iter().map(|lon| TrackPoint {
+            lat, lon, ele: None, time: None, hdop: None, speed_m_s: None,
+        }).collect() };
+        Arc::make_mut(&mut state.tracks[0]).segments = [points(0.0)].into_iter().collect();
+        Arc::make_mut(&mut state.tracks[1]).segments = [points(0.01)].into_iter().collect();
+        state.waypoints.push(Arc::new(Waypoint {
+            id: 8, name: "Point".into(), lat: 0.0, lon: 0.0, visible: true,
+            ele: None, time: None, symbol: None, description: None, source: FileSource::New,
+            text_color: [0,0,0], bg_color: [0,255,255], category_code: None, azimuth: None,
+            timezone_id: None, utc_offset_minutes: None,
+        }));
+        state.next_id = 9;
+        publish_rows(&state.track_rows, filtered_rows(state.tracks.iter().map(|t| (t.id,t.name.as_str(),t.visible)), "", &state.selection.tracks));
+        publish_rows(&state.waypoint_rows, filtered_rows(state.waypoints.iter().map(|w| (w.id,w.name.as_str(),w.visible)), "", &state.selection.waypoints));
+        (state, Viewport::new(800.0,600.0,1.25).unwrap(), Camera::from_lat_lon(0.0,0.0,13.0).unwrap())
+    }
+
+    #[test]
+    fn context_pick_is_nearest_wpt_then_reference_then_track_and_never_selects() {
+        use desktop_context::{Command,Target};
+        let (mut state,v,c)=map_selection_fixture();
+        let mut farther=(*state.waypoints[0]).clone();
+        farther.id=9; farther.lon=0.001;
+        state.waypoints.insert(0,Arc::new(farther));
+        let pointer=(400.0,300.0);
+        let menu=state.context_at(v,c,pointer,true,||panic!("WPT priority"),||panic!("WPT priority"),||panic!("WPT priority")).unwrap();
+        assert_eq!(menu.target,Target::Object{track:false,id:8});
+        assert_eq!(menu.coordinate_text(),"0.000000 0.000000");
+        assert_eq!(menu.allowed(Command::ProjectWaypoint as i32),None);
+        assert!(state.selection.tracks.is_empty() && state.selection.waypoints.is_empty());
+        assert_eq!(state.map_hit_index.cached_tracks(),0);
+        state.waypoints.clear();
+        let menu=state.context_at(v,c,pointer,true,||Some(WikiPoint{name:"Grid".into(),lat:1.0,lon:2.0}),
+            ||panic!("grid priority"),||panic!("grid priority")).unwrap();
+        assert_eq!(menu.target,Target::Reference);
+        assert_eq!(menu.coordinate_text(),"1.000000 2.000000");
+        assert_eq!(state.map_hit_index.cached_tracks(),0);
+        let menu=state.context_at(v,c,pointer,true,||None,
+            ||Some(WikiPoint{name:"Wiki".into(),lat:3.0,lon:4.0}),||panic!("Wiki priority")).unwrap();
+        assert_eq!(menu.target,Target::Reference);
+        assert_eq!(menu.coordinate_text(),"3.000000 4.000000");
+        assert_eq!(state.map_hit_index.cached_tracks(),0);
+        let menu=state.context_at(v,c,(400.0,303.0),true,||None,||None,||panic!("track priority")).unwrap();
+        assert_eq!(menu.target,Target::Object{track:true,id:1});
+        assert_eq!(menu.coordinates,desktop_context::map_coordinates(v,c,(400.0,303.0)));
+        assert_ne!(menu.coordinate_text(),"0.000000 0.000000");
+        assert_eq!(menu.allowed(Command::TrackList as i32),None);
+        assert_eq!(menu.allowed(Command::Fit as i32),Some(Command::Fit));
+        assert!(state.selection.tracks.is_empty() && state.selection.waypoints.is_empty());
+        assert!(state.undo_stack.is_empty());
+        let place=desktop_context::PlaceTarget{id:42,name:"Place".into()};
+        let menu=state.context_at(v,c,(10.0,10.0),true,||None,||None,||Some(place.clone())).unwrap();
+        assert_eq!(menu.target,Target::Map(Some(place)));
+        state.map_context=Some(menu);
+        assert!(state.take_map_context(Command::WikimapiaInfo as i32).is_some());
+        assert!(state.take_map_context(Command::WikimapiaInfo as i32).is_none());
+    }
+
+    #[test]
+    fn map_context_blocks_sync_deletion_hidden_targets_and_disabled_actions() {
+        use desktop_context::{Command,Target};
+        let (mut state,v,c)=map_selection_fixture();
+        state.waypoints.clear();
+        Arc::make_mut(&mut state.tracks[0]).source=FileSource::Synced{path:"synced.plt".into()};
+        let menu=state.context_at(v,c,(400.0,300.0),false,||None,||None,||None).unwrap();
+        assert_eq!(menu.target,Target::Object{track:true,id:1});
+        assert_eq!(menu.allowed(Command::Delete as i32),None);
+        state.map_context=Some(menu);
+        assert!(state.take_map_context(Command::Delete as i32).is_none());
+        let menu=state.context_at(v,c,(400.0,300.0),false,||None,||None,||None).unwrap();
+        state.map_context=Some(menu);
+        Arc::make_mut(&mut state.tracks[0]).visible=false;
+        assert!(state.take_map_context(Command::Properties as i32).is_none());
+        assert!(state.map_context.is_none());
+    }
+
+    #[test]
+    fn map_context_navigation_and_dispatch_protect_sync_slot_targets() {
+        use desktop_context::Command;
+        let (mut state,v,c)=map_selection_fixture();
+        let flags=desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false };
+        let mut metadata=desktop_session::snapshot(&state,c,flags,None,None).unwrap();
+        // A track which becomes managed after a menu was opened must still
+        // be rejected. A waypoint already managed by its slot is disabled.
+        let menu=state.context_at(v,c,(450.0,300.0),false,||None,||None,||None).unwrap();
+        assert_eq!(menu.allowed(Command::Delete as i32),Some(Command::Delete));
+        state.map_context=Some(menu);
+        metadata.sync_track_slots.insert(1,1);
+        metadata.sync_waypoint_slots.insert(8,2);
+        state.session_metadata=Some(metadata);
+        assert!(state.take_map_context(Command::Delete as i32).is_none());
+        let menu=state.context_at(v,c,(400.0,300.0),false,||None,||None,||None).unwrap();
+        assert_eq!(menu.allowed(Command::Delete as i32),None);
+        assert_eq!(menu.navigate(-1,2),Command::Properties as i32);
+        assert_eq!(menu.navigate(Command::Properties as i32,1),Command::CopyCoordinates as i32);
+        state.map_context=Some(menu);
+        assert!(state.take_map_context(Command::Delete as i32).is_none());
+        assert_eq!(state.tracks.len(),2);
+        assert_eq!(state.waypoints.len(),1);
+        assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn map_context_area_has_area_commands_instead_of_track_editor_commands() {
+        use desktop_context::{Command,Menu};
+        let (mut state,_,_)=map_selection_fixture();
+        Arc::make_mut(&mut state.tracks[0]).area=Some(foxy_core::domain::AreaKind::Polygon);
+        let menu=Menu::track(&state.tracks[0],Some((0.0,0.0)),true,true);
+        let rows=menu.rows();
+        assert!(rows.iter().any(|r|r.action==Command::EditArea as i32 && !r.available));
+        assert!(rows.iter().any(|r|r.action==Command::AreaToTrack as i32 && !r.available));
+        assert!(!rows.iter().any(|r|r.action==Command::TrackList as i32 || r.action==Command::Split as i32 || r.action==Command::EditTrack as i32 || r.action==Command::Inspect as i32));
+    }
+
+    #[test]
+    fn map_pick_priorities_update_the_same_selection_and_rows_without_history() {
+        let (mut state,v,c) = map_selection_fixture();
+        // WPT has priority and does not build the track index.
+        assert_eq!(state.select_map_at(v,c,400.0,300.0,false,false),Some((false,8,true)));
+        assert_eq!(state.map_hit_index.cached_tracks(),0);
+        assert!(state.waypoint_rows.row_data(0).unwrap().selected);
+        assert_eq!(state.select_map_at(v,c,450.0,300.0,false,true),Some((true,1,true)));
+        assert_eq!(state.selection.tracks,HashSet::from([1]));
+        assert_eq!(state.selection.waypoints,HashSet::from([8]));
+        assert!(state.track_rows.row_data(0).unwrap().selected);
+        assert_eq!(state.select_map_at(v,c,450.0,300.0,true,true),Some((true,1,false)));
+        assert!(!state.track_rows.row_data(0).unwrap().selected);
+        assert!(state.waypoint_rows.row_data(0).unwrap().selected);
+        assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn map_pick_ignores_sidebar_filter_but_respects_eye_and_viewport() {
+        let (mut state,v,c) = map_selection_fixture();
+        state.tracks_query = "Track 2".into();
+        publish_rows(&state.track_rows, filtered_rows(state.tracks.iter().map(|t| (t.id,t.name.as_str(),t.visible)), &state.tracks_query, &state.selection.tracks));
+        assert_eq!(state.track_rows.row_count(),1);
+        assert_eq!(state.select_map_at(v,c,450.0,300.0,false,false),Some((true,1,true)));
+        assert_eq!(state.tracks_query,"Track 2");
+        assert!(!state.track_rows.row_data(0).unwrap().selected);
+        Arc::make_mut(&mut state.tracks[0]).visible = false;
+        assert_eq!(state.select_map_at(v,c,450.0,300.0,false,false),None);
+        assert_eq!(state.select_map_at(v,c,f64::NAN,300.0,false,false),None);
+        assert_eq!(state.select_map_at(v,c,800.0,300.0,false,false),None);
+        // The gesture owner decides whether to clear a valid empty click.
+        assert_eq!(state.selection.tracks,HashSet::from([1]));
+        state.select_all_or_clear(false);
+        assert!(state.selection.tracks.is_empty());
+    }
+
+    #[test]
+    fn map_marquee_contains_reverses_adds_and_subtracts_crossing_tracks() {
+        let (mut state,v,c) = map_selection_fixture();
+        // Track 1 extends x~283..517 at y=300; track 2 at y~242.
+        assert_eq!(state.select_map_rect(v,c,(525.0,310.0),(275.0,290.0),false,false),Some((Some(0),Some(0))));
+        assert_eq!(state.selection.tracks,HashSet::from([1]));
+        assert_eq!(state.selection.waypoints,HashSet::from([8]));
+        // A small box intersects track 2 but cannot add it by containment.
+        assert_eq!(state.select_map_rect(v,c,(390.0,235.0),(410.0,250.0),true,false),Some((None,None)));
+        assert_eq!(state.selection.tracks,HashSet::from([1]));
+        assert_eq!(state.select_map_rect(v,c,(270.0,230.0),(530.0,255.0),true,false),Some((Some(1),None)));
+        assert_eq!(state.selection.tracks,HashSet::from([1,2]));
+        // Crossing only an interior edge is enough to subtract track 1.
+        assert_eq!(state.select_map_rect(v,c,(445.0,295.0),(455.0,305.0),true,true),Some((None,None)));
+        assert_eq!(state.selection.tracks,HashSet::from([2]));
+        assert_eq!(state.selection.waypoints,HashSet::from([8]));
+        assert!(!state.track_rows.row_data(0).unwrap().selected);
+        assert!(state.track_rows.row_data(1).unwrap().selected);
+        assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn map_marquee_respects_filter_visibility_and_outside_release() {
+        let (mut state,v,c) = map_selection_fixture();
+        state.tracks_query = "Track 2".into();
+        publish_rows(&state.track_rows, filtered_rows(state.tracks.iter().map(|t| (t.id,t.name.as_str(),t.visible)), &state.tracks_query, &state.selection.tracks));
+        Arc::make_mut(&mut state.tracks[1]).visible = false;
+        assert_eq!(state.select_map_rect(v,c,(10.0,10.0),(900.0,700.0),false,false),Some((None,Some(0))));
+        assert_eq!(state.selection.tracks,HashSet::from([1]));
+        assert_eq!(state.selection.waypoints,HashSet::from([8]));
+        assert_eq!(state.tracks_query,"Track 2");
+        assert!(!state.track_rows.row_data(0).unwrap().selected);
+        assert_eq!(state.select_map_rect(v,c,(-1.0,10.0),(900.0,700.0),false,false),None);
+        assert_eq!(state.select_map_rect(v,c,(10.0,10.0),(f64::NAN,700.0),false,false),None);
+        assert_eq!(state.selection.tracks,HashSet::from([1]));
+        assert_eq!(state.select_map_rect(v,c,(10.0,10.0),(20.0,20.0),false,false),Some((None,None)));
+        assert!(state.selection.tracks.is_empty() && state.selection.waypoints.is_empty());
+    }
+
+    #[test]
+    fn additive_marquee_does_not_reveal_old_selected_rows_when_hits_are_filtered_out() {
+        let (mut state,v,c) = map_selection_fixture();
+        state.tracks_query = "Track 2".into();
+        state.selection.tracks.insert(2);
+        publish_rows(&state.track_rows, filtered_rows(state.tracks.iter().map(|t| (t.id,t.name.as_str(),t.visible)), &state.tracks_query, &state.selection.tracks));
+        assert!(state.track_rows.row_data(0).unwrap().selected);
+        assert_eq!(state.select_map_rect(v,c,(275.0,290.0),(525.0,310.0),true,false),Some((None,Some(0))));
+        assert_eq!(state.selection.tracks,HashSet::from([1,2]));
+        assert_eq!(state.tracks_query,"Track 2");
+        assert!(state.track_rows.row_data(0).unwrap().selected);
+        assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn map_pick_reuses_index_and_rejects_replaced_geometry() {
+        use foxy_core::domain::{AreaKind,TrackPoint,TrackSegment};
+        let (mut state,v,c) = map_selection_fixture();
+        Arc::make_mut(&mut state.waypoints[0]).visible = false;
+        assert_eq!(state.select_map_at(v,c,400.0,300.0,false,false),Some((true,1,true)));
+        let bytes = state.map_hit_index.memory().estimated_bytes;
+        assert_eq!(state.select_map_at(v,c,450.0,300.0,false,false),Some((true,1,true)));
+        assert_eq!(state.map_hit_index.memory().estimated_bytes,bytes);
+        // Replace the source of the same stable ID with a polygon. Its
+        // old line is no longer a valid indexed target.
+        let area = Arc::make_mut(&mut state.tracks[0]);
+        area.area = Some(AreaKind::Polygon);
+        area.segments = [TrackSegment { points: [(0.02,0.012),(0.02,0.035),(-0.02,0.035),(-0.02,0.012)].into_iter().map(|(lat,lon)| TrackPoint {
+            lat,lon,ele:None,time:None,hdop:None,speed_m_s:None,
+        }).collect() }].into_iter().collect();
+        // Old line at the center is now outside the replacement Area.
+        assert_eq!(state.select_map_at(v,c,400.0,300.0,false,false),None);
+        assert_eq!(state.select_map_at(v,c,540.0,300.0,false,false),Some((true,1,true)));
+        // Click outside the Area and away from the other track.
+        assert_eq!(state.select_map_at(v,c,400.0,500.0,false,false),None);
+        state.map_hit_index.clear();
+        assert_eq!(state.map_hit_index.cached_tracks(),0);
     }
 
     #[test]

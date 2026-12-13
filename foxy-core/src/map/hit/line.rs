@@ -364,19 +364,34 @@ impl TrackLineIndex {
     /// picking other valid runs in intersection mode.
     pub fn objects_in_rect(&mut self, tracks: &[Arc<Track>], waypoints: &[Arc<Waypoint>],
         projection: Projection, rect: QueryRect, mode: MarqueeMode) -> ObjectMarqueeResult {
-        self.retain_current(tracks);
+        self.query_objects_in_rect(tracks, waypoints, projection, rect, mode, None)
+    }
+
+    /// Alt subtraction only needs currently selected objects. Keep the whole
+    /// session for cache retention; do not build indexes for unrelated tracks.
+    pub fn selected_objects_in_rect(&mut self, tracks: &[Arc<Track>], waypoints: &[Arc<Waypoint>],
+        projection: Projection, rect: QueryRect, selected_tracks: &HashSet<u64>,
+        selected_waypoints: &HashSet<u64>) -> ObjectMarqueeResult {
+        self.query_objects_in_rect(tracks, waypoints, projection, rect, MarqueeMode::Intersects,
+            Some((selected_tracks, selected_waypoints)))
+    }
+
+    fn query_objects_in_rect(&mut self, tracks: &[Arc<Track>], waypoints: &[Arc<Waypoint>],
+        projection: Projection, rect: QueryRect, mode: MarqueeMode,
+        only: Option<(&HashSet<u64>, &HashSet<u64>)>) -> ObjectMarqueeResult {
         let mut result = ObjectMarqueeResult::default();
         if !rect.is_valid() { return result; }
+        self.retain_current(tracks);
         let transform = |p| projection.world_to_screen(p);
         for w in waypoints {
-            if !w.visible { continue; }
+            if !w.visible || only.is_some_and(|(_, ids)| !ids.contains(&w.id)) { continue; }
             if let Some(world) = project_world(w.lat,w.lon) {
                 let (x,y) = transform(world);
                 if rect.contains(x,y) { result.waypoints.push(w.id); }
             }
         }
         for track in tracks {
-            if !track.visible { continue; }
+            if !track.visible || only.is_some_and(|(ids, _)| !ids.contains(&track.id)) { continue; }
             let indexed = self.get(track,&mut result.stats);
             let hit = match mode {
                 MarqueeMode::Contained => indexed.skipped == 0 && !indexed.runs.is_empty()
@@ -968,6 +983,33 @@ mod tests {
         assert_eq!(crossed.waypoints,vec![21]);
         assert_eq!(crossed.stats.projected_vertices,0);
         assert!(index.objects_in_rect(&tracks,&wp,p,QueryRect::around((f64::NAN,0.0),1.0),MarqueeMode::Intersects).tracks.is_empty());
+    }
+
+    #[test]
+    fn subtractive_query_indexes_only_selected_visible_tracks_without_evicting_others() {
+        let tracks = [track(1,true,vec![vec![(0.0,-0.1),(0.0,0.1)]]),
+            track(2,true,vec![vec![(0.0,-0.2),(0.0,0.2)]]),
+            track(3,false,vec![vec![(0.0,-0.1),(0.0,0.1)]])];
+        let wp = [test_waypoint(8,0.0,0.0,true),test_waypoint(9,0.0,0.0,true),
+            test_waypoint(10,0.0,0.0,false)];
+        let p = projection(0.0,0.0,13.0,1.0);
+        let rect = QueryRect::around((400.0,300.0),5.0);
+        let mut index = TrackLineIndex::default();
+        let first = index.selected_objects_in_rect(&tracks,&wp,p,rect,
+            &HashSet::from([1,3]),&HashSet::from([8,10]));
+        assert_eq!(first.tracks,vec![1]);
+        assert_eq!(first.waypoints,vec![8]);
+        assert_eq!(first.stats.projected_vertices,2);
+        assert_eq!(index.cached_tracks(),1);
+        let second = index.selected_objects_in_rect(&tracks,&wp,p,rect,
+            &HashSet::from([2]),&HashSet::new());
+        assert_eq!(second.tracks,vec![2]);
+        assert!(second.waypoints.is_empty());
+        assert_eq!(index.cached_tracks(),2);
+        let again = index.selected_objects_in_rect(&tracks,&wp,p,rect,
+            &HashSet::from([1]),&HashSet::new());
+        assert_eq!(again.stats.projected_vertices,0);
+        assert_eq!(index.cached_tracks(),2);
     }
 
     #[test]

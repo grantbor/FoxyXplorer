@@ -98,17 +98,33 @@ impl PreparedGrid {
                 let _=write!(dots,"M{:.2} {:.2}h3v3h-3Z",x-1.5,y-1.5);
             }
             if names && !name.is_empty() {
-                // Same size, offset and approximate text width as Iced.
-                let w=name.chars().count() as f64*13.0*0.55+6.0;
-                let (lx,ly,h)=(x+6.0,y-25.0,19.0);
-                if lx+w>=0.0 && lx<=v.w && ly+h>=0.0 && ly<=v.h {
-                    labels.push(DesktopGridLabel { left:lx as f32, top:ly as f32,
-                        label_width:w as f32, label_height:h as f32, text:name.as_str().into() });
+                let b=grid_label_bounds((x,y),name);
+                if b.intersects(Bounds::viewport(v,0.0)) {
+                    labels.push(DesktopGridLabel { left:b.left as f32, top:b.top as f32,
+                        label_width:(b.right-b.left) as f32, label_height:(b.bottom-b.top) as f32, text:name.as_str().into() });
                 }
             }
         }
         (strokes,dots,labels)
     }
+}
+
+// Same dimensions and approximate text width as Iced; shared by the
+// native label row and the context query, so the two cannot drift apart.
+fn grid_label_bounds((x,y):XY, name:&str) -> Bounds {
+    let w=name.chars().count() as f64*13.0*0.55+6.0;
+    Bounds { left:x+6.0,top:y-25.0,right:x+6.0+w,bottom:y-6.0 }
+}
+
+fn grid_context_hit(pointer:XY, anchor:XY, name:&str, names:bool, v:Viewport) -> bool {
+    let (x,y)=anchor;
+    if !x.is_finite() || !y.is_finite() { return false; }
+    // A clipped marker outside the viewport is not a displayed node.
+    if x>=-2.0 && x<=v.w+2.0 && y>=-2.0 && y<=v.h+2.0
+        && (pointer.0-x).hypot(pointer.1-y)<=10.0 { return true; }
+    if !names || name.is_empty() { return false; }
+    let b=grid_label_bounds(anchor,name);
+    pointer.0>=b.left && pointer.0<=b.right && pointer.1>=b.top && pointer.1<=b.bottom
 }
 
 fn utm_paths(v: Viewport, view: MercatorView, english: bool) -> (String,String,Vec<DesktopGridLabel>) {
@@ -180,6 +196,23 @@ impl GridDisplay {
     // including a portable grid loaded from the session. Visibility is irrelevant.
     pub(crate) fn active_grid(&self) -> Option<&grid::Grid> {
         self.current().and_then(|g| g.source.as_ref())
+    }
+
+    /// Same reverse paint order, marker radius and label bounds as the
+    /// visible GPX grid. Return original coordinates, not rounded SVG pixels.
+    pub(crate) fn context_grid(&self, v:Viewport, c:Camera, pointer:XY, names:bool) -> Option<WikiPoint> {
+        let view=c.to_mercator()?;
+        self.active_grid()?.nodes.iter().rev().find_map(|node| {
+            let anchor=view.mercator_to_screen((v.w,v.h),merc_of(node.lon,node.lat));
+            grid_context_hit(pointer,anchor,&node.name,names,v).then(||WikiPoint {
+                name:node.name.clone(),lat:node.lat,lon:node.lon,
+            })
+        })
+    }
+
+    pub(crate) fn context_wiki(&self, v:Viewport, c:Camera, pointer:XY,
+        measure:impl FnMut(&str)->f32) -> Option<WikiPoint> {
+        self.wiki.context_hit(v,c,pointer,measure)
     }
 
     pub(crate) fn import_grid(&self) -> Option<grid::Grid> {
@@ -322,6 +355,15 @@ mod tests {
             assert_eq!((labels[0].left,labels[0].top),(56.0,25.0));
             assert!(g.render(v,view,false).2.is_empty());
         }
+    }
+
+    #[test]
+    fn context_grid_matches_marker_and_visible_label() {
+        let v=Viewport::new(100.0,100.0,1.25).unwrap();
+        assert!(grid_context_hit((58.0,50.0),(50.0,50.0),"A1",false,v));
+        assert!(grid_context_hit((60.0,31.0),(50.0,50.0),"A1",true,v));
+        assert!(!grid_context_hit((60.0,31.0),(50.0,50.0),"A1",false,v));
+        assert!(!grid_context_hit((0.0,50.0),(-8.0,50.0),"A1",false,v));
     }
 
     #[test]

@@ -1526,33 +1526,12 @@ impl App {
         let shift = self.modifiers.shift();
 
         if let Some(id) = hit_wp {
-            if !ctrl && !shift {
-                self.selection.tracks.clear();
-                self.selection.waypoints.clear();
-            }
-            if ctrl {
-                if !self.selection.waypoints.remove(&id) {
-                    self.selection.waypoints.insert(id);
-                    self.pending_waypoint_scroll = Some(id);
-                }
-            } else {
-                self.selection.waypoints.insert(id);
+            if foxy_core::selection::select_map_object(&mut self.selection, true, id, ctrl, shift) {
                 self.pending_waypoint_scroll = Some(id);
             }
             self.point_is_dragging = true;
         } else if let Some(track_id) = self.hit_test_track_at(p, 15.0) {
-            if !ctrl && !shift {
-                self.selection.tracks.clear();
-                self.selection.waypoints.clear();
-                self.selection.points.clear();
-            }
-            if ctrl {
-                if !self.selection.tracks.remove(&track_id) {
-                    self.selection.tracks.insert(track_id);
-                    self.pending_track_scroll = Some(track_id);
-                }
-            } else {
-                self.selection.tracks.insert(track_id);
+            if foxy_core::selection::select_map_object(&mut self.selection, false, track_id, ctrl, shift) {
                 self.pending_track_scroll = Some(track_id);
             }
             self.point_is_dragging = true;
@@ -1703,11 +1682,6 @@ impl App {
         if let (Some(s), Some(e)) = (self.rubber_band_start, self.rubber_band_end) {
             let ctrl = self.modifiers.control() || self.modifiers.command();
             let shift = self.modifiers.shift();
-            if !subtract && !ctrl && !shift {
-                self.selection.tracks.clear();
-                self.selection.waypoints.clear();
-            }
-            
             let (x_min, x_max) = (s.x.min(e.x), s.x.max(e.x));
             let (y_min, y_max) = (s.y.min(e.y), s.y.max(e.y));
             let sz = self.last_bounds.get();
@@ -1715,8 +1689,8 @@ impl App {
             let hh = sz.height as f64 / 2.0;
 
             // A rectangle reveals only object types that it actually hit.
-            let mut found_waypoint = false;
-            let mut found_track = false;
+            let mut hit_waypoints = Vec::new();
+            let mut hit_tracks = Vec::new();
 
             // Выделяем waypoints
             for wp in &self.waypoints {
@@ -1725,8 +1699,7 @@ impl App {
                 let sx = (hw + (mx - self.cx) / self.scale) as f32;
                 let sy = (hh - (my - self.cy) / self.scale) as f32;
                 if point_in_marquee(sx, sy, x_min, x_max, y_min, y_max) {
-                    apply_marquee_selection(&mut self.selection.waypoints, wp.id, subtract);
-                    found_waypoint = !subtract;
+                    hit_waypoints.push(wp.id);
                 }
             }
 
@@ -1759,18 +1732,19 @@ impl App {
                     self.tracks_cache.fully_inside(self.perf.as_ref(), t, rect, &transform)
                 };
                 if hit {
-                    apply_marquee_selection(&mut self.selection.tracks, t.id, subtract);
-                    found_track = !subtract;
+                    hit_tracks.push(t.id);
                 }
             }
 
+            foxy_core::selection::select_map_marquee(&mut self.selection, &hit_tracks, &hit_waypoints,
+                ctrl || shift, subtract);
             // First selected item in sidebar order, never HashSet iteration order.
-            if found_waypoint {
+            if !subtract && !hit_waypoints.is_empty() {
                 self.pending_waypoint_scroll = self.waypoints.iter()
                     .find(|w| self.selection.waypoints.contains(&w.id))
                     .map(|w| w.id);
             }
-            if found_track {
+            if !subtract && !hit_tracks.is_empty() {
                 self.pending_track_scroll = self.tracks.iter()
                     .find(|t| self.selection.tracks.contains(&t.id))
                     .map(|t| t.id);

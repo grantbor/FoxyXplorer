@@ -122,3 +122,105 @@ cargo run -p foxy-core --release --example hit_bench --locked -- 1000001
 ### Контракт перехода к D6.2
 
 Владение курсором, границы viewport, Pan/Space/средняя кнопка, Alt-рамка и модификаторы проверяются адаптером ДО вызова core. Для Ctrl/Shift/Alt применять существующую Selection и правила из раздела 2. Не смешивать hover сетки/Wiki/Wikimapia/Garmin с выбором сессионных объектов. Строки списка и фильтрация не определяют порядок hit-testing. Выделение хранит ID, а не `TrackLineHit`; перед отложенным редактированием проверять исходную версию. Не подключать холодную синхронную проекцию к каждому событию hover. Рамки, нажатия и контекстные цели подключаются поэтапно. D6.1 не изменяет взаимодействие на карте Slint, а только готовит и проверяет его вычислительную основу.
+
+
+## D6.1 — приёмка и D6.2a–b
+
+D6.1a–e приняты по 100 проверкам пользователя. D6.1f: оба release-бенчмарка завершились `status=ok`, `warm_reprojected=0`. Для 100 001 / 1 000 001 вершин среднее холодное построение 2.398 / 20.693 мс, средний прогретый поиск линии 0.010992 / 0.100599 мс, P95 0.026890 / 0.265589 мс, оценка индекса 2.047 / 16.376 МиБ. Один синтетический трек; не гарантия худшего случая. Пользователь подтвердил фиксацию D6.1 в Git. Ленивый синхронный индекс пока достаточен для клика, не подключать его к каждому hover.
+
+D6.2a–b объединены, чтобы SelectObjects сразу выполнял полезное действие. Slint Desktop получает Pan и SelectObjects, Q/Й и S/Ы, временный Pan через Space и среднюю кнопку, захват маршрута жеста на down, отмену при cancel/Escape/смене инструмента, блокировку под импортом/экспортом/свойствами. Выход за viewport не превращает отпускание в клик. Отпускание Space не меняет уже начатый маршрут. Фокус текста не перехватывается. При открытой карточке Wikimapia сохраняется панорамирование вне карточки; выбор сессионных объектов не запускается. Прежняя ПКМ Wikimapia сохраняется, но только для законченного правого клика на карте. Работа потери нативного фокуса и захвата мыши требует ручной проверки на платформе.
+
+`PreviewState::map_hit_index` хранит один ленивый индекс на сессию, очищает его при открытии другой сессии, удаляет изменённые/удалённые версии при инвалидации геометрии. `select_map_at` вызывает `hit_session_object` с текущей камерой и полной исходной сессией; WPT, контур, Area — прежние приоритеты D6.1. Модификаторы обычного клика подключены сразу: `selection::select_map_object` общий для Iced/Slint, Ctrl/Meta переключает ID, Shift добавляет один ID, Ctrl приоритетнее Shift. Простое нажатие заменяет выделение; пустой короткий клик очищает его на отпускании, Ctrl/Shift-пустой клик сохраняет. Рамка пока не подключена, drag пустой области не очищает выделение; Alt зарезервирован, не запускает обычный выбор. Списки и растровая подсветка используют одну Selection. Строка раскрывается по ID только если она есть в текущем фильтре; фильтр и камера не меняются. Переключение инструмента не меняет данные и не создаёт Undo-запись. При открытии сессии Pan, как в Iced. Настройки и форматы сессии не меняются.
+
+D6.2c/d: рамки, Alt и поздние изменения модификаторов, проверка длинных и отменённых жестов. D6.2e: полноценные контекстные цели и меню. D6.2f/g: оставшиеся клавиши, синхронизация и аудит. Никаких новых зависимостей. Два теста общей мутации Selection и три headless-теста адаптера. Rust/Slint-компиляция и GUI-тесты ожидают локального подтверждения.
+
+
+## D6.2c–d — object marquee and modifiers
+
+D6.2a–b accepted: 43/43 user checks, including temporary Pan, text focus, map/list selection, and Iced regression tests.
+
+D6.2c–d combines the remaining modifier handling with rectangular object selection. In SelectObjects an empty left press can start a rectangle; Alt at press starts subtraction even over a WPT, line, or Area interior. Once an ordinary object press has selected a hit, it cannot turn into a rectangle. The route remains fixed; Space or the middle button still route a new gesture to Pan. A drag becomes visible after movement > 3 logical px. Normal and additive rectangles require containment, subtractive rectangles require intersection. WPTs are tested by anchor; hidden objects are not hits. Alt is latched during the rectangle candidate on keyboard press/release or pointer release, while Ctrl/Meta/Shift are sampled at release. Ctrl and Shift both append for a rectangle, never toggle; Alt takes priority. A short Alt click without a drag does nothing (intentional distinction from a degenerate legacy Iced rectangle); a short ordinary empty click retains the prior Slint clear behavior.
+
+The UI overlay follows the pointer, clipped to viewport; it is blue for normal/additive and orange for subtractive selection (interim palette before D8). A captured release outside the viewport is clamped to its edge. Pointer cancel, focus loss, Escape, tool changes, search opening, modals, wheel zoom, viewport resize, or conflicting selection/history shortcuts cancel the unfinished rectangle. No source queries or mutations happen during rectangle movement; the shared index is queried at completion. The previous ordinary object hit at mouse-down remains unchanged.
+
+`TrackLineIndex::selected_objects_in_rect` restricts Alt to currently selected visible IDs, but retains against the full source session to preserve unrelated cached entries. `selection::select_map_marquee` is shared by Iced and Slint, preserving vertex selection as in Iced. The Iced adapter still computes its original geometry hits with the original Mercator arithmetic and rounding; only the final object-selection mutation is shared. Slint publishes one Selection to both lists and overlay; first selected row in each hit list is revealed in its current filter, without resetting filters or changing the camera. No Undo entry, file change, source mutation, dependency or lockfile change. Vertex marquee UI remains D6.7; context menus remain D6.2e.
+
+Four new automated tests: shared replacement/addition/subtraction, selected-only query/cache retention, adapter direction/containment/intersection, adapter filters/visibility/invalid coordinates/outside release. GUI event delivery (including Alt under the OS/window manager) and Rust/Slint compilation require local verification.
+
+## D6.2e — context menus and command inventory
+
+D6.2c–d accepted: 41/41 reported checks, including additive/subtractive marquee, cancellation, list synchronization, and Iced regression tests. D6.2a–d total: 84 successful checks.
+
+The Iced source inventory was rechecked in `foxy/src/canvas/map.rs`, `foxy/src/area.rs::context_items`, `foxy/src/ui/panel.rs` and `foxy/src/app/update.rs`. The following table is the map-menu contract; deferred commands are present but disabled with their implementation stage, not dispatched as empty actions. Existing sidebar menus remain operational and will receive the corresponding commands when the editor/TrackList functions are connected.
+
+| Target | Iced map actions | Slint D6.2e | Remaining |
+|---|---|---|---|
+| Session WPT | Copy coordinates, properties, projection, remove | Copy (source latitude/longitude), properties, remove | Projection D6.5 |
+| Grid node | Copy coordinates, add named WPT | Copy original node coordinates; label or marker hit | Add named WPT D6.5 |
+| Wiki-WPT | Copy coordinates, add named WPT | Copy original coordinates; label or marker hit | Add named WPT D6.5 |
+| Track without AreaKind (including imported non-Area polygons) | Copy click coordinates, add WPT here, properties, TrackList, inspect, fit, split here, edit (not synced), remove | Copy click coordinates, properties, fit, remove | Add WPT D6.5, TrackList D6.3, inspection D6.4, split D6.7, edit D6.6 |
+| AreaKind polygon/circle | Copy click coordinates, add WPT here, properties, fit, edit area, convert to track, remove (no TrackList/inspect/split/EditTrack) | Copy click coordinates, properties, fit, remove | Add WPT D6.5, edit/convert D6.8 |
+| Empty map | Copy click coordinates, add WPT here | Copy | Add WPT D6.5 |
+| Wikimapia place (only if no higher priority target) | Ordinary map actions + place info/open URL | Copy, explicit Info, open URL | Add WPT D6.5 |
+
+Sidebar track menu additionally has CopyTrackById; WPT sidebar has its own projection command. Keep those actions in the sidebar at the relevant stages. D5 already supports list properties, coordinate copying, centering, fitting, independent copying and guarded deletion. FoxySync deletion is disabled in this new map menu until D7, using the existing source/slot protection and confirmation/Undo path. The original Iced implementation is unchanged. No source geometry, file format or session schema changes.
+
+`PreviewState::context_at` calls the common lazy `hit_context` with current camera and complete source session. Priorities: nearest WPT, visible GPX grid node, visible Wiki-WPT, closest line, last matching Area, empty map (optional Wikimapia place). Grid label bounds are shared with the Slint label renderer; Wiki label widths use a clipped unconstrained native Text with the same font size as `MapPointLabel`, plus core label metrics. Reference points are not user WPT or session selections; UTM coordinate labels are not GPX nodes. Coordinates are kept f64 until the shared six-decimal clipboard formatter. Clicks outside the one XYZ world cannot copy a clamped position. WPT/reference use original coordinates, track/Area/map use click coordinates. Context target is captured by stable ID or immutable reference/place coordinates, consumed once on dispatch, cleared at session install and cancellation. Hidden/deleted session targets are rejected again at execution. The ordinary right click has no selection/history mutation; existing Fit and Delete actions keep their normal effects. No duplicate domain commands. Wikimapia uses the existing quota/cache/details lifecycle; only explicit Info requests details, and Open uses the captured place ID. The old right-click-only place card is replaced by the unified context menu.
+
+Slint menu opens on completed short right click in Pan/SelectObjects (consistent with the prior Slint gesture route, not Iced's right-button-down). Window-local input shield prevents dismissal from clicking through to map/lists/toolbar. Menu is clamped to window edges; Esc, outside release, outside wheel, lost selection focus, tool/viewport changes, search/modal opening cancel the target. Keyboard selection of menu rows and final visual polish remain D6.2f/D8. Pending actions cannot dispatch even through a stale widget callback. Six new tests cover priority, captured coordinates, area command inventory, sync/hidden/disabled targets, single dispatch, grid and measured Wiki labels, and valid/blank-map coordinates. The native Slint text measurement, input delivery, clipboard and modal behavior require manual platform verification; no Rust/Slint compiler is available in this preparation environment. No new dependencies or lockfile changes.
+
+
+## D6.2f — keyboard navigation and selection synchronization
+
+D6.2e user report: 35/36 checks OK, no failures. Manual FoxySync removal protection is not tested (not an OK). Carry that case to the D7 sync acceptance; do not enable synced deletion in the meantime. The D6.2e source-based protection test was present in the passing Slint suite. D6.2a–e total: 119 reported successful checks and one pending manual case.
+
+The map menu keeps a single active command ID, independent of the object selection. On opening it chooses the first enabled command. Up/Down wrap through enabled commands in display order; Home/End select first/last; Return/Space execute the active command once; Escape cancels. Pointer entry/motion changes the active command, but a stationary pointer does not continually override keyboard navigation. Disabled actions are skipped even when all commands are unavailable (active ID -1). All map/list shortcuts are blocked while the menu owns focus; execution reuses the captured target and existing mouse action path. The earlier overlay dismissal/input shield remains unchanged. This keyboard contract applies to the map context menu, not a rewrite of the sidebar PopupWindow.
+
+For the map/list FocusScope, add the missing Iced bindings for existing actions: Ctrl/Meta+G (Russian layout П) opens geodata import, Ctrl/Meta+O (Щ) opens a session, Ctrl/Meta+S (Ы) opens Save Session As. Plain Tab toggles the existing sidebar visibility (not a new fullscreen layout). Ctrl/Meta+A/D, Z/Shift+Z/Y and Delete use their existing handlers; repeated key-down does not trigger repeated selection or native dialogs. Q/S and temporary Pan remain unmodified. Text editors keep their local keys, and menu/search/dialog input ownership must be checked on the actual platform. Track processing, SelectPoints, drawing tools and their shortcuts remain for their own stages. macOS Command event delivery is not validated here.
+
+Marquee selection returns reveal rows from the actual hit IDs in filtered list order rather than the first previously selected row. A filtered-out hit does not scroll to an unrelated old selection; subtraction does not reveal a row. The filter, shared Selection, camera and Undo policy are unchanged. Existing marquee tests now check the exact reveal rows; an additional regression test covers filtered-out additive hits with a previously selected visible row.
+
+Before dispatching Delete on a captured object, recheck current FoxySync source/slot protection in addition to the opening-time check and the independent final removal guard. The new test covers a track becoming managed after menu opening and a waypoint with only slot metadata. No changes to sync metadata or removal semantics. Two menu navigation tests cover wrap, skip, first/last, single and zero available commands; four new Rust tests in total. No new dependencies, lockfile changes, session format changes or Iced/Android source changes. Native keyboard focus, clipboard, dialog and Tab routing need local Slint verification. D6.2g remains the final audit before TrackList.
+
+## D6.2g - final audit and acceptance
+
+The D6.2 implementation is accepted on Linux according to the user's reports, with one explicitly deferred manual case. The four implementation patches were reapplied in order to a detached copy of D6.1f; the resulting Git tree matches the reconstructed D6.2f tree exactly. No Cargo manifests or lock files changed during D6.2. The user's live repository and local lock files are not accessible to this audit. No independent Rust or Slint build was performed in the patch preparation environment.
+
+| Stage | Reported checks OK | Failed | Deferred |
+|---|---:|---:|---:|
+| D6.2a-b: Pan, SelectObjects, map click, modifiers | 43 | 0 | 0 |
+| D6.2c-d: marquee and Alt subtraction | 41 | 0 | 0 |
+| D6.2e: map context menu | 35 | 0 | 1 |
+| D6.2f: keyboard navigation and synchronization | 31 | 0 | 0 |
+| Total | 150 | 0 | 1 |
+
+Acceptance boundaries checked against D6.2f sources:
+
+- `PreviewState::select_map_at` and `select_map_rect` use the shared hit index and the current source session, not a rendered image, LOD, or a filtered UI row. `publish_selection` updates both list models, the selection overlay and waypoint labels from the same `Selection`. Marquee queries run at completion; subtraction searches already selected visible objects. Selection does not create history entries.
+- `context_at` uses the common lazy priority order; `take_map_context` consumes the captured target once, validates visibility and rechecks deletion protection. `desktop_context::Menu::allowed` rejects disabled actions independently of the widget. `on_map_context_action` reuses existing object action handlers; the final local removal path rechecks source and slot metadata. A session install clears the index, selection and context target and restores Pan.
+- FoxySync removal by map context menu remains a deferred manual check for D7, not a passed check. The user reports passing Slint tests, which include `map_context_blocks_sync_deletion_hidden_targets_and_disabled_actions` and `map_context_navigation_and_dispatch_protect_sync_slot_targets`. Keep the current prohibition on deleting managed objects until D7; preserve read-only and dismissal rules in later editor commands.
+- Linux keyboard, focus, pan and marquee behavior are accepted from the local user tests. macOS Command event delivery and manual Windows/macOS parity remain unverified. Android was not changed during D6.2; its previous acceptance is not a new test result. Context-menu keyboard navigation is implemented for the map menu, not a wholesale replacement of sidebar menus. Final visual styling remains D8.
+- D6.1 benchmark results on the user's machine: cold search including projection mean 2.398/20.693 ms, warm line mean 0.010992/0.100599 ms, estimated index memory 2.047/16.376 MiB for 100001/1000001 vertices respectively; both oracle comparisons reported status=ok and no warm reprojection. Keep lazy synchronous index construction for now; these single-track benchmarks do not establish worst-case behavior for overlapping multi-track sessions. No new memory limit or performance claim is introduced by this audit.
+
+Remaining map actions, deliberately not dispatchable in D6.2:
+
+| Stage | Commands to enable when implemented |
+|---|---|
+| D6.3 | TrackList for non-Area tracks; add matching sidebar entry points |
+| D6.4 | Inspect track and TrackList/map interaction |
+| D6.5 | Add waypoint here, add named waypoint from grid/Wiki, project waypoint |
+| D6.6 | Edit track, drawing/freehand and associated tools |
+| D6.7 | Split here, vertex selection and structural editing |
+| D6.8 | Edit area, convert area to track, polygon/circle tools and measurement |
+| D7 | Managed-object rules, sync dismissal and the pending manual FoxySync removal test |
+| D8 | Final toolbar/menu styling and full cross-platform verification |
+
+The D6.2 acceptance covers the implemented object-selection tool, not the complete Iced editor or all menu commands. Iced also has SelectPoints, DrawTrack, Circle, Freehand, AddWaypoint and Polygon tools. Their absence in Slint is tracked by D6.3-D6.9 and is not a reason to enable inert commands. No new runtime changes are needed for D6.2g.
+
+### D6.3 entry notes (preliminary, not a replacement for the TrackList audit)
+
+The reference is the actual Iced source, not a guessed spreadsheet layout. `foxy/src/main.rs` defines `TrackRowData`, `TrackListState`, segment offsets, visible row ranges and selection counters. `foxy/src/ui/modal.rs::view_track_list_modal` defines the current 11 columns, in order: global point number, section, latitude, longitude, elevation, date, time, distance from previous point, calculated speed, recorded GPS speed, HDOP. The displayed coordinates have six decimals, elevation/distance/speeds one decimal, HDOP two; GPS speed is converted from m/s to km/h. Missing elevation is blank; missing or invalid recorded GPS speed/HDOP uses an em dash. The row data retains full precision. `foxy/src/app/update.rs::update_track_list` is the reference for per-segment distance/speed calculation, selection and editing actions. Do not join across segment boundaries when calculating row measurements.
+
+The existing Iced cells are display text, not inline coordinate editors. The toolbar includes center on point(s), split, stitch, select outside grid, delete points (with/without leaving a gap), break links, join links, and close. Inspect their exact eligibility, keyboard bindings, history and sync protection before implementing them; do not silently replace these operations with generic cell editing. The Iced view is a floating modal within the main window, with virtual rows, fixed header, horizontal scrolling and a dedicated vertical scrollbar. The agreed Slint target is a separate window with corresponding functionality, not a mandatory pixel-for-pixel copy of the modal. Inspect the map overlay and current selection lifecycle in `canvas/tracks.rs` and the map/sidebar entry points in `canvas/map.rs` and `ui/panel.rs` during D6.3a.
+
+Next: record accepted D6.2 in the user's Git repository, then perform the full D6.3a TrackList inventory. Preserve the single authoritative `Selection`, source `VertexRef` indices, source geometry revision checks, origin metadata and Undo/Redo. D6.3a will establish the exact feature matrix and the patch boundaries for the separate window; these notes do not claim that any TrackList UI has been implemented in Slint yet.

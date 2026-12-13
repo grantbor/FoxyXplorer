@@ -65,6 +65,20 @@ impl WikiDisplay {
         }).collect();
         self.key=None;
     }
+    /// Use the original reference point and the same culling/label metrics
+    /// as the renderer. The adapter measures only plausible text candidates.
+    pub(crate) fn context_hit(&self, v:Viewport, c:Camera, pointer:(f64,f64),
+        mut measure:impl FnMut(&str)->f32) -> Option<WikiPoint> {
+        let view=c.to_mercator()?;
+        self.session_points().iter().rev().find_map(|p| {
+            if p.name.is_empty() || !p.lon.is_finite() || !p.lat.is_finite()
+                || p.lon.abs()>180.0 || p.lat.abs()>90.0 { return None; }
+            let anchor=view.mercator_to_screen((v.w,v.h),merc_of(p.lon,p.lat));
+            if !waypoint_label::candidate_in_view(anchor,(v.w,v.h),p.name.chars().count()) { return None; }
+            wiki_context_hit(anchor,pointer,&p.name,&mut measure).then(||p.clone())
+        })
+    }
+
     pub(crate) fn update(&mut self, ui:&DesktopWindow, v:Viewport, c:Camera) {
         let available=!self.prepared.is_empty();
         if ui.get_wiki_available()!=available { ui.set_wiki_available(available); }
@@ -76,6 +90,20 @@ impl WikiDisplay {
             for (i,r) in rows.into_iter().enumerate() { self.labels.set_row_data(i,r); }
         } else { self.labels.set_vec(rows); }
     }
+}
+
+fn wiki_context_hit(anchor:(f64,f64), pointer:(f64,f64), name:&str,
+    mut measure:impl FnMut(&str)->f32) -> bool {
+    if (pointer.0-anchor.0).hypot(pointer.1-anchor.1)<=10.0 { return true; }
+    // Avoid measuring labels unless the pointer can be within their box.
+    let top=anchor.1-f64::from(waypoint_label::BOX_OFFSET);
+    if pointer.1<top || pointer.1>top+f64::from(waypoint_label::BOX_HEIGHT) { return false; }
+    let half=((name.chars().count() as f64*2.0*f64::from(waypoint_label::FONT_SIZE)
+        +f64::from(waypoint_label::TEXT_PADDING)).max(f64::from(waypoint_label::MIN_BOX_WIDTH)))/2.0;
+    if (pointer.0-anchor.0).abs()>half { return false; }
+    let (x,y,w,h)=waypoint_label::box_bounds((anchor.0 as f32,anchor.1 as f32),measure(name));
+    pointer.0>=f64::from(x) && pointer.0<=f64::from(x+w)
+        && pointer.1>=f64::from(y) && pointer.1<=f64::from(y+h)
 }
 
 // Exactly the existing Iced credential identity and selection rule. Only
@@ -189,16 +217,19 @@ impl WikimapiaDisplay {
         ui.set_wm_detail_active(false);
         self.hover_key=None;
     }
-    pub(crate) fn select(&mut self,ui:&DesktopWindow,v:Viewport,c:Camera,x:f32,y:f32) {
+    pub(crate) fn context_place(&self,ui:&DesktopWindow,v:Viewport,c:Camera,point:(f64,f64))
+        -> Option<crate::desktop_context::PlaceTarget> {
+        if !self.state.enabled || !ui.get_show_wikimapia() { return None; }
+        let m=c.to_mercator()?;
+        hit(self.state.places(bbox(v,c),lang(ui)),v,m,point)
+            .map(|p|crate::desktop_context::PlaceTarget{id:p.id,name:p.name.clone()})
+    }
+    pub(crate) fn context_info(&mut self,ui:&DesktopWindow,place:crate::desktop_context::PlaceTarget) {
         if !self.state.enabled || !ui.get_show_wikimapia() { return; }
-        let found=c.to_mercator().and_then(|m|hit(self.state.places(bbox(v,c),lang(ui)),v,m,(f64::from(x),f64::from(y))))
-            .map(|p|(p.id,p.name.clone()));
         self.close(ui);
-        if let Some((id,name))=found {
-            self.selected=Some(Selection{id,name,lang:lang(ui),ticket:0,status:None});
-            ui.set_wm_selected(true);
-            self.publish_detail(ui);
-        }
+        self.selected=Some(Selection{id:place.id,name:place.name,lang:lang(ui),ticket:0,status:None});
+        ui.set_wm_selected(true);
+        self.request_details(ui);
     }
     pub(crate) fn request_details(&mut self,ui:&DesktopWindow) {
         if let Some(s)=self.selected.as_mut() {
@@ -352,6 +383,14 @@ mod tests {
     use super::*;
     fn place(id:u64, half:f64)->Place {Place{id,name:format!("Place {id}"),
         polygon:vec![(-half,-half),(half,-half),(half,half),(-half,half)],bounds:(-half,-half,half,half),area:4.0*half*half}}
+    #[test]
+    fn context_wiki_uses_measured_label_width_and_anchor_radius() {
+        assert!(wiki_context_hit((100.0,100.0),(106.0,100.0),"Wiki",|_|panic!("marker needs no text measurement")));
+        assert!(wiki_context_hit((100.0,100.0),(126.0,70.0),"Wiki",|_|48.0));
+        assert!(!wiki_context_hit((100.0,100.0),(135.0,70.0),"Wiki",|_|48.0));
+        assert!(!wiki_context_hit((100.0,100.0),(100.0,88.0),"Wiki",|_|panic!("stem is not a label")));
+    }
+
     #[test]
     fn hit_uses_topmost_and_minimum_drawn_size() {
         let v=Viewport::new(100.,100.,2.).unwrap();let m=MercatorView{cx:0.,cy:0.,scale:1.};
