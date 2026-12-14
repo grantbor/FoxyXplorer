@@ -15,3 +15,5 @@ pub mod tiles;
 pub mod replay;
 pub mod background;
 pub mod layers;
+
+pub mod vertices;

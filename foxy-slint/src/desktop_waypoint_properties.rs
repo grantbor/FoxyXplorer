@@ -8,6 +8,7 @@ pub(crate) struct WaypointEdit {
     original: Arc<Waypoint>,
     preview: Arc<Waypoint>,
     invalid: u16,
+    is_new: bool,
     declination: f64,
 }
 
@@ -16,7 +17,17 @@ fn hex([r,g,b]: [u8; 3]) -> SharedString { format!("#{r:02X}{g:02X}{b:02X}").int
 
 impl WaypointEdit {
     pub(crate) fn new(original: Arc<Waypoint>, declination: f64) -> Self {
-        Self { preview: original.clone(), original, invalid: 0, declination }
+        Self { preview: original.clone(), original, invalid: 0, is_new: false, declination }
+    }
+    pub(crate) fn new_draft(original: Arc<Waypoint>, declination: f64) -> Self {
+        let mut edit = Self::new(original, declination);
+        edit.is_new = true;
+        edit
+    }
+    pub(crate) fn is_new(&self) -> bool { self.is_new }
+    pub(crate) fn into_new(self) -> Option<Arc<Waypoint>> {
+        (self.is_new && self.valid() && matches!(&self.preview.source, FileSource::New))
+            .then_some(self.preview)
     }
     pub(crate) fn id(&self) -> u64 { self.original.id }
     pub(crate) fn readonly(&self) -> bool { matches!(&self.original.source, FileSource::Synced { .. }) }
@@ -92,7 +103,7 @@ impl WaypointEdit {
         accepted
     }
     pub(crate) fn commit(self, waypoints: &mut [Arc<Waypoint>]) -> bool {
-        if self.readonly() || !self.valid() || self.original == self.preview { return false; }
+        if self.is_new || self.readonly() || !self.valid() || self.original == self.preview { return false; }
         let Some(current) = waypoints.iter_mut().find(|w| w.id == self.id()) else { return false; };
         if !Arc::ptr_eq(current, &self.original) { return false; }
         *current = self.preview;
@@ -101,6 +112,7 @@ impl WaypointEdit {
     pub(crate) fn publish(&self, ui: &DesktopWindow) {
         let w = &self.preview;
         ui.set_prop_readonly(self.readonly());
+        ui.set_wprop_new(self.is_new);
         publish_source(ui, &w.source);
         ui.set_wprop_name(w.name.as_str().into());
         ui.set_wprop_description(w.description.as_deref().unwrap_or("").into());

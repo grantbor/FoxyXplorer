@@ -18,7 +18,7 @@ pub(crate) enum Target {
 pub(crate) enum Command {
     CopyCoordinates = 0, Properties = 1, Fit = 2, Delete = 3,
     WikimapiaInfo = 4, WikimapiaOpen = 5,
-    AddWaypoint = 6, ProjectWaypoint = 7, TrackList = 8, Inspect = 9,
+    AddWaypoint = 6, ProjectWaypoint = 7, TrackList = 8, Clean = 9,
     Split = 10, EditTrack = 11, EditArea = 12, AreaToTrack = 13,
 }
 
@@ -53,8 +53,9 @@ impl Menu {
 
     fn add_waypoint(&mut self, en: bool, named: bool) {
         self.add(Command::AddWaypoint,en,
-            if named { "Add named waypoint (D6.5)" } else { "Add waypoint here (D6.5)" },
-            if named { "Создать WPT с именем (D6.5)" } else { "Создать WPT здесь (D6.5)" },false);
+            if named { "Add named waypoint" } else { "Add waypoint here" },
+            if named { "Создать WPT с именем" } else { "Создать WPT здесь" },
+            self.coordinates.is_some_and(|(lat,lon)| lat.abs() <= 90.0 && lon.abs() <= 180.0));
     }
 
     fn properties(&mut self, en: bool) { self.add(Command::Properties,en,"Properties","Свойства",true); }
@@ -68,19 +69,21 @@ impl Menu {
         let mut menu = Self::new(Target::Object { track:false,id:w.id },w.name.clone(),Some((w.lat,w.lon)));
         menu.copy(en);
         menu.properties(en);
-        menu.add(Command::ProjectWaypoint,en,"Project waypoint (D6.5)","Проекция WPT (D6.5)",false);
+        menu.add(Command::ProjectWaypoint,en,"Project waypoint","Проекция WPT",true);
         menu.delete(en,removable);
         menu
     }
 
-    pub fn track(t: &Track, point: Option<(f64,f64)>, en: bool, removable: bool) -> Self {
+    pub fn track(t: &Track, point: Option<(f64,f64)>, en: bool, removable: bool, expert: bool) -> Self {
         let mut menu = Self::new(Target::Object { track:true,id:t.id },t.name.clone(),point);
         menu.copy(en);
         menu.add_waypoint(en,false);
         menu.properties(en);
         if t.area.is_none() {
             menu.add(Command::TrackList,en,"TrackList","TrackList",true);
-            menu.add(Command::Inspect,en,"Inspect track (D6.4)","Инспекция трека (D6.4)",false);
+            menu.add(Command::Clean,en,
+                if expert { "Inspect track" } else { "Clean" },
+                if expert { "Инспекция трека" } else { "Очистить" },removable || expert);
         }
         menu.add(Command::Fit,en,"Fit to screen","Вместить в экран",true);
         if t.area.is_none() {
@@ -159,27 +162,33 @@ mod tests {
         let copy = Command::CopyCoordinates as i32;
         let info = Command::WikimapiaInfo as i32;
         let open = Command::WikimapiaOpen as i32;
-        let disabled = Command::AddWaypoint as i32;
+        let add = Command::AddWaypoint as i32;
         assert_eq!(menu.navigate(-1,-2),copy);
-        assert_eq!(menu.navigate(copy,1),info);
+        assert_eq!(menu.navigate(copy,1),add);
+        assert_eq!(menu.navigate(add,1),info);
         assert_eq!(menu.navigate(info,1),open);
         assert_eq!(menu.navigate(open,1),copy);
         assert_eq!(menu.navigate(copy,-1),open);
         assert_eq!(menu.navigate(open,-1),info);
-        assert_eq!(menu.navigate(info,-1),copy);
+        assert_eq!(menu.navigate(info,-1),add);
         assert_eq!(menu.navigate(info,2),open);
-        assert_eq!(menu.navigate(disabled,1),copy);
-        assert_eq!(menu.navigate(disabled,-1),open);
-        assert_eq!(menu.allowed(disabled),None);
+        let blank = Menu::map(None, Some(PlaceTarget{id:1,name:"Place".into()}), true);
+        assert_eq!(blank.allowed(add),None);
+        assert_eq!(blank.navigate(add,1),info);
+        assert_eq!(blank.navigate(add,-1),open);
         assert_eq!(menu.navigate(copy,0),-1);
     }
 
     #[test]
-    fn keyboard_navigation_handles_single_and_no_available_commands() {
+    fn keyboard_navigation_handles_two_and_no_available_commands() {
         let menu = Menu::map(Some((1.0,2.0)),None,false);
+        let copy = Command::CopyCoordinates as i32;
+        let add = Command::AddWaypoint as i32;
+        assert_eq!(menu.navigate(-1,-2),copy);
+        assert_eq!(menu.navigate(-1,2),add);
+        assert_eq!(menu.navigate(copy,1),add);
+        assert_eq!(menu.navigate(add,1),copy);
         for step in [-2,-1,1,2] {
-            assert_eq!(menu.navigate(-1,step),Command::CopyCoordinates as i32);
-            assert_eq!(menu.navigate(Command::CopyCoordinates as i32,step),Command::CopyCoordinates as i32);
             assert_eq!(Menu::map(None,None,false).navigate(-1,step),-1);
         }
     }
@@ -195,9 +204,10 @@ mod tests {
         assert_eq!(menu.coordinate_text(),"55.123456 82.123456");
         assert_eq!(menu.allowed(Command::CopyCoordinates as i32),Some(Command::CopyCoordinates));
         assert_eq!(menu.allowed(Command::WikimapiaInfo as i32),Some(Command::WikimapiaInfo));
-        assert_eq!(menu.allowed(Command::AddWaypoint as i32),None);
+        assert_eq!(menu.allowed(Command::AddWaypoint as i32),Some(Command::AddWaypoint));
         let blank = map_coordinates(v,Camera::from_lat_lon(0.0,0.0,0.0).unwrap(),(0.0,0.0));
         assert!(blank.is_none());
         assert_eq!(Menu::map(blank,None,true).allowed(Command::CopyCoordinates as i32),None);
+        assert_eq!(Menu::map(blank,None,true).allowed(Command::AddWaypoint as i32),None);
     }
 }

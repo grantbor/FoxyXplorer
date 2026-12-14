@@ -236,8 +236,8 @@
     "en": "Delete waypoint"
   },
   "msg_0061": {
-    "ru": "Некорректные азимут или расстояние",
-    "en": "Incorrect azimuth and distance"
+    "ru": "Некорректные азимут или расстояние (0 ≤ азимут < 360°, расстояние ≥ 0)",
+    "en": "Invalid bearing or distance (0 ≤ bearing < 360°, distance ≥ 0)"
   },
   "msg_0062": {
     "ru": "Проекция точки",
@@ -692,8 +692,8 @@
     "en": "Load without saving"
   },
   "msg_0173": {
-    "ru": "Создать новую точку по азимуту и расстоянию от исходной.",
-    "en": "Create new waypoint by the distance and azimuth from current"
+    "ru": "Создать новую точку по азимуту и расстоянию от исходной.\n0 ≤ азимут < 360°, расстояние ≥ 0 м.",
+    "en": "Create a new waypoint by bearing and distance from the source.\n0 ≤ bearing < 360°, distance ≥ 0 m."
   },
   "msg_0174": {
     "ru": "Азимут (°):",

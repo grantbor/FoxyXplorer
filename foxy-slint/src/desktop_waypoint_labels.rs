@@ -15,7 +15,8 @@ struct PreparedLabel {
 fn color([r,g,b]: [u8;3]) -> Color { Color::from_rgb_u8(r,g,b) }
 
 fn prepare(waypoints: &[Arc<Waypoint>], edit: Option<&WaypointEdit>) -> Vec<PreparedLabel> {
-    waypoints.iter().filter_map(|original| {
+    let new_draft = edit.filter(|e| e.is_new()).map(WaypointEdit::render_waypoint);
+    waypoints.iter().chain(new_draft).filter_map(|original| {
         let w = match edit {
             Some(e) if e.id() == original.id => e.render_waypoint(),
             _ => original,
@@ -155,6 +156,28 @@ mod tests {
         layer.clear();
         layer.update(&points,None,v,c);
         assert!(!layer.model.row_data(0).unwrap().selected);
+    }
+
+    #[test]
+    fn new_draft_label_is_visible_without_an_authoritative_waypoint() {
+        let mut edit = WaypointEdit::new_draft(point(8,"draft",true),0.0);
+        let mut layer = LabelLayer::default();
+        let v = Viewport::new(800.0,600.0,1.0).unwrap();
+        let c = Camera::from_lat_lon(55.0,37.0,13.0).unwrap();
+        layer.update(&[],Some(&edit),v,c);
+        assert_eq!(layer.model.row_count(),1);
+        assert_eq!(layer.model.row_data(0).unwrap().name.as_str(),"draft");
+        assert!(edit.edit(0,"renamed"));
+        layer.invalidate();
+        layer.update(&[],Some(&edit),v,c);
+        assert_eq!(layer.model.row_data(0).unwrap().name.as_str(),"renamed");
+        layer.invalidate();
+        layer.update(&[],None,v,c);
+        assert_eq!(layer.model.row_count(),0);
+        let committed = edit.into_new().unwrap();
+        layer.invalidate();
+        layer.update(&[committed],None,v,c);
+        assert_eq!(layer.model.row_count(),1);
     }
 
     #[test]

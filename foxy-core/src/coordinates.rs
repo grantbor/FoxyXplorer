@@ -23,6 +23,13 @@ pub fn format_coordinate_menu_pair(lat: f64, lon: f64, format: coord::CoordForma
     format!("{}  {}", prefix(lat, coord::Axis::Lat), prefix(lon, coord::Axis::Lon))
 }
 
+/// The two additional clipboard formats from the Iced waypoint coordinate menu.
+/// Keep the ordinary Copy coordinates action's decimal spacing unchanged.
+pub fn waypoint_sexagesimal_copy(lat: f64, lon: f64, seconds: bool) -> String {
+    format_coordinate_menu_pair(lat, lon, if seconds { coord::CoordFormat::DegMinSec }
+        else { coord::CoordFormat::DegMin })
+}
+
 // Match the hemisphere letters understood by the single-coordinate parser.
 fn hemisphere_axis(c: char) -> Option<coord::Axis> {
     match c {
@@ -347,6 +354,19 @@ mod coordinate_input_tests {
             "N 54°30.0000'  E 83°15.0000'");
         assert_eq!(format_coordinate_menu_pair(-54.5, -83.25, coord::CoordFormat::DegMinSec),
             "S 54°30'00.00\"  W 83°15'00.00\"");
+    }
+
+    #[test]
+    fn waypoint_clipboard_formats_use_legacy_hemisphere_first_strings() {
+        assert_eq!(waypoint_sexagesimal_copy(-54.5, 83.25, false),
+            format_coordinate_menu_pair(-54.5, 83.25, coord::CoordFormat::DegMin));
+        assert_eq!(waypoint_sexagesimal_copy(-54.5, 83.25, true),
+            format_coordinate_menu_pair(-54.5, 83.25, coord::CoordFormat::DegMinSec));
+        for seconds in [false, true] {
+            let text = waypoint_sexagesimal_copy(-54.5, 83.25, seconds);
+            let (lat, lon) = parse_search_coords(&text, None, 0.0).unwrap();
+            assert!((lat + 54.5).abs() < 1e-10 && (lon - 83.25).abs() < 1e-10);
+        }
     }
 
     #[test]

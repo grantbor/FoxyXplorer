@@ -1,6 +1,7 @@
 //! GUI-independent table of original track points. No projected or LOD data.
 use crate::domain::{Track, TrackPoint, haversine_m};
-use crate::map::hit::VertexRef;
+use crate::map::{self, hit::VertexRef, xyz::{Camera, Viewport}};
+use crate::selection::Selection;
 use std::{ops::Range, sync::Arc};
 
 mod edit;
@@ -8,6 +9,41 @@ pub use edit::{prepare_tracklist_edit, tracklist_edit_availability, PreparedTrac
 
 mod selection;
 pub use selection::{TrackListAction, TrackListSelection, TrackListUpdate};
+
+/// Center on the authoritative source selection for this track only. Caller
+/// must validate the current table/session revision. Hidden and managed
+/// tracks may be inspected; this is camera navigation, never an edit.
+/// No intermediate per-point buffer. Reject stale source keys; skip points
+/// outside the bounded XYZ projection for a multi-point fit.
+pub fn camera_for_tracklist_selection(track: &Track, selection: &Selection,
+    current: Camera, viewport: Viewport) -> Option<Camera> {
+    if track.area.is_some() { return None; }
+    let keys = || selection.points.iter().copied().filter(|&(id, _, _)| id == track.id);
+    let mut count = 0usize;
+    let mut first = None;
+    for key in keys() {
+        let point = VertexRef::from(key).resolve(track)?;
+        if count == 0 { first = Some(point); }
+        count += 1;
+    }
+    let first = first?;
+    if count == 1 {
+        return Camera::from_lat_lon(first.lat, first.lon, current.zoom);
+    }
+    let points = keys().filter_map(|key| {
+        let p = VertexRef::from(key).resolve(track)?;
+        // Match the source projection domain of the desktop map. Use the
+        // legacy projected-metres fit math for the same padding/scale policy.
+        Camera::from_lat_lon(p.lat, p.lon, 0.0)?;
+        Some(map::merc_of(p.lon, p.lat))
+    });
+    let mut xyz = map::fit_tracklist_mercator_points(points, (viewport.w, viewport.h))?.to_xyz()?;
+    // Valid input points are inside one non-wrapping XYZ world. Clamp only
+    // numerical rounding at its boundaries, as for the whole-track fit.
+    xyz.x = xyz.x.clamp(0.0, 1.0);
+    xyz.y = xyz.y.clamp(0.0, 1.0);
+    Camera::from_xyz_clamped_zoom(xyz)
+}
 
 /// One row, materialized on demand. `pid` and `sect` are one-based display
 /// numbers; `pt_idx` is the zero-based index in the original segment.
@@ -233,6 +269,66 @@ mod tests {
             needs_simplification: false, cached_points: 0, cached_distance_m: 0.0 };
         recompute_track_stats(&mut track);
         Arc::new(track)
+    }
+
+    #[test]
+    fn center_single_selected_source_point_preserves_zoom_and_ignores_other_tracks() {
+        let mut t = track(vec![vec![], vec![point(10.123456789, None), point(10.1, None)]]);
+        Arc::make_mut(&mut t).visible = false;
+        let mut selection = Selection::default();
+        selection.points.extend([(42, 1, 0), (999, 0, 0)]);
+        let current = Camera::from_lat_lon(0.0, 0.0, 13.25).unwrap();
+        let v = Viewport::new(900.0, 600.0, 2.0).unwrap();
+        let next = camera_for_tracklist_selection(&t, &selection, current, v).unwrap();
+        assert_eq!(next, Camera::from_lat_lon(55.123456789, 10.123456789, 13.25).unwrap());
+        assert_eq!(selection.points.len(), 2);
+    }
+
+    #[test]
+    fn center_multiple_selected_points_fits_all_edges_independent_of_dpi_and_previous_zoom() {
+        let mut other_lat = point(10.015, None);
+        other_lat.lat += 0.01;
+        let t = track(vec![vec![point(10.0, None)], vec![], vec![other_lat, point(120.0, None)]]);
+        let mut selection = Selection::default();
+        selection.points.extend([(42, 0, 0), (42, 2, 0), (999, 0, 0)]);
+        for (w, h) in [(900.0, 600.0), (600.0, 900.0)] {
+            let v = Viewport::new(w, h, 1.0).unwrap();
+            let a = camera_for_tracklist_selection(&t, &selection, Camera::from_lat_lon(0.0, 0.0, 0.0).unwrap(), v).unwrap();
+            let b = camera_for_tracklist_selection(&t, &selection, Camera::from_lat_lon(0.0, 0.0, 20.0).unwrap(), Viewport::new(w, h, 2.0).unwrap()).unwrap();
+            assert_eq!(a, b);
+            for key in [(42, 0, 0), (42, 2, 0)] {
+                let p = VertexRef::from(key).resolve(&t).unwrap();
+                let (x, y) = a.projection(v).world_to_screen(map::xyz::project_world(p.lat, p.lon).unwrap());
+                assert!(x >= 100.0 - 1e-6 && x <= w - 100.0 + 1e-6);
+                assert!(y >= 100.0 - 1e-6 && y <= h - 100.0 + 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn center_rejects_empty_stale_and_unprojectable_selection() {
+        let t = track(vec![vec![point(10.0, None), point(181.0, None)]]);
+        let current = Camera::from_lat_lon(0.0, 0.0, 12.0).unwrap();
+        let v = Viewport::new(800.0, 600.0, 1.0).unwrap();
+        let mut selection = Selection::default();
+        assert!(camera_for_tracklist_selection(&t, &selection, current, v).is_none());
+        selection.points.insert((42, 0, 1));
+        assert!(camera_for_tracklist_selection(&t, &selection, current, v).is_none());
+        selection.points.insert((42, 0, 0));
+        assert!(camera_for_tracklist_selection(&t, &selection, current, v).is_some());
+        selection.points.insert((42, 1, 0));
+        assert!(camera_for_tracklist_selection(&t, &selection, current, v).is_none());
+    }
+
+    #[test]
+    fn center_coincident_points_and_small_viewport_use_bounded_camera() {
+        let t = track(vec![vec![point(10.0, None), point(10.0, None)]]);
+        let mut selection = Selection::default();
+        selection.points.extend([(42, 0, 0), (42, 0, 1)]);
+        let current = Camera::from_lat_lon(0.0, 0.0, 12.0).unwrap();
+        let v = Viewport::new(150.0, 180.0, 1.0).unwrap();
+        let next = camera_for_tracklist_selection(&t, &selection, current, v).unwrap();
+        assert!((next.to_mercator().unwrap().scale - 0.1).abs() < 1e-12);
     }
 
     #[test]

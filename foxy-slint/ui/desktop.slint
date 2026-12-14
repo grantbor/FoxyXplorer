@@ -245,7 +245,11 @@ component ObjectList inherits Rectangle {
     in property <bool> editable: false;
     in property <bool> track-list;
     in property <bool> selected-tracklist-available;
+    in property <bool> selected-cleanup-available;
+    in property <bool> cleanup-diagnostics;
     callback tracklist-available(string) -> bool;
+    callback cleanup-available(string) -> bool;
+    property <bool> menu-cleanup-available;
     property <bool> menu-tracklist-available;
     property <string> center-hint: root.english ? "Center on map" : "На карту";
     property <string> solo-hint: root.english ? "Show only the selected object" : "Показать только выбранный объект";
@@ -271,6 +275,7 @@ component ObjectList inherits Rectangle {
         root.menu-id = id;
         root.menu-name = name;
         root.menu-tracklist-available = root.track-list && root.tracklist-available(id);
+        root.menu-cleanup-available = root.track-list && root.cleanup-available(id);
         root.menu-x = px;
         root.menu-y = py;
         object-menu.show();
@@ -283,7 +288,7 @@ component ObjectList inherits Rectangle {
     }
     object-menu := PopupWindow {
         x: root.menu-x; y: root.menu-y;
-        width: 240px; height: root.track-list ? 248px : 172px;
+        width: 240px; height: 285px;
         close-policy: close-on-click-outside;
         Rectangle {
             width: parent.width; height: parent.height;
@@ -307,17 +312,21 @@ component ObjectList inherits Rectangle {
                 // Keep the action in the same popup component as its siblings.
                 // A conditional item has a separate generated component.
                 Button {
-                    visible: root.track-list;
-                    height: root.track-list ? 34px : 0px;
-                    text: root.english ? "Copy track" : "Копировать трек";
-                    clicked => { root.dispatch-context(root.menu-id, 3); }
+                    height: 34px;
+                    text: root.track-list ? (root.english ? "Copy track" : "Копировать трек") : (root.english ? "Project waypoint" : "Проекция WPT");
+                    clicked => { root.dispatch-context(root.menu-id, root.track-list ? 3 : 7); }
                 }
                 Button {
-                    visible: root.track-list;
-                    height: root.track-list ? 34px : 0px;
-                    text: "TrackList";
-                    enabled: root.menu-tracklist-available;
-                    clicked => { root.dispatch-context(root.menu-id, 5); }
+                    height: 34px;
+                    text: root.track-list ? "TrackList" : (root.english ? "Copy DM" : "Копировать градусы и минуты");
+                    enabled: !root.track-list || root.menu-tracklist-available;
+                    clicked => { root.dispatch-context(root.menu-id, root.track-list ? 5 : 8); }
+                }
+                Button {
+                    height: 34px;
+                    text: root.track-list ? (root.cleanup-diagnostics ? (root.english ? "Inspect track" : "Инспекция трека") : (root.english ? "Clean" : "Очистить")) : (root.english ? "Copy DMS" : "Копировать градусы/мин/сек");
+                    enabled: !root.track-list || root.menu-cleanup-available;
+                    clicked => { root.dispatch-context(root.menu-id, root.track-list ? 6 : 9); }
                 }
                 Button {
                     text: root.english ? "Remove from session" : "Удалить из сессии";
@@ -414,10 +423,26 @@ component ObjectList inherits Rectangle {
                 clicked => { root.query = ""; root.filter-changed(""); }
             }
         }
-        if root.track-list : Button {
-            text: "TrackList";
-            enabled: root.selected-tracklist-available;
-            clicked => { root.reset-click(); root.context-action(root.selected-id, 5); }
+        if root.track-list : HorizontalLayout {
+            spacing: 4px;
+            Button {
+                text: "TrackList";
+                enabled: root.selected-tracklist-available;
+                clicked => { root.reset-click(); root.context-action(root.selected-id, 5); }
+            }
+            Button {
+                text: root.cleanup-diagnostics ? (root.english ? "Inspect" : "Инспекция") : (root.english ? "Clean" : "Очистить");
+                enabled: root.selected-cleanup-available;
+                clicked => { root.reset-click(); root.context-action(root.selected-id, 6); }
+            }
+        }
+        if !root.track-list : HorizontalLayout {
+            spacing: 4px;
+            Button {
+                text: root.english ? "Project waypoint" : "Проекция WPT";
+                enabled: root.selected-id != "";
+                clicked => { root.reset-click(); root.context-action(root.selected-id, 7); }
+            }
         }
         if root.items.length == 0 : Text {
             text: root.query == "" ? root.empty-text : (root.english ? "No matches" : "Нет совпадений");
@@ -599,6 +624,9 @@ export component DesktopWindow inherits Window {
     in property <[DesktopTile]> tiles;
     in property <[DesktopTile]> geometry-tiles;
     in property <[DesktopTile]> selection-tiles;
+    in property <[DesktopTile]> track-vertex-tiles;
+    in property <[DesktopTile]> selected-vertex-tiles;
+    in property <[DesktopTile]> track-crosshair-tiles;
     in property <[DesktopTile]> waypoint-images;
     in property <[DesktopWaypointLabel]> waypoint-labels;
     in-out property <bool> show-dem: false;
@@ -649,6 +677,18 @@ export component DesktopWindow inherits Window {
     in property <int> tracks-count;
     in property <int> waypoints-count;
     in property <bool> tracks-selected-tracklist-available;
+    in property <bool> tracks-selected-cleanup-available;
+    in property <bool> cleanup-diagnostics;
+    in property <bool> inspection-active;
+    in property <string> inspection-title;
+    in property <string> inspection-text;
+    in-out property <int> inspection-mode: 2;
+    in property <string> inspection-page-label;
+    in property <bool> inspection-previous;
+    in property <bool> inspection-next;
+    callback inspection-close();
+    callback inspection-mode-changed(int);
+    callback inspection-page-step(int);
     in property <int> tracks-selected-index: -1;
     in property <int> waypoints-selected-index: -1;
     in property <string> tracks-selected-id;
@@ -706,7 +746,7 @@ export component DesktopWindow inherits Window {
     in property <string> garmin-name;
     in property <string> garmin-error;
     in property <string> garmin-hover-text;
-    // Session-local tool, deliberately not serialized. 0 Pan, 1 SelectObjects.
+    // Session-local tool, deliberately not serialized. 0 Pan, 1 SelectObjects, 2 TrackList vertices, 3 AddWaypoint.
     in-out property <int> map-tool: 0;
     property <bool> space-pan: false;
     property <bool> map-input-allowed: root.import-stage == 0 && root.export-stage == 0 && !root.prop-active;
@@ -715,8 +755,24 @@ export component DesktopWindow inherits Window {
     out property <bool> map-hover: root.map-input-allowed && !root.map-context-open && map-touch.has-hover && map-touch.gesture == 0;
     // -1 ignored, 0 valid empty map, 1 hit (including Ctrl deselection).
     callback map-select-at(float, float, bool, bool) -> int;
+    // Only a live visible TrackList supplies a token; the Rust controller
+    // also checks the token and source geometry before every map action.
+    in property <string> tracklist-vertex-token;
+    // Press classification is read-only: -1 stale/invalid, 0 marquee
+    // candidate (including Alt), 1 vertex candidate (future drag editor).
+    callback map-vertex-press(string, float, float, bool) -> int;
+    callback map-vertex-click(string, float, float, bool, bool);
+    callback map-vertex-rect(string, float, float, float, float, bool, bool);
+    changed tracklist-vertex-token => {
+        if (root.map-tool == 2) {
+            root.cancel-map-gesture();
+            if (root.tracklist-vertex-token == "") { root.map-tool = 0; }
+        }
+    }
     // Start/end in logical pixels; append (Ctrl/Shift) and subtract (latched Alt).
     callback map-select-rect(float, float, float, float, bool, bool);
+    callback map-waypoint-press(float, float) -> bool;
+    callback map-waypoint-click(float, float);
     // A window-local overlay, not a second selection state. Rust captures
     // the immutable menu target before this overlay becomes visible.
     in-out property <bool> map-context-open: false;
@@ -776,7 +832,7 @@ export component DesktopWindow inherits Window {
         map-touch.marquee-subtract = false;
     }
     function choose-map-tool(tool: int) {
-        if (!root.map-tools-allowed) { return; }
+        if (!root.map-tools-allowed || (tool == 2 && root.tracklist-vertex-token == "")) { return; }
         root.cancel-map-gesture();
         root.space-pan = false;
         if (root.search-open) { root.search-close(); }
@@ -792,8 +848,8 @@ export component DesktopWindow inherits Window {
     out property <float> viewport-width: viewport.width / 1px;
     out property <float> viewport-height: viewport.height / 1px;
     // A changed viewport invalidates the screen-space gesture origin.
-    changed viewport-width => { root.close-map-context(); if (map-touch.gesture == 3) { root.cancel-map-gesture(); } }
-    changed viewport-height => { root.close-map-context(); if (map-touch.gesture == 3) { root.cancel-map-gesture(); } }
+    changed viewport-width => { root.close-map-context(); if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7) { root.cancel-map-gesture(); } }
+    changed viewport-height => { root.close-map-context(); if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7) { root.cancel-map-gesture(); } }
 
     callback wm-info();
     callback wm-open();
@@ -877,7 +933,8 @@ export component DesktopWindow inherits Window {
     callback reset-sidebar-click();
     callback object-menu-action(bool, string, int);
     callback tracklist-available(string) -> bool;
-    callback waypoint-coordinate-text(string) -> string;
+    callback cleanup-available(string) -> bool;
+    callback waypoint-coordinate-text(string, int) -> string;
     callback select-all-or-clear(bool);
     callback delete-selected-objects();
     callback history-action(bool);
@@ -891,6 +948,15 @@ export component DesktopWindow inherits Window {
     callback move-dragged-object(bool, string, int);
     in property <bool> prop-active;
     in property <bool> prop-waypoint;
+    in property <bool> prop-projection;
+    in property <string> projection-name;
+    in property <string> projection-declination;
+    in-out property <string> projection-azimuth;
+    in-out property <string> projection-distance;
+    in property <string> projection-error;
+    callback edit-waypoint-projection(string, string);
+    callback finish-waypoint-projection(bool, string, string);
+    in property <bool> wprop-new;
     in-out property <string> wprop-name;
     in-out property <string> wprop-description;
     in-out property <string> wprop-coordinates;
@@ -968,7 +1034,7 @@ export component DesktopWindow inherits Window {
             if (!self.has-focus) { root.close-map-context(); root.space-pan = false; root.cancel-map-gesture(); }
         }
         key-released(event) => {
-            if (map-touch.gesture == 3 && (event.modifiers.alt || event.text == Key.Alt)) {
+            if ((map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6) && (event.modifiers.alt || event.text == Key.Alt)) {
                 map-touch.marquee-subtract = true;
             }
             if (event.text == " ") { root.space-pan = false; return accept; }
@@ -999,7 +1065,7 @@ export component DesktopWindow inherits Window {
                 root.cancel-map-gesture(); root.space-pan = false;
                 return accept;
             }
-            if (map-touch.gesture == 3 && (event.modifiers.alt || event.text == Key.Alt)) {
+            if ((map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6) && (event.modifiers.alt || event.text == Key.Alt)) {
                 map-touch.marquee-subtract = true;
             }
             if (!event.modifiers.control && !event.modifiers.meta && !event.modifiers.alt) {
@@ -1023,14 +1089,22 @@ export component DesktopWindow inherits Window {
                     if (!event.repeat) { root.choose-map-tool(1); }
                     return accept;
                 }
+                if (event.text == "d" || event.text == "D" || event.text == "в" || event.text == "В") {
+                    if (!event.repeat) { root.choose-map-tool(2); }
+                    return accept;
+                }
+                if (event.text == "w" || event.text == "W" || event.text == "ц" || event.text == "Ц") {
+                    if (!event.repeat) { root.choose-map-tool(3); }
+                    return accept;
+                }
             }
             if ((event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt) {
                 if (event.text == "z" || event.text == "Z" || event.text == "я" || event.text == "Я") {
-                    if (!event.repeat) { if (map-touch.gesture == 3) { root.cancel-map-gesture(); } root.history-action(event.modifiers.shift); }
+                    if (!event.repeat) { if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7) { root.cancel-map-gesture(); } root.history-action(event.modifiers.shift); }
                     return accept;
                 }
                 if (!event.modifiers.shift && (event.text == "y" || event.text == "Y" || event.text == "н" || event.text == "Н")) {
-                    if (!event.repeat) { if (map-touch.gesture == 3) { root.cancel-map-gesture(); } root.history-action(true); }
+                    if (!event.repeat) { if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7) { root.cancel-map-gesture(); } root.history-action(true); }
                     return accept;
                 }
             }
@@ -1051,15 +1125,20 @@ export component DesktopWindow inherits Window {
                     return accept;
                 }
                 if (event.text == Key.Delete) {
-                    if (!event.repeat) { if (map-touch.gesture == 3) { root.cancel-map-gesture(); } root.delete-selected-objects(); }
+                    if (!event.repeat) {
+                        if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7) { root.cancel-map-gesture(); }
+                        // This inspection tool cannot delete geometry from the map.
+                        // Use the point commands in TrackList instead of deleting a whole object.
+                        if (root.map-tool != 2) { root.delete-selected-objects(); }
+                    }
                     return accept;
                 }
                 if (event.text == "a" || event.text == "A" || event.text == "ф" || event.text == "Ф") {
-                    if (!event.repeat) { if (map-touch.gesture == 3) { root.cancel-map-gesture(); } root.select-all-or-clear(true); }
+                    if (!event.repeat) { if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7) { root.cancel-map-gesture(); } root.select-all-or-clear(true); }
                     return accept;
                 }
                 if (event.text == "d" || event.text == "D" || event.text == "в" || event.text == "В") {
-                    if (!event.repeat) { if (map-touch.gesture == 3) { root.cancel-map-gesture(); } root.select-all-or-clear(false); }
+                    if (!event.repeat) { if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7) { root.cancel-map-gesture(); } root.select-all-or-clear(false); }
                     return accept;
                 }
             }
@@ -1127,13 +1206,23 @@ export component DesktopWindow inherits Window {
                         clicked => { root.choose-map-tool(1); }
                         Tooltip { text: root.english ? @markdown("Select objects (S)") : @markdown("Выбор объектов (S)"); }
                     }
-                    Button { text: root.english ? "Vertex" : "Вершина"; enabled: false; }
+                    Button {
+                        text: (root.map-tool == 2 && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Vertex" : "Вершина");
+                        enabled: root.map-tools-allowed && root.tracklist-vertex-token != "";
+                        clicked => { root.choose-map-tool(2); }
+                        Tooltip { text: root.english ? @markdown("Select vertices of the open TrackList (D)") : @markdown("Выбор вершин открытого TrackList (D)"); }
+                    }
                     Button { text: root.english ? "Track" : "Трек"; enabled: false; }
-                    Button { text: root.english ? "Point" : "Точка"; enabled: false; }
+                    Button {
+                        text: (root.map-tool == 3 && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Point" : "Точка");
+                        enabled: root.map-tools-allowed;
+                        clicked => { root.choose-map-tool(3); }
+                        Tooltip { text: root.english ? @markdown("Create waypoint (W)") : @markdown("Создать путевую точку (W)"); }
+                    }
                     Button { text: root.english ? "Area" : "Область"; enabled: false; }
                     Button {
                         text: root.english ? "Remove" : "Удалить";
-                        enabled: root.objects-selected && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
+                        enabled: root.map-tool != 2 && root.objects-selected && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
                         clicked => { selection-keys.focus(); root.delete-selected-objects(); }
                     }
                     Button {
@@ -1215,6 +1304,17 @@ export component DesktopWindow inherits Window {
                     source: tile.picture; image-fit: fill;
                 }
                 for tile in root.selection-tiles : Image {
+                    x: tile.left * 1px; y: tile.top * 1px;
+                    width: tile.tile-width * 1px; height: tile.tile-height * 1px;
+                    source: tile.picture; image-fit: fill;
+                }
+                // TrackList's source markers: independent white and selected passes.
+                for tile in root.track-vertex-tiles : Image {
+                    x: tile.left * 1px; y: tile.top * 1px;
+                    width: tile.tile-width * 1px; height: tile.tile-height * 1px;
+                    source: tile.picture; image-fit: fill;
+                }
+                for tile in root.selected-vertex-tiles : Image {
                     x: tile.left * 1px; y: tile.top * 1px;
                     width: tile.tile-width * 1px; height: tile.tile-height * 1px;
                     source: tile.picture; image-fit: fill;
@@ -1359,7 +1459,7 @@ export component DesktopWindow inherits Window {
                 // This is a cheap UI overlay, independent of geometry and
                 // raster caches. Put it below the input owner; viewport clips
                 // it and the clamped end matches the final query rectangle.
-                if map-touch.gesture == 3 && map-touch.dragged : Rectangle {
+                if (map-touch.gesture == 3 || map-touch.gesture == 6) && map-touch.dragged : Rectangle {
                     x: min(map-touch.start-x, map-touch.end-x) * 1px;
                     y: min(map-touch.start-y, map-touch.end-y) * 1px;
                     width: (max(map-touch.start-x, map-touch.end-x) - min(map-touch.start-x, map-touch.end-x)) * 1px;
@@ -1368,12 +1468,20 @@ export component DesktopWindow inherits Window {
                     border-color: map-touch.marquee-subtract ? #e59b29 : #2a7fff;
                     background: map-touch.marquee-subtract ? #e59b2926 : #2a7fff26;
                 }
+                // The anchor is an exact, constant-size sprite over the map.
+                for tile in root.track-crosshair-tiles : Image {
+                    x: tile.left * 1px; y: tile.top * 1px;
+                    width: tile.tile-width * 1px; height: tile.tile-height * 1px;
+                    source: tile.picture; image-fit: fill;
+                }
                 map-touch := TouchArea {
                     width: parent.width;
                     height: parent.height;
                     enabled: root.map-input-allowed;
                     // 0 idle, 1 pan (left or middle), 2 handled select press,
-                    // 3 marquee candidate, 4 context-menu right.
+                    // 3 object marquee candidate, 4 context-menu right,
+                    // 5 table vertex press, 6 table vertex marquee candidate,
+                    // 7 new waypoint click candidate.
                     // Capture the route at down, never reinterpret a release
                     // after Space, tool, or modifier changes.
                     property <int> gesture: 0;
@@ -1383,6 +1491,7 @@ export component DesktopWindow inherits Window {
                     property <float> start-y;
                     property <bool> dragged;
                     property <bool> marquee-subtract;
+                    property <string> vertex-token;
                     property <float> end-x: max(0, min(self.width / 1px, self.mouse-x / 1px));
                     property <float> end-y: max(0, min(self.height / 1px, self.mouse-y / 1px));
                     property <bool> inside-map: self.mouse-x >= 0px && self.mouse-x < self.width && self.mouse-y >= 0px && self.mouse-y < self.height;
@@ -1421,6 +1530,14 @@ export component DesktopWindow inherits Window {
                                     let hit = root.map-select-at(self.start-x, self.start-y, ctrl, event.modifiers.shift);
                                     if (hit == 0) { self.gesture = 3; }
                                 }
+                            } else if (event.button == PointerEventButton.left && root.map-tool == 2 && root.tracklist-vertex-token != "") {
+                                self.vertex-token = root.tracklist-vertex-token;
+                                self.marquee-subtract = event.modifiers.alt;
+                                let hit = root.map-vertex-press(self.vertex-token, self.start-x, self.start-y, self.marquee-subtract);
+                                if (hit < 0) { root.cancel-map-gesture(); }
+                                else { self.gesture = hit == 1 ? 5 : 6; }
+                            } else if (event.button == PointerEventButton.left && root.map-tool == 3 && root.map-tools-allowed) {
+                                if (root.map-waypoint-press(self.start-x,self.start-y)) { self.gesture = 7; }
                             } else if (event.button == PointerEventButton.right) {
                                 self.gesture = 4;
                             }
@@ -1442,6 +1559,17 @@ export component DesktopWindow inherits Window {
                                 } else if (click && !append && !subtract) {
                                     root.select-all-or-clear(false);
                                 }
+                            } else if ((gesture == 5 || gesture == 6) && event.button == PointerEventButton.left && root.map-tools-allowed &&
+                                self.vertex-token == root.tracklist-vertex-token) {
+                                if (gesture == 6 && drag) {
+                                    root.map-vertex-rect(self.vertex-token, x0, y0, x1, y1, append, subtract);
+                                } else if (click && !subtract) {
+                                    root.map-vertex-click(self.vertex-token, x0, y0, event.modifiers.control || event.modifiers.meta, event.modifiers.shift);
+                                }
+                                // A normal drag starting on a vertex is
+                                // reserved for D6.7; do not move points yet.
+                            } else if (gesture == 7 && event.button == PointerEventButton.left && click && root.map-tool == 3 && root.map-tools-allowed) {
+                                root.map-waypoint-click(x0,y0);
                             } else if (gesture == 4 && event.button == PointerEventButton.right && click) {
                                 root.open-map-context(self.mouse-x / 1px, self.mouse-y / 1px);
                             }
@@ -1740,7 +1868,38 @@ export component DesktopWindow inherits Window {
                     }
                 }
             }
-            if root.sidebar-visible : Rectangle {
+            if root.sidebar-visible && root.inspection-active : Rectangle {
+                min-width: root.actual-sidebar-width;
+                max-width: root.actual-sidebar-width;
+                horizontal-stretch: 0;
+                VerticalLayout {
+                    padding: 5px; spacing: 6px;
+                    HorizontalLayout {
+                        Text { text: root.english ? "Track inspection" : "Инспекция трека"; font-weight: 600; color: Palette.foreground; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                        Button { text: "×"; clicked => { root.inspection-close(); } }
+                    }
+                    Text { text: root.inspection-title; color: Palette.foreground; overflow: elide; }
+                    Text { text: root.english ? "Movement mode for anomaly screening" : "Режим движения для оценки аномалий"; color: Palette.foreground; font-size: 12px; wrap: word-wrap; }
+                    ComboBox {
+                        model: root.english ? ["Unknown", "On foot", "Vehicle"] : ["Неизвестно", "Пешком", "Автомобиль"];
+                        current-index <=> root.inspection-mode;
+                        enabled: root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.prop-saving && !root.wm-selected;
+                        selected(value) => { root.inspection-mode-changed(self.current-index); }
+                    }
+                    Text {
+                        text: root.english ? "Read-only diagnosis. Findings are hypotheses, not proof of inaccurate coordinates." : "Только диагностика. Замечания — гипотезы, а не доказательство ошибочности координат.";
+                        color: Palette.foreground; font-size: 12px; wrap: word-wrap;
+                    }
+                    TextEdit { text: root.inspection-text; read-only: true; wrap: word-wrap; min-height: 80px; horizontal-stretch: 1; vertical-stretch: 1; }
+                    HorizontalLayout {
+                        Button { text: "‹"; enabled: root.inspection-previous; clicked => { root.inspection-page-step(-1); } }
+                        Text { text: root.inspection-page-label; color: Palette.foreground; horizontal-stretch: 1; horizontal-alignment: center; vertical-alignment: center; }
+                        Button { text: "›"; enabled: root.inspection-next; clicked => { root.inspection-page-step(1); } }
+                    }
+                    Button { text: root.english ? "Close inspection" : "Закрыть инспекцию"; clicked => { root.inspection-close(); } }
+                }
+            }
+            if root.sidebar-visible && !root.inspection-active : Rectangle {
                 min-width: root.actual-sidebar-width;
                 max-width: root.actual-sidebar-width;
                 horizontal-stretch: 0;
@@ -1858,7 +2017,10 @@ export component DesktopWindow inherits Window {
                         editable: true;
                         track-list: true;
                         selected-tracklist-available: root.tracks-selected-tracklist-available;
+                        selected-cleanup-available: root.tracks-selected-cleanup-available;
+                        cleanup-diagnostics: root.cleanup-diagnostics;
                         tracklist-available(id) => { return root.tracklist-available(id); }
+                        cleanup-available(id) => { return root.cleanup-available(id); }
                         reset-click => { root.reset-sidebar-click(); }
                         context-action(id, action) => { selection-keys.focus(); root.object-menu-action(true, id, action); }
                         edit-item(index) => { root.reset-sidebar-click(); root.open-track-properties(index); }
@@ -1887,8 +2049,8 @@ export component DesktopWindow inherits Window {
                         reset-click => { root.reset-sidebar-click(); }
                         context-action(id, action) => {
                             selection-keys.focus();
-                            if (action == 2) {
-                                clipboard-helper.text = root.waypoint-coordinate-text(id);
+                            if (action == 2 || action == 8 || action == 9) {
+                                clipboard-helper.text = root.waypoint-coordinate-text(id, action);
                                 if (clipboard-helper.text != "") {
                                     clipboard-helper.select-all();
                                     clipboard-helper.copy();
@@ -2174,7 +2336,7 @@ export component DesktopWindow inherits Window {
     }
     // Keep a large part of the map visible during live preview. The overlay
     // consumes pointer input, while the transaction never changes saved data.
-    if root.prop-active && !root.prop-waypoint : Rectangle {
+    if root.prop-active && !root.prop-waypoint && !root.prop-projection : Rectangle {
         x: 0px; y: 0px; width: root.width; height: root.height;
         background: #00000018;
         TouchArea {
@@ -2380,7 +2542,59 @@ export component DesktopWindow inherits Window {
         }
     }
 
-    if root.prop-active && root.prop-waypoint : Rectangle {
+    if root.prop-active && root.prop-projection : Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        background: #00000018;
+        TouchArea {
+            width: parent.width; height: parent.height;
+            scroll-event(event) => { return accept; }
+        }
+        Rectangle {
+            width: min(440px, parent.width - 24px);
+            height: min(300px, parent.height - 24px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Palette.background;
+            border-width: 1px; border-color: Palette.border; border-radius: 6px;
+            TouchArea { width: parent.width; height: parent.height; }
+            VerticalLayout {
+                padding: 12px; spacing: 6px;
+                Text { text: root.english ? "Project waypoint" : "Проекция WPT"; color: Palette.foreground; font-weight: 600; }
+                Text { text: root.projection-name; color: Palette.foreground; overflow: elide; }
+                Text {
+                    text: (root.english ? "Magnetic declination at map centre: " : "Магнитное склонение в центре карты: ") + root.projection-declination;
+                    color: Palette.foreground; wrap: word-wrap;
+                }
+                Text { text: root.english ? "Magnetic bearing (°): 0 ≤ A < 360" : "Магнитный азимут (°): 0 ≤ A < 360"; color: Palette.foreground; }
+                DesktopLineEdit {
+                    text <=> root.projection-azimuth;
+                    edited(value) => { root.edit-waypoint-projection(value, root.projection-distance); }
+                }
+                Text { text: root.english ? "Distance (m)" : "Расстояние (м)"; color: Palette.foreground; }
+                DesktopLineEdit {
+                    text <=> root.projection-distance;
+                    edited(value) => { root.edit-waypoint-projection(root.projection-azimuth, value); }
+                }
+                Text { text: root.projection-error; color: Palette.foreground; wrap: word-wrap; }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: root.english ? "Create" : "Создать";
+                        enabled: root.projection-error == "";
+                        clicked => { root.finish-waypoint-projection(true, root.projection-azimuth, root.projection-distance); }
+                    }
+                    Button {
+                        text: root.english ? "Cancel" : "Отмена";
+                        clicked => { root.finish-waypoint-projection(false, "", ""); }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.prop-active && root.prop-waypoint && !root.prop-projection : Rectangle {
         x: 0px; y: 0px; width: root.width; height: root.height;
         background: #00000018;
         TouchArea {
@@ -2397,7 +2611,7 @@ export component DesktopWindow inherits Window {
             TouchArea { width: parent.width; height: parent.height; }
             VerticalLayout {
                 padding: 12px; spacing: 6px;
-                Text { text: root.english ? "Waypoint properties" : "Свойства путевой точки"; color: Palette.foreground; font-weight: 600; }
+                Text { text: root.wprop-new ? (root.english ? "New waypoint" : "Новая путевая точка") : (root.english ? "Waypoint properties" : "Свойства путевой точки"); color: Palette.foreground; font-weight: 600; }
                 if root.prop-readonly : Text { text: root.english ? "FoxySync: read only" : "FoxySync: только просмотр"; color: Palette.foreground; }
                 SourceFileField { english: root.english; file-name: root.prop-source-name; full-path: root.prop-source; }
                 Text { text: root.english ? "Name" : "Название"; color: Palette.foreground; }

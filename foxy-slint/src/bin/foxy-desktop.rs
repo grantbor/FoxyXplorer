@@ -49,20 +49,26 @@ mod desktop_waypoint_properties;
 mod desktop_waypoint_labels;
 #[path = "../desktop_selection_layer.rs"]
 mod desktop_selection_layer;
+#[path = "../desktop_vertex_layer.rs"]
+mod desktop_vertex_layer;
 #[path = "../desktop_search.rs"]
 mod desktop_search;
 #[path = "../desktop_context.rs"]
 mod desktop_context;
 #[path = "../desktop_tracklist.rs"]
 mod desktop_tracklist;
+#[path = "../desktop_inspection.rs"]
+mod desktop_inspection;
+#[path = "../desktop_cleanup.rs"]
+mod desktop_cleanup;
 #[cfg(target_os = "linux")]
 #[path = "../desktop_window_owner.rs"]
 mod desktop_window_owner;
 
 use foxy_core::{
     commands::{VisibilityCommand, apply_track_visibility, apply_waypoint_visibility, move_to_index, single_selected_index, sidebar_gap_target, unique_track_copy_name, independent_track_copy, next_object_id, remove_objects_by_ids},
-    domain::{FileSource, SegmentStitch, Track, Waypoint},
-    map::{MercatorView, XyzView, hit::{TrackLineIndex, TrackHit, SessionObjectHit, hit_session_object, hit_context, ContextHit, MarqueeMode},
+    domain::{FileSource, SegmentStitch, Track, Waypoint, new_user_waypoint, project_waypoint, cleanup::{self, CleanupPlan}},
+    map::{MercatorView, XyzView, hit::{TrackLineIndex, TrackHit, VertexHit, SessionObjectHit, hit_session_object, hit_context, ContextHit, MarqueeMode},
         spatial::QueryRect, xyz::{Camera, TileId, Viewport, visible}},
     search_text::NameQuery,
     selection::{Selection, select_map_object, select_map_marquee, select_sidebar_click, selection_for_visible_objects},
@@ -190,6 +196,7 @@ struct Options {
     help: bool,
     img_perf: bool,
     autosave_test: bool,
+    cleanup_diagnostics: bool,
     tracklist_bench: Option<usize>,
     tracklist_fixture: Option<PathBuf>,
     // Event-driven IMG camera presentation is the default.
@@ -204,6 +211,7 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
             Some("--help" | "-h") => opts.help = true,
             Some("--img-perf") => opts.img_perf = true,
             Some("--autosave-test") => opts.autosave_test = true,
+            Some("--cleanup") => opts.cleanup_diagnostics = true,
             Some("--img-event-camera") => opts.img_timer_camera = false,
             Some("--img-timer-camera") => opts.img_timer_camera = true,
             Some("--tracklist-bench") if opts.tracklist_bench.is_none() => {
@@ -229,7 +237,7 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
         return Err("--tracklist-fixture requires --tracklist-bench".into());
     }
     if opts.tracklist_bench.is_some() && (opts.cache.is_some() || opts.session.is_some()
-        || opts.img_perf || opts.img_timer_camera || opts.autosave_test) {
+        || opts.img_perf || opts.img_timer_camera || opts.autosave_test || opts.cleanup_diagnostics) {
         return Err("--tracklist-bench cannot be combined with desktop/session options".into());
     }
     Ok(opts)
@@ -241,6 +249,25 @@ fn default_camera() -> Camera {
 
 fn viewport(ui: &DesktopWindow) -> Option<Viewport> {
     Viewport::new(f64::from(ui.get_viewport_width()), f64::from(ui.get_viewport_height()), f64::from(ui.window().scale_factor()))
+}
+
+/// Rectangle coordinates are viewport-local logical pixels. Reject an
+/// invalid start, normalize either drag direction and clamp an outside end.
+fn map_drag_rect(v: Viewport, start: (f64,f64), end: (f64,f64)) -> Option<QueryRect> {
+    if ![start.0,start.1,end.0,end.1].iter().all(|p| p.is_finite())
+        || !(start.0 >= 0.0 && start.0 < v.w && start.1 >= 0.0 && start.1 < v.h) { return None; }
+    QueryRect::from_corners(start,(end.0.clamp(0.0,v.w),end.1.clamp(0.0,v.h)))
+}
+
+/// The UI owns the pointer route. Keep only the press-time transform here
+/// to reject a release after an external camera/viewport/DPI change. New
+/// presses replace it, and every dispatched release consumes it.
+#[derive(Clone, Copy, PartialEq)]
+struct VertexGesture {
+    viewport: Viewport,
+    camera: Camera,
+    start: (f64,f64),
+    revision: u64,
 }
 
 // Both the CLI and the native chooser use the same decoder. Decode
@@ -354,11 +381,41 @@ enum CopyTrackError {
     IdExhausted,
 }
 
+struct WaypointProjection {
+    source: Arc<Waypoint>,
+    declination: f64,
+}
+
+impl WaypointProjection {
+    fn candidate(&self, id: u64, azimuth: &str, distance: &str) -> Option<Waypoint> {
+        let azimuth = azimuth.trim().replace(',', ".").parse().ok()?;
+        let distance = distance.trim().replace(',', ".").parse().ok()?;
+        project_waypoint(&self.source, id, azimuth, distance, self.declination)
+    }
+
+    fn input_error(&self, azimuth: &str, distance: &str, english: bool) -> &'static str {
+        // Validate the complete current pair using the same parser and core
+        // calculation as Create. This temporary candidate has no live ID;
+        // typing must not allocate a session ID or touch history/selection.
+        if self.candidate(0, azimuth, distance).is_some() { "" }
+        else if english { "Invalid value; correct it or cancel." }
+        else { "Недопустимое значение; исправьте его или отмените изменения." }
+    }
+
+    fn create(&self, state: &PreviewState, azimuth: &str, distance: &str) -> Option<Arc<Waypoint>> {
+        // Reject stale input even if a different session reuses the same ID.
+        if !state.waypoints.iter().any(|w| Arc::ptr_eq(w, &self.source)) { return None; }
+        let (id, _) = state.next_waypoint_id()?;
+        self.candidate(id, azimuth, distance).map(Arc::new)
+    }
+}
+
 #[derive(Default)]
 struct PreviewState {
     // Keep metadata for fields not yet exposed by Slint, without retaining
     // stale copies of the live object vectors or embedded overlays.
     session_metadata: Option<Session>,
+    cleanup_diagnostics: bool,
     session_path: Option<PathBuf>,
     next_id: u64,
     overlay: Option<desktop_overlay::Overlay>,
@@ -385,8 +442,10 @@ struct PreviewState {
     track_edit: Option<desktop_properties::TrackEdit>,
     track_save: Option<std::sync::mpsc::Receiver<desktop_export::TrackSaveResult>>,
     waypoint_edit: Option<desktop_waypoint_properties::WaypointEdit>,
+    waypoint_projection: Option<WaypointProjection>,
     waypoint_labels: desktop_waypoint_labels::LabelLayer,
     selection_layer: desktop_selection_layer::SelectionLayer,
+    vertex_layer: desktop_vertex_layer::VertexLayer,
 }
 
 impl PreviewState {
@@ -496,9 +555,61 @@ impl PreviewState {
         self.session_metadata.as_ref().is_some_and(|s| s.sync_track_slots.contains_key(&id))
     }
 
+    fn cleanup_allowed(&self, id: u64) -> bool {
+        self.tracks.iter().any(|t| t.id == id && t.area.is_none() &&
+            (self.cleanup_diagnostics || (!self.tracklist_slot_protected(id)
+                && !matches!(&t.source, FileSource::Synced { .. }))))
+    }
+
+    /// Run the existing ordinary pipeline synchronously, as in Iced. Prepare
+    /// all geometry before committing history; review indices are applied
+    /// separately AFTER the live table has discarded its old geometry.
+    fn apply_cleanup(&mut self, id: u64) -> Result<CleanupPlan, TrackListEditError> {
+        let index = self.tracks.iter().position(|t| t.id == id).ok_or(TrackListEditError::StaleGeometry)?;
+        let source = &self.tracks[index];
+        if source.area.is_some() { return Err(TrackListEditError::RequiresLine); }
+        if self.tracklist_slot_protected(id) || matches!(&source.source, FileSource::Synced { .. }) {
+            return Err(TrackListEditError::ProtectedTrack);
+        }
+        if self.track_centers.len() != self.tracks.len() { return Err(TrackListEditError::StaleGeometry); }
+        let mut plan = cleanup::prepare_cleanup(source);
+        if let (Some(history), Some(track)) = (plan.history, plan.replacement.take()) {
+            let center = center_of(track.segments.iter().flat_map(|seg| seg.points.iter()).map(|p| (p.lat,p.lon)));
+            let before = self.history_snapshot(desktop_cleanup::history_key(history));
+            self.tracks[index] = Arc::new(track);
+            self.track_centers[index] = center;
+            self.selection.points.clear();
+            self.selection.tracks.clear();
+            self.selection.tracks.insert(id);
+            self.tracklist.reset_anchor();
+            self.last_track_clicked = None;
+            self.last_waypoint_clicked = None;
+            self.sidebar_double_click.reset();
+            self.record_history(before);
+        }
+        Ok(plan)
+    }
+
+    /// Review suggestions must never be mixed with each other or with old
+    /// point selections. Match Iced's ordinary Clean selection semantics.
+    fn apply_cleanup_review(&mut self, id: u64, plan: &mut CleanupPlan) {
+        if plan.review.is_none() { return; }
+        self.selection.points = std::mem::take(&mut plan.review_points);
+        self.selection.tracks.clear();
+        self.selection.tracks.insert(id);
+        self.tracklist.reset_anchor();
+        self.last_track_clicked = None;
+        self.last_waypoint_clicked = None;
+        self.sidebar_double_click.reset();
+    }
+
     fn publish_tracklist_edit_controls(&self, ui: &DesktopWindow) {
         let locked = self.tracklist.active_track_id().is_some_and(|id| self.tracklist_slot_protected(id));
-        self.tracklist.edit_controls(&self.tracks, locked, tracklist_busy(ui));
+        let busy = tracklist_busy(ui);
+        self.tracklist.edit_controls(&self.tracks, locked, busy);
+        let token = if busy { None } else { self.tracklist.map_token(&self.tracks) };
+        let token: slint::SharedString = token.map(|r| r.to_string()).unwrap_or_default().into();
+        if ui.get_tracklist_vertex_token() != token { ui.set_tracklist_vertex_token(token); }
     }
 
     fn sync_tracklist(&mut self, ui: &DesktopWindow) {
@@ -537,6 +648,7 @@ impl PreviewState {
         let index = self.single_selected_index(track);
         if track {
             ui.set_tracks_selected_tracklist_available(index.is_some_and(|i| desktop_tracklist::available(&self.tracks[i])));
+            ui.set_tracks_selected_cleanup_available(index.is_some_and(|i| self.cleanup_allowed(self.tracks[i].id)));
         }
         let id = index.map(|i| if track { self.tracks[i].id } else { self.waypoints[i].id });
         let index = index.and_then(|i| i32::try_from(i).ok()).unwrap_or(-1);
@@ -612,15 +724,67 @@ impl PreviewState {
         Some((track, id, selected))
     }
 
+    /// A valid vertex gesture is scoped to the current visible table, not
+    /// to the sidebar selection. A stale token is never a genuine miss.
+    fn tracklist_vertex_scope(&self, revision: &str) -> Option<u64> {
+        if !self.tracklist.action_is_current(&self.tracks, revision)
+            || self.tracklist.map_token(&self.tracks) != revision.parse::<u64>().ok() { return None; }
+        self.tracklist.active_track_id()
+    }
+
+    /// Read-only hit query using the original geometry and strict logical
+    /// pixel radius. Outer None means invalid, inner None means empty map.
+    fn tracklist_vertex_hit(&mut self, v: Viewport, c: Camera, x: f64, y: f64,
+        revision: &str) -> Option<Option<VertexHit>> {
+        if !(x >= 0.0 && x < v.w && y >= 0.0 && y < v.h) { return None; }
+        let id = self.tracklist_vertex_scope(revision)?;
+        Some(self.map_hit_index.hit_vertex(&self.tracks, &HashSet::from([id]),
+            c.projection(v), (x,y)).hit)
+    }
+
+    fn select_tracklist_vertex(&mut self, v: Viewport, c: Camera, x: f64, y: f64,
+        revision: &str, ctrl: bool, shift: bool) -> bool {
+        let Some(hit) = self.tracklist_vertex_hit(v,c,x,y,revision) else { return false; };
+        let previous_count = self.selection.tracks.len();
+        if !self.tracklist.map_click(&self.tracks, &mut self.selection, revision, hit.as_ref(), ctrl, shift) {
+            return false;
+        }
+        self.finish_tracklist_map_selection(previous_count);
+        true
+    }
+
+    /// Commit only on release. The rectangle result has source refs, not
+    /// raster pixels or LOD indices. Query and apply in one controller borrow.
+    fn select_tracklist_rect(&mut self, v: Viewport, c: Camera, start: (f64,f64), end: (f64,f64),
+        revision: &str, append: bool, subtract: bool) -> bool {
+        let Some(rect) = map_drag_rect(v,start,end) else { return false; };
+        let Some(id) = self.tracklist_vertex_scope(revision) else { return false; };
+        let hits = {
+            let count = self.tracks.iter().find(|t| t.id == id).map_or(0, |t| t.cached_points);
+            let _span = desktop_tracklist::GuiSpan::new("map_vertex_rect_query", if subtract { 2 } else if append { 1 } else { 0 }, count);
+            self.map_hit_index.vertices_in_rect(&self.tracks, &HashSet::from([id]), c.projection(v), rect)
+        };
+        let previous_count = self.selection.tracks.len();
+        if !self.tracklist.map_marquee(&self.tracks, &mut self.selection, revision, &hits.vertices, append, subtract) {
+            return false;
+        }
+        self.finish_tracklist_map_selection(previous_count);
+        true
+    }
+
+    fn finish_tracklist_map_selection(&mut self, previous_count: usize) {
+        self.sidebar_double_click.reset();
+        self.last_track_clicked = None;
+        self.last_waypoint_clicked = None;
+        if self.selection.tracks.len() != previous_count { self.publish_object_selection(); }
+    }
+
     /// Commit a completed gesture, not a moving preview. Both corners are
     /// viewport-local logical pixels. A grabbed pointer may end outside the
     /// map; clamp to the same viewport edge as the visible rectangle.
     fn select_map_rect(&mut self, v: Viewport, c: Camera, start: (f64,f64), end: (f64,f64),
         append: bool, subtract: bool) -> Option<(Option<i32>,Option<i32>)> {
-        if ![start.0,start.1,end.0,end.1].iter().all(|p| p.is_finite())
-            || !(start.0 >= 0.0 && start.0 < v.w && start.1 >= 0.0 && start.1 < v.h) { return None; }
-        let end = (end.0.clamp(0.0,v.w),end.1.clamp(0.0,v.h));
-        let rect = QueryRect::from_corners(start,end)?;
+        let rect = map_drag_rect(v,start,end)?;
         let projection = c.projection(v);
         let hits = if subtract {
             self.map_hit_index.selected_objects_in_rect(&self.tracks,&self.waypoints,projection,rect,
@@ -659,7 +823,7 @@ impl PreviewState {
                 let id=match hit { TrackHit::Line(h)=>h.track_id, TrackHit::AreaInterior{track_id}=>track_id };
                 let t=self.tracks.iter().find(|t|t.id==id && t.visible)?;
                 let removable=self.deletion_targets(&HashSet::from([id]),&HashSet::new()).2==0;
-                Menu::track(t,point,english,removable)
+                Menu::track(t,point,english,removable,self.cleanup_diagnostics)
             }
             ContextHit::Grid(p)|ContextHit::Wiki(p)=>Menu::reference(p,english),
             ContextHit::EmptyMap=>Menu::map(point,place(),english),
@@ -675,6 +839,7 @@ impl PreviewState {
             if !visible { return None; }
             // Revalidate protection at dispatch as well as when opening the
             // menu. The final deletion handler still checks it independently.
+            if command == desktop_context::Command::Clean && (!*track || !self.cleanup_allowed(*id)) { return None; }
             if command == desktop_context::Command::Delete {
                 let (tracks,waypoints) = if *track { (HashSet::from([*id]),HashSet::new()) }
                     else { (HashSet::new(),HashSet::from([*id])) };
@@ -766,6 +931,49 @@ impl PreviewState {
         let Some(from) = from else { return false; };
         let Some(to) = sidebar_gap_target(from, gap, len) else { return false; };
         self.move_object_to(track, from, to)
+    }
+
+    // Do not allocate an ID belonging to a managed slot, including an
+    // absent object in legacy session metadata. Reserve only on commit.
+    fn next_waypoint_id(&self) -> Option<(u64,u64)> {
+        let next = self.session_metadata.as_ref().and_then(|s|
+            s.sync_track_slots.keys().chain(s.sync_waypoint_slots.keys()).copied().max())
+            .map_or(self.next_id, |id| self.next_id.max(id.saturating_add(1)));
+        next_object_id(next, &self.tracks, &self.waypoints)
+    }
+
+    fn new_waypoint(&self, lat: f64, lon: f64, name: impl FnOnce(u64) -> String) -> Option<Arc<Waypoint>> {
+        if !(lat.abs() <= 90.0 && lon.abs() <= 180.0) { return None; }
+        let (id, _) = self.next_waypoint_id()?;
+        Some(Arc::new(new_user_waypoint(id, name(id), lon, lat)))
+    }
+
+    fn insert_new_waypoint(&mut self, waypoint: Arc<Waypoint>, select: bool) -> bool {
+        self.insert_waypoint_with_history(waypoint, select, "waypoint-create")
+    }
+
+    fn insert_waypoint_with_history(&mut self, waypoint: Arc<Waypoint>, select: bool, label: &str) -> bool {
+        let Some((id, next)) = self.next_waypoint_id() else { return false; };
+        if waypoint.id != id || !matches!(&waypoint.source, FileSource::New)
+            || !(waypoint.lat.abs() <= 90.0 && waypoint.lon.abs() <= 180.0)
+            || self.waypoints.len() != self.waypoint_centers.len() { return false; }
+        let before = self.history_snapshot(label);
+        self.next_id = next;
+        self.waypoint_centers.push(center_of([(waypoint.lat, waypoint.lon)]));
+        self.waypoints.push(waypoint);
+        if select {
+            // Named grid/Wiki copies use Iced's explicit replacement selection.
+            self.selection = Selection::default();
+            self.selection.waypoints.insert(id);
+            self.last_track_clicked = None;
+            self.last_waypoint_clicked = Some(id);
+            self.tracklist.reset_anchor();
+            self.waypoints_query.clear();
+        }
+        self.sidebar_double_click.reset();
+        self.waypoint_labels.invalidate();
+        self.record_history(before);
+        true
     }
 
     fn copy_track(&mut self, id: u64, label: &str) -> Result<String, CopyTrackError> {
@@ -884,6 +1092,7 @@ impl PreviewState {
         // Labels follow the current camera even while line tiles are pending.
         self.waypoint_labels.update(&self.waypoints, self.waypoint_edit.as_ref(), v, c);
         self.selection_layer.update(v,c);
+        self.vertex_layer.update(&self.tracklist,&self.tracks,v,c);
         if self.rebuild_after.is_some() || self.pending_overlay.is_some() {
             if let Some(overlay) = self.overlay.as_mut() { overlay.reproject_held(v,c); }
             if let Some(deadline) = self.rebuild_after {
@@ -948,6 +1157,55 @@ fn tracklist_busy(ui: &DesktopWindow) -> bool {
         || ui.get_prop_active() || ui.get_prop_saving() || ui.get_wm_selected()
 }
 
+fn open_new_waypoint(ui: &DesktopWindow, state: &mut PreviewState, camera: Camera,
+    lat: f64, lon: f64, from_context: bool) {
+    if tracklist_busy(ui) || state.waypoint_edit.is_some() { return; }
+    let english = ui.get_english();
+    let Some(waypoint) = state.new_waypoint(lat,lon,|id| {
+        // Preserve the two legacy Iced name formats, including spacing.
+        let prefix = if english { "New waypoint" } else { "Новая точка" };
+        format!("{prefix}{}{id}", if from_context { "" } else { " " })
+    }) else {
+        ui.set_object_action_status(creation_error(english).into()); return;
+    };
+    let (lat,lon) = camera.lat_lon();
+    let (year,ordinal) = foxy_services::calendar::local_today();
+    let declination = declination::declination_deg(lat,lon,year,ordinal).unwrap_or(f64::NAN);
+    let edit = desktop_waypoint_properties::WaypointEdit::new_draft(waypoint,declination);
+    edit.publish(ui);
+    state.waypoint_edit = Some(edit);
+    state.waypoint_labels.invalidate();
+    ui.set_prop_waypoint(true);
+    ui.set_prop_active(true);
+}
+
+fn open_waypoint_projection(ui: &DesktopWindow, state: &mut PreviewState, camera: Camera, id: u64) {
+    if tracklist_busy(ui) || state.waypoint_edit.is_some() || state.waypoint_projection.is_some() { return; }
+    let Some(source) = state.waypoints.iter().find(|w| w.id == id).cloned() else { return; };
+    let (lat, lon) = camera.lat_lon();
+    let (year, ordinal) = foxy_services::calendar::local_today();
+    let declination = declination::declination_deg(lat, lon, year, ordinal).unwrap_or(f64::NAN);
+    if !declination.is_finite() {
+        ui.set_object_action_status(if ui.get_english() { "Magnetic declination unavailable" }
+            else { "Магнитное склонение недоступно" }.into());
+        return;
+    }
+    ui.set_projection_name(source.name.as_str().into());
+    ui.set_projection_declination(format!("{declination:+.2}°").into());
+    ui.set_projection_azimuth("0".into());
+    ui.set_projection_distance("100".into());
+    let projection = WaypointProjection { source, declination };
+    ui.set_projection_error(projection.input_error("0", "100", ui.get_english()).into());
+    state.waypoint_projection = Some(projection);
+    ui.set_prop_projection(true);
+    ui.set_prop_active(true);
+}
+
+fn creation_error(english: bool) -> &'static str {
+    if english { "Cannot create waypoint: invalid position, ID or session state" }
+    else { "Не удалось создать точку: координаты, ID или состояние сессии" }
+}
+
 fn tracklist_history_key(command: TrackListEditCommand) -> &'static str {
     use TrackListEditCommand::*;
     match command {
@@ -997,6 +1255,8 @@ fn history_label(label: &str, english: bool) -> &str {
         ("copy", true) => "Copy track", ("copy", false) => "Копирование трека",
         ("remove", true) => "Remove objects", ("remove", false) => "Удаление объектов",
         ("track-properties", true) => "Track properties", ("track-properties", false) => "Свойства трека",
+        ("waypoint-create", true) => "Create waypoint", ("waypoint-create", false) => "Создание точки",
+        ("waypoint-project", true) => "Project waypoint", ("waypoint-project", false) => "Проекция WPT",
         ("waypoint-properties", true) => "Waypoint properties", ("waypoint-properties", false) => "Свойства точки",
         ("tracklist-split", true) => "Split", ("tracklist-split", false) => "Разделить",
         ("tracklist-stitch", true) => "Stitch", ("tracklist-stitch", false) => "Сшить",
@@ -1004,6 +1264,10 @@ fn history_label(label: &str, english: bool) -> &str {
         ("tracklist-join", true) => "Join", ("tracklist-join", false) => "Соединить",
         ("tracklist-delete", true) => "Delete track points", ("tracklist-delete", false) => "Удалить точки трека",
         ("tracklist-delete-gap", true) => "Delete and split", ("tracklist-delete-gap", false) => "Удалить с разрывом",
+        ("cleanup-join", true) => "Restore track links", ("cleanup-join", false) => "Восстановление связей трека",
+        ("cleanup-restore", true) => "Restore track chronology", ("cleanup-restore", false) => "Восстановление хронологии трека",
+        ("cleanup-untangle", true) => "Untangle track sequences", ("cleanup-untangle", false) => "Распутывание последовательностей трека",
+        ("cleanup-duplicates", true) => "Restore track and remove exact duplicates", ("cleanup-duplicates", false) => "Восстановление трека и удаление дубликатов",
         _ => label,
     }
 }
@@ -1082,6 +1346,14 @@ fn delete_objects(ui: &DesktopWindow, state: &RefCell<PreviewState>, tracks: Has
 fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut PreviewState, grids: &mut GridDisplay) -> Camera {
     // IDs may repeat across sessions; never retain a table from the old one.
     state.tracklist.close();
+    if state.waypoint_edit.take().is_some() {
+        ui.set_prop_active(false);
+        ui.set_prop_waypoint(false);
+    }
+    if state.waypoint_projection.take().is_some() {
+        ui.set_prop_active(false);
+        ui.set_prop_projection(false);
+    }
     grids.set_session(preview.kit_overlays);
     ui.set_show_grid(preview.show_grid);
     ui.set_show_utm_grid(preview.show_utm_grid);
@@ -1117,6 +1389,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
     state.sidebar_double_click.reset();
     state.waypoint_labels.clear();
     state.selection_layer.clear();
+    state.vertex_layer.clear();
     state.track_centers = preview.track_centers;
     state.waypoint_centers = preview.waypoint_centers;
     state.tracks_query.clear();
@@ -1133,7 +1406,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D6.3g\n--tracklist-bench N    headless TrackList benchmark (3..1000000 points)\n--tracklist-fixture DIR    optionally write a synthetic tracklist.foxy into a NEW directory; requires --tracklist-bench\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. TrackList supports source point/segment edits and global Undo/Redo; interactive map editing is not yet available.");
+        println!("FoxyXplorer Desktop D6.4d.2\n--cleanup    read-only expert inspection (experimental)\n--tracklist-bench N    headless TrackList benchmark (3..1000000 points)\n--tracklist-fixture DIR    optionally write a synthetic tracklist.foxy into a NEW directory; requires --tracklist-bench\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. TrackList supports source point/segment edits and global Undo/Redo; interactive map editing is not yet available.");
         return Ok(());
     }
     if let Some(count) = opts.tracklist_bench {
@@ -1166,6 +1439,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     ui.set_english(prefs.english);
+    ui.set_cleanup_diagnostics(opts.cleanup_diagnostics);
     ui.set_dark_mode(prefs.dark);
     ui.set_sidebar_visible(prefs.sidebar_visible);
     ui.set_sidebar_width(prefs.sidebar_width);
@@ -1174,7 +1448,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The local checkpoint and global map preferences are separate from all
     // portable session files and from the Iced profile.
-    let preview_state = Rc::new(RefCell::new(PreviewState::default()));
+    let preview_state = Rc::new(RefCell::new(PreviewState { cleanup_diagnostics: opts.cleanup_diagnostics, ..Default::default() }));
+    let inspection = Rc::new(RefCell::new(desktop_inspection::InspectionDisplay::default()));
     let grids = Rc::new(RefCell::new(GridDisplay::default()));
     let search_display = Rc::new(RefCell::new(desktop_search::SearchDisplay::default()));
     let importer = Rc::new(RefCell::new(ImportDisplay::default()));
@@ -1187,6 +1462,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_waypoints(state.waypoint_rows.clone().into());
         state.waypoint_labels.attach(&ui);
         state.selection_layer.attach(&ui);
+        state.vertex_layer.attach(&ui);
     }
     let (mut autosave, recovered, startup_notice) = desktop_autosave::DesktopAutosave::open(&profile, opts.autosave_test)?;
     let map_preferences = MapPreferences::load(&profile);
@@ -1547,6 +1823,111 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             1
         });
     }
+    let waypoint_press = Rc::new(Cell::new(None::<(Viewport, Camera, (f64,f64))>));
+    {
+        let camera = camera.clone(); let weak = ui.as_weak(); let press = waypoint_press.clone();
+        ui.on_map_waypoint_press(move |x,y| {
+            press.set(None);
+            let Some(ui) = weak.upgrade() else { return false; };
+            if ui.get_map_tool() != 3 || tracklist_busy(&ui) { return false; }
+            let Some(v) = viewport(&ui) else { return false; };
+            let p = (f64::from(x),f64::from(y));
+            if !(p.0 >= 0.0 && p.0 < v.w && p.1 >= 0.0 && p.1 < v.h) { return false; }
+            let c = camera.get();
+            if desktop_context::map_coordinates(v,c,p).is_none() { return false; }
+            press.set(Some((v,c,p)));
+            true
+        });
+    }
+    {
+        let state = preview_state.clone(); let camera = camera.clone(); let weak = ui.as_weak();
+        ui.on_map_waypoint_click(move |x,y| {
+            let press = waypoint_press.take();
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_map_tool() != 3 || tracklist_busy(&ui) { return; }
+            let Some(v) = viewport(&ui) else { return; };
+            let p = (f64::from(x),f64::from(y));
+            if !(p.0 >= 0.0 && p.0 < v.w && p.1 >= 0.0 && p.1 < v.h) { return; }
+            let c = camera.get();
+            if press != Some((v,c,p)) { return; }
+            let Some((lat,lon)) = desktop_context::map_coordinates(v,c,p) else { return; };
+            if let Ok(mut state) = state.try_borrow_mut() { open_new_waypoint(&ui,&mut state,c,lat,lon,false); }
+        });
+    }
+    // The press chooses between a vertex click and a marquee candidate,
+    // without modifying selection. A press on a vertex is reserved for
+    // later D6.7 geometry dragging; Alt bypasses that hit classification.
+    let vertex_gesture = Rc::new(Cell::new(None::<VertexGesture>));
+    {
+        let state = preview_state.clone();
+        let camera = camera.clone();
+        let capture = vertex_gesture.clone();
+        let weak = ui.as_weak();
+        ui.on_map_vertex_press(move |revision, x, y, subtract| {
+            capture.set(None);
+            let Some(ui) = weak.upgrade() else { return -1; };
+            if ui.get_map_tool() != 2 || tracklist_busy(&ui) { return -1; }
+            let Some(v) = viewport(&ui) else { return -1; };
+            let Ok(mut state) = state.try_borrow_mut() else { return -1; };
+            let Ok(token) = revision.as_str().parse::<u64>() else { return -1; };
+            let c = camera.get();
+            let start = (f64::from(x),f64::from(y));
+            if map_drag_rect(v,start,start).is_none() { return -1; }
+            let hit = if subtract {
+                if state.tracklist_vertex_scope(revision.as_str()).is_none() { return -1; }
+                false
+            } else {
+                let Some(hit) = state.tracklist_vertex_hit(v,c,start.0,start.1,revision.as_str()) else { return -1; };
+                hit.is_some()
+            };
+            capture.set(Some(VertexGesture { viewport:v, camera:c, start, revision:token }));
+            if hit { 1 } else { 0 }
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let camera = camera.clone();
+        let capture = vertex_gesture.clone();
+        let weak = ui.as_weak();
+        ui.on_map_vertex_click(move |revision, x, y, ctrl, shift| {
+            let press = capture.take();
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_map_tool() != 2 || tracklist_busy(&ui) { return; }
+            let Some(v) = viewport(&ui) else { return; };
+            let Ok(token) = revision.as_str().parse::<u64>() else { return; };
+            let c = camera.get();
+            let start = (f64::from(x),f64::from(y));
+            if press != Some(VertexGesture { viewport:v, camera:c, start, revision:token }) { return; }
+            let Ok(mut state) = state.try_borrow_mut() else { return; };
+            if state.select_tracklist_vertex(v, c, start.0, start.1, revision.as_str(), ctrl, shift) {
+                state.publish_list_controls(&ui,true);
+                state.publish_list_controls(&ui,false);
+                state.publish_tracklist_edit_controls(&ui);
+            }
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let camera = camera.clone();
+        let capture = vertex_gesture.clone();
+        let weak = ui.as_weak();
+        ui.on_map_vertex_rect(move |revision, x0,y0,x1,y1,append,subtract| {
+            let press = capture.take();
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_map_tool() != 2 || tracklist_busy(&ui) { return; }
+            let Some(v) = viewport(&ui) else { return; };
+            let Ok(token) = revision.as_str().parse::<u64>() else { return; };
+            let c = camera.get();
+            let start = (f64::from(x0),f64::from(y0));
+            if press != Some(VertexGesture { viewport:v, camera:c, start, revision:token }) { return; }
+            let Ok(mut state) = state.try_borrow_mut() else { return; };
+            if state.select_tracklist_rect(v,c,start,(f64::from(x1),f64::from(y1)),revision.as_str(),append,subtract) {
+                state.publish_list_controls(&ui,true);
+                state.publish_list_controls(&ui,false);
+                state.publish_tracklist_edit_controls(&ui);
+            }
+        });
+    }
     {
         let state = preview_state.clone();
         let camera = camera.clone();
@@ -1600,25 +1981,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let camera = camera.clone();
         let autosave = autosave.clone();
         let grids = grids.clone();
-        ui.on_object_menu_action(move |track, object_id, action| {
-            let Some(ui) = weak.upgrade() else { return; };
-            if track && action == 3 { eprintln!("Track copy: menu command received"); }
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() {
-                if track && action == 3 {
-                    eprintln!("Track copy blocked: another operation is active");
-                    ui.set_object_action_status(if ui.get_english() { "Finish the current operation before copying" }
-                        else { "Завершите текущую операцию перед копированием" }.into());
-                }
-                return;
-            }
-            let Ok(id) = object_id.as_str().parse::<u64>() else {
-                if track && action == 3 {
-                    eprintln!("Track copy failed: invalid object ID");
-                    ui.set_object_action_status(if ui.get_english() { "Invalid track ID" } else { "Некорректный ID трека" }.into());
-                }
-                return;
-            };
-            if track && action == 5 {
+        let inspection = inspection.clone();
+        // Both explicit TrackList and ordinary cleanup review use this path.
+        // Do not recursively invoke the same Slint callback.
+        let open_tracklist = {
+            let state = state.clone(); let camera = camera.clone();
+            let autosave = autosave.clone(); let grids = grids.clone();
+            move |ui: &DesktopWindow, id: u64| {
                 if tracklist_busy(&ui) { return; }
                 let weak_state = Rc::downgrade(&state);
                 let weak_parent = ui.as_weak();
@@ -1673,12 +2042,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ui.invoke_history_action(redo);
                     });
                     let table_grids = grids.clone();
+                    let table_camera = camera.clone();
                     tracklist.bind_actions(move |revision, action, row, ctrl, shift| {
                         let (Some(state), Some(ui)) = (weak_state.upgrade(), weak_parent.upgrade()) else { return; };
                         // A non-modal table must not dispatch selection into
                         // a parent session being replaced or a modal editor.
                         if tracklist_busy(&ui) { return; }
                         let Ok(mut state) = state.try_borrow_mut() else { return; };
+                        if action == 6 {
+                            let Some(v) = viewport(&ui) else { return; };
+                            if let Some(next) = state.tracklist.center_request(&state.tracks, &state.selection,
+                                revision.as_str(), table_camera.get(), v) {
+                                table_camera.set(next);
+                            }
+                            return;
+                        }
                         let previous_track_count = state.selection.tracks.len();
                         let PreviewState { tracklist, tracks, selection, .. } = &mut *state;
                         let changed = if action == 5 {
@@ -1706,6 +2084,81 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                 }
                 state.publish_tracklist_edit_controls(&ui);
+            }
+        };
+        ui.on_object_menu_action(move |track, object_id, action| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if track && action == 3 { eprintln!("Track copy: menu command received"); }
+            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() {
+                if track && action == 3 {
+                    eprintln!("Track copy blocked: another operation is active");
+                    ui.set_object_action_status(if ui.get_english() { "Finish the current operation before copying" }
+                        else { "Завершите текущую операцию перед копированием" }.into());
+                }
+                return;
+            }
+            let Ok(id) = object_id.as_str().parse::<u64>() else {
+                if track && action == 3 {
+                    eprintln!("Track copy failed: invalid object ID");
+                    ui.set_object_action_status(if ui.get_english() { "Invalid track ID" } else { "Некорректный ID трека" }.into());
+                }
+                return;
+            };
+            if track && action == 6 {
+                if tracklist_busy(&ui) { return; }
+                let mut live = state.borrow_mut();
+                if live.cleanup_diagnostics {
+                    let Some(source) = live.tracklist_target(id) else { return; };
+                    drop(live);
+                    inspection.borrow_mut().open(&ui,source);
+                    return;
+                }
+                let mut plan = match live.apply_cleanup(id) {
+                    Ok(plan) => plan,
+                    Err(error) => { ui.set_object_action_status(tracklist_edit_error(error,ui.get_english()).into()); return; }
+                };
+                // sync first: stale indices from the old geometry must never
+                // erase a review on the repaired geometry.
+                live.sync_tracklist(&ui);
+                live.apply_cleanup_review(id, &mut plan);
+                live.publish_selection();
+                live.publish_list(&ui, true);
+                live.publish_list_controls(&ui, true);
+                live.publish_list_controls(&ui, false);
+                if plan.history.is_some() {
+                    live.invalidate_geometry(&ui);
+                    ui.set_import_dirty(true);
+                    ui.set_session_save_status("".into());
+                    autosave.borrow_mut().request_soon();
+                }
+                live.publish_tracklist_edit_controls(&ui);
+                let show_review = plan.review.is_some();
+                let open_table = show_review && live.tracklist.active_track_id() != Some(id);
+                if show_review && !open_table { live.tracklist.reveal_review(id); }
+                drop(live);
+                // Slint's accepted vertex tool is scoped to the open table.
+                // Use the ordinary TrackList opening path (including bindings)
+                // rather than adding a second editable selection/window.
+                if open_table { open_tracklist(&ui,id); }
+                let mut status = desktop_cleanup::status(&plan, ui.get_english());
+                let activate_vertex = {
+                    let live = state.borrow();
+                    if live.tracklist.active_track_id() == Some(id) {
+                        live.tracklist.edit_status(&status);
+                        show_review && live.tracklist.map_token(&live.tracks).is_some()
+                    } else {
+                        if show_review {
+                            status.push_str(if ui.get_english() { " · Cannot open TrackList" } else { " · Не удалось открыть TrackList" });
+                        }
+                        false
+                    }
+                };
+                if activate_vertex { ui.set_map_tool(2); }
+                ui.set_object_action_status(status.into());
+                return;
+            }
+            if track && action == 5 {
+                open_tracklist(&ui,id);
                 return;
             }
             // Do not silently discard a copy request during the generic menu
@@ -1738,6 +2191,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return;
             }
+            if !track && action == 7 {
+                open_waypoint_projection(&ui, &mut state.borrow_mut(), camera.get(), id);
+                return;
+            }
             let Some(index) = state.borrow().object_index(track, id) else { return; };
             match action {
                 0 => {
@@ -1763,9 +2220,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     {
+        let inspector = inspection.clone();
+        let weak = ui.as_weak();
+        ui.on_inspection_close(move || {
+            if let Some(ui) = weak.upgrade() { inspector.borrow_mut().close(&ui); }
+        });
+    }
+    {
+        let inspector = inspection.clone(); let state = preview_state.clone(); let weak = ui.as_weak();
+        ui.on_inspection_mode_changed(move |index| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if tracklist_busy(&ui) { return; }
+            if let (Ok(mut inspector),Ok(state)) = (inspector.try_borrow_mut(),state.try_borrow()) {
+                inspector.change_mode(&ui,&state.tracks,index);
+            }
+        });
+    }
+    {
+        let inspector = inspection.clone(); let state = preview_state.clone(); let weak = ui.as_weak();
+        ui.on_inspection_page_step(move |delta| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if tracklist_busy(&ui) { return; }
+            if let (Ok(mut inspector),Ok(state)) = (inspector.try_borrow_mut(),state.try_borrow()) {
+                inspector.step(&ui,&state.tracks,delta);
+            }
+        });
+    }
+    {
         let state = preview_state.clone();
         ui.on_tracklist_available(move |id| id.as_str().parse::<u64>().ok()
             .is_some_and(|id| state.borrow().tracklist_target(id).is_some()));
+        let state = preview_state.clone();
+        ui.on_cleanup_available(move |id| id.as_str().parse::<u64>().ok()
+            .is_some_and(|id| state.borrow().cleanup_allowed(id)));
     }
     {
         let state = preview_state.clone();
@@ -1780,12 +2267,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let state = preview_state.clone();
         let weak = ui.as_weak();
-        ui.on_waypoint_coordinate_text(move |object_id| {
+        ui.on_waypoint_coordinate_text(move |object_id, action| {
             let Some(ui) = weak.upgrade() else { return Default::default(); };
             if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return Default::default(); }
             let Ok(id) = object_id.as_str().parse::<u64>() else { return Default::default(); };
             state.borrow().waypoints.iter().find(|w| w.id == id)
-                .map(|w| foxy_core::coordinates::format_decimal_pair(w.lat, w.lon).into()).unwrap_or_default()
+                .and_then(|w| match action {
+                    2 => Some(foxy_core::coordinates::format_decimal_pair(w.lat, w.lon)),
+                    8 | 9 => Some(foxy_core::coordinates::waypoint_sexagesimal_copy(w.lat, w.lon, action == 9)),
+                    _ => None,
+                }).map(Into::into).unwrap_or_default()
         });
     }
     {
@@ -2051,17 +2542,77 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let state = preview_state.clone();
         let weak = ui.as_weak();
+        ui.on_edit_waypoint_projection(move |azimuth, distance| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if !ui.get_prop_active() || !ui.get_prop_projection() { return; }
+            let state = state.borrow();
+            let Some(projection) = state.waypoint_projection.as_ref() else { return; };
+            ui.set_projection_error(projection.input_error(azimuth.as_str(), distance.as_str(), ui.get_english()).into());
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        let autosave = autosave.clone();
+        ui.on_finish_waypoint_projection(move |apply, azimuth, distance| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if !ui.get_prop_active() || !ui.get_prop_projection() || NativeDialogGuard::active()
+                || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
+            let mut state = state.borrow_mut();
+            if apply {
+                let Some(projection) = state.waypoint_projection.as_ref() else { return; };
+                // Recheck the actual submitted values even if the UI had
+                // enabled the button. A queued/programmatic callback cannot
+                // bypass validation or the live-source/ID guards in create.
+                let error = projection.input_error(azimuth.as_str(), distance.as_str(), ui.get_english());
+                ui.set_projection_error(error.into());
+                if !error.is_empty() { return; }
+                let Some(point) = projection.create(&state, azimuth.as_str(), distance.as_str()) else {
+                    ui.set_projection_error(creation_error(ui.get_english()).into());
+                    return;
+                };
+                let name = point.name.clone();
+                if !state.insert_waypoint_with_history(point, false, "waypoint-project") {
+                    ui.set_projection_error(creation_error(ui.get_english()).into());
+                    return;
+                }
+                state.publish_list(&ui, false);
+                ui.set_import_dirty(true);
+                ui.set_session_save_status("".into());
+                ui.set_object_action_status(format!("{}: {name}", if ui.get_english() { "Projected waypoint" }
+                    else { "Создана проекция" }).into());
+                autosave.borrow_mut().request_soon();
+            }
+            state.waypoint_projection = None;
+            ui.set_prop_active(false);
+            ui.set_prop_projection(false);
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
         let autosave = autosave.clone();
         ui.on_finish_waypoint_properties(move |apply| {
             let Some(ui) = weak.upgrade() else { return; };
             let mut state = state.borrow_mut();
             if apply && state.waypoint_edit.as_ref().is_some_and(|edit| !edit.valid()) { return; }
             let Some(edit) = state.waypoint_edit.take() else { return; };
-            let redraw_on_discard = edit.visual_change();
-            let before = apply.then(|| state.history_snapshot("waypoint-properties"));
-            if apply && edit.commit(&mut state.waypoints) {
-                if let Some(before) = before { state.record_history(before); }
-                state.waypoint_centers = state.waypoints.iter().map(|w| center_of([(w.lat, w.lon)])).collect();
+            let is_new = edit.is_new();
+            let redraw_on_discard = is_new || edit.visual_change();
+            let changed = if is_new {
+                let changed = apply && edit.into_new().is_some_and(|w| state.insert_new_waypoint(w,false));
+                if apply && !changed { ui.set_object_action_status(creation_error(ui.get_english()).into()); }
+                changed
+            } else {
+                let before = apply.then(|| state.history_snapshot("waypoint-properties"));
+                if apply && edit.commit(&mut state.waypoints) {
+                    if let Some(before) = before { state.record_history(before); }
+                    state.waypoint_centers = state.waypoints.iter().map(|w| center_of([(w.lat, w.lon)])).collect();
+                    true
+                } else { false }
+            };
+            if changed {
+                state.waypoint_labels.invalidate();
                 state.publish_list(&ui, false);
                 ui.set_import_dirty(true);
                 ui.set_session_save_status("".into());
@@ -2203,6 +2754,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let state=preview_state.clone(); let wm=wikimapia.clone(); let weak=ui.as_weak();
+        let camera=camera.clone(); let autosave=autosave.clone();
         ui.on_map_context_action(move |action| {
             use desktop_context::{Command,Target};
             let Some(ui)=weak.upgrade() else {return Default::default();};
@@ -2221,9 +2773,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     return text.into();
                 }
-                Command::Properties|Command::Fit|Command::Delete|Command::TrackList => {
+                Command::AddWaypoint => {
+                    if tracklist_busy(&ui) { return Default::default(); }
+                    let Some((lat,lon)) = menu.coordinates else { return Default::default(); };
+                    let mut state = state.borrow_mut();
+                    if menu.target == Target::Reference {
+                        // Copy the captured reference into a new local object;
+                        // neither the grid nor the Wiki data is edited.
+                        let inserted = state.new_waypoint(lat,lon,|_| menu.title)
+                            .is_some_and(|w| state.insert_new_waypoint(w,true));
+                        if inserted {
+                            ui.set_waypoints_query("".into());
+                            state.publish_list(&ui,true);
+                            state.publish_list(&ui,false);
+                            state.publish_selection();
+                            ui.set_import_dirty(true);
+                            ui.set_session_save_status("".into());
+                            autosave.borrow_mut().request_soon();
+                        } else { ui.set_object_action_status(creation_error(ui.get_english()).into()); }
+                    } else { open_new_waypoint(&ui,&mut state,camera.get(),lat,lon,true); }
+                }
+                Command::ProjectWaypoint => {
+                    if let Target::Object { track:false, id } = menu.target {
+                        ui.invoke_object_menu_action(false,id.to_string().into(),7);
+                    }
+                }
+                Command::Properties|Command::Fit|Command::Delete|Command::TrackList|Command::Clean => {
                     if let Target::Object{track,id}=menu.target {
-                        let action=match command { Command::Properties=>0,Command::Fit=>2,Command::TrackList=>5,_=>4 };
+                        let action=match command { Command::Properties=>0,Command::Fit=>2,Command::TrackList=>5,Command::Clean=>6,_=>4 };
                         ui.invoke_object_menu_action(track,id.to_string().into(),action);
                     }
                 }
@@ -2394,6 +2971,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             let mut state = preview_state.borrow_mut();
             state.sync_tracklist(&ui);
+            inspection.borrow_mut().poll(&ui,&state.tracks);
         }
         garmin_cache.borrow_mut().update_index();
         search_display.borrow_mut().tick(&ui, &preview_state.borrow(), &grids.borrow(), camera.get(), viewport(&ui), &garmin_cache.borrow().search);
@@ -2540,6 +3118,161 @@ mod tests {
         state
     }
 
+    #[test]
+    fn new_waypoint_draft_is_not_a_session_object_and_commits_one_undo() {
+        use desktop_waypoint_properties::WaypointEdit;
+        let mut state = history_fixture();
+        let lat = 55.123456789;
+        let lon = 82.987654321;
+        state.selection.tracks.insert(1);
+        let camera = Camera::from_lat_lon(lat,lon,13.0).unwrap();
+        let flags = desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false };
+        let original = state.new_waypoint(lat,lon,|id| format!("Point {id}")).unwrap();
+        assert_eq!(original.id,3);
+        assert_eq!(state.next_id,3);
+        let mut draft = WaypointEdit::new_draft(original,0.0);
+        assert!(draft.edit(0,"new point"));
+        assert!(draft.edit(4,"123.45"));
+        state.waypoint_edit = Some(draft);
+        let saved = desktop_session::snapshot(&state,camera,flags,None,None).unwrap();
+        assert!(saved.waypoints.is_empty());
+        assert_eq!(saved.next_id,3);
+        assert!(state.undo_stack.is_empty());
+        let waypoint = state.waypoint_edit.take().unwrap().into_new().unwrap();
+        assert!(state.insert_new_waypoint(waypoint.clone(),false));
+        assert_eq!(state.next_id,4);
+        assert_eq!(state.waypoints[0].as_ref(),waypoint.as_ref());
+        assert_eq!((waypoint.lat,waypoint.lon),(lat,lon));
+        assert_eq!(waypoint.ele,Some(123.45));
+        assert_eq!(waypoint.source,FileSource::New);
+        assert_eq!(state.waypoint_centers,vec![center_of([(lat,lon)])]);
+        assert_eq!(state.selection.tracks,HashSet::from([1]));
+        assert_eq!(state.undo_stack.len(),1);
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("waypoint-create"));
+        assert!(state.waypoints.is_empty() && state.waypoint_centers.is_empty());
+        assert_eq!(state.next_id,4); // committed IDs are not reused after Undo
+        assert_eq!(state.history_step(true).unwrap().as_deref(),Some("waypoint-create"));
+        assert_eq!(state.waypoints[0].as_ref(),waypoint.as_ref());
+    }
+
+    #[test]
+    fn canceled_invalid_and_stale_waypoint_drafts_do_not_consume_history_or_ids() {
+        use desktop_waypoint_properties::WaypointEdit;
+        let mut state = history_fixture();
+        let original = state.new_waypoint(55.0,82.0,|_| "draft".into()).unwrap();
+        let mut edit = WaypointEdit::new_draft(original.clone(),0.0);
+        assert!(!edit.edit_coordinates("91 82",None));
+        assert!(edit.into_new().is_none());
+        drop(WaypointEdit::new_draft(original.clone(),0.0)); // Cancel
+        assert!(state.waypoints.is_empty());
+        assert_eq!(state.next_id,3);
+        assert!(state.undo_stack.is_empty());
+        assert!(state.new_waypoint(f64::NAN,0.0,|_| "invalid".into()).is_none());
+        assert!(state.insert_new_waypoint(original.clone(),false));
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("waypoint-create"));
+        assert!(!state.insert_new_waypoint(original,false));
+        assert_eq!(state.redo_stack.len(),1);
+        assert!(state.waypoints.is_empty());
+        assert_eq!(state.next_id,4);
+        state.next_id = u64::MAX;
+        assert!(state.new_waypoint(55.0,82.0,|_| "exhausted".into()).is_none());
+    }
+
+    #[test]
+    fn projected_waypoint_is_local_transactional_and_preserves_selection() {
+        let mut state = history_fixture();
+        let original = state.new_waypoint(55.123456789,82.987654321,|_| "Origin".into()).unwrap();
+        assert!(state.insert_new_waypoint(original.clone(),true));
+        let projection = WaypointProjection { source:original.clone(), declination:7.0 };
+        let before = state.undo_stack.len();
+        let id = state.next_id;
+        for invalid in ["", "abc", "NaN", "inf", "-0,1", "-360", "360", "360,01", "720"] {
+            assert!(projection.create(&state,invalid,"100").is_none());
+        }
+        for invalid in ["", "abc", "NaN", "inf", "-1"] {
+            assert!(projection.create(&state,"0",invalid).is_none());
+        }
+        for valid in ["0", "359", "359,99"] {
+            assert!(projection.create(&state,valid,"100").is_some());
+        }
+        assert_eq!(state.next_id,id);
+        assert_eq!(state.undo_stack.len(),before);
+        let point = projection.create(&state,"12,5","100,5").unwrap();
+        assert_eq!(point.as_ref(), &project_waypoint(&original,id,12.5,100.5,7.0).unwrap());
+        assert!(state.insert_waypoint_with_history(point.clone(),false,"waypoint-project"));
+        assert_eq!(state.selection.waypoints,HashSet::from([original.id]));
+        assert!(Arc::ptr_eq(&state.waypoints[0],&original));
+        assert_eq!(state.undo_stack.len(),before+1);
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("waypoint-project"));
+        assert_eq!(state.waypoints.len(),1);
+        assert_eq!(state.history_step(true).unwrap().as_deref(),Some("waypoint-project"));
+        assert_eq!(state.waypoints[1].as_ref(),point.as_ref());
+        state.waypoints[0] = Arc::new((*original).clone());
+        assert!(projection.create(&state,"0","100").is_none());
+    }
+
+    #[test]
+    fn projection_live_validation_checks_both_fields_and_has_no_session_effects() {
+        let mut state = history_fixture();
+        let original = state.new_waypoint(55.0,82.0,|_| "Origin".into()).unwrap();
+        assert!(state.insert_new_waypoint(original.clone(),true));
+        let projection = WaypointProjection { source:original.clone(), declination:10.0 };
+        let before = (state.next_id, state.undo_stack.len(), state.redo_stack.len());
+        let selected = state.selection.waypoints.clone();
+        // In the order of actual edits: initially valid, both fields wrong,
+        // one fixed (still invalid), both fixed (immediately valid), then
+        // invalid again. Editing one field never hides the other's error.
+        for (az, dist, valid) in [
+            ("0", "100", true), ("360", "100", false), ("360", "-1", false),
+            ("359,99", "-1", false), ("359,99", "0", true),
+            ("", "0", false), ("12,5", "0", true), ("12,5", "", false),
+            ("12,5", "100,5", true), ("NaN", "100,5", false),
+            ("0", "inf", false), ("abc", "100", false), ("0", "abc", false),
+            ("-0,1", "100", false), ("0", "-0,1", false), ("0", "0", true),
+        ] {
+            for english in [true,false] {
+                assert_eq!(projection.input_error(az,dist,english).is_empty(),valid,"{az} / {dist}");
+            }
+            assert_eq!(projection.create(&state,az,dist).is_some(),valid);
+        }
+        assert_eq!((state.next_id, state.undo_stack.len(), state.redo_stack.len()),before);
+        assert_eq!(state.selection.waypoints,selected);
+        assert_eq!(state.waypoints.len(),1);
+        assert!(Arc::ptr_eq(&state.waypoints[0],&original));
+        // Input can be valid but still cannot commit against a stale source.
+        state.waypoints[0] = Arc::new((*original).clone());
+        assert!(projection.input_error("0","100",true).is_empty());
+        assert!(projection.create(&state,"0","100").is_none());
+    }
+
+    #[test]
+    fn named_reference_creation_uses_captured_position_and_skips_managed_ids() {
+        let mut state = history_fixture();
+        let camera = Camera::from_lat_lon(55.0,82.0,13.0).unwrap();
+        let flags = desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false };
+        let mut metadata = desktop_session::snapshot(&state,camera,flags,None,None).unwrap();
+        metadata.sync_waypoint_slots.insert(30,2);
+        metadata.sync_track_slots.insert(40,1);
+        state.session_metadata = Some(metadata);
+        state.selection.tracks.insert(1);
+        state.waypoints_query = "old filter".into();
+        let lat = 55.123456789; let lon = 82.987654321;
+        let menu = desktop_context::Menu::reference(WikiPoint { name:"H12".into(),lat,lon },true);
+        assert_eq!(menu.allowed(desktop_context::Command::AddWaypoint as i32),Some(desktop_context::Command::AddWaypoint));
+        let (lat,lon) = menu.coordinates.unwrap();
+        let point = state.new_waypoint(lat,lon,|_| menu.title).unwrap();
+        assert_eq!(point.id,41);
+        assert_eq!(point.name,"H12");
+        assert!(state.insert_new_waypoint(point.clone(),true));
+        assert_eq!(state.selection.waypoints,HashSet::from([41]));
+        assert!(state.selection.tracks.is_empty());
+        assert!(state.waypoints_query.is_empty());
+        assert_eq!(state.waypoints[0].as_ref(),point.as_ref());
+        assert_eq!(state.session_metadata.as_ref().unwrap().sync_waypoint_slots.get(&30),Some(&2));
+        assert_eq!(state.session_metadata.as_ref().unwrap().sync_track_slots.get(&40),Some(&1));
+        assert_eq!(state.undo_stack.len(),1);
+    }
+
     fn map_selection_fixture() -> (PreviewState, Viewport, Camera) {
         use foxy_core::domain::{TrackPoint, TrackSegment};
         let mut state = history_fixture();
@@ -2669,6 +3402,98 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_cleanup_commits_one_history_step_and_keeps_source_metadata() {
+        use foxy_core::domain::{TrackPoint, TrackSegment, recompute_track_stats};
+        use cleanup::CleanupNotice;
+        let mut state = history_fixture();
+        let t = Arc::make_mut(&mut state.tracks[0]);
+        let mut points: Vec<_> = (0..12).map(|i| TrackPoint {
+            lat: 55.0, lon: 37.0 + i as f64 * 0.00001,
+            ele: Some(i as f64 + 0.125), time: Some(i as f64), hdop: Some(0.75), speed_m_s: Some(1.0),
+        }).collect();
+        let duplicate = points[4].clone();
+        points.insert(5, duplicate);
+        t.segments = vec![TrackSegment { points }].into();
+        t.props.description = "original description".into();
+        recompute_track_stats(t);
+        let original = state.tracks[0].clone();
+        state.selection.points.insert((1,0,9));
+        let mut plan = state.apply_cleanup(1).unwrap();
+        state.apply_cleanup_review(1,&mut plan);
+        assert!(plan.notices.contains(&CleanupNotice::Duplicates(1)));
+        assert_eq!(state.tracks[0].segments[0].points.len(),12);
+        assert_eq!(state.tracks[0].props.description,original.props.description);
+        assert_eq!(state.tracks[0].name,original.name);
+        assert_eq!(state.tracks[0].id,original.id);
+        assert_eq!(state.tracks[0].segments[0].points[4].ele,Some(4.125));
+        assert!(state.selection.points.is_empty());
+        assert_eq!(state.undo_stack.len(),1);
+        assert!(state.track_centers[0].is_some());
+        assert_eq!(original.segments[0].points.len(),13);
+        assert!(state.history_step(false).unwrap().is_some());
+        assert_eq!(state.tracks[0].segments[0].points.len(),13);
+        assert!(state.history_step(true).unwrap().is_some());
+        assert_eq!(state.tracks[0].segments[0].points.len(),12);
+        // Re-running healthy cleanup does not add a history step.
+        assert!(state.apply_cleanup(1).unwrap().history.is_none());
+        assert_eq!(state.undo_stack.len(),1);
+    }
+
+    #[test]
+    fn ordinary_cleanup_review_is_selection_only_and_managed_targets_are_guarded() {
+        use foxy_core::domain::{TrackPoint, TrackSegment, recompute_track_stats};
+        use cleanup::CleanupReview;
+        use TrackListEditError::*;
+        let mut state = history_fixture();
+        let t = Arc::make_mut(&mut state.tracks[0]);
+        t.segments = (0..4).map(|i| TrackSegment { points: vec![TrackPoint {
+            lat: 0.0, lon: i as f64 * 0.00002, ele: None, time: Some(i as f64 * 5.0), hdop: None, speed_m_s: None,
+        }] }).collect();
+        recompute_track_stats(t);
+        let original = state.tracks[0].clone();
+        state.selection.points.insert((2,0,0));
+        let mut plan = state.apply_cleanup(1).unwrap();
+        assert_eq!(plan.review,Some(CleanupReview::Joins));
+        state.apply_cleanup_review(1,&mut plan);
+        assert_eq!(state.selection.points,HashSet::from([(1,0,0),(1,1,0),(1,2,0),(1,3,0)]));
+        assert!(Arc::ptr_eq(&original,&state.tracks[0]));
+        assert!(state.undo_stack.is_empty());
+        assert!(matches!(state.apply_cleanup(999),Err(StaleGeometry)));
+        let flags = desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false };
+        let mut metadata = desktop_session::snapshot(&state, default_camera(), flags, None, None).unwrap();
+        metadata.sync_track_slots.insert(1,0);
+        state.session_metadata = Some(metadata);
+        assert!(!state.cleanup_allowed(1));
+        assert!(matches!(state.apply_cleanup(1),Err(ProtectedTrack)));
+        state.cleanup_diagnostics = true;
+        assert!(state.cleanup_allowed(1)); // read-only expert route only
+        assert!(matches!(state.apply_cleanup(1),Err(ProtectedTrack)));
+        state.session_metadata.as_mut().unwrap().sync_track_slots.clear();
+        Arc::make_mut(&mut state.tracks[0]).source = FileSource::Synced { path: "managed.plt".into() };
+        state.cleanup_diagnostics = false;
+        assert!(!state.cleanup_allowed(1));
+        assert!(matches!(state.apply_cleanup(1),Err(ProtectedTrack)));
+        Arc::make_mut(&mut state.tracks[0]).area = Some(foxy_core::domain::AreaKind::Polygon);
+        assert!(matches!(state.apply_cleanup(1),Err(RequiresLine)));
+        assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn expert_cleanup_is_launch_only_and_menu_distinguishes_protected_tracks() {
+        use desktop_context::{Command,Menu};
+        assert!(!options([]).unwrap().cleanup_diagnostics);
+        assert!(options([OsString::from("--cleanup")]).unwrap().cleanup_diagnostics);
+        assert!(options(["--tracklist-bench","30","--cleanup"].map(OsString::from)).is_err());
+        let state = history_fixture();
+        let t = &state.tracks[0];
+        let normal = Menu::track(t,None,true,true,false);
+        assert!(normal.rows().iter().any(|r| r.action == Command::Clean as i32 && r.label.as_str() == "Clean" && r.available));
+        assert_eq!(Menu::track(t,None,true,false,false).allowed(Command::Clean as i32),None);
+        let expert = Menu::track(t,None,true,false,true);
+        assert!(expert.rows().iter().any(|r| r.action == Command::Clean as i32 && r.label.as_str() == "Inspect track" && r.available));
+    }
+
+    #[test]
     fn tracklist_target_uses_full_id_and_rejects_missing_or_area_objects() {
         let mut state = history_fixture();
         let id = u64::MAX - 1;
@@ -2693,7 +3518,7 @@ mod tests {
         let menu=state.context_at(v,c,pointer,true,||panic!("WPT priority"),||panic!("WPT priority"),||panic!("WPT priority")).unwrap();
         assert_eq!(menu.target,Target::Object{track:false,id:8});
         assert_eq!(menu.coordinate_text(),"0.000000 0.000000");
-        assert_eq!(menu.allowed(Command::ProjectWaypoint as i32),None);
+        assert_eq!(menu.allowed(Command::ProjectWaypoint as i32),Some(Command::ProjectWaypoint));
         assert!(state.selection.tracks.is_empty() && state.selection.waypoints.is_empty());
         assert_eq!(state.map_hit_index.cached_tracks(),0);
         state.waypoints.clear();
@@ -2712,6 +3537,7 @@ mod tests {
         assert_eq!(menu.coordinates,desktop_context::map_coordinates(v,c,(400.0,303.0)));
         assert_ne!(menu.coordinate_text(),"0.000000 0.000000");
         assert_eq!(menu.allowed(Command::TrackList as i32),Some(Command::TrackList));
+        assert_eq!(menu.allowed(Command::Clean as i32),Some(Command::Clean));
         assert_eq!(menu.allowed(Command::Fit as i32),Some(Command::Fit));
         assert!(state.selection.tracks.is_empty() && state.selection.waypoints.is_empty());
         assert!(state.undo_stack.is_empty());
@@ -2758,8 +3584,8 @@ mod tests {
         assert!(state.take_map_context(Command::Delete as i32).is_none());
         let menu=state.context_at(v,c,(400.0,300.0),false,||None,||None,||None).unwrap();
         assert_eq!(menu.allowed(Command::Delete as i32),None);
-        assert_eq!(menu.navigate(-1,2),Command::Properties as i32);
-        assert_eq!(menu.navigate(Command::Properties as i32,1),Command::CopyCoordinates as i32);
+        assert_eq!(menu.navigate(-1,2),Command::ProjectWaypoint as i32);
+        assert_eq!(menu.navigate(Command::ProjectWaypoint as i32,1),Command::CopyCoordinates as i32);
         state.map_context=Some(menu);
         assert!(state.take_map_context(Command::Delete as i32).is_none());
         assert_eq!(state.tracks.len(),2);
@@ -2772,11 +3598,11 @@ mod tests {
         use desktop_context::{Command,Menu};
         let (mut state,_,_)=map_selection_fixture();
         Arc::make_mut(&mut state.tracks[0]).area=Some(foxy_core::domain::AreaKind::Polygon);
-        let menu=Menu::track(&state.tracks[0],Some((0.0,0.0)),true,true);
+        let menu=Menu::track(&state.tracks[0],Some((0.0,0.0)),true,true,false);
         let rows=menu.rows();
         assert!(rows.iter().any(|r|r.action==Command::EditArea as i32 && !r.available));
         assert!(rows.iter().any(|r|r.action==Command::AreaToTrack as i32 && !r.available));
-        assert!(!rows.iter().any(|r|r.action==Command::TrackList as i32 || r.action==Command::Split as i32 || r.action==Command::EditTrack as i32 || r.action==Command::Inspect as i32));
+        assert!(!rows.iter().any(|r|r.action==Command::TrackList as i32 || r.action==Command::Split as i32 || r.action==Command::EditTrack as i32 || r.action==Command::Clean as i32));
     }
 
     #[test]
@@ -2813,6 +3639,35 @@ mod tests {
         assert_eq!(state.selection.tracks,HashSet::from([1]));
         state.select_all_or_clear(false);
         assert!(state.selection.tracks.is_empty());
+    }
+
+    #[test]
+    fn vertex_gesture_rejects_changed_transform_and_rectangle_clamps_end() {
+        let v = Viewport::new(800.0,600.0,1.25).unwrap();
+        let c = Camera::from_lat_lon(0.0,0.0,13.0).unwrap();
+        let start = (400.0,300.0);
+        let press = VertexGesture { viewport:v, camera:c, start, revision:5 };
+        let mut moved = c;
+        moved.pan_by(1.0,0.0);
+        assert!(press != VertexGesture { camera:moved, ..press });
+        assert!(press != VertexGesture { viewport:Viewport::new(800.0,600.0,2.0).unwrap(), ..press });
+        assert!(press != VertexGesture { revision:6, ..press });
+        assert!(press != VertexGesture { start:(401.0,300.0), ..press });
+        let rect = map_drag_rect(v,start,(-100.0,900.0)).unwrap();
+        assert_eq!(rect,QueryRect::from_corners(start,(0.0,600.0)).unwrap());
+        assert!(map_drag_rect(v,(800.0,300.0),start).is_none());
+        assert!(map_drag_rect(v,start,(f64::NAN,0.0)).is_none());
+    }
+
+    #[test]
+    fn vertex_marquee_without_live_table_never_clears_selection_or_builds_index() {
+        let (mut state,v,c) = map_selection_fixture();
+        state.selection.points.insert((1,0,0));
+        assert!(state.tracklist_vertex_hit(v,c,400.0,300.0,"0").is_none());
+        assert!(!state.select_tracklist_rect(v,c,(10.0,10.0),(790.0,590.0),"0",false,false));
+        assert!(state.selection.points.contains(&(1,0,0)));
+        assert_eq!(state.map_hit_index.cached_tracks(),0);
+        assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
     }
 
     #[test]

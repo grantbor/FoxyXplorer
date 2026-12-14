@@ -111,6 +111,42 @@ fn request_view(model: &RowModel, first: usize, len: usize) {
     }
 }
 
+// Separate D6.4b phase: the same pure renderer as the desktop worker,
+// without native uploads or event-loop/compositor timing. Run only after
+// the D6.3g baseline checkpoints so those measurements stay comparable.
+fn vertex_benchmark(source: &Track) {
+    use foxy_core::map::xyz::Viewport;
+    use foxy_render::vertices::{PreparedVertices,VertexMask};
+    let count=source.cached_points;
+    let start=Instant::now();
+    let prepared=PreparedVertices::new(source);
+    println!("[vertex-bench] points={count} prepare_ms={:.6}",ms(start));
+    memory("vertex_prepared");
+    let v=Viewport::new(984.0,580.0,1.25).unwrap();
+    let p=source.segments.iter().flat_map(|s|s.points.iter()).nth(count/2).unwrap();
+    let single=VertexMask::from_rows(count,1,[count/2].into_iter());
+    let all=VertexMask::All;
+    for (name,c) in [("overview",Camera::from_lat_lon(55.0,82.075,12.0).unwrap()),
+        ("detail",Camera::from_lat_lon(p.lat,p.lon,18.0).unwrap())] {
+        for (pass,mask) in [("white",None),("one",Some(&single)),("all",Some(&all))] {
+            let mut values=Vec::new();
+            let mut bytes=0;
+            for _ in 0..5 {
+                let start=Instant::now();
+                let tile=prepared.render(v,c,source.props.line_color,mask).expect("fixture has visible vertices");
+                values.push(ms(start));
+                bytes=tile.picture.as_bytes().len();
+                black_box(tile);
+            }
+            println!("[vertex-bench] view={name} pass={pass} image_bytes={bytes} zoom={:.1} dpi={:.2}",c.zoom,v.dpi);
+            distribution(&format!("vertex_{name}_{pass}"),&mut values);
+        }
+    }
+    memory("vertex_after_rasters");
+    assert!(prepared.matches(source));
+    println!("[vertex-bench] invariants=ok");
+}
+
 pub(crate) fn run(count: usize, fixture: Option<&Path>) -> io::Result<()> {
     println!("[tracklist-bench] version=1 points={count} segments=4 nonempty_segments=3 visible_rows={} cache_slots={CACHE_ROWS} scroll_samples={SCROLL_SAMPLES} profile={} arch={} os={}",
         VIEW_ROWS.min(count), if cfg!(debug_assertions) { "debug" } else { "release" }, std::env::consts::ARCH, std::env::consts::OS);
@@ -273,6 +309,7 @@ pub(crate) fn run(count: usize, fixture: Option<&Path>) -> io::Result<()> {
     drop(model);
     memory("after_table_drop");
     println!("[tracklist-bench] invariants=ok");
+    vertex_benchmark(&source);
     // Fixture serialization is deliberately after all timings/checkpoints.
     if let Some(dir) = fixture { write_fixture(dir, source, &grid)?; }
     Ok(())

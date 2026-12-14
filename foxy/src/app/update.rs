@@ -53,40 +53,12 @@ fn viewport_for_selected_track_points(
     selected: &HashSet<(usize, usize)>,
     viewport: iced::Size,
 ) -> Option<(f64, f64, f64)> {
-    let width = f64::from(viewport.width);
-    let height = f64::from(viewport.height);
-    if width <= 0.0 || height <= 0.0 || !width.is_finite() || !height.is_finite() {
-        return None;
-    }
-
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    let mut count = 0;
-    for row in rows {
-        if !selected.contains(&(row.sect, row.pt_idx)) { continue; }
-        let (x, y) = merc_of(row.lon, row.lat);
-        if !x.is_finite() || !y.is_finite() { continue; }
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
-        count += 1;
-    }
-    if count == 0 { return None; }
-
-    // Reserve 100 px on each of the four sides (not 100 px total on one
-    // axis). For viewports smaller than 200 px, keep a positive fit area.
-    // A tiny nonzero extent also covers coincident or collinear points.
-    let w = (max_x - min_x).max(0.001);
-    let h = (max_y - min_y).max(0.001);
-    let usable_width = (width - 200.0).max(1.0);
-    let usable_height = (height - 200.0).max(1.0);
-    let scale_x = w / usable_width;
-    let scale_y = h / usable_height;
-    let scale = scale_x.max(scale_y).clamp(0.1, 10000.0);
-    Some(((min_x + max_x) / 2.0, (min_y + max_y) / 2.0, scale))
+    let points = rows.into_iter()
+        .filter(|row| selected.contains(&(row.sect, row.pt_idx)))
+        .map(|row| merc_of(row.lon, row.lat));
+    let view = foxy_core::map::fit_tracklist_mercator_points(points,
+        (f64::from(viewport.width), f64::from(viewport.height)))?;
+    Some((view.cx, view.cy, view.scale))
 }
 
 fn is_space(key: &iced::keyboard::Key) -> bool {
@@ -148,27 +120,7 @@ pub(crate) fn is_map_object_shortcut(key: &iced::keyboard::Key) -> bool {
         || track_processing_shortcut(key).is_some()
 }
 
-/// Construct an ordinary, editable waypoint (the same defaults as AddWaypointAt).
-fn new_user_waypoint(id: u64, name: String, lon: f64, lat: f64) -> domain::Waypoint {
-    domain::Waypoint {
-        id,
-        name,
-        lon,
-        lat,
-        ele: None,
-        time: None,
-        symbol: None,
-        description: None,
-        visible: true,
-        source: domain::FileSource::New,
-        text_color: [0, 0, 0],
-        bg_color: [0, 255, 255],
-        category_code: None,
-        azimuth: None,
-        timezone_id: None,
-        utc_offset_minutes: None,
-    }
-}
+use foxy_core::domain::new_user_waypoint;
 
 // Keep legacy f32 arithmetic, with the shared rectangle primitives.
 use foxy_core::map::spatial::{point_in_rect as point_in_marquee, line_intersects_rect_f32 as line_intersects_marquee};
@@ -1403,21 +1355,10 @@ impl App {
         let my = self.cy - (p.y as f64 - sz.height as f64 / 2.0) * self.scale;
         let (lon, lat) = lonlat_of(mx, my);
 
-        let new_wp = domain::Waypoint {
-            id: self.next_id,
-            name: crate::tf!("msg_0375", id = self.next_id),
-            lon, lat,
-            ele: None, time: None, symbol: None, description: None,
-            visible: true,
-            source: domain::FileSource::New,
-            text_color: [0, 0, 0],
-            bg_color: [0, 255, 255],
-            category_code: None,
-            azimuth: None,
-            timezone_id: None,
-            utc_offset_minutes: None,
-        };
-        
+        let new_wp = new_user_waypoint(
+            self.next_id, crate::tf!("msg_0375", id = self.next_id), lon, lat,
+        );
+
         self.next_id += 1;
         self.waypoints.push(Arc::new(new_wp.clone()));
         
@@ -4829,54 +4770,9 @@ impl App {
                         }
 
                         if let Some(w) = self.waypoints.iter().find(|w| w.id == from_id) {
-                            // Средний радиус Земли, метры
-                            const EARTH_RADIUS: f64 = 6_371_008.8;
-
-                            // Истинный азимут в радианах
-                            let bearing = (az + self.declination).to_radians();
-
-                            // Исходные координаты
-                            let lat1 = w.lat.to_radians();
-                            let lon1 = w.lon.to_radians();
-
-                            // Угловое расстояние
-                            let angular_distance = dist / EARTH_RADIUS;
-
-                            // Новая широта
-                            let lat2 = (
-                                lat1.sin() * angular_distance.cos()
-                                + lat1.cos() * angular_distance.sin() * bearing.cos()
-                            ).clamp(-1.0, 1.0).asin();
-
-                            // Новая долгота
-                            let lon2 = lon1 + (
-                                bearing.sin() * angular_distance.sin() * lat1.cos()
-                            ).atan2(
-                                angular_distance.cos() - lat1.sin() * lat2.sin()
-                            );
-
-                            // Перевод обратно в градусы
-                            let new_lat = lat2.to_degrees();
-                            let new_lon = (lon2.to_degrees() + 540.0)
-                                .rem_euclid(360.0) - 180.0;
-
-                            let new_wp = domain::Waypoint {
-                                id: self.next_id,
-                                name: format!("{}_proj", w.name),
-                                lon: new_lon,
-                                lat: new_lat,
-                                ele: None,
-                                time: None,
-                                symbol: None,
-                                description: None,
-                                visible: true,
-                                source: domain::FileSource::New,
-                                text_color: w.text_color,
-                                bg_color: w.bg_color,
-                                category_code: None,
-                                azimuth: None,
-                                timezone_id: None,
-                                utc_offset_minutes: None,
+                            let Some(new_wp) = domain::project_waypoint(w, self.next_id, az, dist, self.declination) else {
+                                self.status = t!("msg_0061").into();
+                                return Task::none();
                             };
 
                             self.next_id += 1;

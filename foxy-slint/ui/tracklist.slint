@@ -113,7 +113,7 @@ export component TrackListWindow inherits Window {
     // Same application-wide history as the main window, not a local stack.
     callback history-action(string, bool);
     pure callback row-is-selected(int, int) -> bool;
-    // action: 0 click, 1 up, 2 down, 3 select all, 4 clear global selection, 5 outside grid.
+    // action: 0 click, 1 up, 2 down, 3 select all, 4 clear global selection, 5 outside grid, 6 center.
     callback row-action(string, int, int, bool, bool);
     callback close-table();
     callback reveal-row(int, bool);
@@ -313,6 +313,9 @@ export component TrackListWindow inherits Window {
                         : "Выбрано: " + root.selected-count + " / " + root.rows.length;
                     color: Palette.foreground; font-size: 12px; overflow: elide; vertical-alignment: center;
                 }
+                Button { text: root.english ? "Center" : "В центр";
+                    enabled: !root.interaction-blocked && root.selected-count > 0;
+                    clicked => { root.row-action(root.model-revision, 6, -1, false, false); root.focus-table(); } }
                 Button { text: root.english ? "Close" : "Закрыть"; clicked => { root.close-table(); } }
             }
         }

@@ -5,6 +5,9 @@ use iced::Task;
 
 use crate::{App, Message, Tool, TrackInspection, InspectionExtraPass};
 use crate::domain::{self, recovery};
+use foxy_core::domain::cleanup::{self, CleanupHistory, CleanupNotice};
+#[cfg(test)]
+use foxy_core::domain::cleanup::{cleanup_point_selection, is_uav_track, one_click_auto_profile};
 
 //// Return exactly the review-only entries; suggested ranges are managed by
 /// a separate selection and must not be changed by the bulk review buttons.
@@ -281,55 +284,6 @@ fn points_to_select_after_inspection(
 }
 
 
-/// Select every found coordinate candidate, including manual-review episodes.
-/// Unpaired impossible transitions select BOTH endpoints because their bad
-/// side is unknown. Only the operator can choose which points to delete.
-fn cleanup_point_selection(
-    track: &domain::Track, report: &recovery::Report,
-) -> HashSet<(u64, usize, usize)> {
-    let mut selected = HashSet::new();
-    let mut add_interval = |seg_idx: usize, start: usize, end: usize| {
-        let Some(segment) = track.segments.get(seg_idx) else { return; };
-        if start > end || start >= segment.points.len() { return; }
-        for point in start..=end.min(segment.points.len() - 1) {
-            selected.insert((track.id, seg_idx, point));
-        }
-    };
-    for range in &report.ranges {
-        add_interval(range.segment, range.start, range.end);
-    }
-    for episode in &report.quality.episodes {
-        add_interval(episode.segment, episode.start, episode.end);
-    }
-    // Once a concrete range explains a jump, do not also select its healthy
-    // neighbouring fix. Both endpoints are needed only for unresolved jumps.
-    for index in report.unresolved_jump_indices_with_reviews(
-        0..report.ranges.len(), 0..report.quality.episodes.len(),
-    ) {
-        let jump = &report.severe_jumps[index];
-        if jump.to_index > 0 {
-            add_interval(jump.segment, jump.to_index - 1, jump.to_index);
-        }
-    }
-    selected
-}
-
-
-/// Infer from a safe chronological ordering when a repair is possible.
-/// Without such a repair, never fabricate timestamps or merge segments.
-fn one_click_auto_profile(
-    track: &domain::Track, chronology: &recovery::Report,
-) -> recovery::MovementMode {
-    if chronology.can_reorder {
-        recovery::restored_segments(track, chronology)
-            .map(|ordered| domain::profile::infer_movement_mode(
-                &recovery::with_segments(track, ordered)))
-            .unwrap_or(recovery::MovementMode::Unknown)
-    } else {
-        domain::profile::infer_movement_mode(track)
-    }
-}
-
 fn one_click_profile_label(mode: recovery::MovementMode) -> &'static str {
     match mode {
         recovery::MovementMode::Vehicle => crate::t!("msg_0606"),
@@ -338,48 +292,29 @@ fn one_click_profile_label(mode: recovery::MovementMode) -> &'static str {
     }
 }
 
-/// There is no reliable UAV-vs-car classifier in the GPS movement profile.
-/// Use the same named-track/callsign convention as imports, not speed alone.
-fn is_uav_track(track: &domain::Track) -> bool {
-    let named = crate::util::coords::parse_named_track(&track.props.description)
-        .or_else(|| crate::util::coords::parse_named_track(&track.name))
-        .map(|named| named.callsign)
-        .or_else(|| crate::io::detect_callsign(&track.name))
-        .or_else(|| crate::io::detect_callsign(&track.props.description))
-        .unwrap_or_else(|| track.props.callsign.clone());
-    // Legacy copter exports may have no GPX name or callsign; recognize their
-    // explicit filename suffix without classifying an arbitrary fast track.
-    let copter_name = |name: &str| {
-        let lower = name.trim().to_ascii_lowercase();
-        // Empty GPX names are imported as "<file stem>: trk#<n>".
-        let stem = lower.split_once(": trk#").filter(|(_, suffix)|
-            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
-            .map_or(lower.as_str(), |(stem, _)| stem);
-        let lower = stem;
-        lower == "copter" || lower.ends_with("_copter")
-            || lower.strip_suffix("copter").is_some_and(|prefix| {
-                prefix.len() == 8 && prefix.bytes().all(|b| b.is_ascii_digit())
-            })
-    };
-    named.eq_ignore_ascii_case("BPLA") || (named.is_empty()
-        && (copter_name(&track.name) || copter_name(&track.props.description)))
+
+fn cleanup_status(plan: &cleanup::CleanupPlan) -> String {
+    use CleanupNotice::*;
+    let mut messages: Vec<String> = plan.notices.iter().map(|notice| match *notice {
+        Healthy => crate::t!("msg_0600").into(),
+        ChronologyRestored => crate::t!("msg_0601").into(),
+        ChronologyUnavailable => crate::t!("msg_0603").into(),
+        Untangled => crate::t!("recovery_untangle_status").into(),
+        Partial => crate::t!("recovery_partial_status").into(),
+        Duplicates(count) => crate::tf!("recovery_duplicates_removed", count = count),
+        AutoJoins(count) => crate::tf!("recovery_join_auto_status", count = count),
+        Transfers(count) => crate::tf!("recovery_uav_transfers", count = count),
+        ResidualReview(count) => crate::tf!("recovery_residual_review", count = count),
+        Suspects { count, extensive: true } => crate::tf!("msg_0605", count = count),
+        Suspects { count, extensive: false } => crate::tf!("msg_0604", count = count),
+        JoinReview(count) => crate::tf!("recovery_join_review", count = count),
+        JoinDeferred(count) => crate::tf!("recovery_join_deferred", count = count),
+    }).collect();
+    messages.push(if plan.uav { crate::t!("recovery_profile_uav") } else { one_click_profile_label(plan.mode) }.into());
+    messages.join(" · ")
 }
 
 impl App {
-    fn select_uav_transfer_links(&mut self, id: u64, links: &[(usize, usize)]) {
-        self.track_inspection = None;
-        self.selection.tracks.clear();
-        self.selection.tracks.insert(id);
-        self.selection.points = links.iter().flat_map(|&(seg, right)| {
-            [(id, seg, right - 1), (id, seg, right)]
-        }).collect();
-        self.last_point_clicked = None;
-        self.active_tool = Tool::SelectPoints;
-        self.dragging = false;
-        self.search_focused = false;
-        self.tracks_cache.clear();
-    }
-
     pub(crate) fn update_recovery(&mut self, m: Message) -> Task<Message> {
         match m {
             Message::InspectTrack(id) => {
@@ -388,59 +323,15 @@ impl App {
                     return Task::none();
                 }
                 if self.modal.is_some() { return Task::none(); }
-                // Repair overwhelming singleton fragmentation before the existing
-                // per-segment detectors. The expert inspector remains non-mutating.
-                let automatic_links = if !self.cleanup_diagnostics {
-                    self.tracks.iter().find(|t| t.id == id)
-                        .filter(|t| !is_uav_track(t))
-                        .map(|t| domain::automatic_segment_joins(t)).unwrap_or_default()
-                } else { Vec::new() };
-                let mut joined = 0;
-                if !automatic_links.is_empty() {
-                    self.push_undo(crate::t!("join_track_links_undo"));
-                    if let Some(track) = self.tracks.iter_mut().find(|t| t.id == id) {
-                        let track = Arc::make_mut(track);
-                        joined = domain::join_segment_links(&mut track.segments, &automatic_links);
-                        domain::recompute_track_stats(track);
-                    }
-                    self.track_inspection = None;
-                    self.selection.points.clear();
-                    self.last_point_clicked = None;
-                    self.selection.tracks.clear();
-                    self.selection.tracks.insert(id);
-                    self.tracks_cache.clear();
-                }
                 let Some(original) = self.tracks.iter().find(|t| t.id == id) else {
                     return Task::none();
                 };
-                // Both entry paths use exactly the existing v3.4 detector.
-                // --cleanup restores the complete v3.4 diagnostic panel with
-                // mode selection, editable intervals, repeated scans, preview,
-                // and explicit copy creation. Normal launches never enter it.
-                let vehicle_report = recovery::analyze_with_mode(
-                    original, recovery::MovementMode::Vehicle);
-                // The diagnostic --cleanup path retains its manual profile
-                // selector. Only the ordinary one-click path infers a profile.
-                // If chronology is safely repairable, infer movement from the
-                // reordered geometry, never from its scrambled timestamps.
-                let is_uav = is_uav_track(original);
-                let mode = if self.cleanup_diagnostics || is_uav {
-                    recovery::MovementMode::Vehicle
-                } else {
-                    one_click_auto_profile(original, &vehicle_report)
-                };
-                let report = if mode == recovery::MovementMode::Vehicle {
-                    vehicle_report
-                } else {
-                    recovery::analyze_with_mode(original, mode)
-                };
                 if self.cleanup_diagnostics {
-                    // The expert inspector lives in the ordinary right panel.
-                    // Keep it accessible when invoked from a compact-mode menu.
+                    let report = recovery::analyze_with_mode(original, recovery::MovementMode::Vehicle);
                     self.compact_view = false;
                     self.fullscreen_lists.collapse();
                     self.track_inspection = Some(TrackInspection {
-                        track_id: id, report, movement_mode: mode,
+                        track_id: id, report, movement_mode: recovery::MovementMode::Vehicle,
                         focused: None, focused_jump: None, focused_quality: None,
                         selected: HashSet::new(), selected_reviews: HashSet::new(),
                         first_pass_segments: None, second_report: None,
@@ -457,140 +348,35 @@ impl App {
                     self.tracks_cache.clear();
                     return Task::none();
                 }
-                // Transfer suggestions and suspect fixes must NOT share a
-                // selection: Alt+Delete would otherwise split unrelated links.
-                let mut transfers = if is_uav && !report.can_reorder {
-                    domain::potential_uav_transfer_links(original)
-                } else { Vec::new() };
-                // In ordinary launches, commit only exact duplicate removal
-                // and geometrically certified ordering. Then diagnose the
-                // final geometry; all other fixes and transfers are review-only.
-                let mut residual_selection = HashSet::new();
-                let mut residual_extensive = false;
-                if report.can_reorder {
-                    let Some(ordered) = recovery::restored_segments(original, &report) else {
-                        self.status = format!("{} · {}", crate::t!("msg_0603"),
-                            one_click_profile_label(mode));
-                        return Task::none();
-                    };
-                    let untangled = report.diagnosis == recovery::Diagnosis::InterleavedSequences;
-                    let only_duplicates = report.diagnosis == recovery::Diagnosis::DuplicateFixes;
-                    if joined == 0 {
-                        self.push_undo(if report.duplicates_removed > 0 { crate::t!("recovery_pipeline_undo") }
-                            else if untangled { crate::t!("recovery_untangle_undo") }
-                            else { crate::t!("msg_0602") });
-                    }
-                    if let Some(track) = self.tracks.iter_mut().find(|t| t.id == id) {
-                        let track = Arc::make_mut(track);
-                        track.segments = ordered.into();
-                        domain::recompute_track_stats(track);
-                    }
-                    self.selection.points.clear(); // indices changed by sorting
+                let plan = cleanup::prepare_cleanup(original);
+                let status = cleanup_status(&plan);
+                if let (Some(history), Some(track)) = (plan.history, plan.replacement) {
+                    self.push_undo(match history {
+                        CleanupHistory::Join => crate::t!("join_track_links_undo"),
+                        CleanupHistory::Restore => crate::t!("msg_0602"),
+                        CleanupHistory::Untangle => crate::t!("recovery_untangle_undo"),
+                        CleanupHistory::Duplicates => crate::t!("recovery_pipeline_undo"),
+                    });
+                    if let Some(target) = self.tracks.iter_mut().find(|t| t.id == id) { *target = Arc::new(track); }
+                    self.selection.points.clear();
                     self.selection.tracks.clear();
                     self.selection.tracks.insert(id);
+                    self.last_point_clicked = None;
                     self.track_inspection = None;
                     self.tracks_cache.clear();
-                    self.status = if only_duplicates { String::new() }
-                        else if untangled { crate::t!("recovery_untangle_status").into() }
-                        else if report.chronology_unresolved { crate::t!("recovery_partial_status").into() }
-                        else { crate::t!("msg_0601").into() };
-                    if report.duplicates_removed > 0 {
-                        let notice = crate::tf!("recovery_duplicates_removed", count = report.duplicates_removed);
-                        self.status = if self.status.is_empty() { notice }
-                            else { format!("{} · {}", self.status, notice) };
-                    }
-                    if only_duplicates && report.chronology_unresolved {
-                        self.status = format!("{} · {}", self.status, crate::t!("msg_0603"));
-                    }
-                    if let Some(track) = self.tracks.iter().find(|t| t.id == id) {
-                        let residual = recovery::analyze_with_mode(track, mode);
-                        // The detectors exclude locally ambiguous time intervals.
-                        // Unrelated suspect coordinates remain reviewable.
-                        if !residual.can_reorder {
-                            residual_selection = cleanup_point_selection(track, &residual);
-                            residual_extensive = residual.extensive_damage;
-                        }
-                        if is_uav {
-                            transfers = domain::potential_uav_transfer_links(track);
-                        }
-                    }
-                } else {
-                    residual_selection = cleanup_point_selection(original, &report);
-                    residual_extensive = report.extensive_damage;
-                    self.status = if report.chronology_unresolved {
-                        crate::t!("msg_0603").into()
-                    } else if joined == 0 && residual_selection.is_empty() && transfers.is_empty() {
-                        crate::t!("msg_0600").into()
-                    } else { String::new() };
                 }
-                // Candidate indices refer to the final, possibly reordered track.
-                // Join suggestions must never be mixed with deletion or break
-                // suggestions, because they use the same point-selection model.
-                let (join_count, join_points) = self.tracks.iter().find(|t| t.id == id)
-                    .map(|track| {
-                        let links = domain::segment_join_candidates(track);
-                        let selected = domain::segment_join_review_points(track, &links);
-                        (domain::selected_segment_joins(&track.segments, &selected).len(), selected)
-                    }).unwrap_or_default();
-                let other_review = !transfers.is_empty() || !residual_selection.is_empty();
-                if !transfers.is_empty() {
-                    // Do not mix the previously selected suspect fixes with
-                    // transfer endpoints; review and splitting are explicit.
-                    self.select_uav_transfer_links(id, &transfers);
-                    let notice = crate::tf!("recovery_uav_transfers", count = transfers.len());
-                    self.status = if self.status.is_empty() { notice }
-                        else { format!("{} · {}", self.status, notice) };
-                    if !residual_selection.is_empty() {
-                        self.status = format!("{} · {}", self.status,
-                            crate::tf!("recovery_residual_review", count = residual_selection.len()));
-                    }
-                } else if !residual_selection.is_empty() {
-                    let count = residual_selection.len();
+                if plan.review.is_some() {
                     self.track_inspection = None;
                     self.selection.tracks.clear();
                     self.selection.tracks.insert(id);
-                    self.selection.points = residual_selection;
+                    self.selection.points = plan.review_points;
                     self.last_point_clicked = None;
                     self.active_tool = Tool::SelectPoints;
                     self.dragging = false;
                     self.search_focused = false;
                     self.tracks_cache.clear();
-                    let notice = if residual_extensive { crate::tf!("msg_0605", count = count) }
-                        else { crate::tf!("msg_0604", count = count) };
-                    self.status = if self.status.is_empty() { notice }
-                        else { format!("{} · {}", self.status, notice) };
                 }
-                if join_count > 0 {
-                    if other_review {
-                        let notice = crate::tf!("recovery_join_deferred", count = join_count);
-                        self.status = if self.status.is_empty() { notice }
-                            else { format!("{} · {}", self.status, notice) };
-                    } else {
-                        self.track_inspection = None;
-                        self.selection.tracks.clear();
-                        self.selection.tracks.insert(id);
-                        self.selection.points = join_points.into_iter().map(|(seg, point)| (id, seg, point)).collect();
-                        self.last_point_clicked = None;
-                        self.active_tool = Tool::SelectPoints;
-                        self.dragging = false;
-                        self.search_focused = false;
-                        self.tracks_cache.clear();
-                        let notice = crate::tf!("recovery_join_review", count = join_count);
-                        self.status = if self.status.is_empty() || self.status == crate::t!("msg_0600") { notice }
-                            else { format!("{} · {}", self.status, notice) };
-                    }
-                }
-                if joined > 0 {
-                    let notice = crate::tf!("recovery_join_auto_status", count = joined);
-                    self.status = if self.status.is_empty() { notice }
-                        else { format!("{} · {}", notice, self.status) };
-                }
-                // Include the automatically chosen profile in EVERY ordinary
-                // cleanup result (healthy, restored, suspects, or warning).
-                // The existing five-second status timeout is unchanged.
-                self.status = format!("{} · {}", self.status,
-                    if is_uav { crate::t!("recovery_profile_uav") }
-                    else { one_click_profile_label(mode) });
+                self.status = status;
             }
             Message::InspectionClose => {
                 if let Some(inspect) = self.track_inspection.take() {

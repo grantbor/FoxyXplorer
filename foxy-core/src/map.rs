@@ -117,6 +117,31 @@ pub fn fit_mercator_points(
         scale: sx.max(sy).clamp(0.1, 10000.0) })
 }
 
+/// TrackList Center fits projected points with a 100 logical px margin on
+/// every edge (unlike the whole-track fit policy). Preserve the Iced scale
+/// limits, including coincident points and the very-small-viewport fallback.
+pub fn fit_tracklist_mercator_points(
+    points: impl IntoIterator<Item = (f64, f64)>, viewport: (f64, f64),
+) -> Option<MercatorView> {
+    let (width, height) = viewport;
+    if width <= 0.0 || height <= 0.0 || !width.is_finite() || !height.is_finite() {
+        return None;
+    }
+    let mut points = points.into_iter().filter(|(x, y)| x.is_finite() && y.is_finite());
+    let (x, y) = points.next()?;
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (x, x, y, y);
+    for (x, y) in points {
+        min_x = min_x.min(x); max_x = max_x.max(x);
+        min_y = min_y.min(y); max_y = max_y.max(y);
+    }
+    let w = (max_x - min_x).max(0.001);
+    let h = (max_y - min_y).max(0.001);
+    let usable_width = (width - 200.0).max(1.0);
+    let usable_height = (height - 200.0).max(1.0);
+    let scale = (w / usable_width).max(h / usable_height).clamp(0.1, 10000.0);
+    Some(MercatorView { cx: (min_x + max_x) / 2.0, cy: (min_y + max_y) / 2.0, scale })
+}
+
 impl MercatorView {
     /// Viewport and point are in viewport-local logical pixels.
     pub fn screen_to_mercator(self, viewport: (f64, f64), point: (f64, f64)) -> (f64, f64) {

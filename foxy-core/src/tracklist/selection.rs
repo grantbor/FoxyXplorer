@@ -24,6 +24,8 @@ pub struct TrackListUpdate {
 #[derive(Debug, Default)]
 pub struct TrackListSelection {
     rows: HashSet<usize>,
+    // Changes only when the derived row set is mutated, not on anchor moves.
+    rows_revision: u64,
     has_invalid_keys: bool,
     anchor: Option<usize>,
     links: usize,
@@ -39,6 +41,9 @@ impl TrackListSelection {
 
     pub fn contains(&self, row: usize) -> bool { self.rows.contains(&row) }
     pub fn len(&self) -> usize { self.rows.len() }
+    /// Original table rows for a read-only display snapshot; Selection is authoritative.
+    pub fn selected_rows(&self) -> impl Iterator<Item=usize> + '_ { self.rows.iter().copied() }
+    pub fn rows_revision(&self) -> u64 { self.rows_revision }
     pub fn is_empty(&self) -> bool { self.rows.is_empty() }
     pub fn anchor(&self) -> Option<usize> { self.anchor }
     pub fn selected_links(&self) -> usize { self.links }
@@ -60,6 +65,7 @@ impl TrackListSelection {
         }
         if next == self.rows { return false; }
         self.rows = next;
+        self.rows_revision = self.rows_revision.wrapping_add(1);
         self.anchor = self.rows.iter().min().copied();
         self.links = 0;
         self.joins = 0;
@@ -93,6 +99,7 @@ impl TrackListSelection {
             self.rows.remove(&row)
         };
         if !changed { return; }
+        self.rows_revision = self.rows_revision.wrapping_add(1);
         let mut links = 0;
         let mut joins = 0;
         if let Some(left) = row.checked_sub(1).filter(|r| self.rows.contains(r)) {
@@ -108,6 +115,7 @@ impl TrackListSelection {
     }
 
     fn clear_track(&mut self, table: &TrackTable, selection: &mut Selection) {
+        if !self.rows.is_empty() { self.rows_revision = self.rows_revision.wrapping_add(1); }
         // The reconciled view contains all valid keys for this track. Remove
         // only those keys, so a plain arrow after a very large Ctrl+A does
         // not scan the large retained capacity of the global HashSet.
@@ -138,6 +146,57 @@ impl TrackListSelection {
             }
         }
         if !self.is_empty() { selection.tracks.insert(table.source_track().id); }
+    }
+
+    /// A map click targets only the open table's source, never the displayed
+    /// line/LOD. Map modifiers follow Iced (Ctrl before Shift, advancing the
+    /// anchor); unrelated track points and objects are preserved like table
+    /// commands. An unmodified miss clears this track's points and anchor.
+    pub fn map_click(&mut self, table: &TrackTable, selection: &mut Selection,
+        row: Option<usize>, ctrl: bool, shift: bool) -> Option<TrackListUpdate> {
+        let Some(row) = row else {
+            if !ctrl && !shift {
+                self.clear_track(table, selection);
+                self.anchor = None;
+            }
+            return Some(TrackListUpdate { reveal_row: None });
+        };
+        table.vertex_at(row)?;
+        if ctrl {
+            self.set(table, selection, row, !self.contains(row));
+        } else if let Some(start) = self.anchor.filter(|&start| shift && start < table.len()) {
+            for i in start.min(row)..=start.max(row) { self.set(table, selection, i, true); }
+        } else {
+            self.clear_track(table, selection);
+            self.set(table, selection, row, true);
+        }
+        self.anchor = Some(row);
+        if !self.is_empty() { selection.tracks.insert(table.source_track().id); }
+        Some(TrackListUpdate { reveal_row: Some(row) })
+    }
+
+    /// Apply one completed source-vertex rectangle. The caller must query
+    /// the live geometry synchronously, with the table's track as sole scope.
+    /// Replace/add/subtract affect only this track. Like Iced, a rectangle
+    /// does not advance the last-click anchor; reveal the first hit in source
+    /// order for addition/replacement, never for subtraction.
+    pub fn map_marquee(&mut self, table: &TrackTable, selection: &mut Selection,
+        vertices: &[VertexRef], append: bool, subtract: bool) -> Option<TrackListUpdate> {
+        // Validate ALL references before clearing or mutating either set.
+        // In-range indices alone are not a geometry revision check; that is
+        // the controller's responsibility. No per-hit row array is needed.
+        let mut first: Option<usize> = None;
+        for &vertex in vertices {
+            let row = table.row_index(vertex)?;
+            first = Some(first.map_or(row, |previous| previous.min(row)));
+        }
+        if !append && !subtract { self.clear_track(table, selection); }
+        for &vertex in vertices {
+            let row = table.row_index(vertex).expect("validated source row");
+            self.set(table, selection, row, !subtract);
+        }
+        if !self.is_empty() { selection.tracks.insert(table.source_track().id); }
+        Some(TrackListUpdate { reveal_row: if subtract { None } else { first } })
     }
 
     /// The caller validates table identity/current geometry, and reconciles
@@ -182,7 +241,9 @@ impl TrackListSelection {
             }
             TrackListAction::ClearAll => {
                 *selection = Selection::default();
+                let revision = self.rows_revision.wrapping_add(1);
                 *self = Self::default();
+                self.rows_revision = revision;
             }
         }
         if !self.is_empty() { selection.tracks.insert(table.source_track().id); }
@@ -219,6 +280,136 @@ mod tests {
         let full = TrackListSelection::from_selection(table, selection);
         assert_eq!(view.selected_links(), full.selected_links());
         assert_eq!(view.selected_joins(), full.selected_joins());
+    }
+
+    #[test]
+    fn map_click_preserves_other_tracks_and_advances_source_anchor() {
+        let table = table(&[3,0,3]);
+        let mut selection = Selection::default();
+        selection.points.insert((99,0,0));
+        selection.waypoints.insert(7);
+        let mut view = TrackListSelection::from_selection(&table,&selection);
+        assert_eq!(view.map_click(&table,&mut selection,Some(1),false,false).unwrap().reveal_row,Some(1));
+        verify(&view,&table,&selection,&[1]);
+        view.map_click(&table,&mut selection,Some(4),false,true).unwrap();
+        verify(&view,&table,&selection,&[1,2,3,4]);
+        assert_eq!(view.anchor(),Some(4));
+        view.map_click(&table,&mut selection,Some(4),true,true).unwrap();
+        verify(&view,&table,&selection,&[1,2,3]);
+        assert_eq!(view.anchor(),Some(4));
+        assert!(view.map_click(&table,&mut selection,Some(6),false,false).is_none());
+        verify(&view,&table,&selection,&[1,2,3]);
+        view.map_click(&table,&mut selection,None,true,false).unwrap();
+        verify(&view,&table,&selection,&[1,2,3]);
+        view.map_click(&table,&mut selection,None,false,false).unwrap();
+        verify(&view,&table,&selection,&[]);
+        assert_eq!(view.anchor(),None);
+        assert!(selection.points.contains(&(99,0,0)));
+        assert!(selection.waypoints.contains(&7));
+        assert!(selection.tracks.contains(&42));
+    }
+
+    #[test]
+    fn map_marquee_replaces_adds_and_subtracts_with_source_order_and_anchor() {
+        let table = table(&[3,0,3]);
+        let mut selection = Selection::default();
+        selection.points.insert((99,0,0));
+        selection.tracks.insert(99);
+        selection.waypoints.insert(7);
+        let mut view = TrackListSelection::from_selection(&table,&selection);
+        view.map_click(&table,&mut selection,Some(5),false,false).unwrap();
+        let vertices = |rows: &[usize]| rows.iter().map(|&r| table.vertex_at(r).unwrap()).collect::<Vec<_>>();
+        // Reversed query order, duplicate reference, and an empty segment.
+        let first = vertices(&[4,3,2,1,1]);
+        assert_eq!(view.map_marquee(&table,&mut selection,&first,false,false).unwrap().reveal_row,Some(1));
+        verify(&view,&table,&selection,&[1,2,3,4]);
+        assert_eq!(view.anchor(),Some(5));
+        let add = vertices(&[4,5]);
+        view.map_marquee(&table,&mut selection,&add,true,false).unwrap();
+        verify(&view,&table,&selection,&[1,2,3,4,5]);
+        let revision = view.rows_revision();
+        view.map_marquee(&table,&mut selection,&add,true,false).unwrap();
+        assert_eq!(view.rows_revision(),revision);
+        let remove = vertices(&[2,4,0]);
+        assert_eq!(view.map_marquee(&table,&mut selection,&remove,true,true).unwrap().reveal_row,None);
+        verify(&view,&table,&selection,&[1,3,5]);
+        view.map_marquee(&table,&mut selection,&remove,false,true).unwrap();
+        verify(&view,&table,&selection,&[1,3,5]);
+        assert_eq!(view.anchor(),Some(5));
+        for (append, subtract) in [(true,false),(false,true),(true,true)] {
+            assert_eq!(view.map_marquee(&table,&mut selection,&[],append,subtract).unwrap().reveal_row,None);
+            verify(&view,&table,&selection,&[1,3,5]);
+        }
+        view.map_marquee(&table,&mut selection,&[],false,false).unwrap();
+        verify(&view,&table,&selection,&[]);
+        assert_eq!(view.anchor(),Some(5));
+        assert!(selection.points.contains(&(99,0,0)));
+        assert!(selection.tracks.contains(&99) && selection.tracks.contains(&42));
+        assert!(selection.waypoints.contains(&7));
+    }
+
+    #[test]
+    fn indexed_marquee_applies_coincident_original_vertices_only_to_table_track() {
+        use crate::map::{hit::TrackLineIndex, spatial::QueryRect, xyz::{Camera, Viewport, project_world}};
+        let table = table(&[3,0,3]);
+        let mut other = table.source_track().clone();
+        Arc::make_mut(&mut other).id = 99;
+        let tracks = [other, table.source_track().clone()];
+        let projection = Camera::from_lat_lon(55.0,82.000001,21.0).unwrap()
+            .projection(Viewport::new(800.0,600.0,1.25).unwrap());
+        let point = table.vertex_at(1).unwrap().resolve(table.source_track()).unwrap();
+        let screen = projection.world_to_screen(project_world(point.lat,point.lon).unwrap());
+        let rect = QueryRect::around(screen,0.0);
+        let mut index = TrackLineIndex::default();
+        let scope = HashSet::from([42]);
+        let hits = index.vertices_in_rect(&tracks,&scope,projection,rect);
+        let mut selection = Selection::default();
+        selection.points.insert((99,0,1));
+        let mut view = TrackListSelection::from_selection(&table,&selection);
+        assert_eq!(hits.vertices.len(),2);
+        assert_eq!(view.map_marquee(&table,&mut selection,&hits.vertices,false,false).unwrap().reveal_row,Some(1));
+        verify(&view,&table,&selection,&[1,4]);
+        assert_eq!(view.anchor(),None);
+        let hits = index.vertices_in_rect(&tracks,&scope,projection,rect);
+        assert_eq!(hits.stats.projected_vertices,0);
+        view.map_marquee(&table,&mut selection,&hits.vertices,false,true).unwrap();
+        verify(&view,&table,&selection,&[]);
+        assert!(selection.points.contains(&(99,0,1)));
+    }
+
+    #[test]
+    fn map_marquee_rejects_invalid_batch_before_any_mutation() {
+        let table = table(&[3,0,3]);
+        let mut selection = Selection::default();
+        let mut view = TrackListSelection::from_selection(&table,&selection);
+        view.map_click(&table,&mut selection,Some(1),false,false).unwrap();
+        let revision = view.rows_revision();
+        for invalid in [(99,0,0),(42,1,0),(42,2,3),(42,usize::MAX,0)] {
+            let refs = [table.vertex_at(2).unwrap(), VertexRef::from(invalid)];
+            for (append,subtract) in [(false,false),(true,false),(false,true)] {
+                assert!(view.map_marquee(&table,&mut selection,&refs,append,subtract).is_none());
+                verify(&view,&table,&selection,&[1]);
+                assert_eq!(view.rows_revision(),revision);
+                assert_eq!(view.anchor(),Some(1));
+            }
+        }
+    }
+
+    #[test]
+    fn row_revision_does_not_change_on_repeated_select_all_or_anchor_reset() {
+        let table = table(&[3,0,2]);
+        let mut selection = Selection::default();
+        let mut view = TrackListSelection::from_selection(&table,&selection);
+        view.apply(&table,&mut selection,click(1,false,false)).unwrap();
+        view.apply(&table,&mut selection,TrackListAction::SelectAll).unwrap();
+        let all_revision = view.rows_revision();
+        view.apply(&table,&mut selection,TrackListAction::SelectAll).unwrap();
+        view.reset_anchor();
+        assert_eq!(view.rows_revision(),all_revision);
+        assert_eq!(view.selected_rows().count(),5);
+        view.apply(&table,&mut selection,TrackListAction::ClearAll).unwrap();
+        view.apply(&table,&mut selection,TrackListAction::SelectAll).unwrap();
+        assert_ne!(view.rows_revision(),all_revision);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! TrackList window, source selection, structural commands and bounded lazy row model.
 use crate::{DesktopWindow, TrackListRow, TrackListWindow};
 use foxy_core::{domain::Track, selection::Selection, tracklist::{TrackTable, TrackListAction, TrackListSelection, TrackListEditAvailability, TrackListEditCommand, tracklist_edit_availability, format_tracklist_distance, tracklist_hdop_fraction}, measurement_color::measurement_color_u8};
+use foxy_core::map::hit::{VertexHit, VertexRef};
 use slint::{CloseRequestResponse, Color, ComponentHandle, Model, ModelRc, ModelTracker, PlatformError, SharedString};
 use std::{cell::{Cell, RefCell}, rc::Rc, sync::Arc};
 
@@ -246,6 +247,16 @@ impl OpenTable {
     }
 }
 
+/// Read-only snapshot identity for the map decoration adapter. The live
+/// geometry is checked before exporting the source row or its display mask.
+pub(crate) struct MarkerSource {
+    pub track: Arc<Track>,
+    pub revision: u64,
+    pub selection_revision: u64,
+    pub selected_count: usize,
+    pub anchor: Option<foxy_core::map::hit::VertexRef>,
+}
+
 /// Exactly one secondary window. Session replacement explicitly closes it;
 /// ordinary updates only rebuild metrics when the source geometry changes.
 #[derive(Default)]
@@ -331,6 +342,79 @@ impl TrackListDisplay {
         self.open.as_ref().filter(|t| !t.closed.get()).map(|t| t.source.id)
     }
 
+    /// A pointer gesture is scoped to the live visible table revision.
+    pub fn map_token(&self, tracks: &[Arc<Track>]) -> Option<u64> {
+        let table = self.open.as_ref().filter(|t| !t.closed.get())?;
+        let source = live_target(tracks, table.source.id)?;
+        (source.visible && table.model.table.matches_geometry(source) && table.model.row_count() != 0)
+            .then_some(table.revision)
+    }
+
+    pub fn map_click(&self, tracks: &[Arc<Track>], selection: &mut Selection,
+        revision: &str, hit: Option<&VertexHit>, ctrl: bool, shift: bool) -> bool {
+        if self.map_token(tracks) != revision.parse::<u64>().ok() { return false; }
+        let Some(table) = self.open.as_ref().filter(|t| !t.closed.get()) else { return false; };
+        if !self.action_is_current(tracks, revision) { return false; }
+        let Some(source) = live_target(tracks, table.source.id).filter(|t| t.visible) else { return false; };
+        // A stale hit is not an empty-map click. Reject it, including a
+        // different track, before changing any selection or anchor.
+        let Some(row) = map_hit_row(&table.model.table, source, hit) else { return false; };
+        let _span = GuiSpan::new("map_vertex_click", 0, table.model.row_count());
+        let update = table.selection_view.borrow_mut().map_click(&table.model.table, selection, row, ctrl, shift);
+        let Some(update) = update else { return false; };
+        table.publish_selection();
+        table.window.set_edit_status("".into());
+        table.reveal(update.reveal_row, false);
+        true
+    }
+
+    /// The rectangle query and this dispatch run synchronously in one
+    /// controller borrow. Revalidate the table generation/geometry before
+    /// using the batch of source indices (including a genuine empty batch).
+    pub fn map_marquee(&self, tracks: &[Arc<Track>], selection: &mut Selection,
+        revision: &str, vertices: &[VertexRef], append: bool, subtract: bool) -> bool {
+        if self.map_token(tracks) != revision.parse::<u64>().ok() { return false; }
+        let Some(table) = self.open.as_ref().filter(|t| !t.closed.get()) else { return false; };
+        if !self.action_is_current(tracks, revision) { return false; }
+        let _span = GuiSpan::new("map_vertex_marquee", if subtract { 2 } else if append { 1 } else { 0 }, table.model.row_count());
+        let update = table.selection_view.borrow_mut().map_marquee(&table.model.table, selection, vertices, append, subtract);
+        let Some(update) = update else { return false; };
+        table.publish_selection();
+        table.window.set_edit_status("".into());
+        table.reveal(update.reveal_row, false);
+        true
+    }
+
+    pub fn marker_source(&self, tracks: &[Arc<Track>]) -> Option<MarkerSource> {
+        let table = self.open.as_ref().filter(|t| !t.closed.get())?;
+        let track = live_target(tracks, table.source.id)?;
+        if !table.model.table.matches_geometry(track) { return None; }
+        let view = table.selection_view.borrow();
+        Some(MarkerSource { track:track.clone(), revision:table.revision,
+            selection_revision:view.rows_revision(), selected_count:view.len(),
+            anchor:view.anchor().and_then(|row| table.model.table.vertex_at(row)) })
+    }
+
+    /// Called only on selection revision changes, not on camera/timer ticks.
+    /// A compact bit mask avoids cloning the global vertex HashSet for the
+    /// worker; select-all needs no point-by-point copy at all.
+    pub fn marker_mask(&self) -> foxy_render::vertices::VertexMask {
+        let Some(table) = self.open.as_ref().filter(|t| !t.closed.get()) else {
+            return foxy_render::vertices::VertexMask::None;
+        };
+        let view = table.selection_view.borrow();
+        foxy_render::vertices::VertexMask::from_rows(table.model.table.len(),view.len(),view.selected_rows())
+    }
+
+    /// A Center action is read-only, but still must refer to the current
+    /// table and live source geometry, not an earlier window/session.
+    pub fn center_request(&self, tracks: &[Arc<Track>], selection: &Selection, revision: &str,
+        current: crate::map::Camera, viewport: crate::map::Viewport) -> Option<crate::map::Camera> {
+        if !self.action_is_current(tracks, revision) { return None; }
+        let source = live_target(tracks, self.active_track_id()?)?;
+        foxy_core::tracklist::camera_for_tracklist_selection(source, selection, current, viewport)
+    }
+
     pub fn edit_controls(&self, tracks: &[Arc<Track>], slot_protected: bool, busy: bool) {
         let Some(table) = self.open.as_ref().filter(|t| !t.closed.get()) else { return; };
         let live = tracks.iter().find(|t| t.id == table.source.id);
@@ -406,6 +490,14 @@ impl TrackListDisplay {
         if changed { table.publish_selection(); }
     }
 
+    /// External cleanup selected original indices on the current geometry.
+    /// Keep a visible existing window in place; reveal the first finding.
+    pub fn reveal_review(&self, id: u64) {
+        let Some(table) = self.open.as_ref().filter(|t| !t.closed.get() && t.source.id == id) else { return; };
+        let row = table.selection_view.borrow().selected_rows().min();
+        table.reveal(row, true);
+    }
+
     pub fn reset_anchor(&self) {
         let Some(table) = self.open.as_ref() else { return; };
         let changed = table.selection_view.borrow_mut().reset_anchor();
@@ -422,6 +514,18 @@ impl TrackListDisplay {
         };
         if !Arc::ptr_eq(source, &table.source) || english != table.english || dark != table.dark {
             table.sync(source.clone(), selection, &mut self.revision, english, dark);
+        }
+    }
+}
+
+/// Outer None means invalid/stale, inner None means genuine empty space.
+fn map_hit_row(table: &TrackTable, source: &Track, hit: Option<&VertexHit>) -> Option<Option<usize>> {
+    if !source.visible || source.area.is_some() || !table.matches_geometry(source) { return None; }
+    match hit {
+        None => Some(None),
+        Some(hit) => {
+            hit.resolve_current(source)?;
+            Some(Some(table.row_index(hit.vertex)?))
         }
     }
 }
@@ -467,6 +571,31 @@ mod tests {
             props: Default::default(), area: None, needs_simplification: false, cached_points: 0, cached_distance_m: 0.0 };
         recompute_track_stats(&mut t);
         Arc::new(t)
+    }
+
+    #[test]
+    fn map_hit_row_rejects_hidden_replaced_and_foreign_sources() {
+        let source = track(3);
+        let table = TrackTable::new(source.clone());
+        use foxy_core::map::{hit::TrackLineIndex, xyz::{Camera, Viewport}};
+        let camera = Camera::from_lat_lon(55.123456789,82.000002,21.0).unwrap();
+        let projection = camera.projection(Viewport::new(800.0,600.0,1.25).unwrap());
+        let mut index = TrackLineIndex::default();
+        let ids = std::collections::HashSet::from([42]);
+        let hit = index.hit_vertex(&[source.clone()],&ids,projection,(400.0,300.0)).hit.unwrap();
+        assert_eq!(map_hit_row(&table,&source,Some(&hit)),Some(Some(2)));
+        assert_eq!(map_hit_row(&table,&source,None),Some(None));
+        let mut hidden = source.clone();
+        Arc::make_mut(&mut hidden).visible = false;
+        assert_eq!(map_hit_row(&table,&hidden,None),None);
+        let mut changed = source.clone();
+        Arc::make_mut(&mut changed).segments[1].points[0].lon += 0.001;
+        assert_eq!(map_hit_row(&table,&changed,None),None);
+        let changed_table = TrackTable::new(changed.clone());
+        assert_eq!(map_hit_row(&changed_table,&changed,Some(&hit)),None);
+        let mut foreign = source.clone();
+        Arc::make_mut(&mut foreign).id += 1;
+        assert_eq!(map_hit_row(&table,&foreign,None),None);
     }
 
     #[test]
@@ -525,6 +654,13 @@ mod tests {
         let mut selection = Selection::default();
         selection.points.insert((42, 1, 0));
         assert!(!table.action_is_current(&[source.clone()], "0"));
+        let current = crate::map::Camera::from_lat_lon(0.0, 0.0, 12.0).unwrap();
+        let viewport = crate::map::Viewport::new(800.0, 600.0, 1.0).unwrap();
+        assert!(table.center_request(&[source.clone()], &selection, "0", current, viewport).is_none());
+        for revision in ["0", "invalid"] {
+            assert!(!table.map_marquee(&[source.clone()], &mut selection, revision, &[], false, false));
+            assert!(!table.map_marquee(&[source.clone()], &mut selection, revision, &[VertexRef::from((42,1,0))], false, true));
+        }
         assert!(!table.select_outside_grid(&[source], &mut selection, "0", None, 0.0));
         assert!(selection.points.contains(&(42, 1, 0)));
     }
