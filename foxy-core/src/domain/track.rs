@@ -219,6 +219,58 @@ pub struct Track {
 }
 
 
+/// A completed, locally drawn line has no receiver metadata. The caller
+/// supplies the session ID and localized name; the default style is shared
+/// by Iced and Slint, including the description and line color.
+pub fn new_drawn_track(id: u64, name: String, color: [u8; 3], points: Vec<TrackPoint>) -> Track {
+    let mut track = Track {
+        id, name: name.clone(), color, visible: true,
+        segments: vec![TrackSegment { points }].into(), source: FileSource::New,
+        props: TrackProps { description: name, line_color: color, ..Default::default() },
+        area: None, needs_simplification: false, cached_points: 0, cached_distance_m: 0.0,
+    };
+    recompute_track_stats(&mut track);
+    track
+}
+
+/// The established DrawTrack/Freehand continuation rule: extend the last
+/// segment and invalidate all old elevation/time values. Other receiver
+/// fields, segment boundaries, ID, style and provenance are preserved.
+/// The caller checks source protection, validity and minimum point count,
+/// and owns the history transaction; this helper does not write any files.
+pub fn append_drawn_points(track: &mut Track, points: Vec<TrackPoint>) {
+    for segment in &mut track.segments {
+        for point in &mut segment.points {
+            point.ele = None;
+            point.time = None;
+        }
+    }
+    if let Some(last) = track.segments.last_mut() {
+        last.points.extend(points);
+    } else {
+        track.segments.push(TrackSegment { points });
+    }
+    recompute_track_stats(track);
+}
+
+#[cfg(test)]
+#[test]
+fn drawn_track_constructor_and_empty_segment_continuation() {
+    let fix=|lon| TrackPoint { lon,lat:55.0,ele:None,time:None,hdop:None,speed_m_s:None };
+    let points=vec![fix(82.0),fix(82.01)];
+    let mut track=new_drawn_track(10,"New track #10".into(),[30,90,180],points.clone());
+    assert_eq!(track.cached_points,2); assert!(track.cached_distance_m>0.0);
+    assert_eq!(track.props.description,track.name); assert_eq!(track.props.line_width,2.0);
+    assert_eq!(track.props.line_style,LineStyle::Solid); assert_eq!(track.source,FileSource::New);
+    track.segments=SharedSegments::default();
+    append_drawn_points(&mut track,points.clone());
+    assert_eq!(track.segments.len(),1); assert_eq!(track.cached_points,2);
+    track.segments.push(TrackSegment{points:Vec::new()});
+    append_drawn_points(&mut track,points);
+    assert_eq!(track.segments.len(),2); assert_eq!(track.cached_points,4);
+    assert_eq!(track.segments[0].points.len(),2); assert_eq!(track.segments[1].points.len(),2);
+}
+
 /// Imported PLT is considered already prepared; locally created geometry is not marked.
 pub fn source_needs_simplification(source: &FileSource) -> bool {
     match source {

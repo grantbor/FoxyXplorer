@@ -1,7 +1,7 @@
 //! Independent selection rendering and display anchors. Session selection,
 //! editing transactions, native images and input remain owned by the caller.
 use crate::{geometry::{Bounds, Point, project}, raster::Raster,
-    scene::Geometry, tiles::{Id, PlacedTile, RawCache, RawPixels, Snapshot, TileSize}};
+    scene::{Geometry, render_line_width}, tiles::{Id, PlacedTile, RawCache, RawPixels, Snapshot, TileSize}};
 use foxy_core::{domain::{LineStyle, PolyType, Track, TrackSegment, Waypoint}, map::xyz::{Camera, Projection, Viewport}, waypoint_label};
 use std::{collections::{HashMap, HashSet}, sync::{Arc, Weak, mpsc, atomic::{AtomicU64, Ordering}}, thread};
 
@@ -28,7 +28,7 @@ struct SelectionInput {
 impl SelectionInput {
     fn new(t: &Track) -> Self {
         Self { id: t.id, segments: t.segments.downgrade(), color: t.props.line_color,
-            width: t.props.line_width.max(1.0).min(8.0), pattern: t.props.line_style.clone(),
+            width: render_line_width(t.props.line_width), pattern: t.props.line_style.clone(),
             closed: t.area.is_some() || t.props.poly_type == PolyType::Polygon }
     }
     fn same_geometry(&self, t: &Track) -> bool {
@@ -37,7 +37,7 @@ impl SelectionInput {
     }
     fn matches(&self, t: &Track) -> bool {
         self.same_geometry(t) && self.color == t.props.line_color
-            && self.width == t.props.line_width.max(1.0).min(8.0) && self.pattern == t.props.line_style
+            && self.width == render_line_width(t.props.line_width) && self.pattern == t.props.line_style
     }
 }
 
@@ -48,10 +48,10 @@ impl SelectionInput {
 pub enum SelectionKey { Track(u64), Combined }
 pub type SelectionTile = (SelectionKey, u8, Id, PlacedTile<RawPixels>);
 
-fn in_view(bounds: Option<Bounds>, v: Viewport, c: Camera) -> bool {
+fn in_view(bounds: Option<Bounds>, margin:f64, v: Viewport, c: Camera) -> bool {
     let (x,y) = c.world_position();
     let size = c.world_size();
-    let (dx,dy) = ((v.w/2.0+16.0)/size,(v.h/2.0+16.0)/size);
+    let (dx,dy) = ((v.w/2.0+margin)/size,(v.h/2.0+margin)/size);
     bounds.is_some_and(|b| b.intersects(Bounds { min_x:x-dx,min_y:y-dy,max_x:x+dx,max_y:y+dy }))
 }
 
@@ -63,17 +63,18 @@ fn tile_cache() -> RawCache {
 }
 
 struct PreparedPart { pass:u8, geometry:Geometry, cache:RawCache }
-struct Prepared { revision:u64, bounds:Option<Bounds>, parts:Vec<PreparedPart> }
+struct Prepared { revision:u64, bounds:Option<Bounds>, margin:f64, parts:Vec<PreparedPart> }
 impl Prepared {
     fn vertices(&self) -> usize { self.parts.iter().map(|p|p.geometry.vertices).sum() }
     fn new(revision:u64, key:SelectionKey, tracks:&[Arc<Track>]) -> Result<Self,String> {
         let geometry=Geometry::from_selected_tracks(tracks).map_err(|e|e.to_string())?;
         let bounds=geometry.selection_bounds();
+        let margin=geometry.selection_margin();
         let geometries=if key==SelectionKey::Combined { vec![(0,geometry)] }
             else { geometry.into_selection_passes() };
         let parts=geometries.into_iter().filter(|(_,g)|g.available()).map(|(pass,geometry)|
             PreparedPart { pass, geometry, cache:tile_cache() }).collect();
-        Ok(Self { revision,bounds,parts })
+        Ok(Self { revision,bounds,margin,parts })
     }
 }
 
@@ -118,13 +119,13 @@ impl Picture {
         }
     }
 }
-struct Accepted { revision:u64, bounds:Option<Bounds>, pictures:Vec<(u8,Picture)>, row_upper_bound:usize }
+struct Accepted { revision:u64, bounds:Option<Bounds>, margin:f64, pictures:Vec<(u8,Picture)>, row_upper_bound:usize }
 impl Accepted {
     fn matches_scale(&self,v:Viewport,c:Camera)->bool {
         self.pictures.iter().all(|(_,p)|p.matches_scale(v,c))
     }
     fn ready(&self,revision:u64,v:Viewport,c:Camera)->bool {
-        self.revision==revision && (!in_view(self.bounds,v,c) ||
+        self.revision==revision && (!in_view(self.bounds,self.margin,v,c) ||
             (!self.pictures.is_empty() && self.pictures.iter().all(|(_,p)|p.ready(v,c))))
     }
     fn bytes(&self)->usize { self.pictures.iter().map(|(_,p)|p.bytes()).sum() }
@@ -154,6 +155,7 @@ fn build(job:Job,v:Viewport,c:Camera)->Result<Built,String> {
                     p.geometry.restyle_selected_track(&job.tracks[0]);
                     p.cache=tile_cache();
                 }
+                prepared.margin=prepared.parts.iter().map(|p|p.geometry.selection_margin()).fold(16.0,f64::max);
                 prepared.revision=job.revision;
             }
             prepared
@@ -161,7 +163,7 @@ fn build(job:Job,v:Viewport,c:Camera)->Result<Built,String> {
         None=>Prepared::new(job.revision,job.key,&job.tracks)?,
     };
     let mut pictures=Vec::new();
-    if in_view(prepared.bounds,v,c) {
+    if in_view(prepared.bounds,prepared.margin,v,c) {
         for p in &mut prepared.parts {
             let picture=match Snapshot::build(&mut p.cache,&p.geometry,v,c) {
                 Ok(snapshot)=>Picture::Tiles(Arc::new(snapshot)),
@@ -182,7 +184,7 @@ fn build(job:Job,v:Viewport,c:Camera)->Result<Built,String> {
         // No visible pixels for this view; do not keep a hidden tile band.
         for p in &mut prepared.parts {p.cache=tile_cache();}
     }
-    let mut frame=Accepted {revision:job.revision,bounds:prepared.bounds,pictures,row_upper_bound:0};
+    let mut frame=Accepted {revision:job.revision,bounds:prepared.bounds,margin:prepared.margin,pictures,row_upper_bound:0};
     frame.refresh_count();
     Ok(Built {prepared,frame})
 }
@@ -336,7 +338,7 @@ impl SelectionLayer {
                 // Drop offscreen portions/bands first. Visible pixels are
                 // kept and can still be reprojected while new work runs.
                 for (_,p) in &mut f.pictures {p.restrict(v,c);}
-                if !in_view(f.bounds,v,c) {f.pictures.clear();}
+                if !in_view(f.bounds,f.margin,v,c) {f.pictures.clear();}
                 f.refresh_count();
                 let new=f.bytes();
                 if old!=new || old_rows!=f.row_upper_bound {e.prepared=None;}
@@ -546,6 +548,28 @@ mod tests {
     }
 
     #[test]
+    fn wide_selection_style_revisions_update_culling_margin() {
+        let (v,c)=view();
+        let key=SelectionKey::Track(7);
+        let mut tracks=vec![track(7,true)];
+        Arc::make_mut(&mut tracks[0]).props.line_width=12.0;
+        let old=SelectionInput::new(&tracks[0]);
+        let prepared=Prepared::new(1,key,&tracks).unwrap();
+        assert_eq!(prepared.margin,16.0);
+        Arc::make_mut(&mut tracks[0]).props.line_width=64.0;
+        assert!(old.same_geometry(&tracks[0]));
+        assert!(!old.matches(&tracks[0]));
+        let built=build(Job {key,revision:2,tracks,prepared:Some(prepared)},v,c).unwrap();
+        assert!(built.prepared.margin>=35.0);
+        assert_eq!(built.frame.margin,built.prepared.margin);
+        let (cx,cy)=c.world_position();
+        let y=cy-(v.h/2.0+20.0)/c.world_size();
+        let outside=Some(Bounds {min_x:cx,max_x:cx,min_y:y,max_y:y});
+        assert!(!in_view(outside,16.0,v,c));
+        assert!(in_view(outside,built.frame.margin,v,c));
+    }
+
+    #[test]
     fn selected_inputs_preserve_order_visibility_and_preview_identity() {
         let tracks = vec![track(7,true),track(9,false),track(3,true),track(4,true)];
         let mut draft = tracks[2].as_ref().clone();
@@ -668,7 +692,7 @@ mod tests {
         let tracks=vec![track(7,true)];let key=SelectionKey::Track(7);
         let mut layer=SelectionLayer::default();layer.sync(&HashSet::from([7]),&tracks,None);
         let entry=layer.entries.get_mut(&key).unwrap();
-        entry.frame=Some(Accepted {revision:entry.revision,bounds:None,row_upper_bound:1,
+        entry.frame=Some(Accepted {revision:entry.revision,bounds:None,margin:16.0,row_upper_bound:1,
             pictures:vec![(0,Picture::Full {v,c:far,pixels:RawPixels::from_rgba(1,1,vec![255;4])})]});
         assert!(layer.rows(v,near).is_empty());
         assert!(layer.rows(Viewport {dpi:2.0,..v},far).is_empty());

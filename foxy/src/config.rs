@@ -49,7 +49,7 @@ impl Default for Config {
             default_lon: crate::DEFAULT_CENTER_LON,
             default_lat: crate::DEFAULT_CENTER_LAT,
             lang: "ru".into(),
-            simplify_tolerance: 2.2,
+            simplify_tolerance: crate::domain::simplify::DEFAULT_TOLERANCE_M,
             grid_color: default_grid_color(),
             grid_color_manual: false,
             wikimapia_use_app_key: None,

@@ -43,6 +43,8 @@ mod desktop_autosave;
 mod desktop_maps;
 #[path = "../desktop_properties.rs"]
 mod desktop_properties;
+#[path = "../desktop_drawing.rs"]
+mod desktop_drawing;
 #[path = "../desktop_waypoint_properties.rs"]
 mod desktop_waypoint_properties;
 #[path = "../desktop_waypoint_labels.rs"]
@@ -67,7 +69,7 @@ mod desktop_window_owner;
 
 use foxy_core::{
     commands::{VisibilityCommand, apply_track_visibility, apply_waypoint_visibility, move_to_index, single_selected_index, sidebar_gap_target, unique_track_copy_name, independent_track_copy, next_object_id, remove_objects_by_ids},
-    domain::{FileSource, SegmentStitch, Track, Waypoint, new_user_waypoint, project_waypoint, cleanup::{self, CleanupPlan}},
+    domain::{FileSource, SegmentStitch, Track, Waypoint, new_user_waypoint, project_waypoint, new_drawn_track, append_drawn_points, cleanup::{self, CleanupPlan}, simplify::{self, DEFAULT_TOLERANCE_M}},
     map::{MercatorView, XyzView, hit::{TrackLineIndex, TrackHit, VertexHit, SessionObjectHit, hit_session_object, hit_context, ContextHit, MarqueeMode},
         spatial::QueryRect, xyz::{Camera, TileId, Viewport, visible}},
     search_text::NameQuery,
@@ -101,12 +103,14 @@ struct Preferences {
     window_width: f32,
     window_height: f32,
     maximized: bool,
+    simplify_tolerance_m: f64,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self { english: false, dark: false, sidebar_visible: true, sidebar_width: 320.0,
-            window_width: 1200.0, window_height: 800.0, maximized: false }
+            window_width: 1200.0, window_height: 800.0, maximized: false,
+            simplify_tolerance_m: DEFAULT_TOLERANCE_M }
     }
 }
 
@@ -133,6 +137,11 @@ impl Preferences {
                 }
                 ("maximized", "true") => prefs.maximized = true,
                 ("maximized", "false") => prefs.maximized = false,
+                ("simplify_tolerance_m", value) => {
+                    if let Some(value) = value.parse::<f64>().ok().and_then(normalize_simplify_tolerance) {
+                        prefs.simplify_tolerance_m = value;
+                    }
+                }
                 _ => {}
             }
         }
@@ -150,15 +159,25 @@ impl Preferences {
     fn save(self, profile: &Path) -> io::Result<()> {
         std::fs::create_dir_all(profile)?;
         let mut tmp = tempfile::NamedTempFile::new_in(profile)?;
-        writeln!(tmp, "language={}\ntheme={}\nsidebar={}\nsidebar_width={}\nwindow_width={}\nwindow_height={}\nmaximized={}",
+        writeln!(tmp, "language={}\ntheme={}\nsidebar={}\nsidebar_width={}\nwindow_width={}\nwindow_height={}\nmaximized={}\nsimplify_tolerance_m={:.1}",
             if self.english { "en" } else { "ru" },
             if self.dark { "dark" } else { "light" },
             if self.sidebar_visible { "shown" } else { "hidden" }, self.sidebar_width,
-            self.window_width, self.window_height, self.maximized)?;
+            self.window_width, self.window_height, self.maximized, self.simplify_tolerance_m)?;
         tmp.as_file().sync_all()?;
         tmp.persist(profile.join("desktop-prefs.txt")).map_err(|e| e.error)?;
         Ok(())
     }
+}
+
+// Match the Iced settings range and tenth-of-a-metre rounding. Keep the
+// persisted value in metres; the slider uses tenths to avoid f32 drift.
+fn normalize_simplify_tolerance(value: f64) -> Option<f64> {
+    (0.1..=10.0).contains(&value).then(|| (value * 10.0).round() / 10.0)
+}
+
+fn slider_simplify_tolerance(tenths: f32) -> f64 {
+    normalize_simplify_tolerance(f64::from(tenths.round()) / 10.0).unwrap_or(DEFAULT_TOLERANCE_M)
 }
 
 fn parse_dimension(value: &str, minimum: f32) -> Option<f32> {
@@ -186,6 +205,7 @@ fn capture_preferences(ui: &DesktopWindow, normal: (f32, f32), maximized: bool) 
         english: ui.get_english(), dark: ui.get_dark_mode(),
         sidebar_visible: ui.get_sidebar_visible(), sidebar_width: ui.get_sidebar_width().clamp(180.0, 8192.0),
         window_width: normal.0, window_height: normal.1, maximized,
+        simplify_tolerance_m: slider_simplify_tolerance(ui.get_simplify_tenths()),
     }
 }
 
@@ -381,6 +401,20 @@ enum CopyTrackError {
     IdExhausted,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawError { Invalid, TooShort, Protected, Stale, IdExhausted }
+impl DrawError {
+    fn text(self,english:bool)->&'static str {
+        match (self,english) {
+            (Self::Invalid,true)=>"Invalid track coordinates", (Self::Invalid,false)=>"Недопустимые координаты трека",
+            (Self::TooShort,true)=>"Too few points for track creation", (Self::TooShort,false)=>"Слишком мало точек для трека",
+            (Self::Protected,true)=>"Cannot extend a protected track or Area", (Self::Protected,false)=>"Нельзя продолжить защищённый трек или область",
+            (Self::Stale,true)=>"Drawing target changed; drawing canceled", (Self::Stale,false)=>"Исходный трек изменился; рисование отменено",
+            (Self::IdExhausted,true)=>"Object ID limit reached", (Self::IdExhausted,false)=>"Исчерпан диапазон ID объектов",
+        }
+    }
+}
+
 struct WaypointProjection {
     source: Arc<Waypoint>,
     declination: f64,
@@ -405,7 +439,7 @@ impl WaypointProjection {
     fn create(&self, state: &PreviewState, azimuth: &str, distance: &str) -> Option<Arc<Waypoint>> {
         // Reject stale input even if a different session reuses the same ID.
         if !state.waypoints.iter().any(|w| Arc::ptr_eq(w, &self.source)) { return None; }
-        let (id, _) = state.next_waypoint_id()?;
+        let (id, _) = state.next_local_object_id()?;
         self.candidate(id, azimuth, distance).map(Arc::new)
     }
 }
@@ -443,6 +477,8 @@ struct PreviewState {
     track_save: Option<std::sync::mpsc::Receiver<desktop_export::TrackSaveResult>>,
     waypoint_edit: Option<desktop_waypoint_properties::WaypointEdit>,
     waypoint_projection: Option<WaypointProjection>,
+    drawing: Option<desktop_drawing::Draft>,
+    drawing_layer: desktop_drawing::Layer,
     waypoint_labels: desktop_waypoint_labels::LabelLayer,
     selection_layer: desktop_selection_layer::SelectionLayer,
     vertex_layer: desktop_vertex_layer::VertexLayer,
@@ -475,6 +511,8 @@ impl PreviewState {
             else { (&mut self.undo_stack, &mut self.redo_stack) };
         let Some(label) = undo::transfer_step(from, to, &mut self.tracks,
             &mut self.waypoints, &mut self.next_id)? else { return Ok(None); };
+        // A successful history restore retires any uncommitted geometry.
+        self.drawing = None;
         self.track_centers = self.tracks.iter().map(|t| center_of(t.segments.iter()
             .flat_map(|seg| seg.points.iter()).map(|p| (p.lat, p.lon)))).collect();
         self.waypoint_centers = self.waypoints.iter().map(|w| center_of([(w.lat, w.lon)])).collect();
@@ -638,6 +676,55 @@ impl PreviewState {
         Ok((prepared.affected, prepared.stitch))
     }
 
+    /// Iced applies the filter to the selected tracks as a batch, excluding
+    /// Areas. In Slint reject the entire batch if any source is stale or
+    /// managed, rather than silently simplifying a subset.
+    fn simplification_selection(&self) -> Result<(), TrackListEditError> {
+        if self.selection.tracks.is_empty() { return Err(TrackListEditError::InvalidSelection); }
+        if self.track_centers.len() != self.tracks.len() { return Err(TrackListEditError::StaleGeometry); }
+        let mut found = 0;
+        for track in &self.tracks {
+            if !self.selection.tracks.contains(&track.id) { continue; }
+            found += 1;
+            if track.area.is_some() { return Err(TrackListEditError::RequiresLine); }
+            if self.tracklist_slot_protected(track.id) || matches!(&track.source, FileSource::Synced { .. }) {
+                return Err(TrackListEditError::ProtectedTrack);
+            }
+        }
+        if found != self.selection.tracks.len() { return Err(TrackListEditError::StaleGeometry); }
+        Ok(())
+    }
+
+    fn apply_simplification(&mut self, tolerance_m: f64) -> Result<(usize, usize, usize), TrackListEditError> {
+        self.simplification_selection()?;
+        let tolerance_m = normalize_simplify_tolerance(tolerance_m).ok_or(TrackListEditError::InvalidSelection)?;
+        if self.drawing.is_some() { return Err(TrackListEditError::InvalidSelection); }
+        // One history entry for the entire selection, even if the existing
+        // filter only clears needs_simplification (matching Iced).
+        let before = self.history_snapshot("track-simplify");
+        let (mut original_count, mut retained_count) = (0usize, 0usize);
+        for (index, track) in self.tracks.iter_mut().enumerate() {
+            if !self.selection.tracks.contains(&track.id) { continue; }
+            original_count += track.segments.iter().map(|s| s.points.len()).sum::<usize>();
+            let track = Arc::make_mut(track);
+            simplify::simplify_track(track, tolerance_m);
+            retained_count += track.cached_points;
+            self.track_centers[index] = center_of(track.segments.iter()
+                .flat_map(|seg| seg.points.iter()).map(|p| (p.lat, p.lon)));
+        }
+        // Old source keys may now denote different fixes. Unrelated points
+        // and object selections must not be changed by this command.
+        self.selection.points.retain(|&(id, _, _)| !self.selection.tracks.contains(&id));
+        if self.tracklist.active_track_id().is_some_and(|id| self.selection.tracks.contains(&id)) {
+            self.tracklist.reset_anchor();
+        }
+        self.sidebar_double_click.reset();
+        self.last_track_clicked = None;
+        self.last_waypoint_clicked = None;
+        self.record_history(before);
+        Ok((self.selection.tracks.len(), original_count, retained_count))
+    }
+
     fn single_selected_index(&self, track: bool) -> Option<usize> {
         if track { single_selected_index(self.tracks.iter().map(|t| t.id), &self.selection.tracks) }
         else { single_selected_index(self.waypoints.iter().map(|w| w.id), &self.selection.waypoints) }
@@ -649,6 +736,7 @@ impl PreviewState {
         if track {
             ui.set_tracks_selected_tracklist_available(index.is_some_and(|i| desktop_tracklist::available(&self.tracks[i])));
             ui.set_tracks_selected_cleanup_available(index.is_some_and(|i| self.cleanup_allowed(self.tracks[i].id)));
+            ui.set_tracks_selected_simplify_available(self.simplification_selection().is_ok());
         }
         let id = index.map(|i| if track { self.tracks[i].id } else { self.waypoints[i].id });
         let index = index.and_then(|i| i32::try_from(i).ok()).unwrap_or(-1);
@@ -935,16 +1023,125 @@ impl PreviewState {
 
     // Do not allocate an ID belonging to a managed slot, including an
     // absent object in legacy session metadata. Reserve only on commit.
-    fn next_waypoint_id(&self) -> Option<(u64,u64)> {
+    fn next_local_object_id(&self) -> Option<(u64,u64)> {
         let next = self.session_metadata.as_ref().and_then(|s|
             s.sync_track_slots.keys().chain(s.sync_waypoint_slots.keys()).copied().max())
             .map_or(self.next_id, |id| self.next_id.max(id.saturating_add(1)));
         next_object_id(next, &self.tracks, &self.waypoints)
     }
 
+    fn drawing_target_current(&self, target: &Arc<Track>) -> bool {
+        target.area.is_none() && !matches!(&target.source, FileSource::Synced { .. })
+            && !self.tracklist_slot_protected(target.id)
+            && self.tracks.iter().any(|t| Arc::ptr_eq(t,target))
+    }
+
+    fn drawing_target(&self, shift: bool) -> Result<Option<Arc<Track>>,DrawError> {
+        if !shift || self.selection.tracks.len()!=1 {return Ok(None);}
+        let id=*self.selection.tracks.iter().next().unwrap();
+        let target=self.tracks.iter().find(|t|t.id==id).cloned().ok_or(DrawError::Stale)?;
+        if !self.drawing_target_current(&target) {return Err(DrawError::Protected);}
+        Ok(Some(target))
+    }
+
+    fn clear_drawing_selection(&mut self) {
+        self.selection=Selection::default();
+        self.last_track_clicked=None; self.last_waypoint_clicked=None;
+        self.tracklist.reset_anchor();
+        self.sidebar_double_click.reset();
+    }
+
+    fn add_drawing_point(&mut self, point: (f64,f64), shift: bool) -> Result<(),DrawError> {
+        if !desktop_drawing::Draft::valid_point(point) {return Err(DrawError::Invalid);}
+        if self.drawing.is_none() {
+            let target=self.drawing_target(shift)?;
+            if target.is_none() {
+                // Match Iced: a fresh non-append draft replaces the old
+                // selection on its first point, not at tool activation.
+                self.clear_drawing_selection();
+            }
+            self.drawing=Some(desktop_drawing::Draft::new(target));
+        }
+        if self.drawing.as_ref().is_some_and(|d|d.freehand || d.target.as_ref().is_some_and(|t|!self.drawing_target_current(t))) {
+            self.drawing=None; return Err(DrawError::Stale);
+        }
+        self.drawing.as_mut().unwrap().points.push(point);
+        Ok(())
+    }
+
+    fn start_freehand(&mut self, point:(f64,f64), shift:bool)->Result<(),DrawError> {
+        if !desktop_drawing::Draft::valid_point(point) {return Err(DrawError::Invalid);}
+        if self.drawing.is_some() {return Err(DrawError::Stale);}
+        // Iced rejects Shift + Area even at press, but chooses the actual
+        // continuation target only on the first accepted move.
+        if shift && self.selection.tracks.len()==1 && self.tracks.iter().any(|t|
+            self.selection.tracks.contains(&t.id) && t.area.is_some()) {return Err(DrawError::Protected);}
+        self.drawing=Some(desktop_drawing::Draft::start_freehand(point));
+        Ok(())
+    }
+
+    fn sample_freehand(&mut self,v:Viewport,c:Camera,screen:(f64,f64),shift:bool)->Result<bool,DrawError> {
+        let draft=self.drawing.as_ref().filter(|d|d.freehand).ok_or(DrawError::Stale)?;
+        if draft.target.as_ref().is_some_and(|t|!self.drawing_target_current(t)) {
+            self.drawing=None; return Err(DrawError::Stale);
+        }
+        if !draft.should_sample(v,c,screen) {return Ok(false);}
+        let Some((lat,lon))=desktop_context::map_coordinates(v,c,screen) else {return Ok(false);};
+        if draft.points.len()==1 {
+            let target=match self.drawing_target(shift) {
+                Ok(target)=>target,
+                Err(error)=>{self.drawing=None; return Err(error);}
+            };
+            // Legacy Freehand differs from DrawTrack for Shift with multiple
+            // objects: leave selection intact unless Shift is not held.
+            if !shift {self.clear_drawing_selection();}
+            let draft=self.drawing.as_mut().unwrap();
+            if let Some(t)=&target {draft.color=t.props.line_color;}
+            draft.target=target;
+        }
+        self.drawing.as_mut().unwrap().points.push((lon,lat));
+        Ok(true)
+    }
+
+    fn finish_drawing(&mut self, english: bool, tolerance_m: f64) -> Result<(u64,bool,usize),DrawError> {
+        let draft=self.drawing.take().ok_or(DrawError::Invalid)?;
+        if draft.points.len()<2 {return Err(DrawError::TooShort);}
+        let points=draft.prepared_points(tolerance_m).ok_or(DrawError::Invalid)?;
+        let count=points.len();
+        if self.tracks.len()!=self.track_centers.len() {return Err(DrawError::Stale);}
+        // Prepare the entire candidate and resolve ID before changing history.
+        let append=draft.target.is_some();
+        let (track,index,next)=if let Some(target)=draft.target {
+            if !self.drawing_target_current(&target) {return Err(DrawError::Stale);}
+            let index=self.tracks.iter().position(|t|Arc::ptr_eq(t,&target)).ok_or(DrawError::Stale)?;
+            let mut track=target.as_ref().clone();
+            append_drawn_points(&mut track,points);
+            (track,Some(index),self.next_id)
+        } else {
+            let (id,next)=self.next_local_object_id().ok_or(DrawError::IdExhausted)?;
+            let name=format!("{} #{id}",if english {"New track"} else {"Новый трек"});
+            (new_drawn_track(id,name,draft.color,points),None,next)
+        };
+        let center=center_of(track.segments.iter().flat_map(|seg|seg.points.iter()).map(|p|(p.lat,p.lon)));
+        let id=track.id;
+        let before=self.history_snapshot(if draft.freehand {"track-freehand"} else {"track-draw"});
+        if let Some(index)=index {
+            self.tracks[index]=Arc::new(track); self.track_centers[index]=center;
+            self.selection.points.retain(|&(t,_,_)|t!=id);
+        } else {
+            self.tracks.push(Arc::new(track)); self.track_centers.push(center);
+            self.next_id=next;
+            self.selection.tracks.clear(); self.selection.tracks.insert(id);
+        }
+        self.last_track_clicked=None; self.last_waypoint_clicked=None;
+        self.sidebar_double_click.reset();
+        self.record_history(before);
+        Ok((id,append,count))
+    }
+
     fn new_waypoint(&self, lat: f64, lon: f64, name: impl FnOnce(u64) -> String) -> Option<Arc<Waypoint>> {
         if !(lat.abs() <= 90.0 && lon.abs() <= 180.0) { return None; }
-        let (id, _) = self.next_waypoint_id()?;
+        let (id, _) = self.next_local_object_id()?;
         Some(Arc::new(new_user_waypoint(id, name(id), lon, lat)))
     }
 
@@ -953,7 +1150,7 @@ impl PreviewState {
     }
 
     fn insert_waypoint_with_history(&mut self, waypoint: Arc<Waypoint>, select: bool, label: &str) -> bool {
-        let Some((id, next)) = self.next_waypoint_id() else { return false; };
+        let Some((id, next)) = self.next_local_object_id() else { return false; };
         if waypoint.id != id || !matches!(&waypoint.source, FileSource::New)
             || !(waypoint.lat.abs() <= 90.0 && waypoint.lon.abs() <= 180.0)
             || self.waypoints.len() != self.waypoint_centers.len() { return false; }
@@ -1093,6 +1290,19 @@ impl PreviewState {
         self.waypoint_labels.update(&self.waypoints, self.waypoint_edit.as_ref(), v, c);
         self.selection_layer.update(v,c);
         self.vertex_layer.update(&self.tracklist,&self.tracks,v,c);
+        // Never carry an append draft into a replaced/edited source track.
+        let stale=self.drawing.as_ref().and_then(|d|d.target.as_ref()).is_some_and(|t|!self.drawing_target_current(t));
+        let wrong_tool=self.drawing.as_ref().is_some_and(|d| if d.freehand {
+            ui.get_map_tool()!=5 || !ui.get_freehand_pressed() || tracklist_busy(ui)
+        } else {ui.get_map_tool()!=4});
+        if stale || wrong_tool {
+            self.drawing=None;
+            if stale {ui.set_object_action_status(DrawError::Stale.text(ui.get_english()).into());}
+        }
+        if let Some(draft)=&self.drawing {
+            let cursor=(!tracklist_busy(ui) && ui.get_draw_cursor_visible()).then(||(f64::from(ui.get_map_mouse_x()),f64::from(ui.get_map_mouse_y())));
+            self.drawing_layer.update(ui,draft,v,c,cursor);
+        } else if ui.get_draw_active() {self.drawing_layer.clear(ui);}
         if self.rebuild_after.is_some() || self.pending_overlay.is_some() {
             if let Some(overlay) = self.overlay.as_mut() { overlay.reproject_held(v,c); }
             if let Some(deadline) = self.rebuild_after {
@@ -1255,6 +1465,9 @@ fn history_label(label: &str, english: bool) -> &str {
         ("copy", true) => "Copy track", ("copy", false) => "Копирование трека",
         ("remove", true) => "Remove objects", ("remove", false) => "Удаление объектов",
         ("track-properties", true) => "Track properties", ("track-properties", false) => "Свойства трека",
+        ("track-draw", true) => "Draw track", ("track-draw", false) => "Нарисовать трек",
+        ("track-freehand", true) => "Freehand", ("track-freehand", false) => "Свободное рисование",
+        ("track-simplify", true) => "Simplify tracks", ("track-simplify", false) => "Упрощение треков",
         ("waypoint-create", true) => "Create waypoint", ("waypoint-create", false) => "Создание точки",
         ("waypoint-project", true) => "Project waypoint", ("waypoint-project", false) => "Проекция WPT",
         ("waypoint-properties", true) => "Waypoint properties", ("waypoint-properties", false) => "Свойства точки",
@@ -1346,6 +1559,8 @@ fn delete_objects(ui: &DesktopWindow, state: &RefCell<PreviewState>, tracks: Has
 fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut PreviewState, grids: &mut GridDisplay) -> Camera {
     // IDs may repeat across sessions; never retain a table from the old one.
     state.tracklist.close();
+    state.drawing=None;
+    state.drawing_layer.clear(ui);
     if state.waypoint_edit.take().is_some() {
         ui.set_prop_active(false);
         ui.set_prop_waypoint(false);
@@ -1443,6 +1658,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_dark_mode(prefs.dark);
     ui.set_sidebar_visible(prefs.sidebar_visible);
     ui.set_sidebar_width(prefs.sidebar_width);
+    ui.set_simplify_tenths((prefs.simplify_tolerance_m * 10.0).round() as f32);
     ui.window().set_size(LogicalSize::new(prefs.window_width, prefs.window_height));
     ui.window().set_maximized(prefs.maximized);
 
@@ -1854,6 +2070,120 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Ok(mut state) = state.try_borrow_mut() { open_new_waypoint(&ui,&mut state,c,lat,lon,false); }
         });
     }
+    // Iced records DrawTrack vertices on press, not motion. The gesture is
+    // routed once by Slint; the f64 geographic point is captured immediately.
+    {
+        let state=preview_state.clone(); let camera=camera.clone(); let weak=ui.as_weak();
+        ui.on_draw_point(move |x,y,shift| {
+            let Some(ui)=weak.upgrade() else {return false;};
+            if ui.get_map_tool()!=4 || tracklist_busy(&ui) {return false;}
+            let Some(v)=viewport(&ui) else {return false;};
+            let p=(f64::from(x),f64::from(y));
+            if !(p.0>=0.0 && p.0<v.w && p.1>=0.0 && p.1<v.h) {return false;}
+            let c=camera.get();
+            let Some((lat,lon))=desktop_context::map_coordinates(v,c,p) else {return false;};
+            let Ok(mut state)=state.try_borrow_mut() else {return false;};
+            let first=state.drawing.is_none();
+            match state.add_drawing_point((lon,lat),shift) {
+                Ok(())=>{
+                    if first {state.publish_selection();state.publish_list_controls(&ui,true);state.publish_list_controls(&ui,false);state.publish_tracklist_edit_controls(&ui);}
+                    ui.set_draw_active(true);
+                    ui.set_object_action_status("".into());
+                    true
+                }
+                Err(error)=>{
+                    if state.drawing.is_none() {state.drawing_layer.clear(&ui);}
+                    ui.set_object_action_status(error.text(ui.get_english()).into()); false
+                }
+            }
+        });
+    }
+    // Freehand captures motion only while its own left-button gesture is
+    // active. No cursor timer may invent fixes or commit a lost grab.
+    {
+        let state=preview_state.clone(); let camera=camera.clone(); let weak=ui.as_weak();
+        ui.on_freehand_start(move |x,y,shift| {
+            let Some(ui)=weak.upgrade() else {return false;};
+            if ui.get_map_tool()!=5 || tracklist_busy(&ui) {return false;}
+            let Some(v)=viewport(&ui) else {return false;};
+            let p=(f64::from(x),f64::from(y));
+            if !(p.0>=0.0 && p.0<v.w && p.1>=0.0 && p.1<v.h) {return false;}
+            let Some((lat,lon))=desktop_context::map_coordinates(v,camera.get(),p) else {return false;};
+            let Ok(mut state)=state.try_borrow_mut() else {return false;};
+            match state.start_freehand((lon,lat),shift) {
+                Ok(())=>{
+                    ui.set_draw_active(true); ui.set_object_action_status("".into()); true
+                }
+                Err(error)=>{ui.set_object_action_status(error.text(ui.get_english()).into()); false}
+            }
+        });
+    }
+    {
+        let state=preview_state.clone(); let camera=camera.clone(); let weak=ui.as_weak();
+        ui.on_freehand_move(move |x,y,shift| {
+            let Some(ui)=weak.upgrade() else {return false;};
+            if ui.get_map_tool()!=5 || !ui.get_freehand_pressed() || tracklist_busy(&ui) {return false;}
+            let Some(v)=viewport(&ui) else {return false;};
+            let p=(f64::from(x),f64::from(y));
+            if !(p.0>=0.0 && p.0<v.w && p.1>=0.0 && p.1<v.h) {return true;}
+            let Ok(mut state)=state.try_borrow_mut() else {return false;};
+            let first=state.drawing.as_ref().is_some_and(|d|d.points.len()==1);
+            match state.sample_freehand(v,camera.get(),p,shift) {
+                Ok(added)=>{
+                    if added && first {state.publish_selection();state.publish_list_controls(&ui,true);state.publish_list_controls(&ui,false);state.publish_tracklist_edit_controls(&ui);}
+                    true
+                }
+                Err(error)=>{
+                    state.drawing=None; state.drawing_layer.clear(&ui);
+                    ui.set_object_action_status(error.text(ui.get_english()).into()); false
+                }
+            }
+        });
+    }
+    {
+        let state=preview_state.clone(); let weak=ui.as_weak(); let autosave=autosave.clone();
+        ui.on_draw_finish(move || {
+            let Some(ui)=weak.upgrade() else {return;};
+            if !matches!(ui.get_map_tool(),4|5) || tracklist_busy(&ui) {return;}
+            let Ok(mut state)=state.try_borrow_mut() else {return;};
+            let Some(draft)=&state.drawing else {return;};
+            let (freehand,raw)=(draft.freehand,draft.points.len());
+            if freehand!=(ui.get_map_tool()==5) {return;}
+            let result=state.finish_drawing(ui.get_english(), slider_simplify_tolerance(ui.get_simplify_tenths()));
+            state.drawing_layer.clear(&ui);
+            match result {
+                Ok((_id,append,count))=>{
+                    state.sync_tracklist(&ui);
+                    state.publish_selection();
+                    state.publish_list(&ui,true); state.publish_list(&ui,false);
+                    state.invalidate_geometry(&ui);
+                    ui.set_import_dirty(true); ui.set_session_save_status("".into()); autosave.borrow_mut().request_soon();
+                    let message=if freehand {match (ui.get_english(),append) {
+                        (true,true)=>format!("Freehand: added {count} points (simplified {raw} → {count})"),
+                        (false,true)=>format!("Freehand: добавлено {count} точек (упрощено {raw} → {count})"),
+                        (true,false)=>format!("Freehand: track created (simplified {raw} → {count})"),
+                        (false,false)=>format!("Freehand: создан трек (упрощено {raw} → {count})"),
+                    }} else {match (ui.get_english(),append) {
+                        (true,true)=>format!("Added {count} points to track"), (false,true)=>format!("Добавлено {count} точек к треку"),
+                        (true,false)=>format!("New track created ({count} points)"), (false,false)=>format!("Создан новый трек ({count} точек)"),
+                    }};
+                    ui.set_object_action_status(message.into());
+                }
+                Err(error)=>ui.set_object_action_status(error.text(ui.get_english()).into()),
+            }
+        });
+    }
+    {
+        let state=preview_state.clone(); let weak=ui.as_weak();
+        ui.on_draw_cancel(move || {
+            let Some(ui)=weak.upgrade() else {return;};
+            let Ok(mut state)=state.try_borrow_mut() else {return;};
+            if state.drawing.take().is_some() {
+                state.drawing_layer.clear(&ui);
+                ui.set_object_action_status(if ui.get_english(){"Creation canceled"}else{"Рисование отменено"}.into());
+            }
+        });
+    }
     // The press chooses between a vertex click and a marquee candidate,
     // without modifying selection. A press on a vertex is reserved for
     // later D6.7 geometry dragging; Alt bypasses that hit classification.
@@ -1944,6 +2274,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             state.publish_list_controls(&ui,false);
             for (track,row) in [(true,track_row),(false,waypoint_row)] {
                 if let Some(row) = row { ui.invoke_reveal_search_object(track,row); }
+            }
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        let autosave = autosave.clone();
+        ui.on_simplify_selected(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if tracklist_busy(&ui) { return; }
+            let Ok(mut state) = state.try_borrow_mut() else { return; };
+            if state.drawing.is_some() { return; }
+            let tolerance_m = slider_simplify_tolerance(ui.get_simplify_tenths());
+            match state.apply_simplification(tolerance_m) {
+                Ok((tracks, original, retained)) => {
+                    state.sync_tracklist(&ui);
+                    state.publish_selection();
+                    state.publish_list(&ui, true);
+                    state.publish_list(&ui, false);
+                    state.invalidate_geometry(&ui);
+                    ui.set_import_dirty(true);
+                    ui.set_session_save_status("".into());
+                    autosave.borrow_mut().request_soon();
+                    let message = if ui.get_english() {
+                        format!("Simplified {tracks} track(s) ({tolerance_m:.1} m): {original} → {retained} points")
+                    } else {
+                        format!("Упрощено треков: {tracks} ({tolerance_m:.1} м), точек: {original} → {retained}")
+                    };
+                    ui.set_object_action_status(message.into());
+                }
+                Err(error) => ui.set_object_action_status(tracklist_edit_error(error, ui.get_english()).into()),
             }
         });
     }
@@ -2309,6 +2670,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Ok(mut state) = state.try_borrow_mut() else { return; };
             match state.history_step(redo) {
                 Ok(Some(label)) => {
+                    state.drawing_layer.clear(&ui);
                     state.sync_tracklist(&ui);
                     state.publish_list(&ui, true);
                     state.publish_list(&ui, false);
@@ -2390,7 +2752,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let mut state = state.borrow_mut();
             let Some(track) = usize::try_from(index).ok().and_then(|i| state.tracks.get(i)).cloned() else { return; };
-            let edit = desktop_properties::TrackEdit::new(track);
+            let managed_slot=state.tracklist_slot_protected(track.id);
+            let edit = desktop_properties::TrackEdit::new(track).with_managed_slot(managed_slot);
             edit.publish(&ui, None);
             ui.set_prop_waypoint(false);
             ui.set_prop_fill_page(false);
@@ -2409,6 +2772,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if ui.get_prop_saving() { return; }
             ui.set_prop_save_error("".into());
             let mut state = state.borrow_mut();
+            if state.track_edit.as_ref().is_some_and(|edit| state.tracklist_slot_protected(edit.id())) { return; }
             let Some(edit) = state.track_edit.as_mut() else { return; };
             let old_style = edit.render_style();
             let accepted = desktop_properties::input(field, value.as_str()).is_some_and(|input| edit.edit(input));
@@ -2434,7 +2798,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(edit) = state.track_edit.take() else { return; };
             let redraw_on_discard = edit.visual_change();
             let before = apply.then(|| state.history_snapshot("track-properties"));
-            if apply && edit.commit(&mut state.tracks) {
+            if apply && !state.tracklist_slot_protected(edit.id()) && edit.commit(&mut state.tracks) {
                 if let Some(before) = before { state.record_history(before); }
                 state.publish_list(&ui, true);
                 ui.set_import_dirty(true);
@@ -2458,7 +2822,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || !ui.get_prop_error().is_empty() { return; }
             let snapshot = {
                 let state = state.borrow();
-                state.track_edit.as_ref().and_then(|edit| edit.save_snapshot(&state.tracks))
+                state.track_edit.as_ref().filter(|edit| !state.tracklist_slot_protected(edit.id()))
+                    .and_then(|edit| edit.save_snapshot(&state.tracks))
             };
             let Some(snapshot) = snapshot else { return; };
             let directory = export_kit.borrow().as_ref().and_then(|kit| {
@@ -2932,7 +3297,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match result {
                     Ok(desktop_export::TrackSaveResult { path, result: Ok(()) }) => {
                         let before = state.history_snapshot("track-properties");
-                        let committed = state.track_edit.take().is_some_and(|edit| edit.commit_saved(&mut state.tracks));
+                        let committed = state.track_edit.take().is_some_and(|edit| {
+                            !state.tracklist_slot_protected(edit.id()) && edit.commit_saved(&mut state.tracks)
+                        });
                         if committed {
                             // commit_saved preserves Arc identity on a no-op save.
                             if before.tracks.iter().zip(&state.tracks).any(|(a, b)| !Arc::ptr_eq(a, b)) {
@@ -3116,6 +3483,262 @@ mod tests {
         state.track_centers = vec![None; 2];
         state.next_id = 3;
         state
+    }
+
+    #[test]
+    fn drawing_new_track_is_transient_and_commits_one_history_entry() {
+        let mut state=history_fixture();
+        state.selection.tracks.insert(1);
+        let a=(82.987654321,55.123456789); let b=(82.998765432,55.124567891);
+        state.add_drawing_point(a,false).unwrap();
+        assert!(state.selection.tracks.is_empty());
+        assert_eq!(state.tracks.len(),2); assert_eq!(state.next_id,3);
+        assert!(state.undo_stack.is_empty());
+        // A one-point draft cannot consume an ID or create history.
+        assert_eq!(state.finish_drawing(true, DEFAULT_TOLERANCE_M),Err(DrawError::TooShort));
+        state.add_drawing_point(a,false).unwrap(); state.add_drawing_point(b,false).unwrap();
+        assert_eq!(state.history_snapshot("draft").tracks.len(),2);
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false};
+        let saved=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        assert_eq!(saved.tracks.len(),2); assert_eq!(saved.next_id,3);
+        let color=state.drawing.as_ref().unwrap().color;
+        assert!(!foxy_core::track_style::exclusive_track_color(color));
+        assert_eq!(state.finish_drawing(true, DEFAULT_TOLERANCE_M),Ok((3,false,2)));
+        let t=state.tracks.last().unwrap();
+        assert_eq!(t.name,"New track #3"); assert_eq!(t.props.description,t.name);
+        assert_eq!(t.props.line_color,color); assert_eq!(t.color,color);
+        assert!(t.visible && t.area.is_none() && !t.needs_simplification);
+        assert!(matches!(&t.source,FileSource::New));
+        assert_eq!(t.cached_points,2); assert!(t.cached_distance_m>0.0);
+        assert_eq!((t.segments[0].points[0].lon,t.segments[0].points[0].lat),a);
+        assert_eq!((t.segments[0].points[1].lon,t.segments[0].points[1].lat),b);
+        assert_eq!(state.selection.tracks,HashSet::from([3]));
+        assert_eq!(state.undo_stack.len(),1);
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("track-draw"));
+        assert_eq!(state.tracks.len(),2);
+        assert_eq!(state.history_step(true).unwrap().as_deref(),Some("track-draw"));
+        assert_eq!(state.tracks.len(),3); assert_eq!(state.tracks[2].id,3);
+        state.add_drawing_point(a,false).unwrap(); state.drawing.take();
+        assert_eq!(state.tracks.len(),3); assert_eq!(state.next_id,4);
+        assert_eq!(state.undo_stack.len(),1);
+    }
+
+    #[test]
+    fn drawing_append_preserves_source_segments_and_clears_legacy_time_height_only() {
+        use foxy_core::domain::{TrackPoint,TrackSegment,recompute_track_stats};
+        let mut state=history_fixture();
+        let fix=TrackPoint {lon:82.0,lat:55.0,ele:Some(123.0),time:Some(456.0),hdop:Some(0.9),speed_m_s:Some(2.0)};
+        let track=Arc::make_mut(&mut state.tracks[0]);
+        track.segments=vec![TrackSegment {points:vec![fix.clone()]},TrackSegment {points:vec![fix]}].into();
+        recompute_track_stats(track);
+        let original=state.tracks[0].clone();
+        state.selection.tracks.insert(1);
+        state.selection.points.insert((1,0,0)); state.selection.points.insert((2,0,0));
+        let a=(82.1,55.1); let b=(82.2,55.2);
+        state.add_drawing_point(a,true).unwrap(); state.add_drawing_point(b,false).unwrap();
+        assert_eq!(state.drawing.as_ref().unwrap().color,original.props.line_color);
+        assert!(Arc::ptr_eq(&state.tracks[0],&original));
+        assert_eq!(state.finish_drawing(true, DEFAULT_TOLERANCE_M),Ok((1,true,2)));
+        let track=&state.tracks[0];
+        assert_eq!(track.id,original.id); assert_eq!(track.name,original.name);
+        assert_eq!(track.props,original.props); assert_eq!(track.source,original.source);
+        assert_eq!(track.segments.len(),2); assert_eq!(track.segments[0].points.len(),1);
+        assert_eq!(track.segments[1].points.len(),3);
+        for p in [&track.segments[0].points[0],&track.segments[1].points[0]] {
+            assert_eq!(p.ele,None); assert_eq!(p.time,None);
+            assert_eq!(p.hdop,Some(0.9)); assert_eq!(p.speed_m_s,Some(2.0));
+        }
+        assert_eq!(track.segments[1].points[1].time,None);
+        assert_eq!(original.segments[0].points[0].ele,Some(123.0));
+        assert_eq!(track.cached_points,4); assert_eq!(state.next_id,3);
+        assert!(state.selection.points.contains(&(2,0,0)));
+        assert!(!state.selection.points.contains(&(1,0,0)));
+        assert_eq!(state.undo_stack.len(),1);
+        state.history_step(false).unwrap();
+        assert_eq!(state.tracks[0].segments[0].points[0].time,Some(456.0));
+        assert_eq!(state.tracks[0].cached_points,2);
+    }
+
+    #[test]
+    fn drawing_rejects_protected_stale_and_exhausted_targets_without_history() {
+        let mut state=history_fixture();
+        state.selection.tracks.insert(1);
+        let a=(82.1,55.1); let b=(82.2,55.2);
+        Arc::make_mut(&mut state.tracks[0]).source=FileSource::Synced {path:"remote.plt".into()};
+        assert_eq!(state.add_drawing_point(a,true),Err(DrawError::Protected));
+        assert!(state.drawing.is_none());
+        Arc::make_mut(&mut state.tracks[0]).source=FileSource::New;
+        Arc::make_mut(&mut state.tracks[0]).area=Some(foxy_core::domain::AreaKind::Polygon);
+        assert_eq!(state.add_drawing_point(a,true),Err(DrawError::Protected));
+        Arc::make_mut(&mut state.tracks[0]).area=None;
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false};
+        let mut metadata=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(1,0);
+        state.session_metadata=Some(metadata);
+        assert_eq!(state.add_drawing_point(a,true),Err(DrawError::Protected));
+        state.session_metadata=None;
+        state.add_drawing_point(a,true).unwrap(); state.add_drawing_point(b,true).unwrap();
+        Arc::make_mut(&mut state.tracks[0]).name="Changed".into();
+        assert_eq!(state.finish_drawing(true, DEFAULT_TOLERANCE_M),Err(DrawError::Stale));
+        assert_eq!(state.add_drawing_point((f64::NAN,0.0),false),Err(DrawError::Invalid));
+        state.next_id=u64::MAX;
+        state.add_drawing_point(a,false).unwrap(); state.add_drawing_point(b,false).unwrap();
+        assert_eq!(state.finish_drawing(true, DEFAULT_TOLERANCE_M),Err(DrawError::IdExhausted));
+        assert_eq!(state.tracks.len(),2); assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn configurable_tolerance_is_used_by_both_freehand_and_explicit_filter() {
+        let raw = [(0.0,0.0), (0.00005,0.000027), (0.0001,0.0)];
+        for (tolerance, expected) in [(0.1,3), (10.0,2)] {
+            let mut state = history_fixture();
+            // Same source fixes, no dependency on GUI event sampling.
+            let mut draft = desktop_drawing::Draft::start_freehand(raw[0]);
+            draft.points.extend_from_slice(&raw[1..]);
+            state.drawing = Some(draft);
+            let (_,_,retained) = state.finish_drawing(true,tolerance).unwrap();
+            assert_eq!(retained,expected);
+            let freehand: Vec<_> = state.tracks[2].segments[0].points.iter().map(|p| (p.lon,p.lat)).collect();
+            let mut state = history_fixture();
+            let track = Arc::make_mut(&mut state.tracks[0]);
+            track.segments = vec![foxy_core::domain::TrackSegment {points: raw.iter().map(|&(lon,lat)|
+                foxy_core::domain::TrackPoint {lon,lat,ele:None,time:None,hdop:None,speed_m_s:None}).collect()}].into();
+            foxy_core::domain::recompute_track_stats(track);
+            state.selection.tracks.insert(1);
+            assert_eq!(state.apply_simplification(tolerance),Ok((1,3,expected)));
+            let filtered: Vec<_> = state.tracks[0].segments[0].points.iter().map(|p| (p.lon,p.lat)).collect();
+            assert_eq!(filtered,freehand);
+            assert_eq!(filtered.first(),Some(&raw[0]));
+            assert_eq!(filtered.last(),Some(&raw[2]));
+        }
+    }
+
+    #[test]
+    fn freehand_samples_logical_pixels_and_short_click_keeps_selection() {
+        let c=Camera::from_lat_lon(0.0,0.0,0.0).unwrap();
+        for dpi in [1.0,1.25,2.0] {
+            let v=Viewport::new(200.0,200.0,dpi).unwrap();
+            let mut state=history_fixture();
+            state.selection.tracks.insert(1);
+            state.start_freehand((0.0,0.0),false).unwrap();
+            assert_eq!(state.sample_freehand(v,c,(101.0,100.0),false),Ok(false));
+            assert_eq!(state.sample_freehand(v,c,(102.99,100.0),false),Ok(false));
+            assert_eq!(state.selection.tracks,HashSet::from([1]));
+            assert_eq!(state.finish_drawing(true, DEFAULT_TOLERANCE_M),Err(DrawError::TooShort));
+            assert_eq!(state.next_id,3); assert!(state.undo_stack.is_empty());
+            state.start_freehand((0.0,0.0),false).unwrap();
+            assert_eq!(state.sample_freehand(v,c,(103.0,100.0),false),Ok(true));
+            assert!(state.selection.tracks.is_empty());
+            assert_eq!(state.sample_freehand(v,c,(105.0,100.0),false),Ok(false));
+            assert_eq!(state.drawing.as_ref().unwrap().points.len(),2);
+            state.drawing.take();
+            assert_eq!(state.tracks.len(),2); assert_eq!(state.next_id,3);
+            assert!(state.undo_stack.is_empty());
+        }
+    }
+
+    #[test]
+    fn freehand_simplifies_only_on_finish_and_commits_original_endpoints() {
+        let v=Viewport::new(800.0,600.0,1.25).unwrap();
+        let c=Camera::from_lat_lon(0.0,0.0,18.0).unwrap();
+        let mut state=history_fixture();
+        state.start_freehand((0.0,0.0),false).unwrap();
+        for x in [404.0,408.0,412.0] {
+            assert_eq!(state.sample_freehand(v,c,(x,300.0),false),Ok(true));
+        }
+        let raw=state.drawing.as_ref().unwrap().points.clone();
+        assert_eq!(raw.len(),4); assert_eq!(state.next_id,3);
+        assert_eq!(state.history_snapshot("draft").tracks.len(),2);
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false};
+        assert_eq!(desktop_session::snapshot(&state,c,flags,None,None).unwrap().tracks.len(),2);
+        assert_eq!(state.finish_drawing(true, DEFAULT_TOLERANCE_M),Ok((3,false,2)));
+        let track=&state.tracks[2];
+        assert_eq!(track.cached_points,2); assert_eq!(track.segments.len(),1);
+        let fixes=&track.segments[0].points;
+        assert_eq!((fixes[0].lon,fixes[0].lat),raw[0]);
+        assert_eq!((fixes[1].lon,fixes[1].lat),raw[3]);
+        assert!(fixes.iter().all(|p|p.ele.is_none() && p.time.is_none() && p.hdop.is_none() && p.speed_m_s.is_none()));
+        assert!(!track.needs_simplification);
+        assert_eq!(state.undo_stack.len(),1);
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("track-freehand"));
+        assert_eq!(state.tracks.len(),2);
+        assert_eq!(state.history_step(true).unwrap().as_deref(),Some("track-freehand"));
+        assert_eq!(state.tracks[2].cached_points,2);
+    }
+
+    #[test]
+    fn freehand_shift_is_resolved_on_first_sample_and_append_is_one_transaction() {
+        use foxy_core::domain::{TrackPoint,TrackSegment,recompute_track_stats};
+        let v=Viewport::new(800.0,600.0,1.0).unwrap();
+        let c=Camera::from_lat_lon(0.0,0.0,16.0).unwrap();
+        let mut state=history_fixture();
+        let fix=TrackPoint {lon:-0.01,lat:0.0,ele:Some(12.0),time:Some(123.0),hdop:Some(0.8),speed_m_s:Some(2.0)};
+        let track=Arc::make_mut(&mut state.tracks[0]);
+        track.segments=vec![TrackSegment {points:vec![fix.clone()]},TrackSegment {points:vec![fix]}].into();
+        track.props.line_color=[30,120,190]; recompute_track_stats(track);
+        let original=state.tracks[0].clone();
+        state.selection.tracks.insert(1);
+        state.start_freehand((0.0,0.0),false).unwrap();
+        assert!(state.drawing.as_ref().unwrap().target.is_none());
+        assert_eq!(state.sample_freehand(v,c,(402.0,300.0),false),Ok(false));
+        assert_eq!(state.sample_freehand(v,c,(405.0,300.0),true),Ok(true));
+        assert!(Arc::ptr_eq(state.drawing.as_ref().unwrap().target.as_ref().unwrap(),&original));
+        assert_eq!(state.drawing.as_ref().unwrap().color,original.props.line_color);
+        assert_eq!(state.sample_freehand(v,c,(410.0,300.0),false),Ok(true));
+        assert!(Arc::ptr_eq(&state.tracks[0],&original));
+        assert_eq!(state.finish_drawing(true, DEFAULT_TOLERANCE_M),Ok((1,true,2)));
+        let track=&state.tracks[0];
+        assert_eq!(track.id,original.id); assert_eq!(track.props,original.props);
+        assert_eq!(track.source,original.source);
+        assert_eq!(track.segments[0].points.len(),1); assert_eq!(track.segments[1].points.len(),3);
+        assert_eq!(track.segments[0].points[0].ele,None); assert_eq!(track.segments[0].points[0].time,None);
+        assert_eq!(track.segments[0].points[0].hdop,Some(0.8));
+        assert_eq!(track.segments[0].points[0].speed_m_s,Some(2.0));
+        assert_eq!(state.undo_stack.len(),1); assert_eq!(state.next_id,3);
+        state.history_step(false).unwrap(); assert_eq!(state.tracks[0].segments[0].points[0].ele,Some(12.0));
+        assert_eq!(state.tracks[0].segments[0].points[0].time,Some(123.0));
+        // Shift released before the first actual move creates a new track.
+        state.selection.tracks.insert(1);
+        state.start_freehand((0.0,0.0),true).unwrap();
+        assert_eq!(state.sample_freehand(v,c,(405.0,300.0),false),Ok(true));
+        assert!(state.drawing.as_ref().unwrap().target.is_none());
+        assert!(state.selection.tracks.is_empty());
+        state.drawing.take();
+        // Iced keeps selection on a Shift stroke with multiple tracks.
+        state.selection.tracks.extend([1,2]);
+        state.start_freehand((0.0,0.0),true).unwrap();
+        assert_eq!(state.sample_freehand(v,c,(405.0,300.0),true),Ok(true));
+        assert_eq!(state.selection.tracks,HashSet::from([1,2]));
+        assert!(state.drawing.as_ref().unwrap().target.is_none());
+    }
+
+    #[test]
+    fn freehand_protected_area_and_stale_target_never_commit() {
+        let v=Viewport::new(800.0,600.0,1.0).unwrap();
+        let c=Camera::from_lat_lon(0.0,0.0,16.0).unwrap();
+        let mut state=history_fixture();
+        state.selection.tracks.insert(1);
+        Arc::make_mut(&mut state.tracks[0]).area=Some(foxy_core::domain::AreaKind::Polygon);
+        assert_eq!(state.start_freehand((0.0,0.0),true),Err(DrawError::Protected));
+        Arc::make_mut(&mut state.tracks[0]).area=None;
+        Arc::make_mut(&mut state.tracks[0]).source=FileSource::Synced {path:"remote.plt".into()};
+        state.start_freehand((0.0,0.0),false).unwrap();
+        assert_eq!(state.sample_freehand(v,c,(405.0,300.0),true),Err(DrawError::Protected));
+        assert!(state.drawing.is_none());
+        Arc::make_mut(&mut state.tracks[0]).source=FileSource::New;
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false};
+        let mut metadata=desktop_session::snapshot(&state,c,flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(1,0);
+        state.session_metadata=Some(metadata);
+        state.start_freehand((0.0,0.0),true).unwrap();
+        assert_eq!(state.sample_freehand(v,c,(405.0,300.0),true),Err(DrawError::Protected));
+        state.session_metadata=None;
+        state.start_freehand((0.0,0.0),true).unwrap();
+        assert_eq!(state.sample_freehand(v,c,(405.0,300.0),true),Ok(true));
+        Arc::make_mut(&mut state.tracks[0]).name="Changed".into();
+        assert_eq!(state.finish_drawing(true, DEFAULT_TOLERANCE_M),Err(DrawError::Stale));
+        assert!(state.drawing.is_none()); assert!(state.undo_stack.is_empty());
+        assert_eq!(state.tracks.len(),2); assert_eq!(state.next_id,3);
     }
 
     #[test]
@@ -3311,6 +3934,90 @@ mod tests {
         state.selection.tracks.extend([1,2]);
         state.selection.points.insert((2,0,0));
         state
+    }
+
+    #[test]
+    fn simplify_batch_preserves_metadata_segments_and_unrelated_selection() {
+        let mut state = tracklist_edit_fixture();
+        Arc::make_mut(&mut state.tracks[0]).needs_simplification = true;
+        Arc::make_mut(&mut state.tracks[1]).needs_simplification = true;
+        let mut other = state.tracks[1].as_ref().clone();
+        other.id = 3;
+        state.tracks.push(Arc::new(other));
+        state.track_centers.push(state.track_centers[1]);
+        state.next_id = 4;
+        state.selection.points.extend([(1,0,1),(3,0,0)]);
+        let originals = state.tracks.clone();
+        let selected = state.selection.tracks.clone();
+        assert_eq!(state.apply_simplification(DEFAULT_TOLERANCE_M),Ok((2,6,5)));
+        assert_eq!(state.selection.tracks,selected);
+        assert_eq!(state.selection.points,HashSet::from([(3,0,0)]));
+        assert_eq!(state.next_id,4);
+        assert_eq!(state.undo_stack.len(),1);
+        assert!(Arc::ptr_eq(&state.tracks[2],&originals[2]));
+        for i in [0,1] {
+            let original = &originals[i];
+            let track = &state.tracks[i];
+            assert_eq!(track.id,original.id);
+            assert_eq!(track.name,original.name);
+            assert_eq!(track.props.line_width,original.props.line_width);
+            assert_eq!(track.props.line_color,original.props.line_color);
+            assert_eq!(track.props.description,original.props.description);
+            assert!(matches!(&track.source,FileSource::File {path,..} if path == Path::new("original.plt")));
+            assert!(!track.needs_simplification);
+            assert_eq!(track.segments.len(),original.segments.len());
+            for (segment, old) in track.segments.iter().zip(original.segments.iter()) {
+                // Every retained fix (including its optional metadata) must
+                // be one of the source fixes, in the same segment and order.
+                let expected = [old.points.first().unwrap(),old.points.last().unwrap()];
+                for (j,p) in segment.points.iter().enumerate() {
+                    let q = expected[j];
+                    assert_eq!((p.lon,p.lat,p.ele,p.time,p.hdop,p.speed_m_s),
+                        (q.lon,q.lat,q.ele,q.time,q.hdop,q.speed_m_s));
+                }
+            }
+            assert_eq!(state.track_centers[i],center_of(track.segments.iter()
+                .flat_map(|seg|seg.points.iter()).map(|p|(p.lat,p.lon))));
+        }
+        assert_eq!(state.tracks[0].cached_points,4);
+        assert_eq!(state.tracks[1].cached_points,1);
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("track-simplify"));
+        assert_eq!(state.tracks[0].cached_points,5);
+        assert!(state.tracks[0].needs_simplification && state.tracks[1].needs_simplification);
+        assert_eq!(state.history_step(true).unwrap().as_deref(),Some("track-simplify"));
+        assert_eq!(state.tracks[0].cached_points,4);
+    }
+
+    #[test]
+    fn simplify_rejects_mixed_protected_area_stale_or_invalid_batches_atomically() {
+        use TrackListEditError::*;
+        let mut state = tracklist_edit_fixture();
+        let before = state.tracks.clone();
+        Arc::make_mut(&mut state.tracks[1]).area = Some(foxy_core::domain::AreaKind::Polygon);
+        assert_eq!(state.apply_simplification(2.2),Err(RequiresLine));
+        state.tracks[1] = before[1].clone();
+        Arc::make_mut(&mut state.tracks[1]).source = FileSource::Synced {path:"remote.plt".into()};
+        assert_eq!(state.apply_simplification(2.2),Err(ProtectedTrack));
+        state.tracks[1] = before[1].clone();
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false};
+        let mut metadata=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(2,0);
+        state.session_metadata=Some(metadata);
+        assert_eq!(state.apply_simplification(2.2),Err(ProtectedTrack));
+        state.session_metadata=None;
+        state.selection.tracks.insert(99);
+        assert_eq!(state.apply_simplification(2.2),Err(StaleGeometry));
+        state.selection.tracks.remove(&99);
+        for tolerance in [0.0,-1.0,10.1,f64::INFINITY,f64::NAN] {
+            assert_eq!(state.apply_simplification(tolerance),Err(InvalidSelection));
+        }
+        state.selection.tracks.clear();
+        assert_eq!(state.apply_simplification(2.2),Err(InvalidSelection));
+        assert!(Arc::ptr_eq(&state.tracks[0],&before[0]));
+        assert!(Arc::ptr_eq(&state.tracks[1],&before[1]));
+        assert_eq!(state.selection.points,HashSet::from([(2,0,0)]));
+        assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
+        assert_eq!(state.next_id,3);
     }
 
     #[test]
@@ -3873,8 +4580,24 @@ mod tests {
     #[test]
     fn prefs_clamp_and_ignore_invalid_values() {
         let prefs = Preferences::parse("language=en\ntheme=dark\nsidebar=hidden\nsidebar_width=999\nsidebar_width=NaN\nwindow_width=100\nwindow_height=99999\nmaximized=true\nunknown=x");
-        assert_eq!(prefs, Preferences { english: true, dark: true, sidebar_visible: false, sidebar_width: 999.0, window_width: 860.0, window_height: 8192.0, maximized: true });
+        assert_eq!(prefs, Preferences { english: true, dark: true, sidebar_visible: false, sidebar_width: 999.0, window_width: 860.0, window_height: 8192.0, maximized: true, simplify_tolerance_m: DEFAULT_TOLERANCE_M });
         assert_eq!(Preferences::parse("theme=invalid\nsidebar_width=inf\nwindow_width=NaN\nwindow_height=inf"), Preferences::default());
+    }
+
+    #[test]
+    fn simplify_preference_bounds_rounding_and_invalid_values() {
+        assert_eq!(Preferences::default().simplify_tolerance_m,DEFAULT_TOLERANCE_M);
+        for (value,expected) in [("0.1",0.1),("10",10.0),("6.66",6.7)] {
+            assert_eq!(Preferences::parse(&format!("simplify_tolerance_m={value}")).simplify_tolerance_m,expected);
+        }
+        for value in ["0","-1","0.09","10.01","NaN","inf","bad"] {
+            assert_eq!(Preferences::parse(&format!("simplify_tolerance_m={value}")).simplify_tolerance_m,DEFAULT_TOLERANCE_M);
+        }
+        assert_eq!(Preferences::parse("simplify_tolerance_m=7.1\nsimplify_tolerance_m=bad").simplify_tolerance_m,7.1);
+        assert_eq!(slider_simplify_tolerance(1.0),0.1);
+        assert_eq!(slider_simplify_tolerance(100.0),10.0);
+        assert_eq!(slider_simplify_tolerance(67.3),6.7);
+        assert_eq!(slider_simplify_tolerance(f32::NAN),DEFAULT_TOLERANCE_M);
     }
 
     #[test]
@@ -3891,7 +4614,7 @@ mod tests {
         let sentinel = other.join("session.foxy");
         std::fs::write(&sentinel, b"untouched").unwrap();
         let profile = temp.path().join("foxy-slint-dev");
-        let prefs = Preferences { english: true, dark: true, sidebar_visible: false, sidebar_width: 950.0, window_width: 1536.0, window_height: 920.0, maximized: true };
+        let prefs = Preferences { english: true, dark: true, sidebar_visible: false, sidebar_width: 950.0, window_width: 1536.0, window_height: 920.0, maximized: true, simplify_tolerance_m: 6.7 };
         prefs.save(&profile).unwrap();
         assert_eq!(Preferences::load(&profile), prefs);
         assert_eq!(std::fs::read(sentinel).unwrap(), b"untouched");

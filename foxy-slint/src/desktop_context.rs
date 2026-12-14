@@ -88,7 +88,7 @@ impl Menu {
         menu.add(Command::Fit,en,"Fit to screen","Вместить в экран",true);
         if t.area.is_none() {
             menu.add(Command::Split,en,"Split here (D6.7)","Разделить здесь (D6.7)",false);
-            if removable { menu.add(Command::EditTrack,en,"Edit track (D6.6)","Редактировать трек (D6.6)",false); }
+            if removable { menu.add(Command::EditTrack,en,"Edit track (D6.7)","Редактировать трек (D6.7)",false); }
         } else {
             menu.add(Command::EditArea,en,"Edit area (D6.8)","Редактировать область (D6.8)",false);
             menu.add(Command::AreaToTrack,en,"Convert area to track (D6.8)","Преобразовать в трек (D6.8)",false);

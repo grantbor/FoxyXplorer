@@ -1,5 +1,5 @@
 // D5.3a: desktop shell. The S1/S2/S3 benchmark windows remain separate.
-import { Button, ComboBox, LineEdit, ListView, Palette, TextEdit } from "std-widgets.slint";
+import { Button, ComboBox, LineEdit, ListView, Palette, Slider, TextEdit } from "std-widgets.slint";
 
 export struct DesktopTile {
     left: float,
@@ -7,6 +7,20 @@ export struct DesktopTile {
     tile-width: float,
     tile-height: float,
     picture: image,
+}
+
+export struct DesktopDraftMarker {
+    x: float,
+    y: float,
+}
+
+export struct DesktopDraftLabel {
+    left: float,
+    top: float,
+    label-width: float,
+    label-height: float,
+    text: string,
+    total: bool,
 }
 
 export struct DesktopGridLabel {
@@ -246,6 +260,10 @@ component ObjectList inherits Rectangle {
     in property <bool> track-list;
     in property <bool> selected-tracklist-available;
     in property <bool> selected-cleanup-available;
+    in property <bool> selected-simplify-available;
+    in property <bool> processing-allowed;
+    in-out property <float> simplify-tenths: 22;
+    callback simplify-selected();
     in property <bool> cleanup-diagnostics;
     callback tracklist-available(string) -> bool;
     callback cleanup-available(string) -> bool;
@@ -436,6 +454,31 @@ component ObjectList inherits Rectangle {
                 clicked => { root.reset-click(); root.context-action(root.selected-id, 6); }
             }
         }
+        if root.track-list : VerticalLayout {
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 4px;
+                Button {
+                    text: root.english ? "Simplify" : "Упростить";
+                    enabled: root.processing-allowed && root.selected-simplify-available;
+                    Tooltip { text: root.english ? @markdown("Simplify selected tracks (Ctrl+F)") : @markdown("Упростить выбранные треки (Ctrl+F)"); }
+                    clicked => { root.reset-click(); root.simplify-selected(); }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.english ? "Tolerance: \{round(root.simplify-tenths) / 10} m" : "Допуск: \{round(root.simplify-tenths) / 10} м";
+                    color: Palette.alternate-foreground; font-size: 12px; vertical-alignment: center;
+                }
+            }
+            // Same 0.1..10 m preference as Iced; temporary location until
+            // the complete Settings dialog is migrated.
+            Slider {
+                minimum: 1; maximum: 100; step: 1;
+                value <=> root.simplify-tenths;
+                enabled: root.processing-allowed;
+                Tooltip { text: root.english ? @markdown("Douglas–Peucker tolerance for Simplify and Freehand") : @markdown("Допуск Дугласа–Пекера для упрощения и карандаша"); }
+            }
+        }
         if !root.track-list : HorizontalLayout {
             spacing: 4px;
             Button {
@@ -623,6 +666,13 @@ export component DesktopWindow inherits Window {
     property <length> actual-sidebar-width: min(root.sidebar-max-width, max(180px, root.sidebar-width));
     in property <[DesktopTile]> tiles;
     in property <[DesktopTile]> geometry-tiles;
+    // Transient drawing layer, separate from the live session geometry.
+    in property <bool> draw-active;
+    in property <color> draw-color;
+    in property <string> draw-line;
+    in property <string> draw-pending;
+    in property <[DesktopDraftMarker]> draw-markers;
+    in property <[DesktopDraftLabel]> draw-labels;
     in property <[DesktopTile]> selection-tiles;
     in property <[DesktopTile]> track-vertex-tiles;
     in property <[DesktopTile]> selected-vertex-tiles;
@@ -678,6 +728,10 @@ export component DesktopWindow inherits Window {
     in property <int> waypoints-count;
     in property <bool> tracks-selected-tracklist-available;
     in property <bool> tracks-selected-cleanup-available;
+    in property <bool> tracks-selected-simplify-available;
+    in-out property <float> simplify-tenths: 22;
+    callback simplify-selected();
+    property <bool> track-processing-allowed: root.map-tools-allowed && !root.draw-active && !root.freehand-pressed && map-touch.gesture == 0;
     in property <bool> cleanup-diagnostics;
     in property <bool> inspection-active;
     in property <string> inspection-title;
@@ -746,7 +800,7 @@ export component DesktopWindow inherits Window {
     in property <string> garmin-name;
     in property <string> garmin-error;
     in property <string> garmin-hover-text;
-    // Session-local tool, deliberately not serialized. 0 Pan, 1 SelectObjects, 2 TrackList vertices, 3 AddWaypoint.
+    // Session-local tool, deliberately not serialized. 0 Pan, 1 SelectObjects, 2 TrackList vertices, 3 AddWaypoint, 4 DrawTrack, 5 Freehand.
     in-out property <int> map-tool: 0;
     property <bool> space-pan: false;
     property <bool> map-input-allowed: root.import-stage == 0 && root.export-stage == 0 && !root.prop-active;
@@ -773,6 +827,15 @@ export component DesktopWindow inherits Window {
     callback map-select-rect(float, float, float, float, bool, bool);
     callback map-waypoint-press(float, float) -> bool;
     callback map-waypoint-click(float, float);
+    callback draw-point(float, float, bool) -> bool;
+    callback freehand-start(float, float, bool) -> bool;
+    callback freehand-move(float, float, bool) -> bool;
+    out property <bool> freehand-pressed: map-touch.gesture == 9;
+    callback draw-finish();
+    callback draw-cancel();
+    out property <bool> draw-cursor-visible: root.map-tool == 4 && root.map-tools-allowed
+        && !root.map-context-open && !root.space-pan && map-touch.has-hover
+        && (map-touch.gesture == 0 || map-touch.gesture == 8);
     // A window-local overlay, not a second selection state. Rust captures
     // the immutable menu target before this overlay becomes visible.
     in-out property <bool> map-context-open: false;
@@ -827,12 +890,22 @@ export component DesktopWindow inherits Window {
         }
     }
     function cancel-map-gesture() {
+        let abort-stroke = map-touch.gesture == 9;
         map-touch.gesture = 0;
         map-touch.dragged = false;
         map-touch.marquee-subtract = false;
+        map-touch.freehand-shift = false;
+        if (abort-stroke) { root.draw-cancel(); }
     }
     function choose-map-tool(tool: int) {
         if (!root.map-tools-allowed || (tool == 2 && root.tracklist-vertex-token == "")) { return; }
+        // Iced commits a complete draft when a tool is selected again or
+        // changed; a one-point draft is discarded. Disarm the captured
+        // gesture before the explicit finish so cancellation cannot eat it.
+        if ((root.map-tool == 4 || (root.map-tool == 5 && root.freehand-pressed)) && root.draw-active) {
+            map-touch.gesture = 0;
+            root.draw-finish();
+        }
         root.cancel-map-gesture();
         root.space-pan = false;
         if (root.search-open) { root.search-close(); }
@@ -1034,6 +1107,7 @@ export component DesktopWindow inherits Window {
             if (!self.has-focus) { root.close-map-context(); root.space-pan = false; root.cancel-map-gesture(); }
         }
         key-released(event) => {
+            if (root.freehand-pressed) { map-touch.freehand-shift = event.modifiers.shift && event.text != Key.Shift && event.text != Key.ShiftR; }
             if ((map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6) && (event.modifiers.alt || event.text == Key.Alt)) {
                 map-touch.marquee-subtract = true;
             }
@@ -1041,6 +1115,7 @@ export component DesktopWindow inherits Window {
             return reject;
         }
         key-pressed(event) => {
+            if (root.freehand-pressed) { map-touch.freehand-shift = event.modifiers.shift || event.text == Key.Shift || event.text == Key.ShiftR; }
             if (root.map-context-open) {
                 // The menu owns keys until closed. Never invoke a map/list
                 // shortcut or temporary Pan through an open menu.
@@ -1060,6 +1135,15 @@ export component DesktopWindow inherits Window {
             }
             if (root.import-stage != 0 || root.export-stage != 0 || root.prop-active || root.wm-selected) {
                 return reject;
+            }
+            if ((root.map-tool == 4 || (root.map-tool == 5 && root.freehand-pressed)) && root.draw-active &&
+                (event.text == Key.Escape || event.text == Key.Return)) {
+                if (!event.repeat) {
+                    if (event.text == Key.Escape) { root.draw-cancel(); }
+                    else { map-touch.gesture = 0; root.draw-finish(); }
+                    root.cancel-map-gesture(); root.space-pan = false;
+                }
+                return accept;
             }
             if (event.text == Key.Escape && map-touch.gesture != 0) {
                 root.cancel-map-gesture(); root.space-pan = false;
@@ -1093,6 +1177,14 @@ export component DesktopWindow inherits Window {
                     if (!event.repeat) { root.choose-map-tool(2); }
                     return accept;
                 }
+                if (event.text == "t" || event.text == "T" || event.text == "е" || event.text == "Е") {
+                    if (!event.repeat) { root.choose-map-tool(4); }
+                    return accept;
+                }
+                if (event.text == "f" || event.text == "F" || event.text == "а" || event.text == "А") {
+                    if (!event.repeat) { root.choose-map-tool(5); }
+                    return accept;
+                }
                 if (event.text == "w" || event.text == "W" || event.text == "ц" || event.text == "Ц") {
                     if (!event.repeat) { root.choose-map-tool(3); }
                     return accept;
@@ -1122,6 +1214,12 @@ export component DesktopWindow inherits Window {
                 }
                 if (event.text == "s" || event.text == "S" || event.text == "ы" || event.text == "Ы") {
                     if (!event.repeat) { root.cancel-map-gesture(); root.space-pan = false; root.save-session(); }
+                    return accept;
+                }
+                if (event.text == "f" || event.text == "F" || event.text == "а" || event.text == "А") {
+                    if (!event.repeat && root.track-processing-allowed && root.tracks-selected-simplify-available) {
+                        root.simplify-selected();
+                    }
                     return accept;
                 }
                 if (event.text == Key.Delete) {
@@ -1212,7 +1310,18 @@ export component DesktopWindow inherits Window {
                         clicked => { root.choose-map-tool(2); }
                         Tooltip { text: root.english ? @markdown("Select vertices of the open TrackList (D)") : @markdown("Выбор вершин открытого TrackList (D)"); }
                     }
-                    Button { text: root.english ? "Track" : "Трек"; enabled: false; }
+                    Button {
+                        text: (root.map-tool == 4 && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Track" : "Трек");
+                        enabled: root.map-tools-allowed;
+                        clicked => { root.choose-map-tool(4); }
+                        Tooltip { text: root.english ? @markdown("Draw track by points (T) · Shift: append · Enter: finish · Esc: cancel") : @markdown("Рисование трека поточечно (T) · Shift: продолжить · Enter: завершить · Esc: отменить"); }
+                    }
+                    Button {
+                        text: (root.map-tool == 5 && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Freehand" : "Карандаш");
+                        enabled: root.map-tools-allowed;
+                        clicked => { root.choose-map-tool(5); }
+                        Tooltip { text: root.english ? @markdown("Freehand (F) · Shift: append · Release: finish · Esc: cancel") : @markdown("Свободное рисование трека (F) · Shift: продолжить · Отпустить: завершить · Esc: отменить"); }
+                    }
                     Button {
                         text: (root.map-tool == 3 && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Point" : "Точка");
                         enabled: root.map-tools-allowed;
@@ -1468,6 +1577,40 @@ export component DesktopWindow inherits Window {
                     border-color: map-touch.marquee-subtract ? #e59b29 : #2a7fff;
                     background: map-touch.marquee-subtract ? #e59b2926 : #2a7fff26;
                 }
+                // Draft vectors/labels are independent of session tiles. The
+                // shared renderer clips paths in logical pixels; markers
+                // and labels are generated only for visible draft geometry.
+                if root.draw-active && root.draw-line != "" : Path {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill; commands: root.draw-line;
+                    fill: transparent; stroke: root.draw-color; stroke-width: 2px;
+                }
+                if root.draw-active && root.draw-pending != "" : Path {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill; commands: root.draw-pending;
+                    fill: transparent; stroke: root.draw-color; stroke-width: 2px;
+                }
+                for marker in root.draw-markers : Rectangle {
+                    visible: root.draw-active;
+                    x: marker.x * 1px - 5px; y: marker.y * 1px - 5px;
+                    width: 10px; height: 10px; border-radius: 5px;
+                    background: white; border-width: 1.5px; border-color: root.draw-color;
+                }
+                for label in root.draw-labels : Rectangle {
+                    visible: root.draw-active;
+                    x: label.left * 1px; y: label.top * 1px;
+                    width: label.label-width * 1px; height: label.label-height * 1px;
+                    background: label.total ? #2a7fffe6 : #000000d9;
+                    border-width: label.total ? 2px : 1.5px;
+                    border-color: label.total ? white : root.draw-color;
+                    Text {
+                        x: 3px; width: parent.width - 6px; height: parent.height;
+                        text: label.text; color: white; font-size: label.total ? 18px : 14px;
+                        horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                    }
+                }
                 // The anchor is an exact, constant-size sprite over the map.
                 for tile in root.track-crosshair-tiles : Image {
                     x: tile.left * 1px; y: tile.top * 1px;
@@ -1481,7 +1624,8 @@ export component DesktopWindow inherits Window {
                     // 0 idle, 1 pan (left or middle), 2 handled select press,
                     // 3 object marquee candidate, 4 context-menu right,
                     // 5 table vertex press, 6 table vertex marquee candidate,
-                    // 7 new waypoint click candidate.
+                    // 7 new waypoint click candidate, 8 DrawTrack press consumed,
+                    // 9 Freehand (one captured left-button stroke).
                     // Capture the route at down, never reinterpret a release
                     // after Space, tool, or modifier changes.
                     property <int> gesture: 0;
@@ -1491,6 +1635,9 @@ export component DesktopWindow inherits Window {
                     property <float> start-y;
                     property <bool> dragged;
                     property <bool> marquee-subtract;
+                    // TouchArea.moved has no modifier argument. Initialize at
+                    // press and track modifier key events until the stroke ends.
+                    property <bool> freehand-shift;
                     property <string> vertex-token;
                     property <float> end-x: max(0, min(self.width / 1px, self.mouse-x / 1px));
                     property <float> end-y: max(0, min(self.height / 1px, self.mouse-y / 1px));
@@ -1538,11 +1685,29 @@ export component DesktopWindow inherits Window {
                                 else { self.gesture = hit == 1 ? 5 : 6; }
                             } else if (event.button == PointerEventButton.left && root.map-tool == 3 && root.map-tools-allowed) {
                                 if (root.map-waypoint-press(self.start-x,self.start-y)) { self.gesture = 7; }
+                            } else if (event.button == PointerEventButton.left && root.map-tool == 4 && root.map-tools-allowed) {
+                                if (root.draw-point(self.start-x,self.start-y,event.modifiers.shift)) { self.gesture = 8; }
+                            } else if (event.button == PointerEventButton.left && root.map-tool == 5 && root.map-tools-allowed) {
+                                if (root.freehand-start(self.start-x,self.start-y,event.modifiers.shift)) {
+                                    self.freehand-shift = event.modifiers.shift;
+                                    self.gesture = 9;
+                                }
                             } else if (event.button == PointerEventButton.right) {
                                 self.gesture = 4;
                             }
                         } else if (event.kind == PointerEventKind.up) {
                             let gesture = self.gesture;
+                            if (gesture == 9) {
+                                // Commit only a genuine left release. Finishing
+                                // outside the map uses the sampled points; no
+                                // artificial endpoint is added at release.
+                                self.gesture = 0;
+                                root.cancel-map-gesture();
+                                if (event.button == PointerEventButton.left && root.map-tool == 5 && root.map-tools-allowed) {
+                                    root.draw-finish();
+                                } else { root.draw-cancel(); }
+                                return;
+                            }
                             let drag = self.dragged || self.beyond-threshold;
                             let click = self.inside-map && !drag;
                             let subtract = self.marquee-subtract || event.modifiers.alt;
@@ -1581,13 +1746,18 @@ export component DesktopWindow inherits Window {
                             root.pan-by(self.mouse-x / 1px - self.last-x, self.mouse-y / 1px - self.last-y);
                             self.last-x = self.mouse-x / 1px;
                             self.last-y = self.mouse-y / 1px;
+                        } else if (self.gesture == 9) {
+                            if (!root.map-tools-allowed) { root.cancel-map-gesture(); }
+                            else if (self.inside-map && !root.freehand-move(self.mouse-x / 1px,self.mouse-y / 1px,self.freehand-shift)) {
+                                root.cancel-map-gesture();
+                            }
                         } else if (self.gesture != 0 && self.beyond-threshold) {
                             self.dragged = true;
                         }
                     }
                     scroll-event(event) => {
                         if (root.map-input-allowed) {
-                            if (self.gesture != 1) { root.cancel-map-gesture(); }
+                            if (self.gesture != 1 && self.gesture != 9) { root.cancel-map-gesture(); }
                             root.zoom-at(self.mouse-x / 1px, self.mouse-y / 1px, event.delta-y / 1px);
                         }
                         return accept;
@@ -2018,6 +2188,10 @@ export component DesktopWindow inherits Window {
                         track-list: true;
                         selected-tracklist-available: root.tracks-selected-tracklist-available;
                         selected-cleanup-available: root.tracks-selected-cleanup-available;
+                        selected-simplify-available: root.tracks-selected-simplify-available;
+                        processing-allowed: root.track-processing-allowed;
+                        simplify-tenths <=> root.simplify-tenths;
+                        simplify-selected => { selection-keys.focus(); root.simplify-selected(); }
                         cleanup-diagnostics: root.cleanup-diagnostics;
                         tracklist-available(id) => { return root.tracklist-available(id); }
                         cleanup-available(id) => { return root.cleanup-available(id); }
@@ -2408,7 +2582,7 @@ export component DesktopWindow inherits Window {
                     }
                     HorizontalLayout {
                         spacing: 4px;
-                        Text { text: root.english ? "Line width (1–8 px)" : "Толщина линии (1–8 px)"; color: Palette.foreground; vertical-alignment: center; }
+                        Text { text: root.english ? "Line width (1–256 px)" : "Толщина линии (1–256 px)"; color: Palette.foreground; vertical-alignment: center; }
                         DesktopLineEdit { width: 80px; text <=> root.prop-width; enabled: !root.prop-readonly && !root.prop-saving; edited(value) => { root.edit-track-property(6, value); } }
                         Rectangle { horizontal-stretch: 1; }
                     }

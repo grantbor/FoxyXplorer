@@ -1680,15 +1680,7 @@ impl App {
 
     fn new_drawn_track(&self, points: Vec<domain::TrackPoint>, color: [u8; 3]) -> domain::Track {
         let name = crate::tf!("new_track_name", id = self.next_id);
-        let mut track = domain::Track {
-            id: self.next_id, name: name.clone(), color, visible: true,
-            segments: vec![domain::TrackSegment { points }].into(),
-            source: domain::FileSource::New,
-            props: domain::TrackProps { description: name, line_color: color, ..Default::default() },
-            area: None, needs_simplification: false, cached_points: 0, cached_distance_m: 0.0,
-        };
-        domain::recompute_track_stats(&mut track);
-        track
+        domain::new_drawn_track(self.next_id, name, color, points)
     }
 
     fn drawing_color(&self, target: Option<u64>) -> [u8; 3] {
@@ -1731,18 +1723,7 @@ impl App {
         if let Some(target_id) = dt.target_track_id {
             if let Some(t) = self.tracks.iter_mut().find(|t| t.id == target_id) {
                 let t_m = Arc::make_mut(t);
-                for seg in &mut t_m.segments {
-                    for pt in &mut seg.points {
-                        pt.ele = None;
-                        pt.time = None;
-                    }
-                }
-                if let Some(last_seg) = t_m.segments.last_mut() {
-                    last_seg.points.extend(simplified);
-                } else {
-                    t_m.segments.push(domain::TrackSegment { points: simplified });
-                }
-                domain::recompute_track_stats(t_m);
+                domain::append_drawn_points(t_m, simplified);
                 self.status = crate::tf!("msg_0377", before = before, after = after);
             }
         } else {
@@ -2067,20 +2048,7 @@ impl App {
         if let Some(target_id) = dt.target_track_id {
             if let Some(t) = self.tracks.iter_mut().find(|t| t.id == target_id) {
                 let t_m = Arc::make_mut(t);
-                // Стираем лишнюю инфу у всех существующих точек
-                for seg in &mut t_m.segments {
-                    for pt in &mut seg.points {
-                        pt.ele = None;
-                        pt.time = None;
-                    }
-                }
-                // Добавляем новые точки к последнему сегменту
-                if let Some(last_seg) = t_m.segments.last_mut() {
-                    last_seg.points.extend(new_pts);
-                } else {
-                    t_m.segments.push(domain::TrackSegment { points: new_pts });
-                }
-                domain::recompute_track_stats(t_m);
+                domain::append_drawn_points(t_m, new_pts);
                 self.status = crate::tf!("msg_0379", count = dt.points.len());
             }
         } else {

@@ -10,26 +10,33 @@ pub(crate) struct TrackEdit {
     original: Arc<Track>,
     preview: Arc<Track>,
     draft: TrackProps,
+    managed_slot: bool,
 }
 
 impl TrackEdit {
     pub(crate) fn new(track: Arc<Track>) -> Self {
         let draft = properties::track_draft(&track);
-        Self { original: track.clone(), preview: track, draft }
+        Self { original: track.clone(), preview: track, draft, managed_slot: false }
     }
 
     pub(crate) fn id(&self) -> u64 { self.original.id }
-    pub(crate) fn readonly(&self) -> bool { matches!(&self.original.source, FileSource::Synced { .. }) }
+    pub(crate) fn with_managed_slot(mut self, managed_slot: bool) -> Self {
+        self.managed_slot = managed_slot;
+        self
+    }
+    pub(crate) fn readonly(&self) -> bool {
+        self.managed_slot || matches!(&self.original.source, FileSource::Synced { .. })
+    }
 
     pub(crate) fn edit(&mut self, edit: TrackPropertyEdit) -> bool {
         if self.readonly() { return false; }
         if self.original.area.is_some() && matches!(&edit, TrackPropertyEdit::PolyType(PolyType::Line)) {
             return false;
         }
-        // The current raster pipeline supports 1..=8 logical px. Never offer
-        // a new width that cannot be represented until the renderer is extended.
+        // Match the renderer's finite supported range; imported styles are
+        // preserved unchanged unless the user explicitly edits the width.
         if let TrackPropertyEdit::Width(ref text) = edit {
-            if !text.parse::<f32>().is_ok_and(|v| (1.0..=8.0).contains(&v)) { return false; }
+            if !text.parse::<f32>().is_ok_and(|v| (1.0..=foxy_render::scene::MAX_LINE_WIDTH).contains(&v)) { return false; }
         }
         if !properties::edit_track_draft(&mut self.draft, edit) { return false; }
         let id = self.id();
@@ -331,6 +338,38 @@ mod tests {
         assert!(!edit.commit(&mut tracks));
     }
     #[test]
+    fn wide_width_preview_commits_without_touching_source_geometry() {
+        let mut tracks=vec![track()];
+        let original=tracks[0].clone();
+        let mut edit=TrackEdit::new(original.clone());
+        for width in ["9", "12.5", "64", "256"] {
+            assert!(edit.edit(TrackPropertyEdit::Width(width.into())));
+            assert_eq!(edit.render_track().props.line_width,width.parse::<f32>().unwrap());
+            assert_eq!(edit.render_track().segments.identity(),original.segments.identity());
+            assert!(Arc::ptr_eq(&tracks[0],&original));
+        }
+        assert!(!edit.edit(TrackPropertyEdit::Width("256.1".into())));
+        assert!(edit.commit(&mut tracks));
+        assert_eq!(tracks[0].props.line_width,256.0);
+        assert_eq!(tracks[0].segments.identity(),original.segments.identity());
+        assert_eq!(tracks[0].source,original.source);
+    }
+
+    #[test]
+    fn managed_slot_properties_are_read_only_even_with_local_source() {
+        let original=track();
+        let mut tracks=vec![original.clone()];
+        let mut edit=TrackEdit::new(original.clone()).with_managed_slot(true);
+        assert!(edit.readonly());
+        assert!(!edit.edit(TrackPropertyEdit::Width("12.5".into())));
+        assert!(!edit.edit(TrackPropertyEdit::Description("changed".into())));
+        assert!(edit.save_snapshot(&tracks).is_none());
+        assert!(!edit.commit(&mut tracks));
+        assert!(!TrackEdit::new(original.clone()).with_managed_slot(true).commit_saved(&mut tracks));
+        assert!(Arc::ptr_eq(&tracks[0],&original));
+    }
+
+    #[test]
     fn protected_and_invalid_inputs_are_rejected() {
         let mut t = track();
         Arc::make_mut(&mut t).source = FileSource::Synced { path: "test.plt".into() };
@@ -338,7 +377,7 @@ mod tests {
         assert!(!edit.edit(TrackPropertyEdit::Description("new".into())));
         assert!(!edit.commit(&mut [t]));
         let mut edit = TrackEdit::new(track());
-        for width in ["NaN", "inf", "0", "9", "bad"] {
+        for width in ["NaN", "inf", "0", "257", "bad"] {
             assert!(!edit.edit(TrackPropertyEdit::Width(width.into())));
         }
         assert!(edit.edit(TrackPropertyEdit::Width("4.5".into())));

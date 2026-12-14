@@ -25,6 +25,10 @@ impl Bounds {
         self.min_x <= b.max_x && self.max_x >= b.min_x && self.min_y <= b.max_y && self.max_y >= b.min_y
     }
     #[inline]
+    pub(crate) fn expanded(self, pad: f64) -> Self {
+        Self { min_x:self.min_x-pad,min_y:self.min_y-pad,max_x:self.max_x+pad,max_y:self.max_y+pad }
+    }
+    #[inline]
     pub fn contains(self, (x,y): Point) -> bool {
         x >= self.min_x && x <= self.max_x && y >= self.min_y && y <= self.max_y
     }
@@ -87,11 +91,15 @@ pub const GRID_CLIP_PAD: f64 = 8.0;
 /// places artificial caps outside the visible viewport. Return the original
 /// endpoints' inclusion flags so consecutive edges retain their real joins.
 pub fn clip_grid_edge(a: Point, b: Point, v: Viewport) -> Option<(Point, Point, bool, bool)> {
+    clip_edge(a,b,v,GRID_CLIP_PAD)
+}
+
+pub(crate) fn clip_edge(a: Point, b: Point, v: Viewport, pad: f64) -> Option<(Point, Point, bool, bool)> {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let mut lo = 0.0_f64;
     let mut hi = 1.0_f64;
-    for (p, q) in [(-dx, a.0 + GRID_CLIP_PAD), (dx, v.w + GRID_CLIP_PAD - a.0),
-                   (-dy, a.1 + GRID_CLIP_PAD), (dy, v.h + GRID_CLIP_PAD - a.1)] {
+    for (p, q) in [(-dx, a.0 + pad), (dx, v.w + pad - a.0),
+                   (-dy, a.1 + pad), (dy, v.h + pad - a.1)] {
         if p == 0.0 {
             if q < 0.0 { return None; }
         } else if p < 0.0 {

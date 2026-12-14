@@ -17,3 +17,5 @@ pub mod background;
 pub mod layers;
 
 pub mod vertices;
+
+pub mod drawing;

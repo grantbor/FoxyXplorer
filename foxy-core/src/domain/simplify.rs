@@ -1,6 +1,9 @@
 use crate::domain::{Track, TrackPoint};
 use crate::domain::track::recompute_track_stats;
 
+/// Default of the existing desktop simplification preference, in metres.
+pub const DEFAULT_TOLERANCE_M: f64 = 2.2;
+
 /// Параметры плоской проекции одного анализируемого отрезка.
 /// Вычисляются один раз на отрезок, а не для каждой промежуточной точки.
 struct ProjectedSegment {
