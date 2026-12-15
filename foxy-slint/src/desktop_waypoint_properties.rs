@@ -9,6 +9,7 @@ pub(crate) struct WaypointEdit {
     preview: Arc<Waypoint>,
     invalid: u16,
     is_new: bool,
+    managed_slot: bool,
     declination: f64,
 }
 
@@ -17,7 +18,7 @@ fn hex([r,g,b]: [u8; 3]) -> SharedString { format!("#{r:02X}{g:02X}{b:02X}").int
 
 impl WaypointEdit {
     pub(crate) fn new(original: Arc<Waypoint>, declination: f64) -> Self {
-        Self { preview: original.clone(), original, invalid: 0, is_new: false, declination }
+        Self { preview: original.clone(), original, invalid: 0, is_new: false, managed_slot: false, declination }
     }
     pub(crate) fn new_draft(original: Arc<Waypoint>, declination: f64) -> Self {
         let mut edit = Self::new(original, declination);
@@ -26,11 +27,17 @@ impl WaypointEdit {
     }
     pub(crate) fn is_new(&self) -> bool { self.is_new }
     pub(crate) fn into_new(self) -> Option<Arc<Waypoint>> {
-        (self.is_new && self.valid() && matches!(&self.preview.source, FileSource::New))
+        (self.is_new && !self.readonly() && self.valid() && matches!(&self.preview.source, FileSource::New))
             .then_some(self.preview)
     }
     pub(crate) fn id(&self) -> u64 { self.original.id }
-    pub(crate) fn readonly(&self) -> bool { matches!(&self.original.source, FileSource::Synced { .. }) }
+    pub(crate) fn with_managed_slot(mut self, managed_slot: bool) -> Self {
+        self.managed_slot = managed_slot;
+        self
+    }
+    pub(crate) fn readonly(&self) -> bool {
+        self.managed_slot || matches!(&self.original.source, FileSource::Synced { .. })
+    }
     pub(crate) fn valid(&self) -> bool { self.invalid == 0 }
     pub(crate) fn render_waypoint(&self) -> &Arc<Waypoint> { &self.preview }
     pub(crate) fn render_style(&self) -> (f64, f64, [u8; 3], [u8; 3], String) {
@@ -271,6 +278,24 @@ mod tests {
         drop(edit);
         assert_eq!(original.category_code.as_deref(),Some("unknown"));
     }
+    #[test]
+    fn managed_local_waypoint_is_readonly_in_every_property_path() {
+        let original = waypoint();
+        let mut edit = WaypointEdit::new(original.clone(), 0.0).with_managed_slot(true);
+        assert!(edit.readonly());
+        for (field, value) in [(0, "new"), (1, "description"), (4, "15"),
+            (5, "90"), (6, "#123456"), (7, "#FFFFFF")] {
+            assert!(!edit.edit(field, value));
+        }
+        assert!(!edit.edit_coordinates("56 38", None));
+        assert!(!edit.category(1));
+        assert!(Arc::ptr_eq(edit.render_waypoint(), &original));
+        let mut points = vec![original.clone()];
+        assert!(!edit.commit(&mut points));
+        assert!(Arc::ptr_eq(&points[0], &original));
+        assert!(!WaypointEdit::new_draft(original, 0.0).readonly());
+    }
+
     #[test]
     fn protected_and_replaced_objects_cannot_be_committed() {
         let mut protected = waypoint();

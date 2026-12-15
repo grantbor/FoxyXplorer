@@ -21,6 +21,10 @@ pub struct ImportedFile {
 }
 
 impl ImportedFile {
+    fn is_wpt(&self) -> bool {
+        self.path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("wpt"))
+    }
+
     fn checks_waypoint_duplicates(&self) -> bool {
         self.path.extension().and_then(|s| s.to_str())
             .is_some_and(|s| s.eq_ignore_ascii_case("wpt") || s.eq_ignore_ascii_case("gpx"))
@@ -66,8 +70,9 @@ fn waypoint_key(wp: &Waypoint) -> Option<(i64, i64)> {
 
 // Two points with the same location are not necessarily duplicates: their
 // name, timestamp, description, appearance or WPT metadata may differ.
-// Only compare properties retained by the application. Session IDs, file
-// paths and derived UI state are not WPT record fields.
+// Source and session IDs are never compared. Keep the existing comparisons
+// of retained metadata and visibility; only the WPT codec's precision and
+// text spelling are normalized by the format-specific fallback below.
 fn same_wpt_fields(a: &Waypoint, b: &Waypoint) -> bool {
     waypoint_key(a).is_some() && waypoint_key(a) == waypoint_key(b)
         && a.name == b.name
@@ -84,19 +89,43 @@ fn same_wpt_fields(a: &Waypoint, b: &Waypoint) -> bool {
         && a.utc_offset_minutes == b.utc_offset_minutes
 }
 
-/// A comparison against the on-disk WPT spelling of a name. Save WPT
-/// maps Cyrillic 'С/с' to Latin 'C/c' and escapes comma/control characters.
-/// This matters for appending the same point after a WPT roundtrip.
-fn same_wpt_append_fields(a: &Waypoint, b: &Waypoint) -> bool {
-    if a.name == b.name {
-        return same_wpt_fields(a, b);
-    }
-    if crate::geodata::wpt_stored_name(&a.name) != crate::geodata::wpt_stored_name(&b.name) {
+/// WPT records may differ from the live waypoint in text spelling, height
+/// (tenths of a foot), UTC (centiseconds) and inferred display timezone.
+/// Use the actual Save/Load codec for the fallback comparison. Never compare
+/// FileSource (path, read_only, Synced, New) or session IDs. Only WPT imports
+/// and WPT+ use this fallback; ordinary GPX comparison stays unchanged.
+fn same_wpt_stored_fields(a: &Waypoint, b: &Waypoint, both_encoded: bool) -> bool {
+    if same_wpt_fields(a, b) { return true; }
+    // On import, b is an actual parsed WPT record: do not round away extra
+    // precision or text differences in an externally produced WPT file.
+    // On append, compare what would be written, including entries already
+    // added to the pending in-memory merge by an earlier incoming point.
+    let text_matches = |original: &str, stored: &str| {
+        let encoded = crate::geodata::wpt_stored_name(original);
+        if both_encoded { encoded == crate::geodata::wpt_stored_name(stored) }
+        else { encoded.as_str() == stored }
+    };
+    // Cheap rejection before allocating/decoding a record or looking up a
+    // timezone. Actual distinct names, locations, colors, etc. stay distinct.
+    if waypoint_key(a).is_none() || waypoint_key(a) != waypoint_key(b)
+        || !text_matches(&a.name, &b.name)
+        || !text_matches(a.description.as_deref().unwrap_or(""), b.description.as_deref().unwrap_or(""))
+        || a.text_color != b.text_color || a.bg_color != b.bg_color
+        || a.category_code.as_deref().unwrap_or("") != b.category_code.as_deref().unwrap_or("")
+        || a.azimuth != b.azimuth || a.visible != b.visible || a.symbol != b.symbol
+        || a.ele.is_some() != b.ele.is_some() || a.time.is_some() != b.time.is_some() {
         return false;
     }
-    let mut normalized = b.clone();
-    normalized.name = a.name.clone();
-    same_wpt_fields(a, &normalized)
+    let Some(a) = crate::geodata::wpt_comparison_record(a) else { return false; };
+    if same_wpt_fields(&a, b) { return true; }
+    if !both_encoded { return false; }
+    let Some(b) = crate::geodata::wpt_comparison_record(b) else { return false; };
+    same_wpt_fields(&a, &b)
+}
+
+fn same_import_fields(existing: &Waypoint, incoming: &Waypoint, is_wpt: bool) -> bool {
+    if is_wpt { same_wpt_stored_fields(existing, incoming, false) }
+    else { same_wpt_fields(existing, incoming) }
 }
 
 /// Result of updating an existing WPT file. An unchanged file is not rewritten.
@@ -131,7 +160,7 @@ fn merge_for_wpt_append(
         let key = waypoint_key(point).map(|(lon, lat)| (lon, lat, crate::geodata::wpt_stored_name(&point.name)));
         let candidates = key.as_ref().and_then(|key| by_name_and_coord.get(key));
         if candidates.is_some_and(|indices| indices.iter()
-            .any(|&index| same_wpt_append_fields(&existing[index], point))) {
+            .any(|&index| same_wpt_stored_fields(point, &existing[index], true))) {
             stats.skipped += 1;
             continue;
         }
@@ -218,10 +247,11 @@ impl Batch {
         for file in &self.files {
             let mut file_matches = 0;
             let check_duplicates = file.checks_waypoint_duplicates();
+            let is_wpt = file.is_wpt();
             for waypoint in &file.content.waypoints {
                 if let Some(key) = waypoint_key(waypoint) {
                     let candidates = seen.entry(key).or_default();
-                    if check_duplicates && candidates.iter().any(|other| same_wpt_fields(other, waypoint)) {
+                    if check_duplicates && candidates.iter().any(|other| same_import_fields(other, waypoint, is_wpt)) {
                         file_matches += 1;
                     }
                     candidates.push(waypoint);
@@ -251,10 +281,11 @@ impl Batch {
         for file in &self.files {
             if !file.content.tracks.is_empty() { return true; }
             if !file.checks_waypoint_duplicates() && !file.content.waypoints.is_empty() { return true; }
+            let is_wpt = file.is_wpt();
             for waypoint in &file.content.waypoints {
                 let Some(key) = waypoint_key(waypoint) else { return true; };
                 if !seen.get(&key).is_some_and(|candidates| {
-                    candidates.iter().any(|other| same_wpt_fields(other, waypoint))
+                    candidates.iter().any(|other| same_import_fields(other, waypoint, is_wpt))
                 }) {
                     return true;
                 }
@@ -283,13 +314,14 @@ impl Batch {
         let mut stats = Stats::default();
         for file in self.files {
             let check_duplicates = file.checks_waypoint_duplicates();
+            let is_wpt = file.is_wpt();
             stats.added += file.content.tracks.len();
             tracks.extend(file.content.tracks.into_iter().map(Arc::new));
             for waypoint in file.content.waypoints {
                 let key = waypoint_key(&waypoint);
                 if check_duplicates {
                     if let Some(index) = key.and_then(|key| by_coord.get(&key)).and_then(|candidates| {
-                        candidates.iter().copied().find(|&index| same_wpt_fields(&waypoints[index], &waypoint))
+                        candidates.iter().copied().find(|&index| same_import_fields(&waypoints[index], &waypoint, is_wpt))
                     }) {
                         match action {
                             Resolution::Skip => {
@@ -701,6 +733,118 @@ mod tests {
         assert_eq!(stats, Stats { added: 0, replaced: 0, skipped: 1 });
         assert_eq!(waypoints.len(), 1);
         assert_eq!(waypoints[0].name, "from-wpt");
+    }
+
+    #[test]
+    fn modified_gpx_saved_as_wpt_matches_on_import_and_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpx_path = dir.path().join("recorded.gpx");
+        let wpt_path = dir.path().join("edited.WPT");
+        std::fs::write(&gpx_path, br#"<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1"><wpt lat="55.12345641" lon="83.12345641"><name>GPS</name><ele>123.456</ele><time>2026-01-02T03:04:05.123Z</time></wpt></gpx>"#).unwrap();
+        let mut next = 1;
+        let mut original = crate::geodata::load_user_file(&gpx_path, &mut next).unwrap().waypoints.remove(0);
+        original.name = "СЛЕД,1".into();
+        original.description = Some("Слева, у реки".into());
+        original.category_code = Some("camera".into());
+        original.azimuth = Some(42);
+        original.bg_color = [10, 20, 30];
+        crate::geodata::save_wpt(&[&original], &wpt_path).unwrap();
+        let before = std::fs::read(&wpt_path).unwrap();
+        let content = crate::geodata::load_user_file(&wpt_path, &mut next).unwrap();
+        let saved = &content.waypoints[0];
+        assert_ne!(saved.source, original.source);
+        assert_ne!(saved.name, original.name);
+        assert_ne!(saved.ele, original.ele);
+        assert_ne!(saved.time, original.time);
+        assert!(!same_wpt_fields(&original, saved));
+        let batch = Batch { files: vec![ImportedFile { path: wpt_path.clone(), content }], next_id: next };
+        let existing = vec![Arc::new(original.clone())];
+        assert_eq!(batch.find_conflicts(&existing).total, 1);
+        assert!(!batch.would_change(&existing, Resolution::Skip));
+        for (resolution, expected, count) in [
+            (Resolution::Skip, Stats { added: 0, replaced: 0, skipped: 1 }, 1),
+            (Resolution::Replace, Stats { added: 0, replaced: 1, skipped: 0 }, 1),
+            (Resolution::LoadAll, Stats { added: 1, replaced: 0, skipped: 0 }, 2),
+        ] {
+            let mut tracks = vec![];
+            let mut waypoints = existing.clone();
+            let stats = batch.clone().apply(&mut tracks, &mut waypoints, &mut next, resolution);
+            assert_eq!(stats, expected);
+            assert_eq!(waypoints.len(), count);
+            assert_eq!(waypoints[0].id, original.id);
+            if resolution != Resolution::Replace { assert!(Arc::ptr_eq(&waypoints[0], &existing[0])); }
+        }
+        let stats = append_to_wpt_file(&wpt_path, &[&original], 100).unwrap();
+        assert_eq!(stats, AppendStats { added: 0, replaced: 0, skipped: 1 });
+        assert_eq!(std::fs::read(&wpt_path).unwrap(), before);
+        original.description = Some("Actual edit".into());
+        assert_eq!(append_to_wpt_file(&wpt_path, &[&original], 100).unwrap(),
+            AppendStats { added: 0, replaced: 1, skipped: 0 });
+        let reloaded = crate::geodata::load_user_file(&wpt_path, &mut next).unwrap();
+        assert_eq!(reloaded.waypoints.len(), 1);
+        assert_eq!(reloaded.waypoints[0].description.as_deref(), Some("Actual edit"));
+    }
+
+    #[test]
+    fn source_and_id_do_not_affect_import_or_append_comparison() {
+        let mut old = wp(1, "A", 83.0, 55.0);
+        let mut incoming = old.clone();
+        incoming.id = 99;
+        incoming.source = FileSource::File { path: "export.wpt".into(), read_only: false };
+        for source in [FileSource::New,
+            FileSource::File { path: "recorded.gpx".into(), read_only: true },
+            FileSource::File { path: "old.wpt".into(), read_only: false },
+            FileSource::Synced { path: "managed.wpt".into() }] {
+            old.source = source;
+            let existing = vec![Arc::new(old.clone())];
+            for ext in ["wpt", "gpx"] {
+                let batch = Batch { files: vec![file(&format!("input.{ext}"), vec![incoming.clone()])], next_id: 100 };
+                assert_eq!(batch.find_conflicts(&existing).total, 1);
+                assert!(!batch.would_change(&existing, Resolution::Skip));
+            }
+            let (merged, stats) = merge_for_wpt_append(vec![old.clone()], &[&incoming]);
+            assert_eq!(stats, AppendStats { added: 0, replaced: 0, skipped: 1 });
+            assert_eq!(merged[0], old);
+        }
+    }
+
+    #[test]
+    fn wpt_comparison_preserves_real_edits_and_non_wpt_precision() {
+        let mut original = wp(1, "A", 83.0, 55.0);
+        original.ele = Some(123.456);
+        original.time = Some(1_767_326_645.123);
+        original.description = Some("note, left".into());
+        let stored = crate::geodata::wpt_comparison_record(&original).unwrap();
+        assert!(same_import_fields(&original, &stored, true));
+        assert!(!same_import_fields(&original, &stored, false));
+        assert!(same_wpt_stored_fields(&original, &stored, true));
+        // Missing inferred zone/offset on a live edited point is permitted;
+        // an explicit, different offset in a WPT record is not.
+        assert!(stored.utc_offset_minutes.is_some());
+        let mut changes = Vec::new();
+        let mut p = stored.clone(); p.name = "B".into(); changes.push(p);
+        let mut p = stored.clone(); p.description = Some("Different".into()); changes.push(p);
+        let mut p = stored.clone(); p.ele = p.ele.map(|v| v + 1.0); changes.push(p);
+        let mut p = stored.clone(); p.ele = None; changes.push(p);
+        let mut p = stored.clone(); p.time = p.time.map(|v| v + 1.0); changes.push(p);
+        let mut p = stored.clone(); p.time = None; changes.push(p);
+        let mut p = stored.clone(); p.bg_color = [1, 2, 3]; changes.push(p);
+        let mut p = stored.clone(); p.text_color = [4, 5, 6]; changes.push(p);
+        let mut p = stored.clone(); p.category_code = Some("camera".into()); changes.push(p);
+        let mut p = stored.clone(); p.azimuth = Some(42); changes.push(p);
+        let mut p = stored.clone(); p.visible = false; changes.push(p);
+        let mut p = stored.clone(); p.symbol = Some("flag".into()); changes.push(p);
+        let mut p = stored.clone(); p.utc_offset_minutes = Some(0); changes.push(p);
+        let mut p = stored.clone(); p.timezone_id = Some("UTC".into()); changes.push(p);
+        for changed in changes {
+            assert!(!same_import_fields(&original, &changed, true), "changed field: {changed:?}");
+            assert!(!same_wpt_stored_fields(&original, &changed, true), "changed field: {changed:?}");
+        }
+        // Externally produced WPTs may carry a more precise elevation than
+        // this writer. Import must compare against that actual stored value.
+        let mut more_precise = stored.clone();
+        more_precise.ele = stored.ele.map(|v| v + 0.001);
+        assert!(!same_import_fields(&original, &more_precise, true));
     }
 
     #[test]

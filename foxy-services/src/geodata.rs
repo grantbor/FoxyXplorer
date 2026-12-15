@@ -251,40 +251,13 @@ pub fn load_user_file(path: &Path, next_id: &mut u64) -> Result<LoadedContent, E
     // восстанавливаем из тех же строк, которые принял основной парсер WPT.
     let wpt_extras = if ext == "wpt" { read_wpt_extras_for_lines(&bytes, &wpt_record_lines) } else { Vec::new() };
     let mut waypoints = Vec::new();
-    for (i, w) in gd.waypoints.into_iter().enumerate() {
-        let name = if w.name.is_empty() {
-            format!("{}: wp#{}", path.file_stem().unwrap_or_default().to_string_lossy(), i + 1)
-        } else {
-            w.name
-        };
-
-        // Region is inferred at the instant of recording, including historical DST.
-        // A WPT-supplied field 25 takes precedence over inferred offsets to
-        // preserve existing Ozi records across Save and Append.
-        let inferred = w.time.and_then(|utc| crate::timezones::at(w.lon, w.lat, utc));
-        let stored_offset = if ext == "wpt" {
-            wpt_extras.get(i).and_then(|(_, _, offset)| *offset)
-        } else { None };
-        waypoints.push(Waypoint {
-            id: *next_id,
-            name,
-            lon: w.lon,
-            lat: w.lat,
-            ele: w.ele_m,
-            // geoio reads the numeric WPT timestamp as the original instant.
-            // Ozi's timezone offset in field 25 is for display, not a time shift.
-            time: w.time,
-            symbol: None,
-            description: if w.description.is_empty() { None } else { Some(w.description) },
-            visible: true,
-            source: FileSource::File { path: path.to_path_buf(), read_only: is_read_only },
-            text_color: w.text_color, // <-- из geoio
-            bg_color: w.bg_color,     // <-- из geoio
-            category_code: wpt_extras.get(i).and_then(|(category, _, _)| category.clone()),
-            azimuth: wpt_extras.get(i).and_then(|(_, azimuth, _)| *azimuth),
-            timezone_id: inferred.as_ref().map(|(name, _)| name.clone()),
-            utc_offset_minutes: stored_offset.or_else(|| inferred.map(|(_, offset)| offset)),
-        });
+    for (i, mut w) in gd.waypoints.into_iter().enumerate() {
+        if w.name.is_empty() {
+            w.name = format!("{}: wp#{}", path.file_stem().unwrap_or_default().to_string_lossy(), i + 1);
+        }
+        waypoints.push(imported_waypoint(w, *next_id,
+            FileSource::File { path: path.to_path_buf(), read_only: is_read_only },
+            wpt_extras.get(i).cloned().unwrap_or_default()));
         *next_id += 1;
     }
 
@@ -294,6 +267,23 @@ pub fn load_user_file(path: &Path, next_id: &mut u64) -> Result<LoadedContent, E
         notes: gd.warnings,
         is_fit_locations,
     })
+}
+
+// Keep duplicate comparison and actual loading on the same conversion path.
+fn imported_waypoint(w: geoio::Waypoint, id: u64, source: FileSource,
+    (category_code, azimuth, stored_offset): (Option<String>, Option<u16>, Option<i32>)) -> Waypoint {
+    // Region is inferred at the instant of recording, including historical DST.
+    // An explicit WPT offset takes precedence; it never shifts the UTC instant.
+    let inferred = w.time.and_then(|utc| crate::timezones::at(w.lon, w.lat, utc));
+    Waypoint {
+        id, name: w.name, lon: w.lon, lat: w.lat, ele: w.ele_m, time: w.time,
+        symbol: None,
+        description: if w.description.is_empty() { None } else { Some(w.description) },
+        visible: true, source, text_color: w.text_color, bg_color: w.bg_color,
+        category_code, azimuth,
+        timezone_id: inferred.as_ref().map(|(name, _)| name.clone()),
+        utc_offset_minutes: stored_offset.or_else(|| inferred.map(|(_, offset)| offset)),
+    }
 }
 
 // Keep conversion of coordinates and optional measurements identical across
@@ -350,7 +340,7 @@ fn ozi_hack(s: &str) -> String {
 
 /// Canonical spelling of a WPT name on disk after Ozi translation,
 /// CSV field escaping, and the parser's whitespace trimming.
-/// Used only when comparing names for Append; Save WPT remains unchanged.
+/// Used for WPT duplicate comparison and Append; Save WPT remains unchanged.
 pub fn wpt_stored_name(name: &str) -> String {
     ozi_hack(name).chars()
         .map(|c| if c == ',' { ';' } else if c.is_control() { ' ' } else { c })
@@ -723,7 +713,7 @@ mod wpt_extra_tests {
     }
 }
 
-pub fn save_wpt(waypoints: &[&Waypoint], path: &Path) -> Result<(), Error> {
+fn encode_wpt(waypoints: &[&Waypoint]) -> Result<Vec<u8>, Error> {
     let geo_wps: Vec<geoio::Waypoint> = waypoints.iter().map(|w| geoio::Waypoint {
         name: ozi_hack(&w.name),
         lon: w.lon,
@@ -738,8 +728,41 @@ pub fn save_wpt(waypoints: &[&Waypoint], path: &Path) -> Result<(), Error> {
 
     let bytes = geoio::wpt::write(&geo_wps, geoio::text::Encoding::Cp1251);
     // Сохраняем оригинальную CP1251-кодировку и остальные поля geoio без изменений.
-    let bytes = add_wpt_extras(bytes, waypoints)?;
+    add_wpt_extras(bytes, waypoints)
+}
+
+pub fn save_wpt(waypoints: &[&Waypoint], path: &Path) -> Result<(), Error> {
+    let bytes = encode_wpt(waypoints)?;
     crate::atomic_write::write(path, bytes).map_err(|e| Error::Message(format!("{}: {e}", path.display())))
+}
+
+/// The fields a waypoint actually has after Save WPT and re-import. This
+/// is an in-memory codec roundtrip, not an export or a session mutation.
+/// Compare at the codec's precision instead of guessing tolerances. Do not
+/// turn lost data into a duplicate: unsupported CP1251 characters, missing
+/// measurements and explicitly supplied metadata must remain distinguishable.
+/// Retain session-only fields for the existing full-field duplicate policy.
+pub(crate) fn wpt_comparison_record(point: &Waypoint) -> Option<Waypoint> {
+    let name = wpt_stored_name(&point.name);
+    let description = wpt_stored_name(point.description.as_deref().unwrap_or(""));
+    if name.is_empty() || !geoio::text::fits_cp1251(&name)
+        || !geoio::text::fits_cp1251(&description) { return None; }
+    let bytes = encode_wpt(&[point]).ok()?;
+    let (mut data, lines) = geoio::wpt::read_with_record_lines(&bytes).ok()?;
+    if !data.warnings.is_empty() || data.waypoints.len() != 1 { return None; }
+    let extras = read_wpt_extras_for_lines(&bytes, &lines).into_iter().next()?;
+    let mut result = imported_waypoint(data.waypoints.pop()?, 0, FileSource::New, extras);
+    if result.name != name || result.description.as_deref().unwrap_or("") != description
+        || point.ele.is_some() != result.ele.is_some() || point.time.is_some() != result.time.is_some()
+        || point.category_code.as_deref().unwrap_or("") != result.category_code.as_deref().unwrap_or("")
+        || point.azimuth != result.azimuth
+        || point.timezone_id.as_ref().is_some_and(|zone| result.timezone_id.as_ref() != Some(zone))
+        || point.utc_offset_minutes.is_some_and(|offset| result.utc_offset_minutes != Some(offset)) {
+        return None;
+    }
+    result.visible = point.visible;
+    result.symbol = point.symbol.clone();
+    Some(result)
 }
 
 pub fn save_ms(tracks: &[&Track], waypoints: &[&Waypoint], path: &Path) -> Result<(), Error> {

@@ -3,7 +3,18 @@
 use crate::{DesktopWindow, PreviewState};
 use foxy_services::{geodata_import::{self, Job, Notice, Parsed}, wpt_import::{Resolution, Stats}};
 use slint::ComponentHandle;
-use std::{path::PathBuf, sync::mpsc::{self, Receiver, TryRecvError}, thread, time::{Duration, Instant}};
+use std::{path::{Path, PathBuf}, sync::mpsc::{self, Receiver, TryRecvError}, thread, time::{Duration, Instant}};
+
+pub(crate) const PROTECTED_REPLACE_ERROR: &str = "Cannot replace a protected waypoint; import again and choose Skip or Load all";
+
+/// Match Iced: a restored or manually opened kit takes priority over the
+/// previous file-picker directory. No directory is created by the picker.
+pub(crate) fn import_directory(kit: Option<&Path>, last_dir: Option<&Path>) -> Option<PathBuf> {
+    kit.filter(|path| path.is_dir()).map(|kit| {
+        let tracks = kit.join("10-Tracks");
+        if tracks.is_dir() { tracks } else { kit.to_path_buf() }
+    }).or_else(|| last_dir.filter(|path| path.is_dir()).map(Path::to_path_buf))
+}
 
 struct Reading {
     job: Job,
@@ -189,7 +200,15 @@ impl ImportDisplay {
                 } else { summary(&stats, english) };
                 set_status(ui, format!("{message}{errors}"));
             }
-            Err(error) => set_status(ui, format!("{}: {error}{errors}", choose(english, "Import not applied", "Импорт не выполнен"))),
+            Err(error) => {
+                let error = if error == PROTECTED_REPLACE_ERROR {
+                    choose(english, PROTECTED_REPLACE_ERROR,
+                        "Нельзя заменить защищённую WPT; повторите импорт и выберите «Пропустить» или «Загрузить все»")
+                } else if error == "Object ID limit reached" {
+                    choose(english, error, "Исчерпан диапазон ID объектов")
+                } else { error };
+                set_status(ui, format!("{}: {error}{errors}", choose(english, "Import not applied", "Импорт не выполнен")));
+            }
         }
     }
 }
@@ -202,6 +221,56 @@ mod tests {
         let job = Job::new(1);
         assert!(job.start());
         geodata_import::parse(vec![path], None, &job).unwrap()
+    }
+
+    #[test]
+    fn import_picker_prefers_the_current_session_kit_over_last_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("kit-a");
+        let second = dir.path().join("kit-b");
+        let first_tracks = first.join("10-Tracks");
+        let second_tracks = second.join("10-Tracks");
+        std::fs::create_dir_all(&first_tracks).unwrap();
+        std::fs::create_dir_all(&second_tracks).unwrap();
+        assert_eq!(import_directory(Some(&first), None), Some(first_tracks.clone()));
+        // Loading another session updates the current kit, not the picker history.
+        assert_eq!(import_directory(Some(&second), Some(&first_tracks)), Some(second_tracks.clone()));
+        std::fs::remove_dir(&second_tracks).unwrap();
+        assert_eq!(import_directory(Some(&second), Some(&first_tracks)), Some(second.clone()));
+        assert!(!second_tracks.exists(), "picker must not create folders");
+        assert_eq!(import_directory(None, Some(&first_tracks)), Some(first_tracks.clone()));
+        assert_eq!(import_directory(Some(&second_tracks), Some(&first_tracks)), Some(first_tracks.clone()));
+        assert_eq!(import_directory(None, Some(&second_tracks)), None);
+        assert_eq!(import_directory(None, None), None);
+    }
+
+    #[test]
+    fn wpt_roundtrip_skip_preserves_live_ids_history_and_protected_points() {
+        use foxy_core::domain::FileSource;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let gpx = dir.path().join("recorded.gpx");
+        let wpt = dir.path().join("export.wpt");
+        std::fs::write(&gpx, br#"<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1"><wpt lat="55.12345641" lon="83.12345641"><name>Point</name><ele>123.456</ele><time>2026-01-02T03:04:05.123Z</time></wpt></gpx>"#).unwrap();
+        let mut state = PreviewState { next_id: 5, ..Default::default() };
+        state.apply_batch(parsed_file(gpx.clone()).batch, Resolution::LoadAll).unwrap();
+        Arc::make_mut(&mut state.waypoints[0]).bg_color = [10, 20, 30];
+        foxy_services::geodata::save_wpt(&[state.waypoints[0].as_ref()], &wpt).unwrap();
+        let batch = parsed_file(wpt.clone()).batch;
+        let before = (state.next_id, state.undo_stack.len(), state.redo_stack.len());
+        let original = state.waypoints[0].clone();
+        assert_eq!(batch.find_conflicts(&state.waypoints).total, 1);
+        assert_eq!(state.apply_batch(batch.clone(), Resolution::Skip).unwrap(),
+            Stats { added: 0, replaced: 0, skipped: 1 });
+        assert!(Arc::ptr_eq(&state.waypoints[0], &original));
+        assert_eq!((state.next_id, state.undo_stack.len(), state.redo_stack.len()), before);
+        // D6.9a's protected replacement guard applies to the wider WPT match, too.
+        Arc::make_mut(&mut state.waypoints[0]).source = FileSource::Synced { path: gpx };
+        let protected = state.waypoints[0].clone();
+        assert_eq!(batch.find_conflicts(&state.waypoints).total, 1);
+        assert_eq!(state.apply_batch(batch, Resolution::Replace), Err(PROTECTED_REPLACE_ERROR));
+        assert!(Arc::ptr_eq(&state.waypoints[0], &protected));
+        assert_eq!((state.next_id, state.undo_stack.len(), state.redo_stack.len()), before);
     }
 
     #[test]
@@ -249,6 +318,56 @@ mod tests {
         state.next_id = u64::MAX;
         assert!(state.apply_batch(parsed_file(path).batch, Resolution::LoadAll).is_err());
         assert_eq!(state.waypoints.len(), 2);
+    }
+
+    #[test]
+    fn protected_duplicate_replacement_rejects_entire_batch_without_history_or_ids() {
+        use foxy_core::domain::FileSource;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let point_path = dir.path().join("point.gpx");
+        let mixed_path = dir.path().join("mixed.gpx");
+        let point_bytes = br#"<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1"><wpt lat="55" lon="83"><name>Point</name></wpt></gpx>"#;
+        let mixed_bytes = br#"<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1"><wpt lat="55" lon="83"><name>Point</name></wpt><trk><name>Track</name><trkseg><trkpt lat="55" lon="83"/><trkpt lat="55.01" lon="83.01"/></trkseg></trk></gpx>"#;
+        std::fs::write(&point_path,point_bytes).unwrap();
+        std::fs::write(&mixed_path,mixed_bytes).unwrap();
+        for managed_slot in [false,true] {
+            let mut state = PreviewState {next_id:5,..Default::default()};
+            state.apply_batch(parsed_file(point_path.clone()).batch,Resolution::LoadAll).unwrap();
+            if managed_slot {
+                let flags = crate::desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,area_labels:true,dem:false,dark:false};
+                let mut metadata = crate::desktop_session::snapshot(&state,crate::default_camera(),flags,None,None).unwrap();
+                metadata.sync_waypoint_slots.insert(5,1);
+                metadata.sync_track_slots.insert(40,2);
+                state.session_metadata = Some(metadata);
+            } else {
+                Arc::make_mut(&mut state.waypoints[0]).source = FileSource::Synced {path:point_path.clone()};
+            }
+            state.selection.waypoints.insert(5);
+            let original = state.waypoints[0].clone();
+            let before = (state.next_id,state.undo_stack.len(),state.redo_stack.len());
+            let centers = state.waypoint_centers.clone();
+            let batch = parsed_file(mixed_path.clone()).batch;
+            assert_eq!(batch.find_conflicts(&state.waypoints).total,1);
+            assert_eq!(state.apply_batch(batch.clone(),Resolution::Replace),Err(PROTECTED_REPLACE_ERROR));
+            assert!(state.tracks.is_empty() && state.track_centers.is_empty());
+            assert_eq!(state.waypoints.len(),1);
+            assert!(Arc::ptr_eq(&state.waypoints[0],&original));
+            assert_eq!(state.waypoint_centers,centers);
+            assert_eq!((state.next_id,state.undo_stack.len(),state.redo_stack.len()),before);
+            assert!(state.selection.waypoints.contains(&5));
+            let stats = state.apply_batch(batch.clone(),Resolution::Skip).unwrap();
+            assert_eq!((stats.added,stats.replaced,stats.skipped),(1,0,1));
+            assert!(Arc::ptr_eq(&state.waypoints[0],&original));
+            assert_eq!(state.tracks[0].id,if managed_slot {41} else {6});
+            let stats = state.apply_batch(batch,Resolution::LoadAll).unwrap();
+            assert_eq!((stats.added,stats.replaced,stats.skipped),(2,0,0));
+            assert!(Arc::ptr_eq(&state.waypoints[0],&original));
+            assert_ne!(state.waypoints[1].id,5);
+            assert_eq!(state.undo_stack.len(),before.1+2);
+        }
+        assert_eq!(std::fs::read(&point_path).unwrap().as_slice(),point_bytes);
+        assert_eq!(std::fs::read(&mixed_path).unwrap().as_slice(),mixed_bytes);
     }
 
     #[test]

@@ -600,13 +600,26 @@ impl PreviewState {
             n.checked_add(u64::try_from(file.content.tracks.len()).ok()?)?
                 .checked_add(u64::try_from(file.content.waypoints.len()).ok()?)
         }).ok_or("Object ID limit reached")?;
-        let next = self.next_id.max(self.tracks.iter().map(|t| t.id)
-            .chain(self.waypoints.iter().map(|w| w.id))
-            .max().map_or(0, |id| id.saturating_add(1)));
+        let next = self.local_id_floor();
         next.checked_add(count).ok_or("Object ID limit reached")?;
-        let before = self.history_snapshot("import");
+        // The shared importer replaces exact duplicates in place. Stage the
+        // same operation on Arc vectors, not cloned geometry. Refuse the
+        // entire batch if that policy would replace a protected live WPT.
+        // No ID, provenance, history, selection or cache changes on refusal.
+        let mut tracks = self.tracks.clone();
+        let mut waypoints = self.waypoints.clone();
+        let mut allocated_next = self.next_id;
         batch.assign_ids(next);
-        let stats = batch.apply(&mut self.tracks, &mut self.waypoints, &mut self.next_id, action);
+        let stats = batch.apply(&mut tracks, &mut waypoints, &mut allocated_next, action);
+        if action == Resolution::Replace && self.waypoints.iter().zip(&waypoints)
+            .any(|(old, new)| !Arc::ptr_eq(old, new) && self.waypoint_protected(old)) {
+            return Err(desktop_import::PROTECTED_REPLACE_ERROR);
+        }
+        if stats.added == 0 && stats.replaced == 0 { return Ok(stats); }
+        let before = self.history_snapshot("import");
+        self.tracks = tracks;
+        self.waypoints = waypoints;
+        self.next_id = allocated_next;
         self.track_centers = self.tracks.iter().map(|t| center_of(t.segments.iter()
             .flat_map(|seg| seg.points.iter()).map(|p| (p.lat,p.lon)))).collect();
         self.waypoint_centers = self.waypoints.iter().map(|w| center_of([(w.lat,w.lon)])).collect();
@@ -650,6 +663,29 @@ impl PreviewState {
 
     fn tracklist_slot_protected(&self, id: u64) -> bool {
         self.session_metadata.as_ref().is_some_and(|s| s.sync_track_slots.contains_key(&id))
+    }
+
+    fn waypoint_slot_protected(&self, id: u64) -> bool {
+        self.session_metadata.as_ref().is_some_and(|s| s.sync_waypoint_slots.contains_key(&id))
+    }
+
+    fn waypoint_protected(&self, waypoint: &Waypoint) -> bool {
+        matches!(&waypoint.source, FileSource::Synced { .. }) || self.waypoint_slot_protected(waypoint.id)
+    }
+
+    fn waypoint_properties_writable(&self) -> bool {
+        self.waypoint_edit.as_ref().is_some_and(|edit| !edit.readonly()
+            && (edit.is_new() || !self.waypoint_slot_protected(edit.id())))
+    }
+
+    fn commit_existing_waypoint_edit(&mut self, edit: desktop_waypoint_properties::WaypointEdit) -> bool {
+        // Recheck the live slot, not only the protection captured at opening.
+        if edit.is_new() || self.waypoint_slot_protected(edit.id()) { return false; }
+        let before = self.history_snapshot("waypoint-properties");
+        if !edit.commit(&mut self.waypoints) { return false; }
+        self.record_history(before);
+        self.waypoint_centers = self.waypoints.iter().map(|w| center_of([(w.lat, w.lon)])).collect();
+        true
     }
 
     // Context EditTrack is an explicit object-selection action, not an
@@ -1014,6 +1050,7 @@ impl PreviewState {
             if track.id == target { tracks.push(merged.clone()); centers.push(center); }
             else if !affected.contains(&track.id) { tracks.push(track.clone()); centers.push(*old_center); }
         }
+        self.next_id = self.local_id_floor();
         self.tracks = tracks;
         self.track_centers = centers;
         self.selection.tracks = HashSet::from([target]);
@@ -1557,13 +1594,21 @@ impl PreviewState {
         self.move_object_to(track, from, to)
     }
 
-    // Do not allocate an ID belonging to a managed slot, including an
-    // absent object in legacy session metadata. Reserve only on commit.
-    fn next_local_object_id(&self) -> Option<(u64,u64)> {
-        let next = self.session_metadata.as_ref().and_then(|s|
+    // Shared allocation floor for every local creation path and snapshot.
+    // Reserve even absent managed objects in legacy session metadata. Do
+    // not lower the counter after deleting or merging the highest live ID.
+    fn local_id_floor(&self) -> u64 {
+        let managed = self.session_metadata.as_ref().and_then(|s|
             s.sync_track_slots.keys().chain(s.sync_waypoint_slots.keys()).copied().max())
-            .map_or(self.next_id, |id| self.next_id.max(id.saturating_add(1)));
-        next_object_id(next, &self.tracks, &self.waypoints)
+            .map_or(0, |id| id.saturating_add(1));
+        next_object_id(self.next_id.max(managed), &self.tracks, &self.waypoints)
+            .map_or(u64::MAX, |(id, _)| id)
+    }
+
+    // Reserve only on commit, including capacity for the following counter.
+    fn next_local_object_id(&self) -> Option<(u64,u64)> {
+        let next = self.local_id_floor();
+        Some((next, next.checked_add(1)?))
     }
 
     fn drawing_target_current(&self, target: &Arc<Track>) -> bool {
@@ -1756,8 +1801,7 @@ impl PreviewState {
         let center = self.track_centers[index];
         let original = &self.tracks[index];
         let name = unique_track_copy_name(&original.name, self.tracks.iter().map(|t| t.name.as_str()), label);
-        let (id, next) = next_object_id(self.next_id, &self.tracks, &self.waypoints)
-            .ok_or(CopyTrackError::IdExhausted)?;
+        let (id, next) = self.next_local_object_id().ok_or(CopyTrackError::IdExhausted)?;
         let copy = independent_track_copy(original, id, name.clone());
         let before = self.history_snapshot("copy");
         self.next_id = next;
@@ -1786,7 +1830,7 @@ impl PreviewState {
             } else { local_tracks.insert(t.id); }
         }
         for w in self.waypoints.iter().filter(|w| waypoints.contains(&w.id)) {
-            if matches!(&w.source, FileSource::Synced { .. }) || self.session_metadata.as_ref().is_some_and(|s| s.sync_waypoint_slots.contains_key(&w.id)) {
+            if self.waypoint_protected(w) {
                 blocked += 1;
             } else { local_waypoints.insert(w.id); }
         }
@@ -1798,8 +1842,7 @@ impl PreviewState {
         if tracks.is_empty() && waypoints.is_empty() { return (0, 0, blocked); }
         let before = self.history_snapshot("remove");
         // Never reuse a removed high ID, even with a legacy stale next_id.
-        self.next_id = self.next_id.max(self.tracks.iter().map(|t| t.id)
-            .chain(self.waypoints.iter().map(|w| w.id)).max().map_or(0, |id| id.saturating_add(1)));
+        self.next_id = self.local_id_floor();
         // Keep the parallel center vectors aligned without scanning geometry.
         let track_objects = &self.tracks;
         let mut i = 0;
@@ -2257,7 +2300,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D6.4d.2\n--cleanup    read-only expert inspection (experimental)\n--tracklist-bench N    headless TrackList benchmark (3..1000000 points)\n--tracklist-fixture DIR    optionally write a synthetic tracklist.foxy into a NEW directory; requires --tracklist-bench\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. TrackList supports source point/segment edits and global Undo/Redo; interactive map editing is not yet available.");
+        println!("FoxyXplorer Desktop D6.9a\n--cleanup    read-only expert inspection (experimental)\n--tracklist-bench N    headless TrackList benchmark (3..1000000 points)\n--tracklist-fixture DIR    optionally write a synthetic tracklist.foxy into a NEW directory; requires --tracklist-bench\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Interactive map editing, track/waypoint/Area creation and editing, TrackList, and global Undo/Redo are available. Live FoxySync, FoxyDrop and FoxyUpload are not yet migrated.");
         return Ok(());
     }
     if let Some(count) = opts.tracklist_bench {
@@ -3981,7 +4024,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (lat, lon) = camera.get().lat_lon();
             let (year, ordinal) = foxy_services::calendar::local_today();
             let declination = declination::declination_deg(lat, lon, year, ordinal).unwrap_or(f64::NAN);
-            let edit = desktop_waypoint_properties::WaypointEdit::new(waypoint, declination);
+            let managed_slot = state.waypoint_slot_protected(waypoint.id);
+            let edit = desktop_waypoint_properties::WaypointEdit::new(waypoint, declination)
+                .with_managed_slot(managed_slot);
             edit.publish(&ui);
             state.waypoint_edit = Some(edit);
             ui.set_prop_waypoint(true);
@@ -3995,6 +4040,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_edit_waypoint_property(move |field, value| {
             let Some(ui) = weak.upgrade() else { return; };
             let mut state = state.borrow_mut();
+            if !state.waypoint_properties_writable() {
+                if state.waypoint_edit.is_some() { ui.set_prop_readonly(true); }
+                return;
+            }
             let Some(edit) = state.waypoint_edit.as_mut() else { return; };
             let old = edit.render_style();
             let accepted = if field == 2 {
@@ -4015,6 +4064,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_edit_waypoint_category(move |index| {
             let Some(ui) = weak.upgrade() else { return; };
             let mut state = state.borrow_mut();
+            if !state.waypoint_properties_writable() {
+                if state.waypoint_edit.is_some() { ui.set_prop_readonly(true); }
+                return;
+            }
             let Some(edit) = state.waypoint_edit.as_mut() else { return; };
             let old = edit.render_style();
             if edit.category(index) {
@@ -4132,12 +4185,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if apply && !changed { ui.set_object_action_status(creation_error(ui.get_english()).into()); }
                 changed
             } else {
-                let before = apply.then(|| state.history_snapshot("waypoint-properties"));
-                if apply && edit.commit(&mut state.waypoints) {
-                    if let Some(before) = before { state.record_history(before); }
-                    state.waypoint_centers = state.waypoints.iter().map(|w| center_of([(w.lat, w.lon)])).collect();
-                    true
-                } else { false }
+                apply && state.commit_existing_waypoint_edit(edit)
             };
             if changed {
                 state.waypoint_labels.invalidate();
@@ -4155,6 +4203,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let importer = importer.clone();
         let grids = grids.clone();
+        let export_kit = export_kit.clone();
         let weak = ui.as_weak();
         let last_dir = RefCell::new(None::<PathBuf>);
         ui.on_import_files(move || {
@@ -4166,7 +4215,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .set_title(if ui.get_english() { "Import geodata" } else { "Импорт геоданных" })
                 .add_filter("GPX / PLT / WPT / KML / MS / FIT / TRK",
                     &["gpx", "plt", "wpt", "kml", "klm", "ms", "fit", "trk", "GPX", "PLT", "WPT", "KML", "KLM", "MS", "FIT", "TRK"]);
-            if let Some(dir) = last_dir.borrow().as_ref() { dialog = dialog.set_directory(dir); }
+            // Read the current kit at every invocation: session restoration
+            // replaces this shared path, including when a kit is unavailable.
+            let directory = desktop_import::import_directory(export_kit.borrow().as_deref(), last_dir.borrow().as_deref());
+            if let Some(dir) = directory { dialog = dialog.set_directory(dir); }
             let Some(paths) = dialog.pick_files() else { return };
             if paths.is_empty() { return; }
             *last_dir.borrow_mut() = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf);
@@ -5503,6 +5555,72 @@ mod tests {
         assert_eq!(state.session_metadata.as_ref().unwrap().sync_waypoint_slots.get(&30),Some(&2));
         assert_eq!(state.session_metadata.as_ref().unwrap().sync_track_slots.get(&40),Some(&1));
         assert_eq!(state.undo_stack.len(),1);
+    }
+
+    #[test]
+    fn waypoint_properties_recheck_managed_slot_before_commit() {
+        let mut state = history_fixture();
+        let original = state.new_waypoint(55.0,82.0, |_| "Point".into()).unwrap();
+        assert!(state.insert_new_waypoint(original.clone(),true));
+        let mut edit = desktop_waypoint_properties::WaypointEdit::new(original.clone(),0.0);
+        assert!(edit.edit(0,"changed"));
+        state.waypoint_edit = Some(edit);
+        assert!(state.waypoint_properties_writable());
+        let flags = desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,area_labels:true,dem:false,dark:false};
+        let mut metadata = desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        metadata.sync_waypoint_slots.insert(original.id,1);
+        state.session_metadata = Some(metadata);
+        assert!(!state.waypoint_properties_writable());
+        let before = (state.next_id,state.undo_stack.len(),state.redo_stack.len());
+        let centers = state.waypoint_centers.clone();
+        let edit = state.waypoint_edit.take().unwrap();
+        assert!(!state.commit_existing_waypoint_edit(edit));
+        assert!(Arc::ptr_eq(&state.waypoints[0],&original));
+        assert_eq!(state.waypoint_centers,centers);
+        assert_eq!((state.next_id,state.undo_stack.len(),state.redo_stack.len()),before);
+        state.session_metadata.as_mut().unwrap().sync_waypoint_slots.remove(&original.id);
+        let mut edit = desktop_waypoint_properties::WaypointEdit::new(original.clone(),0.0);
+        assert!(edit.edit(0,"local change"));
+        assert!(state.commit_existing_waypoint_edit(edit));
+        assert_eq!(state.undo_stack.len(),before.1+1);
+        assert_eq!(state.waypoints[0].name,"local change");
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("waypoint-properties"));
+        assert_eq!(state.waypoints[0].name,"Point");
+    }
+
+    #[test]
+    fn track_copy_and_session_counter_reserve_absent_managed_slots() {
+        let mut state = history_fixture();
+        let flags = desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,area_labels:true,dem:false,dark:false};
+        let mut metadata = desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(40,1);
+        metadata.sync_waypoint_slots.insert(50,2);
+        state.session_metadata = Some(metadata);
+        assert_eq!(desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap().next_id,51);
+        assert!(state.copy_track(1,"copy").is_ok());
+        assert_eq!(state.tracks.last().unwrap().id,51);
+        assert_eq!(state.next_id,52);
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("copy"));
+        assert_eq!(state.next_local_object_id(),Some((52,53)));
+        assert_eq!(state.session_metadata.as_ref().unwrap().sync_waypoint_slots.get(&50),Some(&2));
+        state.session_metadata.as_mut().unwrap().sync_track_slots.insert(u64::MAX,3);
+        let before = (state.next_id,state.undo_stack.len(),state.redo_stack.len());
+        assert_eq!(state.copy_track(1,"copy"),Err(CopyTrackError::IdExhausted));
+        assert_eq!((state.next_id,state.undo_stack.len(),state.redo_stack.len()),before);
+    }
+
+    #[test]
+    fn merge_does_not_reuse_removed_high_id_with_stale_legacy_counter() {
+        let mut state = history_fixture();
+        Arc::make_mut(&mut state.tracks[1]).id = 70;
+        state.next_id = 1;
+        state.selection.tracks = HashSet::from([1,70]);
+        assert_eq!(state.apply_merge_tracks(),Ok(2));
+        assert_eq!(state.tracks.len(),1);
+        assert_eq!(state.tracks[0].id,1);
+        assert_eq!(state.next_id,71);
+        assert!(state.copy_track(1,"copy").is_ok());
+        assert_eq!(state.tracks[1].id,71);
     }
 
     fn map_selection_fixture() -> (PreviewState, Viewport, Camera) {

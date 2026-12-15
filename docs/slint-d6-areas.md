@@ -51,3 +51,7 @@ Final measurement inventory: track drawing and total length (D6.6a), ordinary ve
 ## Next
 
 D6.9: final editor audit after D6.8e acceptance. Real FoxySync, deferred cleanup cases, and release/polish tasks remain on their previously assigned stages.
+
+## D6.8e acceptance
+
+The user's report confirms all 26 checks: direction, coordinate display, units, magnetic bearing, read-only semantics, modal dismissal, regression checks, both test suites and the Slint release build. D6.8 is closed. Continue with [D6.9 final editor audit](slint-d6-final-audit.md).

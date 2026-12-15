@@ -52,8 +52,7 @@ pub(crate) fn snapshot(state: &PreviewState, camera: Camera, flags: ViewFlags,
     result.last_session_file = None; // same portable-file rule as Iced
     result.tracks = state.tracks.clone();
     result.waypoints = state.waypoints.clone();
-    result.next_id = state.next_id.max(result.tracks.iter().map(|t| t.id)
-        .chain(result.waypoints.iter().map(|w| w.id)).max().map_or(0, |id| id.saturating_add(1)));
+    result.next_id = state.local_id_floor();
     result.view.cx = view.cx;
     result.view.cy = view.cy;
     result.view.scale = view.scale;
