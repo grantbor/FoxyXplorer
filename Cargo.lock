@@ -1945,6 +1945,7 @@ dependencies = [
 name = "foxy-services"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "chrono",
  "chrono-tz",
  "dirs",
@@ -1955,14 +1956,17 @@ dependencies = [
  "image",
  "ozf",
  "ozmap",
+ "percent-encoding",
  "reqwest",
  "resvg 0.48.1",
  "rusty_tiff",
+ "scraper",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tzf-rs",
+ "zip",
 ]
 
 [[package]]
@@ -2014,21 +2018,18 @@ dependencies = [
  "open",
  "ozf",
  "ozmap",
- "percent-encoding",
  "qrcode",
  "reqwest",
  "resvg 0.48.1",
  "rfd",
  "ring",
  "rmp-serde",
- "scraper",
  "serde",
  "serde_json",
  "tempfile",
  "tiny-skia 0.11.4",
  "tokio",
  "winresource",
- "zip",
 ]
 
 [[package]]

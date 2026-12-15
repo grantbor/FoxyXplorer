@@ -48,3 +48,7 @@ pub mod wpt_import;
 
 #[cfg(feature = "garmin-img")]
 pub mod global_search;
+
+// Optional explicit HTTPS map-kit transfer; no UI or credential storage.
+#[cfg(feature = "kit-download")]
+pub mod kit_download;

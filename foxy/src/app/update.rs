@@ -5276,7 +5276,7 @@ impl App {
                                 dialog.pick_folder().await.map(|h| h.path().to_path_buf())
                             }, move |folder| Message::KitDownloadFolderPicked(plan.clone(), folder));
                         }
-                        Err(e) => { *stage = Stage::Input; *error = Some(e.message()); }
+                        Err(e) => { *stage = Stage::Input; *error = Some(crate::kit_download::error_message(&e)); }
                     }
                 }
             }
@@ -5322,7 +5322,7 @@ impl App {
                     Err(e) => {
                         if let Some(Modal::KitDownload { stage, error, .. }) = &mut self.modal {
                             *stage = Stage::Input;
-                            *error = Some(e.message());
+                            *error = Some(crate::kit_download::error_message(&e));
                         }
                     }
                 }

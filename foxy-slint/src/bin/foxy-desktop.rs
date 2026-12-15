@@ -41,6 +41,8 @@ mod desktop_session;
 mod desktop_autosave;
 #[path = "../desktop_maps.rs"]
 mod desktop_maps;
+#[path = "../desktop_kit_download.rs"]
+mod desktop_kit_download;
 #[path = "../desktop_properties.rs"]
 mod desktop_properties;
 #[path = "../desktop_drawing.rs"]
@@ -87,6 +89,7 @@ use std::{cell::{Cell, RefCell}, collections::HashSet, ffi::OsString, io::{self,
 use desktop_tiles::DesktopCache;
 use foxy_services::online_tiles::BasemapSource;
 use desktop_maps::{MapPreferences, PreparedKit, restore_session_kit};
+use foxy_services::kit_download::Scope as KitDownloadScope;
 use desktop_ozf::LocalCache;
 use desktop_garmin::GarminCache;
 use desktop_grid::GridDisplay;
@@ -108,13 +111,14 @@ struct Preferences {
     window_height: f32,
     maximized: bool,
     simplify_tolerance_m: f64,
+    kit_download_scope: KitDownloadScope,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self { english: false, dark: false, sidebar_visible: true, sidebar_width: 320.0,
             window_width: 1200.0, window_height: 800.0, maximized: false,
-            simplify_tolerance_m: DEFAULT_TOLERANCE_M }
+            simplify_tolerance_m: DEFAULT_TOLERANCE_M, kit_download_scope: KitDownloadScope::Full }
     }
 }
 
@@ -146,6 +150,11 @@ impl Preferences {
                         prefs.simplify_tolerance_m = value;
                     }
                 }
+                ("kit_download_scope", value) => {
+                    if let Some(scope) = value.parse::<i32>().ok().and_then(KitDownloadScope::from_index) {
+                        prefs.kit_download_scope = scope;
+                    }
+                }
                 _ => {}
             }
         }
@@ -163,11 +172,11 @@ impl Preferences {
     fn save(self, profile: &Path) -> io::Result<()> {
         std::fs::create_dir_all(profile)?;
         let mut tmp = tempfile::NamedTempFile::new_in(profile)?;
-        writeln!(tmp, "language={}\ntheme={}\nsidebar={}\nsidebar_width={}\nwindow_width={}\nwindow_height={}\nmaximized={}\nsimplify_tolerance_m={:.1}",
+        writeln!(tmp, "language={}\ntheme={}\nsidebar={}\nsidebar_width={}\nwindow_width={}\nwindow_height={}\nmaximized={}\nsimplify_tolerance_m={:.1}\nkit_download_scope={}",
             if self.english { "en" } else { "ru" },
             if self.dark { "dark" } else { "light" },
             if self.sidebar_visible { "shown" } else { "hidden" }, self.sidebar_width,
-            self.window_width, self.window_height, self.maximized, self.simplify_tolerance_m)?;
+            self.window_width, self.window_height, self.maximized, self.simplify_tolerance_m, self.kit_download_scope.index())?;
         tmp.as_file().sync_all()?;
         tmp.persist(profile.join("desktop-prefs.txt")).map_err(|e| e.error)?;
         Ok(())
@@ -210,6 +219,7 @@ fn capture_preferences(ui: &DesktopWindow, normal: (f32, f32), maximized: bool) 
         sidebar_visible: ui.get_sidebar_visible(), sidebar_width: ui.get_sidebar_width().clamp(180.0, 8192.0),
         window_width: normal.0, window_height: normal.1, maximized,
         simplify_tolerance_m: slider_simplify_tolerance(ui.get_simplify_tenths()),
+        kit_download_scope: KitDownloadScope::from_index(ui.get_kit_download_scope()).unwrap_or_default(),
     }
 }
 
@@ -2026,7 +2036,7 @@ impl Drop for NativeDialogGuard {
 }
 
 fn tracklist_busy(ui: &DesktopWindow) -> bool {
-    NativeDialogGuard::active() || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
+    NativeDialogGuard::active() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
         || ui.get_prop_active() || ui.get_prop_saving() || ui.get_wm_selected()
 }
 
@@ -2300,7 +2310,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D6.9a\n--cleanup    read-only expert inspection (experimental)\n--tracklist-bench N    headless TrackList benchmark (3..1000000 points)\n--tracklist-fixture DIR    optionally write a synthetic tracklist.foxy into a NEW directory; requires --tracklist-bench\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Interactive map editing, track/waypoint/Area creation and editing, TrackList, and global Undo/Redo are available. Live FoxySync, FoxyDrop and FoxyUpload are not yet migrated.");
+        println!("FoxyXplorer Desktop D7a.2\n--cleanup    read-only expert inspection (experimental)\n--tracklist-bench N    headless TrackList benchmark (3..1000000 points)\n--tracklist-fixture DIR    optionally write a synthetic tracklist.foxy into a NEW directory; requires --tracklist-bench\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Interactive map editing, track/waypoint/Area creation and editing, TrackList, and global Undo/Redo are available. HTTPS map kit download is available; FTP kit retrieval, live FoxySync, FoxyDrop and FoxyUpload are not yet migrated.");
         return Ok(());
     }
     if let Some(count) = opts.tracklist_bench {
@@ -2338,6 +2348,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_sidebar_visible(prefs.sidebar_visible);
     ui.set_sidebar_width(prefs.sidebar_width);
     ui.set_simplify_tenths((prefs.simplify_tolerance_m * 10.0).round() as f32);
+    ui.set_kit_download_scope(prefs.kit_download_scope.index());
     ui.window().set_size(LogicalSize::new(prefs.window_width, prefs.window_height));
     ui.window().set_maximized(prefs.maximized);
 
@@ -2349,6 +2360,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let search_display = Rc::new(RefCell::new(desktop_search::SearchDisplay::default()));
     let importer = Rc::new(RefCell::new(ImportDisplay::default()));
     let exporter = Rc::new(RefCell::new(ExportDisplay::default()));
+    let kit_download = Rc::new(RefCell::new(desktop_kit_download::DownloadDisplay::default()));
     let export_kit = Rc::new(RefCell::new(None::<PathBuf>));
     grids.borrow().attach(&ui);
     {
@@ -2483,6 +2495,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let apply = apply_camera_input.clone();
         ui.on_pan_by(move |dx, dy| {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_kit_download_stage() != 0 { return; }
             let mut c = camera.get();
             c.pan_by(f64::from(dx), f64::from(dy));
             apply(&ui,c,true);
@@ -2494,6 +2507,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let apply = apply_camera_input;
         ui.on_zoom_at(move |x, y, delta| {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_kit_download_stage() != 0 { return; }
             let Some(v) = viewport(&ui) else { return };
             let mut c = camera.get();
             c.zoom_at(v, f64::from(x), f64::from(y), f64::from(delta));
@@ -2503,7 +2517,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let camera = camera.clone();
         let initial = initial.clone();
-        ui.on_reset_view(move || camera.set(initial.get()));
+        let weak = ui.as_weak();
+        ui.on_reset_view(move || {
+            if weak.upgrade().is_some_and(|ui| ui.get_kit_download_stage() == 0) { camera.set(initial.get()); }
+        });
     }
     {
         let camera = camera.clone();
@@ -2521,7 +2538,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let search = search_display.clone();
         ui.on_open_session(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new()
@@ -2556,42 +2573,124 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
-    {
+    // A checked download and a manual folder selection use exactly the
+    // same kit adapter. Preparation must succeed before the current kit,
+    // grid, camera, or export/import directory can change.
+    let kit_last_dir = Rc::new(RefCell::new(export_kit.borrow().as_deref().and_then(Path::parent).map(Path::to_path_buf)));
+    let install_kit = {
         let camera = camera.clone();
         let initial = initial.clone();
         let local_cache = local_cache.clone();
         let grids = grids.clone();
-        let weak = ui.as_weak();
-        let last_dir = RefCell::new(export_kit.borrow().as_deref().and_then(Path::parent).map(Path::to_path_buf));
+        let last_dir = kit_last_dir.clone();
         let export_kit = export_kit.clone();
         let search = search_display.clone();
+        let autosave = autosave.clone();
+        Rc::new(move |ui: &DesktopWindow, path: &Path| -> io::Result<()> {
+            let path = std::path::absolute(path)?;
+            let kit = PreparedKit::read(&path)?;
+            search.borrow_mut().reset_source(ui);
+            let fit = kit.install(ui, &path, &mut local_cache.borrow_mut(), &mut grids.borrow_mut(), None);
+            if let Some(next) = fit { initial.set(next); camera.set(next); }
+            *last_dir.borrow_mut() = path.parent().map(Path::to_path_buf);
+            *export_kit.borrow_mut() = Some(path.clone());
+            ui.set_import_dirty(true);
+            ui.set_session_save_status("".into());
+            autosave.borrow_mut().request_soon();
+            println!("[desktop-ozf] read-only kit opened: {}", path.display());
+            Ok(())
+        })
+    };
+    {
+        let install_kit = install_kit.clone();
+        let last_dir = kit_last_dir.clone();
+        let weak = ui.as_weak();
         ui.on_open_kit(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new().set_parent(&parent)
                 .set_title(if ui.get_english() { "Open map kit (read-only)" } else { "Открыть комплект (только чтение)" });
             if let Some(dir) = last_dir.borrow().as_ref() { dialog = dialog.set_directory(dir); }
             let Some(path) = dialog.pick_folder() else { return };
-            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-            let kit = match PreparedKit::read(&path) {
-                Ok(kit) => kit,
-                Err(error) => {
-                    eprintln!("[desktop-ozf] cannot open {}: {error}", path.display());
-                    ui.set_kit_error(name.as_ref().into());
-                    return;
-                }
-            };
-            // Manual opening keeps the old workflow: select and fit the first
-            // local map, and apply the existing grid replacement rule.
-            search.borrow_mut().reset_source(&ui);
-            let fit = kit.install(&ui, &path, &mut local_cache.borrow_mut(), &mut grids.borrow_mut(), None);
-            if let Some(next) = fit { initial.set(next); camera.set(next); }
-            *last_dir.borrow_mut() = path.parent().map(Path::to_path_buf);
-            *export_kit.borrow_mut() = Some(path.clone());
-            ui.set_import_dirty(true);
-            println!("[desktop-ozf] read-only kit opened: {}",path.display());
+            if let Err(error) = install_kit(&ui, &path) {
+                eprintln!("[desktop-ozf] cannot open {}: {error}", path.display());
+                ui.set_kit_error(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().as_ref().into());
+            }
+        });
+    }
+    {
+        let download = kit_download.clone();
+        let weak = ui.as_weak();
+        ui.on_kit_download_open(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if tracklist_busy(&ui) || !ui.get_track_structure_allowed() { return; }
+            download.borrow_mut().open(&ui);
+        });
+    }
+    {
+        let download = kit_download.clone();
+        let weak = ui.as_weak();
+        ui.on_kit_download_check(move || {
+            if let Some(ui) = weak.upgrade() {
+                if !NativeDialogGuard::active() { download.borrow_mut().check(&ui); }
+            }
+        });
+    }
+    {
+        let download = kit_download.clone();
+        let weak = ui.as_weak();
+        let current_kit = export_kit.clone();
+        let last_parent = kit_last_dir.clone();
+        ui.on_kit_download_choose(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let Some(name) = download.borrow().ready_name().map(str::to_owned) else { return; };
+            let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
+            let parent = ui.window().window_handle();
+            let title = if ui.get_english() { format!("Choose parent directory for {name}") } else { format!("Выберите родительскую папку для {name}") };
+            let mut dialog = rfd::FileDialog::new().set_parent(&parent).set_title(&title);
+            let directory = current_kit.borrow().as_deref().and_then(Path::parent).map(Path::to_path_buf)
+                .or_else(|| last_parent.borrow().clone());
+            if let Some(directory) = directory.filter(|p| p.is_dir()) { dialog = dialog.set_directory(directory); }
+            // No controller borrow across the native dialog. Cancellation
+            // leaves the checked plan available, with no created files.
+            let Some(path) = dialog.pick_folder() else { return; };
+            match std::path::absolute(path) {
+                Ok(path) => download.borrow_mut().start_download(&ui, path),
+                Err(error) => ui.set_kit_download_message(error.to_string().into()),
+            }
+        });
+    }
+    {
+        let download = kit_download.clone();
+        let weak = ui.as_weak();
+        ui.on_kit_download_cancel(move || {
+            if let Some(ui) = weak.upgrade() {
+                if !NativeDialogGuard::active() { download.borrow_mut().cancel(&ui); }
+            }
+        });
+    }
+    {
+        let download = kit_download.clone();
+        let weak = ui.as_weak();
+        ui.on_kit_download_back(move || {
+            if let Some(ui) = weak.upgrade() {
+                if !NativeDialogGuard::active() { download.borrow_mut().back(&ui); }
+            }
+        });
+    }
+    {
+        let download = kit_download.clone();
+        let weak = ui.as_weak();
+        ui.on_kit_download_install(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
+            let Some(path) = download.borrow().open_path() else { return; };
+            match desktop_kit_download::prepare_open(&path).and_then(|_| install_kit(&ui, &path)) {
+                Ok(()) => download.borrow_mut().close(&ui),
+                Err(error) => ui.set_kit_download_detail(format!("{}: {error}", if ui.get_english() { "Cannot open the downloaded kit" } else { "Не удалось открыть скачанный комплект" }).into()),
+            }
         });
     }
     {
@@ -2603,7 +2702,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_save_session(move || {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let previous = state.borrow().session_path.clone();
             let kit_path = export_kit.borrow().clone();
@@ -2643,6 +2742,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_fit_local_map(move || {
             let Some(ui)=weak.upgrade() else { return };
+            if ui.get_kit_download_stage() != 0 { return; }
             let Some(v)=viewport(&ui) else { return };
             let cache=local_cache.borrow();
             let Some(cache)=cache.as_ref() else { return };
@@ -2656,6 +2756,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let last_dir=RefCell::new(map_preferences.garmin_path.as_deref().and_then(Path::parent).map(Path::to_path_buf));
         ui.on_open_garmin(move || {
             let Some(ui)=weak.upgrade() else { return };
+            if tracklist_busy(&ui) { return; }
             let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let parent=ui.window().window_handle();
             let mut dialog=rfd::FileDialog::new().set_parent(&parent)
@@ -2679,6 +2780,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak=ui.as_weak();
         ui.on_fit_garmin_map(move || {
             let Some(ui)=weak.upgrade() else { return };
+            if ui.get_kit_download_stage() != 0 { return; }
             let Some(v)=viewport(&ui) else { return };
             if let Some(next)=garmin_cache.borrow().fit_camera(v) { initial.set(next); camera.set(next); }
         });
@@ -2686,7 +2788,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let camera = camera.clone();
         let preview_state = preview_state.clone();
+        let weak = ui.as_weak();
         ui.on_center_object(move |track,index| {
+            if !weak.upgrade().is_some_and(|ui| ui.get_kit_download_stage() == 0) { return; }
             if let Some(next) = preview_state.borrow().center(track,index,camera.get()) { camera.set(next); }
         });
     }
@@ -2696,7 +2800,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_map_select_at(move |x, y, ctrl, shift| {
             let Some(ui) = weak.upgrade() else { return -1; };
-            if ui.get_map_tool() != 1 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
+            if ui.get_map_tool() != 1 || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
                 || ui.get_prop_active() || ui.get_wm_selected() { return -1; }
             let Some(v) = viewport(&ui) else { return -1; };
             let (x,y) = (f64::from(x),f64::from(y));
@@ -3315,7 +3419,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_map_select_rect(move |x0,y0,x1,y1,append,subtract| {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_map_tool() != 1 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
+            if ui.get_map_tool() != 1 || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
                 || ui.get_prop_active() || ui.get_wm_selected() { return; }
             let Some(v) = viewport(&ui) else { return; };
             let mut state = state.borrow_mut();
@@ -3402,7 +3506,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_select_object(move |track, object_id, ctrl, shift| {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let Ok(id) = object_id.as_str().parse::<u64>() else { return; };
             let mut state = state.borrow_mut();
             let Some(index) = state.object_index(track, id) else { state.sidebar_double_click.reset(); return; };
@@ -3541,7 +3645,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_object_menu_action(move |track, object_id, action| {
             let Some(ui) = weak.upgrade() else { return; };
             if track && action == 3 { eprintln!("Track copy: menu command received"); }
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() {
+            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() {
                 if track && action == 3 {
                     eprintln!("Track copy blocked: another operation is active");
                     ui.set_object_action_status(if ui.get_english() { "Finish the current operation before copying" }
@@ -3778,7 +3882,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_delete_selected_objects(move || {
             let Some(ui) = weak.upgrade() else { return; };
             if ui.get_map_tool()==8 {return;}
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() || ui.get_wm_selected() { return; }
+            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() || ui.get_wm_selected() { return; }
             let (tracks, waypoints) = { let s = state.borrow(); (s.selection.tracks.clone(), s.selection.waypoints.clone()) };
             delete_objects(&ui, state.as_ref(), tracks, waypoints);
         });
@@ -3788,7 +3892,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_waypoint_coordinate_text(move |object_id, action| {
             let Some(ui) = weak.upgrade() else { return Default::default(); };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return Default::default(); }
+            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return Default::default(); }
             let Ok(id) = object_id.as_str().parse::<u64>() else { return Default::default(); };
             state.borrow().waypoints.iter().find(|w| w.id == id)
                 .and_then(|w| match action {
@@ -3803,7 +3907,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_select_all_or_clear(move |all| {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let mut state = state.borrow_mut();
             if !state.select_all_or_clear(all, ui.get_map_tool() == 2 || ui.get_map_tool()==8) { return; }
             state.publish_list_controls(&ui, true);
@@ -3867,7 +3971,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_toggle_object(move |track,object_id,solo| {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let mut state = state.borrow_mut();
             let id = if object_id.is_empty() { None }
                 else { let Ok(id) = object_id.as_str().parse::<u64>() else { return; }; Some(id) };
@@ -3883,7 +3987,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_move_selected_object(move |track,up| {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let mut state = state.borrow_mut();
             if state.move_selected(track, up) {
                 state.publish_list(&ui, track);
@@ -3897,7 +4001,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_move_dragged_object(move |track,object_id,gap| {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let (Ok(id), Ok(gap)) = (object_id.as_str().parse::<u64>(), usize::try_from(gap)) else { return; };
             let mut state = state.borrow_mut();
             if state.move_dragged(track, id, gap) {
@@ -3912,7 +4016,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_open_track_properties(move |index| {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let mut state = state.borrow_mut();
             let Some(track) = usize::try_from(index).ok().and_then(|i| state.tracks.get(i)).cloned() else { return; };
             let managed_slot=state.tracklist_slot_protected(track.id);
@@ -4016,7 +4120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let camera = camera.clone();
         ui.on_open_waypoint_properties(move |index| {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let mut state = state.borrow_mut();
             let Some(waypoint) = usize::try_from(index).ok().and_then(|i| state.waypoints.get(i)).cloned() else { return; };
             // The desktop Iced editor uses the magnetic declination at the
@@ -4138,7 +4242,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_finish_waypoint_projection(move |apply, azimuth, distance| {
             let Some(ui) = weak.upgrade() else { return; };
             if !ui.get_prop_active() || !ui.get_prop_projection() || NativeDialogGuard::active()
-                || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
+                || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
             let mut state = state.borrow_mut();
             if apply {
                 let Some(projection) = state.waypoint_projection.as_ref() else { return; };
@@ -4208,7 +4312,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let last_dir = RefCell::new(None::<PathBuf>);
         ui.on_import_files(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new().set_parent(&parent)
@@ -4241,7 +4345,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_export_files(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             exporter.borrow_mut().open(&ui, &state.borrow());
         });
     }
@@ -4298,7 +4402,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let camera=camera.clone(); let weak=ui.as_weak();
         ui.on_map_context_at(move |x,y| {
             let Some(ui)=weak.upgrade() else { return false; };
-            if ui.get_import_stage()!=0 || ui.get_export_stage()!=0 || ui.get_prop_active() { return false; }
+            if ui.get_kit_download_stage()!=0 || ui.get_import_stage()!=0 || ui.get_export_stage()!=0 || ui.get_prop_active() { return false; }
             let Some(v)=viewport(&ui) else { return false; };
             let c=camera.get(); let pointer=(f64::from(x),f64::from(y));
             // Right click does not select or deselect session objects. Close
@@ -4342,7 +4446,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_map_context_action(move |action| {
             use desktop_context::{Command,Target};
             let Some(ui)=weak.upgrade() else {return Default::default();};
-            if ui.get_import_stage()!=0 || ui.get_export_stage()!=0 || ui.get_prop_active() {
+            if ui.get_kit_download_stage()!=0 || ui.get_import_stage()!=0 || ui.get_export_stage()!=0 || ui.get_prop_active() {
                 state.borrow_mut().map_context=None; return Default::default();
             }
             // Consume the menu exactly once, and release the state borrow
@@ -4454,12 +4558,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let normal_size = normal_size.clone();
         let closing = closing.clone();
         let importer = importer.clone();
+        let download = kit_download.clone();
         let capture_session = capture_session.clone();
         let autosave = autosave.clone();
         let garmin_cache = garmin_cache.clone();
         let state = preview_state.clone();
         ui.window().on_close_requested(move || {
             if let Some(ui) = weak.upgrade() {
+                if ui.get_kit_download_stage() != 0 {
+                    if !NativeDialogGuard::active() { download.borrow_mut().cancel(&ui); }
+                    return CloseRequestResponse::KeepWindowShown;
+                }
                 if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() || ui.get_prop_saving() { return CloseRequestResponse::KeepWindowShown; }
                 let Some(_dialog_guard) = NativeDialogGuard::enter() else { return CloseRequestResponse::KeepWindowShown; };
                 let maps = MapPreferences::capture(&ui, &garmin_cache.borrow());
@@ -4695,7 +4804,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (lat, lon) = c.lat_lon();
         ui.set_camera_info(format!("{lat:.6}, {lon:.6} · z {:.2} (XYZ {z}) · DPI {:.2}×", c.zoom, v.dpi).into());
     });
+    let download_timer = Timer::default();
+    {
+        let download = kit_download.clone();
+        let weak = ui.as_weak();
+        download_timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+            if let Some(ui) = weak.upgrade() { download.borrow_mut().poll(&ui); }
+        });
+    }
     let run_result = ui.run();
+    download_timer.stop();
+    drop(download_timer);
+    // The adapter joins a still-running job on exceptional event-loop exit.
+    kit_download.borrow_mut().shutdown();
     timer.stop();
     shutdown_state.borrow_mut().tracklist.close();
     drop(timer);
@@ -7210,7 +7331,7 @@ mod tests {
     #[test]
     fn prefs_clamp_and_ignore_invalid_values() {
         let prefs = Preferences::parse("language=en\ntheme=dark\nsidebar=hidden\nsidebar_width=999\nsidebar_width=NaN\nwindow_width=100\nwindow_height=99999\nmaximized=true\nunknown=x");
-        assert_eq!(prefs, Preferences { english: true, dark: true, sidebar_visible: false, sidebar_width: 999.0, window_width: 860.0, window_height: 8192.0, maximized: true, simplify_tolerance_m: DEFAULT_TOLERANCE_M });
+        assert_eq!(prefs, Preferences { english: true, dark: true, sidebar_visible: false, sidebar_width: 999.0, window_width: 860.0, window_height: 8192.0, maximized: true, simplify_tolerance_m: DEFAULT_TOLERANCE_M, kit_download_scope: KitDownloadScope::Full });
         assert_eq!(Preferences::parse("theme=invalid\nsidebar_width=inf\nwindow_width=NaN\nwindow_height=inf"), Preferences::default());
     }
 
@@ -7231,6 +7352,14 @@ mod tests {
     }
 
     #[test]
+    fn kit_download_scope_preferences_accept_only_known_values() {
+        assert_eq!(Preferences::default().kit_download_scope, KitDownloadScope::Full);
+        assert_eq!(Preferences::parse("kit_download_scope=0").kit_download_scope, KitDownloadScope::Minimal);
+        assert_eq!(Preferences::parse("kit_download_scope=1\nkit_download_scope=99").kit_download_scope, KitDownloadScope::WithoutPrint);
+        assert_eq!(Preferences::parse("kit_download_scope=-1").kit_download_scope, KitDownloadScope::Full);
+    }
+
+    #[test]
     fn old_preferences_keep_the_default_window_size() {
         let prefs = Preferences::parse("language=en\nsidebar_width=280");
         assert_eq!(prefs, Preferences { english: true, sidebar_width: 280.0, ..Preferences::default() });
@@ -7244,7 +7373,7 @@ mod tests {
         let sentinel = other.join("session.foxy");
         std::fs::write(&sentinel, b"untouched").unwrap();
         let profile = temp.path().join("foxy-slint-dev");
-        let prefs = Preferences { english: true, dark: true, sidebar_visible: false, sidebar_width: 950.0, window_width: 1536.0, window_height: 920.0, maximized: true, simplify_tolerance_m: 6.7 };
+        let prefs = Preferences { english: true, dark: true, sidebar_visible: false, sidebar_width: 950.0, window_width: 1536.0, window_height: 920.0, maximized: true, simplify_tolerance_m: 6.7, kit_download_scope: KitDownloadScope::WithoutPrint };
         prefs.save(&profile).unwrap();
         assert_eq!(Preferences::load(&profile), prefs);
         assert_eq!(std::fs::read(sentinel).unwrap(), b"untouched");

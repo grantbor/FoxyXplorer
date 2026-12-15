@@ -9,7 +9,7 @@ license = "GPL-3.0-or-later"
 winresource = "0.1"
 [dependencies]
 foxy-core = { version = "0.1.0", path = "../foxy-core" }
-foxy-services = { version = "0.1.0", path = "../foxy-services", features = ["garmin-img", "dem", "wikimapia", "geodata"] }
+foxy-services = { version = "0.1.0", path = "../foxy-services", features = ["garmin-img", "dem", "wikimapia", "geodata", "kit-download"] }
 coord = { version = "0.1.0", path = "../coord" }
 declination = { version = "0.1.0", path = "../declination" }
 garminimg = { version = "0.1.0", path = "../garminimg" }
@@ -20,9 +20,6 @@ iced = { version = "0.14", features = ["canvas", "image", "wgpu", "tiny-skia", "
 ozf = { version = "0.1.0", path = "../ozf" }
 ozmap = { version = "0.1.0", path = "../ozmap" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-scraper = { version = "0.24", default-features = false }
-percent-encoding = "2"
-zip = { version = "=9.0.5", default-features = false, features = ["deflate"] }
 tempfile = "3"
 dirs = "5"
 rfd = { version = "0.14", default-features = false, features = ["xdg-portal", "tokio"] }
