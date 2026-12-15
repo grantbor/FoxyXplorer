@@ -356,7 +356,7 @@ impl App {
                 };
                 self.ftp_remote_folder = folder;
                 crate::save_session(self);
-                self.ftp_job = Some(crate::foxyupload::Job::start(plan));
+                self.ftp_job = Some(crate::foxyupload::Job::start(plan, crate::i18n::translate));
                 self.modal = Some(Modal::FtpProgress);
             }
             Message::FtpProgressTick => {
@@ -5338,7 +5338,7 @@ impl App {
                         if manifest.counts() == (0, 0) { return Task::none(); }
                         *stage = Stage::FtpFetching;
                         *ftp_progress = crate::kit_download::Progress::default();
-                        let job = crate::foxyupload::Job::new(0);
+                        let job = crate::foxyupload::Job::new(0, crate::i18n::translate);
                         let worker = crate::foxyupload::fetch_kit(profile.clone(), manifest.clone(), offer.kit.clone(), job.clone());
                         *ftp_read_job = Some(job);
                         let progress = ftp_progress.clone();

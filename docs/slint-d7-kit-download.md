@@ -236,3 +236,56 @@ works. Test native dialogs and close/cancel on each desktop platform in D9c.
 No dependency versions, Cargo.lock, data formats, authentication settings, or
 FTP behavior change. Rust execution, GUI verification, and live downloads by
 the patch author are not claimed; these remain owner acceptance checks.
+
+
+## D7a.3.1: shared FTP transport (source extraction)
+
+The owner confirmed acceptance of D7a.2 and the `f86518dd` baseline. Preserve
+its three download scopes, scope preferences, explicit Open action and
+partial/core-ready semantics. Linux is the intermediate manual test platform;
+Windows and macOS native acceptance remains mandatory at D9c. The owner has
+an FTP test environment and agreed to a separate Slint development keyring
+entry; implementation of that entry is deferred to D7a.3.2.
+
+This patch moves the existing passive-mode FTP client, upload worker, read
+worker, manifest/grid checks, staging/publication and transport tests from
+`foxy/src/foxyupload.rs` into `foxy-services/src/ftp.rs`. The optional `ftp`
+feature depends on the existing `kit-download` feature (shared progress and
+safe name validation). Both desktop packages enable it; Android, protocol,
+wire formats, file policies, retry/timeout values and dependency versions are
+unchanged. No dependency is added; Cargo.lock should remain unchanged.
+
+Each shared job receives an explicit translation function. Iced supplies its
+existing `i18n::translate` function, including the same named placeholders.
+The shared library has no Iced GUI dependency, global locale or keyring access.
+The Iced adapter retains the exact production keyring namespace and JSON
+profile schema. No credentials are copied or migrated by this patch. Slint
+has no FTP UI or actual FTP network activity yet. FTP settings and the explicit
+check/offer are D7a.3.2; confirmed retrieval and ordinary geodata import are
+D7a.3.3. FTP remains plain, unencrypted FTP.
+
+The moved tests still cover validation, MLSD/NLST, grid checks, read-only
+scan/retrieval, duplicate-safe publication, logs without credentials, socket
+cancellation and upload length confirmation. A new shared test covers separate
+translation functions and formatting. The Iced-specific offer assertions are
+kept in an adapter test that obtains a manifest from a loopback FTP fixture.
+No external server or production keyring is used by these automated tests.
+
+Run from the workspace root:
+
+```sh
+cargo test -p foxy-services --features ftp --locked
+cargo test -p foxyXplorer --locked
+cargo test -p foxy-slint --locked
+cargo build -p foxyXplorer --release --locked
+cargo build -p foxy-slint --bin foxy-desktop --release --locked
+```
+
+Manual regression: Iced FTP settings still read the existing profile, checking
+FTP remains opt-in when downloading a kit, the offer retains matching/missing
+versus different-grid behavior, confirmed retrieval does not replace existing
+files, and ordinary import handles the result. Test an upload to a disposable
+FTP folder, and cancel a larger operation. Use test credentials and copies of
+kits. Verify Slint still downloads all three HTTPS scopes and opens kits as
+in D7a.2. Do not run any FTP action from Slint yet. Record actual owner results;
+no compilation, live transfer or GUI acceptance by the patch author is claimed.

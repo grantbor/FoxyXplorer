@@ -1,7 +1,7 @@
 //! Iced presentation and optional FTP orchestration of the shared kit downloader.
 use std::path::PathBuf;
 pub(crate) use foxy_services::kit_download::{
-    Plan, Error, Progress, ProgressPhase, ProgressSnapshot, check, safe_name,
+    Plan, Error, Progress, ProgressPhase, ProgressSnapshot, check,
 };
 use foxy_services::kit_download::download;
 
@@ -92,4 +92,75 @@ pub(crate) async fn download_with_ftp(plan: Plan, parent: PathBuf, progress: Pro
     // A map failure drops the FTP future and closes its sockets immediately.
     let (path, ftp) = tokio::try_join!(maps, ftp)?;
     Ok(Outcome { path, ftp })
+}
+
+
+#[cfg(test)]
+mod ftp_offer_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn offer_uses_the_checked_grid_and_missing_folder_policy() {
+        // Obtain the opaque manifest through the actual shared FTP service,
+        // rather than adding an unchecked public manifest constructor.
+        for has_grid in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let profile = crate::foxyupload::Profile {
+                host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(),
+                username: "fixture-user".into(), password: "fixture-password".into(),
+            };
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                stream.write_all(b"220 Ready\r\n").unwrap();
+                let mut passive: Option<TcpListener> = None;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    match line.trim_end() {
+                        "USER fixture-user" => stream.write_all(b"331 Password\r\n").unwrap(),
+                        "PASS fixture-password" => stream.write_all(b"230 OK\r\n").unwrap(),
+                        "TYPE I" => stream.write_all(b"200 Binary\r\n").unwrap(),
+                        "CWD kit" => stream.write_all(b"250 OK\r\n").unwrap(),
+                        "EPSV" => {
+                            let data = TcpListener::bind("127.0.0.1:0").unwrap();
+                            write!(stream, "229 (|||{}|)\r\n", data.local_addr().unwrap().port()).unwrap();
+                            passive = Some(data);
+                        }
+                        cmd @ ("MLSD" | "RETR grid.gpx") => {
+                            let bytes: &[u8] = match cmd {
+                                "MLSD" if has_grid => b"type=file; track.plt\r\ntype=file; grid.gpx\r\n",
+                                "MLSD" => b"type=file; track.plt\r\n",
+                                _ => b"<gpx><wpt lat=\"55\" lon=\"83\"><name>A1</name></wpt></gpx>",
+                            };
+                            stream.write_all(b"150 Opening\r\n").unwrap();
+                            let (mut data, _) = passive.take().unwrap().accept().unwrap();
+                            data.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                            data.write_all(bytes).unwrap();
+                            drop(data);
+                            stream.write_all(b"226 Complete\r\n").unwrap();
+                        }
+                        "QUIT" => { stream.write_all(b"221 Bye\r\n").unwrap(); break; }
+                        _ => panic!("unexpected FTP fixture command"),
+                    }
+                }
+            });
+            let progress = Progress::default();
+            let manifest = crate::foxyupload::scan_kit(profile, "kit".into())
+                .wait(&progress).await.unwrap().unwrap();
+            server.join().unwrap();
+            let local = grid::Grid::from_gpx(r#"<gpx><wpt lat="55" lon="83"><name>A1</name></wpt></gpx>"#).unwrap();
+            assert!(FtpOffer::new("kit".into(), Ok(Some(manifest.clone())), Some(&local)).manifest.is_some());
+            let mut shifted = local.clone();
+            shifted.nodes[0].lat += 0.00001;
+            assert_eq!(FtpOffer::new("kit".into(), Ok(Some(manifest)), Some(&shifted)).manifest.is_some(), !has_grid);
+            assert!(FtpOffer::new("kit".into(), Ok(None), Some(&local)).manifest.is_none());
+            assert!(FtpOffer::new("kit".into(), Err("fixture error".into()), Some(&local)).manifest.is_none());
+        }
+    }
 }

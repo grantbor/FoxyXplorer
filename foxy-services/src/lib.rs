@@ -52,3 +52,7 @@ pub mod global_search;
 // Optional explicit HTTPS map-kit transfer; no UI or credential storage.
 #[cfg(feature = "kit-download")]
 pub mod kit_download;
+
+// Optional shared plain FTP transport for kit retrieval and FoxyUpload.
+#[cfg(feature = "ftp")]
+pub mod ftp;
