@@ -3,7 +3,7 @@
 //! both independently rendered marker passes and many cameras.
 use crate::{geometry::{Bounds, Point}, raster::Raster, tiles::{PlacedTile, RawPixels}};
 use foxy_core::{domain::{Track, TrackSegment}, map::{hit::VertexRef, xyz::{Camera, Viewport, project_world}}};
-use std::{sync::{Arc, Weak, mpsc},thread,time::Instant};
+use std::{collections::HashMap, sync::{Arc, Weak, mpsc},thread,time::Instant};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform};
 
 const BLOCK_POINTS: usize = 256;
@@ -67,6 +67,7 @@ impl PreparedVertices {
         }
         Self { id:track.id, source:track.segments.downgrade(), points, blocks }
     }
+    pub fn track_id(&self)->u64 {self.id}
     pub fn matches(&self, track: &Track) -> bool {
         self.id == track.id && self.source.as_ptr() == track.segments.identity()
     }
@@ -77,45 +78,58 @@ impl PreparedVertices {
     /// physical centers are stamped once (display only, never hit-testing).
     pub fn render(&self, v: Viewport, c: Camera, color: [u8;3], selected: Option<&VertexMask>)
         -> Option<PlacedTile<RawPixels>> {
-        if self.points.is_empty() || matches!(selected, Some(VertexMask::None)) { return None; }
+        Self::render_batch(v,c,std::iter::once((self,color,selected)))
+    }
+
+    /// Composite each source in session order into ONE bounded raster per
+    /// pass. Deduplicate rounded centers within a source, not across colors.
+    pub fn render_batch<'a>(v:Viewport,c:Camera,
+        sources:impl IntoIterator<Item=(&'a Self,[u8;3],Option<&'a VertexMask>)>)
+        -> Option<PlacedTile<RawPixels>> {
         let r = Raster::new(v);
         let projection = c.projection(v);
         let dpi = r.sprite_dpi();
-        let sprite = diamond_sprite(color, selected.is_some(), dpi)?;
-        let pad = (sprite.width() / 2) as i32;
+        let pad = (10.0*dpi).ceil() as i32 + 2;
         let w = r.width as i32; let h = r.height as i32;
         let margin = f64::from(pad + 1);
         let a = projection.screen_to_world((-margin/r.sx(), -margin/r.sy()));
         let b = projection.screen_to_world((v.w+margin/r.sx(), v.h+margin/r.sy()));
         let view = Bounds { min_x:a.0.min(b.0), min_y:a.1.min(b.1), max_x:a.0.max(b.0), max_y:a.1.max(b.1) };
-        // Allocate only on the first actually visible marker. The scratch
-        // bitmap covers the bounded raster plus the small sprite margin.
         let stride = (w + 2*pad) as usize;
         let cells = stride * (h + 2*pad) as usize;
         let mut seen: Vec<u64> = Vec::new();
         let mut pixels: Vec<u8> = Vec::new();
         let (mut left,mut top,mut right,mut bottom) = (w,h,0,0);
-        for block in &self.blocks {
-            if !block.bounds.intersects(view) || selected.is_some_and(|mask| !mask.any_in(block.start, block.end)) { continue; }
-            for row in block.start..block.end {
-                if selected.is_some_and(|mask| !mask.contains(row)) { continue; }
-                let point = self.points[row];
-                if !view.contains(point) { continue; }
-                let (x,y) = r.logical_to_pixel(projection.world_to_screen(point));
-                let (x,y) = (x.round() as i32,y.round() as i32);
-                if x < -pad || y < -pad || x >= w+pad || y >= h+pad { continue; }
-                if pixels.is_empty() {
-                    pixels.resize(r.width as usize * r.height as usize * 4, 0);
-                    seen.resize(cells.div_ceil(64), 0);
+        for (prepared,color,selected) in sources {
+            if prepared.points.is_empty() || matches!(selected,Some(VertexMask::None)) {continue;}
+            // Avoid clearing the scratch bitmap for an offscreen source.
+            let mut first_visible=true;
+            let sprite=diamond_sprite(color,selected.is_some(),dpi)?;
+            for block in &prepared.blocks {
+                if !block.bounds.intersects(view) || selected.is_some_and(|mask| !mask.any_in(block.start, block.end)) { continue; }
+                for row in block.start..block.end {
+                    if selected.is_some_and(|mask| !mask.contains(row)) { continue; }
+                    let point = prepared.points[row];
+                    if !view.contains(point) { continue; }
+                    let (x,y) = r.logical_to_pixel(projection.world_to_screen(point));
+                    let (x,y) = (x.round() as i32,y.round() as i32);
+                    if x < -pad || y < -pad || x >= w+pad || y >= h+pad { continue; }
+                    if first_visible {
+                        if pixels.is_empty() {
+                            pixels.resize(r.width as usize * r.height as usize * 4, 0);
+                            seen.resize(cells.div_ceil(64), 0);
+                        } else {seen.fill(0);}
+                        first_visible=false;
+                    }
+                    let cell = (y+pad) as usize * stride + (x+pad) as usize;
+                    let bit = 1u64 << (cell % 64);
+                    if seen[cell/64] & bit != 0 { continue; }
+                    seen[cell/64] |= bit;
+                    PixmapMut::from_bytes(&mut pixels,r.width,r.height)?.draw_pixmap(x-pad,y-pad,
+                        sprite.as_ref(), &PixmapPaint::default(),Transform::identity(),None);
+                    left = left.min((x-pad).max(0)); top = top.min((y-pad).max(0));
+                    right = right.max((x+pad+1).min(w)); bottom = bottom.max((y+pad+1).min(h));
                 }
-                let cell = (y+pad) as usize * stride + (x+pad) as usize;
-                let bit = 1u64 << (cell % 64);
-                if seen[cell/64] & bit != 0 { continue; }
-                seen[cell/64] |= bit;
-                PixmapMut::from_bytes(&mut pixels,r.width,r.height)?.draw_pixmap(x-pad,y-pad,
-                    sprite.as_ref(), &PixmapPaint::default(),Transform::identity(),None);
-                left = left.min((x-pad).max(0)); top = top.min((y-pad).max(0));
-                right = right.max((x+pad+1).min(w)); bottom = bottom.max((y+pad+1).min(h));
             }
         }
         if left >= right || top >= bottom { return None; }
@@ -186,20 +200,23 @@ pub fn crosshair_sprite(dpi: f64) -> Option<RawPixels> {
 
 // A single long-lived, GUI-independent raster worker. The desktop controller
 // owns invalidation, backpressure, current view and native image publication.
-pub struct VertexJob<K> {
-    pub key: K,
+pub struct VertexSource {
     pub track: Arc<Track>,
-    pub v: Viewport,
-    pub c: Camera,
     pub color: [u8;3],
     pub mask: Option<VertexMask>,
-    pub prepared: Option<PreparedVertices>,
+}
+pub struct VertexJob<K> {
+    pub key: K,
+    pub sources: Vec<VertexSource>,
+    pub v: Viewport,
+    pub c: Camera,
+    pub prepared: Vec<PreparedVertices>,
 }
 pub struct VertexDone<K> {
     pub key: K,
     pub v: Viewport,
     pub c: Camera,
-    pub prepared: PreparedVertices,
+    pub prepared: Vec<PreparedVertices>,
     pub tile: Option<PlacedTile<RawPixels>>,
 }
 pub struct VertexWorker<K> {
@@ -213,15 +230,21 @@ impl<K: Send + 'static> VertexWorker<K> {
         thread::Builder::new().name("foxy-vertices".into()).spawn(move || {
             while let Ok(job)=jobs.recv() {
                 let start=Instant::now();
-                let reused=job.prepared.as_ref().is_some_and(|p| p.matches(&job.track));
-                let prepared=job.prepared.filter(|p| p.matches(&job.track))
-                    .unwrap_or_else(||PreparedVertices::new(&job.track));
+                let mut cached:HashMap<_,_>=job.prepared.into_iter().map(|p|(p.id,p)).collect();
+                let mut reused=true;
+                let prepared:Vec<_>=job.sources.iter().map(|s| {
+                    cached.remove(&s.track.id).filter(|p|p.matches(&s.track)).unwrap_or_else(|| {
+                        reused=false; PreparedVertices::new(&s.track)
+                    })
+                }).collect();
                 let prep_ms=start.elapsed().as_secs_f64()*1000.0;
                 let draw=Instant::now();
-                let tile=prepared.render(job.v,job.c,job.color,job.mask.as_ref());
+                let tile=PreparedVertices::render_batch(job.v,job.c,prepared.iter().zip(&job.sources)
+                    .map(|(p,s)|(p,s.color,s.mask.as_ref())));
                 if trace {
+                    let points:usize=job.sources.iter().map(|s|s.track.cached_points).sum();
                     println!("[tracklist-perf] event=vertex_raster pass={} points={} reused_projection={} prepare_ms={:.3} raster_ms={:.3} image_bytes={} zoom={:.4} dpi={:.2}",
-                        if job.mask.is_some(){"selected"}else{"white"},job.track.cached_points,reused,
+                        if job.sources.first().is_some_and(|s|s.mask.is_some()){ "selected" }else{"white"},points,reused,
                         prep_ms,draw.elapsed().as_secs_f64()*1000.0,tile.as_ref().map_or(0,|t|t.picture.as_bytes().len()),job.c.zoom,job.v.dpi);
                 }
                 if results.send(VertexDone { key:job.key,v:job.v,c:job.c,prepared,tile }).is_err() { break; }
@@ -292,6 +315,23 @@ mod tests {
         let far=Camera::from_lat_lon(0.0,0.0,14.0).unwrap();
         assert!(prepared.render(v,far,[0;3],None).is_none());
     }
+    #[test]
+    fn multi_source_raster_uses_one_extent_and_independent_masks() {
+        let a=track();let mut b=track();b.id=8;
+        for seg in &mut b.segments {for p in &mut seg.points {p.lon-=0.02;}}
+        let pa=PreparedVertices::new(&a);let pb=PreparedVertices::new(&b);
+        let (v,c)=view(1.25);
+        let one=VertexMask::from_rows(4,1,[0].into_iter());
+        let batch=PreparedVertices::render_batch(v,c,[(&pa,[10,20,30],Some(&one)),(&pb,[30,20,10],Some(&one))]).unwrap();
+        let single=pa.render(v,c,[10,20,30],Some(&one)).unwrap();
+        assert!(batch.tile_width>single.tile_width);
+        assert!(batch.left>=0.0 && batch.left+batch.tile_width<=v.w as f32+0.001);
+        assert!(batch.picture.as_bytes().chunks_exact(4).any(|p|p==[42,127,255,255]));
+        let masked=PreparedVertices::render_batch(v,c,[(&pa,[10,20,30],Some(&one)),(&pb,[30,20,10],Some(&VertexMask::None))]).unwrap();
+        assert_eq!(masked.picture.as_bytes(),single.picture.as_bytes());
+        assert_eq!((masked.left,masked.top,masked.tile_width,masked.tile_height),(single.left,single.top,single.tile_width,single.tile_height));
+    }
+
     #[test]
     fn crosshair_uses_source_anchor_and_geometry_cache_rejects_replaced_segments() {
         let mut t=track(); let prepared=PreparedVertices::new(&t); let old=t.clone();

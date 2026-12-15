@@ -23,6 +23,30 @@ export struct DesktopDraftLabel {
     total: bool,
 }
 
+export struct DesktopAreaInfo {
+    left: float,
+    top: float,
+    label-width: float,
+    name: string,
+    first: string,
+    second: string,
+}
+
+// A measurement plaque uses the same dimensions for a saved or draft Area.
+component AreaInfo inherits Rectangle {
+    in property <DesktopAreaInfo> info;
+    x: root.info.left * 1px; y: root.info.top * 1px;
+    width: root.info.label-width * 1px; height: 62px;
+    background: #000000d1;
+    Text { x: 3px; width: max(0px,parent.width - 6px); y: 1px; height: 22px; text: root.info.name;
+        color: white; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+    Rectangle { x: 8px; y: 22px; width: max(0px,parent.width - 16px); height: 1px; background: #ffffff59; }
+    Text { x: 3px; width: max(0px,parent.width - 6px); y: 24px; height: 18px; text: root.info.first;
+        color: white; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+    Text { x: 3px; width: max(0px,parent.width - 6px); y: 42px; height: 18px; text: root.info.second;
+        color: white; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+}
+
 export struct DesktopGridLabel {
     left: float,
     top: float,
@@ -259,14 +283,26 @@ component ObjectList inherits Rectangle {
     in property <bool> editable: false;
     in property <bool> track-list;
     in property <bool> selected-tracklist-available;
+    in property <bool> measure-available;
+    callback measure-waypoints();
     in property <bool> selected-cleanup-available;
     in property <bool> selected-simplify-available;
+    in property <bool> selected-merge-available;
+    in property <bool> selected-split-segments-available;
+    in property <bool> structure-allowed;
+    callback track-structure-action(bool);
     in property <bool> processing-allowed;
     in-out property <float> simplify-tenths: 22;
     callback simplify-selected();
     in property <bool> cleanup-diagnostics;
     callback tracklist-available(string) -> bool;
     callback cleanup-available(string) -> bool;
+    callback track-edit-available(string) -> bool;
+    callback area-edit-available(string) -> bool;
+    callback area-conversion-available(string) -> bool;
+    property <bool> menu-track-edit-available;
+    property <bool> menu-area-edit-available;
+    property <bool> menu-area-conversion-available;
     property <bool> menu-cleanup-available;
     property <bool> menu-tracklist-available;
     property <string> center-hint: root.english ? "Center on map" : "На карту";
@@ -294,6 +330,9 @@ component ObjectList inherits Rectangle {
         root.menu-name = name;
         root.menu-tracklist-available = root.track-list && root.tracklist-available(id);
         root.menu-cleanup-available = root.track-list && root.cleanup-available(id);
+        root.menu-track-edit-available = root.track-list && root.track-edit-available(id);
+        root.menu-area-edit-available = root.track-list && root.area-edit-available(id);
+        root.menu-area-conversion-available = root.track-list && root.area-conversion-available(id);
         root.menu-x = px;
         root.menu-y = py;
         object-menu.show();
@@ -306,7 +345,8 @@ component ObjectList inherits Rectangle {
     }
     object-menu := PopupWindow {
         x: root.menu-x; y: root.menu-y;
-        width: 240px; height: 285px;
+        width: 240px; height: 285px + ((root.menu-track-edit-available || root.menu-area-edit-available) ? 37px : 0px)
+            + (root.menu-area-conversion-available ? 37px : 0px);
         close-policy: close-on-click-outside;
         Rectangle {
             width: parent.width; height: parent.height;
@@ -345,6 +385,17 @@ component ObjectList inherits Rectangle {
                     text: root.track-list ? (root.cleanup-diagnostics ? (root.english ? "Inspect track" : "Инспекция трека") : (root.english ? "Clean" : "Очистить")) : (root.english ? "Copy DMS" : "Копировать градусы/мин/сек");
                     enabled: !root.track-list || root.menu-cleanup-available;
                     clicked => { root.dispatch-context(root.menu-id, root.track-list ? 6 : 9); }
+                }
+                if (root.menu-track-edit-available || root.menu-area-edit-available) : Button {
+                    height: 34px;
+                    text: root.menu-area-edit-available ? (root.english ? "Edit area" : "Редактировать область") : (root.english ? "Edit track" : "Редактировать трек");
+                    clicked => { root.dispatch-context(root.menu-id, root.menu-area-edit-available ? 11 : 10); }
+                }
+                if root.menu-area-conversion-available : Button {
+                    height: 34px;
+                    text: root.english ? "Convert to track" : "В трек";
+                    enabled: root.structure-allowed;
+                    clicked => { root.dispatch-context(root.menu-id, 12); }
                 }
                 Button {
                     text: root.english ? "Remove from session" : "Удалить из сессии";
@@ -454,6 +505,21 @@ component ObjectList inherits Rectangle {
                 clicked => { root.reset-click(); root.context-action(root.selected-id, 6); }
             }
         }
+        if root.track-list : HorizontalLayout {
+            spacing: 4px;
+            Button {
+                text: root.english ? "Merge tracks" : "Объединить";
+                enabled: root.structure-allowed && root.selected-merge-available;
+                Tooltip { text: root.english ? @markdown("Join selected tracks without connecting segments") : @markdown("Объединить выбранные треки без соединения сегментов"); }
+                clicked => { root.reset-click(); root.track-structure-action(false); }
+            }
+            Button {
+                text: root.english ? "Split segments" : "По сегментам";
+                enabled: root.structure-allowed && root.selected-split-segments-available;
+                Tooltip { text: root.english ? @markdown("Split track by segments") : @markdown("Разделить трек по сегментам"); }
+                clicked => { root.reset-click(); root.track-structure-action(true); }
+            }
+        }
         if root.track-list : VerticalLayout {
             spacing: 2px;
             HorizontalLayout {
@@ -485,6 +551,12 @@ component ObjectList inherits Rectangle {
                 text: root.english ? "Project waypoint" : "Проекция WPT";
                 enabled: root.selected-id != "";
                 clicked => { root.reset-click(); root.context-action(root.selected-id, 7); }
+            }
+            Button {
+                text: root.english ? "Measure" : "Измерить";
+                enabled: root.measure-available;
+                Tooltip { text: root.english ? @markdown("Distance and magnetic bearing between two selected waypoints") : @markdown("Расстояние и магнитный азимут между двумя выбранными путевыми точками"); }
+                clicked => { root.reset-click(); root.measure-waypoints(); }
             }
         }
         if root.items.length == 0 : Text {
@@ -673,10 +745,36 @@ export component DesktopWindow inherits Window {
     in property <string> draw-pending;
     in property <[DesktopDraftMarker]> draw-markers;
     in property <[DesktopDraftLabel]> draw-labels;
+    // Closed Area draft and measurements are independent of committed geometry.
+    in property <bool> circle-active;
+    in property <bool> selected-area-edit-available;
+    in property <color> circle-color: #2a7fff;
+    in property <color> circle-fill-color: #2a7fff1f;
+    in property <float> circle-width: 2.2;
+    in property <string> circle-line;
+    in property <string> circle-fill;
+    in property <[DesktopDraftMarker]> circle-markers;
+    in property <[DesktopDraftMarker]> area-vertex-markers;
+    in property <[DesktopDraftLabel]> area-edge-labels;
+    in property <[DesktopDraftLabel]> circle-hints;
+    in property <[DesktopAreaInfo]> circle-labels;
+    in property <bool> polygon-active;
+    in property <string> polygon-line;
+    in property <string> polygon-pending;
+    in property <[DesktopDraftMarker]> polygon-markers;
+    in property <[DesktopDraftLabel]> polygon-edge-labels;
+    in property <[DesktopAreaInfo]> polygon-labels;
+    in property <[DesktopAreaInfo]> area-labels;
+    in-out property <bool> show-area-labels: true;
     in property <[DesktopTile]> selection-tiles;
     in property <[DesktopTile]> track-vertex-tiles;
     in property <[DesktopTile]> selected-vertex-tiles;
     in property <[DesktopTile]> track-crosshair-tiles;
+    in property <string> vertex-move-line;
+    in property <string> vertex-move-markers;
+    in property <color> vertex-move-color;
+    in property <string> vertex-move-measurement-line;
+    in property <[DesktopDraftLabel]> vertex-move-labels;
     in property <[DesktopTile]> waypoint-images;
     in property <[DesktopWaypointLabel]> waypoint-labels;
     in-out property <bool> show-dem: false;
@@ -729,9 +827,14 @@ export component DesktopWindow inherits Window {
     in property <bool> tracks-selected-tracklist-available;
     in property <bool> tracks-selected-cleanup-available;
     in property <bool> tracks-selected-simplify-available;
+    in property <bool> tracks-selected-merge-available;
+    in property <bool> tracks-selected-split-segments-available;
+    callback track-structure-action(bool);
+    out property <bool> track-structure-allowed: root.track-processing-allowed && !root.inspection-active
+        && !root.space-pan && !root.map-context-open && !root.search-open;
     in-out property <float> simplify-tenths: 22;
     callback simplify-selected();
-    property <bool> track-processing-allowed: root.map-tools-allowed && !root.draw-active && !root.freehand-pressed && map-touch.gesture == 0;
+    property <bool> track-processing-allowed: root.map-tools-allowed && !root.draw-active && !root.circle-active && !root.polygon-active && !root.freehand-pressed && map-touch.gesture == 0;
     in property <bool> cleanup-diagnostics;
     in property <bool> inspection-active;
     in property <string> inspection-title;
@@ -747,6 +850,7 @@ export component DesktopWindow inherits Window {
     in property <int> waypoints-selected-index: -1;
     in property <string> tracks-selected-id;
     in property <string> waypoints-selected-id;
+    in property <bool> waypoints-measure-available;
     in property <bool> tracks-all-visible: true;
     in property <bool> waypoints-all-visible: true;
     // 0 = idle, 1 = reading, 2 = waiting for a duplicate resolution.
@@ -800,7 +904,7 @@ export component DesktopWindow inherits Window {
     in property <string> garmin-name;
     in property <string> garmin-error;
     in property <string> garmin-hover-text;
-    // Session-local tool, deliberately not serialized. 0 Pan, 1 SelectObjects, 2 TrackList vertices, 3 AddWaypoint, 4 DrawTrack, 5 Freehand.
+    // Session-local tool, deliberately not serialized. 0 Pan, 1 SelectObjects, 2 source vertices, 3 AddWaypoint, 4 DrawTrack, 5 Freehand, 6 Circle, 7 Polygon, 8 edit saved Circle (D).
     in-out property <int> map-tool: 0;
     property <bool> space-pan: false;
     property <bool> map-input-allowed: root.import-stage == 0 && root.export-stage == 0 && !root.prop-active;
@@ -809,14 +913,22 @@ export component DesktopWindow inherits Window {
     out property <bool> map-hover: root.map-input-allowed && !root.map-context-open && map-touch.has-hover && map-touch.gesture == 0;
     // -1 ignored, 0 valid empty map, 1 hit (including Ctrl deselection).
     callback map-select-at(float, float, bool, bool) -> int;
-    // Only a live visible TrackList supplies a token; the Rust controller
-    // also checks the token and source geometry before every map action.
+    // The Rust controller publishes a checked token for the current map
+    // or live table scope; it revalidates source geometry for every action.
     in property <string> tracklist-vertex-token;
     // Press classification is read-only: -1 stale/invalid, 0 marquee
-    // candidate (including Alt), 1 vertex candidate (future drag editor).
+    // candidate (including Alt), 1 vertex candidate.
     callback map-vertex-press(string, float, float, bool) -> int;
     callback map-vertex-click(string, float, float, bool, bool);
     callback map-vertex-rect(string, float, float, float, float, bool, bool);
+    callback map-vertex-move(string, float, float, bool) -> bool;
+    callback map-vertex-finish(string, float, float);
+    callback map-vertex-cancel();
+    callback map-point-edit(string, int);
+    callback abort-vertex-gesture();
+    abort-vertex-gesture => {
+        if (map-touch.gesture == 10 || map-touch.gesture == 5) { root.cancel-map-gesture(); }
+    }
     changed tracklist-vertex-token => {
         if (root.map-tool == 2) {
             root.cancel-map-gesture();
@@ -833,6 +945,22 @@ export component DesktopWindow inherits Window {
     out property <bool> freehand-pressed: map-touch.gesture == 9;
     callback draw-finish();
     callback draw-cancel();
+    // Press classification: 0 invalid, 1 consumed, 2 captured Area drag.
+    callback begin-area-edit(string);
+    callback circle-press(float,float,bool,bool) -> int;
+    callback circle-move(float,float);
+    callback circle-release(bool);
+    callback circle-finish(bool);
+    callback circle-cancel();
+    out property <bool> circle-cursor-visible: (root.map-tool == 6 || root.map-tool == 8) && root.map-tools-allowed
+        && !root.map-context-open && !root.search-open && !root.space-pan && map-touch.has-hover
+        && map-touch.gesture == 0;
+    callback polygon-point(float,float) -> bool;
+    callback polygon-finish();
+    callback polygon-cancel();
+    out property <bool> polygon-cursor-visible: root.map-tool == 7 && root.map-tools-allowed
+        && !root.map-context-open && !root.search-open && !root.space-pan && map-touch.has-hover
+        && (map-touch.gesture == 0 || map-touch.gesture == 13);
     out property <bool> draw-cursor-visible: root.map-tool == 4 && root.map-tools-allowed
         && !root.map-context-open && !root.space-pan && map-touch.has-hover
         && (map-touch.gesture == 0 || map-touch.gesture == 8);
@@ -891,14 +1019,19 @@ export component DesktopWindow inherits Window {
     }
     function cancel-map-gesture() {
         let abort-stroke = map-touch.gesture == 9;
+        let abort-vertex = map-touch.gesture == 10;
+        let abort-circle = map-touch.gesture == 11;
         map-touch.gesture = 0;
         map-touch.dragged = false;
         map-touch.marquee-subtract = false;
         map-touch.freehand-shift = false;
         if (abort-stroke) { root.draw-cancel(); }
+        if (abort-vertex) { root.map-vertex-cancel(); }
+        if (abort-circle) { root.circle-release(true); }
     }
     function choose-map-tool(tool: int) {
-        if (!root.map-tools-allowed || (tool == 2 && root.tracklist-vertex-token == "")) { return; }
+        if (!root.map-tools-allowed || (tool == 2 && root.tracklist-vertex-token == "" && !root.selected-area-edit-available)) { return; }
+        if (root.map-tool == 8 && tool == 2) { return; }
         // Iced commits a complete draft when a tool is selected again or
         // changed; a one-point draft is discarded. Disarm the captured
         // gesture before the explicit finish so cancellation cannot eat it.
@@ -906,23 +1039,41 @@ export component DesktopWindow inherits Window {
             map-touch.gesture = 0;
             root.draw-finish();
         }
+        if (((root.map-tool == 6 && tool != 6) || root.map-tool == 8) && root.circle-active) {
+            map-touch.gesture = 0;
+            root.circle-finish(true);
+        }
+        if (root.map-tool == 7 && tool != 7 && root.polygon-active) { root.polygon-cancel(); }
         root.cancel-map-gesture();
         root.space-pan = false;
         if (root.search-open) { root.search-close(); }
-        root.map-tool = tool;
+        if (tool == 2 && root.selected-area-edit-available) { root.begin-area-edit(""); }
+        else { root.map-tool = tool; }
         selection-keys.focus();
     }
-    changed map-tool => { root.close-map-context(); root.cancel-map-gesture(); root.space-pan = false; }
+    // Called before replacing object selection. Finish the previous draft
+    // against its original target, using the normal tool transition.
+    callback prepare-context-track-edit();
+    prepare-context-track-edit => { root.choose-map-tool(1); }
+    changed map-tool => {
+        root.close-map-context(); root.cancel-map-gesture(); root.space-pan = false;
+        if (root.map-tool != 6 && root.map-tool != 8 && root.circle-active) { root.circle-cancel(); }
+        if (root.map-tool != 7 && root.polygon-active) { root.polygon-cancel(); }
+    }
     changed map-tools-allowed => {
-        if (!root.map-tools-allowed) { root.close-map-context(); root.cancel-map-gesture(); root.space-pan = false; }
+        if (!root.map-tools-allowed) {
+            root.close-map-context(); root.cancel-map-gesture(); root.space-pan = false;
+            if (root.circle-active) { root.circle-cancel(); }
+            if (root.polygon-active) { root.polygon-cancel(); }
+        }
     }
     out property <float> map-mouse-x: map-touch.mouse-x / 1px;
     out property <float> map-mouse-y: map-touch.mouse-y / 1px;
     out property <float> viewport-width: viewport.width / 1px;
     out property <float> viewport-height: viewport.height / 1px;
     // A changed viewport invalidates the screen-space gesture origin.
-    changed viewport-width => { root.close-map-context(); if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7) { root.cancel-map-gesture(); } }
-    changed viewport-height => { root.close-map-context(); if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7) { root.cancel-map-gesture(); } }
+    changed viewport-width => { root.close-map-context(); if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7 || map-touch.gesture == 10 || map-touch.gesture == 11) { root.cancel-map-gesture(); } }
+    changed viewport-height => { root.close-map-context(); if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7 || map-touch.gesture == 10 || map-touch.gesture == 11) { root.cancel-map-gesture(); } }
 
     callback wm-info();
     callback wm-open();
@@ -1005,8 +1156,12 @@ export component DesktopWindow inherits Window {
     callback select-object(bool, string, bool, bool);
     callback reset-sidebar-click();
     callback object-menu-action(bool, string, int);
+    callback track-edit-available(string) -> bool;
+    callback area-edit-available(string) -> bool;
+    callback area-conversion-available(string) -> bool;
     callback tracklist-available(string) -> bool;
     callback cleanup-available(string) -> bool;
+    callback cleanup-selected();
     callback waypoint-coordinate-text(string, int) -> string;
     callback select-all-or-clear(bool);
     callback delete-selected-objects();
@@ -1022,6 +1177,13 @@ export component DesktopWindow inherits Window {
     in property <bool> prop-active;
     in property <bool> prop-waypoint;
     in property <bool> prop-projection;
+    in property <bool> prop-measure;
+    in property <string> measure-from;
+    in property <string> measure-to;
+    in property <string> measure-distance;
+    in property <string> measure-bearing;
+    callback measure-waypoints();
+    callback close-waypoint-measure();
     in property <string> projection-name;
     in property <string> projection-declination;
     in-out property <string> projection-azimuth;
@@ -1107,6 +1269,7 @@ export component DesktopWindow inherits Window {
             if (!self.has-focus) { root.close-map-context(); root.space-pan = false; root.cancel-map-gesture(); }
         }
         key-released(event) => {
+            if (map-touch.gesture == 5) { map-touch.vertex-ctrl = event.modifiers.control || event.modifiers.meta; }
             if (root.freehand-pressed) { map-touch.freehand-shift = event.modifiers.shift && event.text != Key.Shift && event.text != Key.ShiftR; }
             if ((map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6) && (event.modifiers.alt || event.text == Key.Alt)) {
                 map-touch.marquee-subtract = true;
@@ -1115,6 +1278,7 @@ export component DesktopWindow inherits Window {
             return reject;
         }
         key-pressed(event) => {
+            if (map-touch.gesture == 5) { map-touch.vertex-ctrl = event.modifiers.control || event.modifiers.meta; }
             if (root.freehand-pressed) { map-touch.freehand-shift = event.modifiers.shift || event.text == Key.Shift || event.text == Key.ShiftR; }
             if (root.map-context-open) {
                 // The menu owns keys until closed. Never invoke a map/list
@@ -1133,8 +1297,28 @@ export component DesktopWindow inherits Window {
                 }
                 return accept;
             }
+            if (root.prop-active && root.prop-measure) {
+                if (event.text == Key.Escape || event.text == Key.Return) {
+                    if (!event.repeat) { root.close-waypoint-measure(); }
+                }
+                return accept;
+            }
             if (root.import-stage != 0 || root.export-stage != 0 || root.prop-active || root.wm-selected) {
                 return reject;
+            }
+            if ((root.map-tool == 6 || root.map-tool == 8) && root.circle-active && (event.text == Key.Escape || event.text == Key.Return)) {
+                if (!event.repeat) {
+                    if (event.text == Key.Escape) { root.circle-cancel(); root.cancel-map-gesture(); root.space-pan = false; }
+                    else if (map-touch.gesture != 11 && map-touch.gesture != 1 && !root.space-pan) { root.circle-finish(false); }
+                }
+                return accept;
+            }
+            if (root.map-tool == 7 && root.polygon-active && (event.text == Key.Escape || event.text == Key.Return)) {
+                if (!event.repeat) {
+                    if (event.text == Key.Escape) { root.polygon-cancel(); root.cancel-map-gesture(); root.space-pan = false; }
+                    else if (map-touch.gesture != 1 && !root.space-pan) { root.polygon-finish(); root.cancel-map-gesture(); }
+                }
+                return accept;
             }
             if ((root.map-tool == 4 || (root.map-tool == 5 && root.freehand-pressed)) && root.draw-active &&
                 (event.text == Key.Escape || event.text == Key.Return)) {
@@ -1185,18 +1369,39 @@ export component DesktopWindow inherits Window {
                     if (!event.repeat) { root.choose-map-tool(5); }
                     return accept;
                 }
+                if (event.text == "c" || event.text == "C" || event.text == "с" || event.text == "С") {
+                    if (!event.repeat) { root.choose-map-tool(6); }
+                    return accept;
+                }
+                if (event.text == "r" || event.text == "R" || event.text == "к" || event.text == "К") {
+                    if (!event.repeat) { root.choose-map-tool(7); }
+                    return accept;
+                }
                 if (event.text == "w" || event.text == "W" || event.text == "ц" || event.text == "Ц") {
                     if (!event.repeat) { root.choose-map-tool(3); }
                     return accept;
                 }
             }
+            // Structural point shortcuts belong only to D in the map/list
+            // focus scope. Never edit during a pointer gesture, expert review,
+            // or temporary Pan. Ctrl/Cmd+Delete retains its separate guard.
+            if (root.map-tool == 2 && !event.modifiers.control && !event.modifiers.meta &&
+                (event.text == Key.Delete || event.text == Key.Backspace)) {
+                if (!event.repeat && map-touch.gesture == 0 && !root.space-pan &&
+                    !root.inspection-active && root.tracklist-vertex-token != "" &&
+                    !(event.modifiers.alt && event.modifiers.shift)) {
+                    let action = event.modifiers.alt ? (event.text == Key.Delete ? 2 : 3) : (event.modifiers.shift ? 1 : 0);
+                    root.map-point-edit(root.tracklist-vertex-token, action);
+                }
+                return accept;
+            }
             if ((event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt) {
                 if (event.text == "z" || event.text == "Z" || event.text == "я" || event.text == "Я") {
-                    if (!event.repeat) { if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7) { root.cancel-map-gesture(); } root.history-action(event.modifiers.shift); }
+                    if (!event.repeat) { if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7 || map-touch.gesture == 10 || map-touch.gesture == 11) { root.cancel-map-gesture(); } root.history-action(event.modifiers.shift); }
                     return accept;
                 }
                 if (!event.modifiers.shift && (event.text == "y" || event.text == "Y" || event.text == "н" || event.text == "Н")) {
-                    if (!event.repeat) { if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7) { root.cancel-map-gesture(); } root.history-action(true); }
+                    if (!event.repeat) { if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7 || map-touch.gesture == 10 || map-touch.gesture == 11) { root.cancel-map-gesture(); } root.history-action(true); }
                     return accept;
                 }
             }
@@ -1222,21 +1427,29 @@ export component DesktopWindow inherits Window {
                     }
                     return accept;
                 }
+                if (event.text == "r" || event.text == "R" || event.text == "к" || event.text == "К") {
+                    if (!event.repeat && root.track-structure-allowed && root.tracks-selected-cleanup-available) {
+                        root.cleanup-selected();
+                    }
+                    return accept;
+                }
                 if (event.text == Key.Delete) {
                     if (!event.repeat) {
-                        if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7) { root.cancel-map-gesture(); }
-                        // This inspection tool cannot delete geometry from the map.
-                        // Use the point commands in TrackList instead of deleting a whole object.
-                        if (root.map-tool != 2) { root.delete-selected-objects(); }
+                        if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7 || map-touch.gesture == 10 || map-touch.gesture == 11) { root.cancel-map-gesture(); }
+                        // D never turns a point edit into whole-object deletion.
+                        // Leave the established Ctrl+Delete guard unchanged.
+                        if (root.map-tool != 2 && root.map-tool != 8) { root.delete-selected-objects(); }
                     }
                     return accept;
                 }
                 if (event.text == "a" || event.text == "A" || event.text == "ф" || event.text == "Ф") {
-                    if (!event.repeat) { if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7) { root.cancel-map-gesture(); } root.select-all-or-clear(true); }
+                    // Select all objects is explicit outside D only. Do not
+                    // broaden a live vertex scope or interrupt its gesture.
+                    if (!event.repeat && root.map-tool != 2 && root.map-tool != 8) { if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7 || map-touch.gesture == 10 || map-touch.gesture == 11) { root.cancel-map-gesture(); } root.select-all-or-clear(true); }
                     return accept;
                 }
                 if (event.text == "d" || event.text == "D" || event.text == "в" || event.text == "В") {
-                    if (!event.repeat) { if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7) { root.cancel-map-gesture(); } root.select-all-or-clear(false); }
+                    if (!event.repeat) { if (map-touch.gesture == 3 || map-touch.gesture == 5 || map-touch.gesture == 6 || map-touch.gesture == 7 || map-touch.gesture == 10 || map-touch.gesture == 11) { root.cancel-map-gesture(); } root.select-all-or-clear(false); }
                     return accept;
                 }
             }
@@ -1305,10 +1518,10 @@ export component DesktopWindow inherits Window {
                         Tooltip { text: root.english ? @markdown("Select objects (S)") : @markdown("Выбор объектов (S)"); }
                     }
                     Button {
-                        text: (root.map-tool == 2 && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Vertex" : "Вершина");
-                        enabled: root.map-tools-allowed && root.tracklist-vertex-token != "";
+                        text: ((root.map-tool == 2 || root.map-tool == 8) && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Vertex" : "Вершина");
+                        enabled: root.map-tools-allowed && (root.tracklist-vertex-token != "" || root.selected-area-edit-available);
                         clicked => { root.choose-map-tool(2); }
-                        Tooltip { text: root.english ? @markdown("Select vertices of the open TrackList (D)") : @markdown("Выбор вершин открытого TrackList (D)"); }
+                        Tooltip { text: root.selected-area-edit-available ? (root.english ? @markdown("Edit selected area (D). Drag center or handle; Enter: apply; Esc: cancel") : @markdown("Редактировать выбранную область (D). Центр или ручка; Enter — принять, Esc — отменить")) : root.english ? @markdown("Select vertices of selected tracks (D). Select tracks with S first. Delete: remove · Shift+Delete: leave gaps · Alt+Delete: break links · Alt+Backspace: join links") : @markdown("Выбор вершин выделенных треков (D). Сначала выделите треки инструментом S. Delete: удалить · Shift+Delete: оставить разрывы · Alt+Delete: разорвать связи · Alt+Backspace: соединить связи"); }
                     }
                     Button {
                         text: (root.map-tool == 4 && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Track" : "Трек");
@@ -1328,10 +1541,25 @@ export component DesktopWindow inherits Window {
                         clicked => { root.choose-map-tool(3); }
                         Tooltip { text: root.english ? @markdown("Create waypoint (W)") : @markdown("Создать путевую точку (W)"); }
                     }
-                    Button { text: root.english ? "Area" : "Область"; enabled: false; }
+                    Button {
+                        text: (root.map-tool == 6 && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Circle" : "Круг");
+                        enabled: root.map-tools-allowed;
+                        clicked => { root.choose-map-tool(6); }
+                        Tooltip { text: root.english ? @markdown("Circle (C) · Click center, click radius, drag edge · Enter/Esc") : @markdown("Окружность (C) · Центр, радиус, перетаскивание края · Enter/Esc"); }
+                    }
+                    Button {
+                        text: (root.map-tool == 7 && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Polygon" : "Область");
+                        enabled: root.map-tools-allowed;
+                        clicked => {
+                            // Re-clicking the current toolbar tool clears the open ruler in Iced.
+                            if (root.map-tool == 7 && root.polygon-active) { root.polygon-cancel(); }
+                            root.choose-map-tool(7);
+                        }
+                        Tooltip { text: root.english ? @markdown("Polygon (R) · Click vertices · Enter: close · Esc: cancel") : @markdown("Многоугольник (R) · Вершины щелчками · Enter: замкнуть · Esc: отменить"); }
+                    }
                     Button {
                         text: root.english ? "Remove" : "Удалить";
-                        enabled: root.map-tool != 2 && root.objects-selected && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
+                        enabled: root.map-tool != 2 && root.map-tool != 8 && root.objects-selected && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
                         clicked => { selection-keys.focus(); root.delete-selected-objects(); }
                     }
                     Button {
@@ -1358,6 +1586,11 @@ export component DesktopWindow inherits Window {
                     Button {
                         text: (root.show-utm-grid ? "● " : "○ ") + "UTM";
                         clicked => { root.show-utm-grid = !root.show-utm-grid; }
+                    }
+                    Button {
+                        text: (root.show-area-labels ? "● " : "○ ") + (root.english ? "Areas" : "Площади");
+                        clicked => { root.show-area-labels = !root.show-area-labels; }
+                        Tooltip { text: root.english ? @markdown("Show/hide saved area labels") : @markdown("Показать/скрыть плашки сохранённых областей"); }
                     }
                     ComboBox {
                         model: root.english ? ["Auto", "Red", "White", "Yellow", "Cyan", "Black"] : ["Авто", "Красн.", "Белый", "Жёлт.", "Голуб.", "Чёрный"];
@@ -1577,6 +1810,80 @@ export component DesktopWindow inherits Window {
                     border-color: map-touch.marquee-subtract ? #e59b29 : #2a7fff;
                     background: map-touch.marquee-subtract ? #e59b2926 : #2a7fff26;
                 }
+                for label in root.area-labels : AreaInfo { info: label; visible: root.show-area-labels; }
+                // The clipped fill is separate from the source outline so no
+                // false stroke can appear along a viewport clipping boundary.
+                if root.circle-active && root.circle-fill != "" : Path {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill; commands: root.circle-fill;
+                    fill: root.circle-fill-color; stroke: transparent;
+                }
+                if root.circle-active && root.circle-line != "" : Path {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill; commands: root.circle-line;
+                    fill: transparent; stroke: root.circle-color; stroke-width: root.circle-width * 1px;
+                }
+                // Closed Area editor shares the styled circle path. Polygon
+                // vertices have the Iced colored fill and white rim.
+                for marker in root.area-vertex-markers : Rectangle {
+                    visible: root.circle-active;
+                    x: marker.x * 1px - 4px; y: marker.y * 1px - 4px;
+                    width: 8px; height: 8px; border-radius: 4px;
+                    background: root.circle-color; border-width: 1.5px; border-color: white;
+                }
+                for marker in root.circle-markers : Rectangle {
+                    visible: root.circle-active;
+                    x: marker.x * 1px - 4px; y: marker.y * 1px - 4px;
+                    width: 8px; height: 8px; border-radius: 4px;
+                    background: white; border-width: 1.5px; border-color: root.circle-color;
+                }
+                for label in root.circle-labels : AreaInfo { info: label; visible: root.circle-active; }
+                for label in root.area-edge-labels : Rectangle {
+                    visible: root.circle-active;
+                    x: label.left * 1px; y: label.top * 1px;
+                    width: label.label-width * 1px; height: label.label-height * 1px;
+                    background: #000000d9; border-width: 1.5px; border-color: root.circle-color;
+                    Text { width: parent.width; height: parent.height; text: label.text;
+                        color: white; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                }
+                for hint in root.circle-hints : Rectangle {
+                    visible: root.circle-active;
+                    x: hint.left * 1px; y: hint.top * 1px; width: hint.label-width * 1px; height: 24px;
+                    background: #000000d9;
+                    Text { width: parent.width; height: parent.height; text: hint.text;
+                        color: white; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                }
+                // The new polygon is an open ruler, without fill or closing edge until commit.
+                if root.polygon-active && root.polygon-line != "" : Path {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill; commands: root.polygon-line;
+                    fill: transparent; stroke: #ff8c00; stroke-width: 2px;
+                }
+                if root.polygon-active && root.polygon-pending != "" : Path {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill; commands: root.polygon-pending;
+                    fill: transparent; stroke: #ff8c00; stroke-width: 2px;
+                }
+                for marker in root.polygon-markers : Rectangle {
+                    visible: root.polygon-active;
+                    x: marker.x * 1px - 4px; y: marker.y * 1px - 4px;
+                    width: 8px; height: 8px; border-radius: 4px;
+                    background: #ff8c00; border-width: 1.5px; border-color: white;
+                }
+                for label in root.polygon-edge-labels : Rectangle {
+                    visible: root.polygon-active;
+                    x: label.left * 1px; y: label.top * 1px;
+                    width: label.label-width * 1px; height: label.label-height * 1px;
+                    background: #000000d9; border-width: 1.5px; border-color: #ff8c00;
+                    Text { x: 3px; width: max(0px,parent.width - 6px); height: parent.height;
+                        text: label.text; color: white; font-size: 14px;
+                        horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                }
+                for label in root.polygon-labels : AreaInfo { info: label; visible: root.polygon-active; }
                 // Draft vectors/labels are independent of session tiles. The
                 // shared renderer clips paths in logical pixels; markers
                 // and labels are generated only for visible draft geometry.
@@ -1617,6 +1924,44 @@ export component DesktopWindow inherits Window {
                     width: tile.tile-width * 1px; height: tile.tile-height * 1px;
                     source: tile.picture; image-fit: fill;
                 }
+                // The old committed map remains underneath a transient
+                // coordinate-move preview. No per-source Slint marker model.
+                if map-touch.gesture == 10 && root.vertex-move-line != "" : Path {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill; commands: root.vertex-move-line;
+                    fill: transparent; stroke: root.vertex-move-color; stroke-width: 2px;
+                }
+                // White halo and blue highlight identify the measured edges.
+                if map-touch.gesture == 10 && root.vertex-move-measurement-line != "" : Path {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill; commands: root.vertex-move-measurement-line;
+                    fill: transparent; stroke: white; stroke-width: 4px;
+                }
+                if map-touch.gesture == 10 && root.vertex-move-measurement-line != "" : Path {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill; commands: root.vertex-move-measurement-line;
+                    fill: transparent; stroke: #2a7fff; stroke-width: 2.5px;
+                }
+                if map-touch.gesture == 10 && root.vertex-move-markers != "" : Path {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill; commands: root.vertex-move-markers;
+                    fill: #2a7fff; stroke: root.vertex-move-color; stroke-width: 1.5px;
+                }
+                for label in root.vertex-move-labels : Rectangle {
+                    visible: map-touch.gesture == 10;
+                    x: label.left * 1px; y: label.top * 1px;
+                    width: label.label-width * 1px; height: label.label-height * 1px;
+                    background: #000000e0; border-width: 1.5px; border-color: #2a7fff;
+                    Text {
+                        x: 3px; width: parent.width - 6px; height: parent.height;
+                        text: label.text; color: white; font-size: 14px;
+                        horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                    }
+                }
                 map-touch := TouchArea {
                     width: parent.width;
                     height: parent.height;
@@ -1625,7 +1970,7 @@ export component DesktopWindow inherits Window {
                     // 3 object marquee candidate, 4 context-menu right,
                     // 5 table vertex press, 6 table vertex marquee candidate,
                     // 7 new waypoint click candidate, 8 DrawTrack press consumed,
-                    // 9 Freehand (one captured left-button stroke).
+                    // 9 Freehand, 10 vertex move, 11 closed Area drag, 12 closed Area press, 13 polygon press.
                     // Capture the route at down, never reinterpret a release
                     // after Space, tool, or modifier changes.
                     property <int> gesture: 0;
@@ -1639,13 +1984,14 @@ export component DesktopWindow inherits Window {
                     // press and track modifier key events until the stroke ends.
                     property <bool> freehand-shift;
                     property <string> vertex-token;
+                    property <bool> vertex-ctrl;
                     property <float> end-x: max(0, min(self.width / 1px, self.mouse-x / 1px));
                     property <float> end-y: max(0, min(self.height / 1px, self.mouse-y / 1px));
                     property <bool> inside-map: self.mouse-x >= 0px && self.mouse-x < self.width && self.mouse-y >= 0px && self.mouse-y < self.height;
                     property <float> dx: self.mouse-x / 1px - self.start-x;
                     property <float> dy: self.mouse-y / 1px - self.start-y;
                     property <bool> beyond-threshold: self.dx * self.dx + self.dy * self.dy > 9;
-                    mouse-cursor: self.gesture == 1 ? MouseCursor.grabbing : MouseCursor.default;
+                    mouse-cursor: (self.gesture == 1 || self.gesture == 10 || self.gesture == 11) ? MouseCursor.grabbing : MouseCursor.default;
                     pointer-event(event) => {
                         if (event.kind == PointerEventKind.cancel) {
                             root.cancel-map-gesture(); root.space-pan = false;
@@ -1679,6 +2025,7 @@ export component DesktopWindow inherits Window {
                                 }
                             } else if (event.button == PointerEventButton.left && root.map-tool == 2 && root.tracklist-vertex-token != "") {
                                 self.vertex-token = root.tracklist-vertex-token;
+                                self.vertex-ctrl = event.modifiers.control || event.modifiers.meta;
                                 self.marquee-subtract = event.modifiers.alt;
                                 let hit = root.map-vertex-press(self.vertex-token, self.start-x, self.start-y, self.marquee-subtract);
                                 if (hit < 0) { root.cancel-map-gesture(); }
@@ -1692,11 +2039,35 @@ export component DesktopWindow inherits Window {
                                     self.freehand-shift = event.modifiers.shift;
                                     self.gesture = 9;
                                 }
+                            } else if (event.button == PointerEventButton.left && (root.map-tool == 6 || root.map-tool == 8) && root.map-tools-allowed) {
+                                let hit = root.circle-press(self.start-x,self.start-y,event.modifiers.control || event.modifiers.meta,event.modifiers.shift);
+                                if (hit != 0) { self.gesture = hit == 2 ? 11 : 12; }
+                            } else if (event.button == PointerEventButton.left && root.map-tool == 7 && root.map-tools-allowed) {
+                                if (root.polygon-point(self.start-x,self.start-y)) { self.gesture = 13; }
                             } else if (event.button == PointerEventButton.right) {
                                 self.gesture = 4;
                             }
                         } else if (event.kind == PointerEventKind.up) {
                             let gesture = self.gesture;
+                            if (gesture == 10) {
+                                // Disarm before publishing the replacement:
+                                // its new table token must not abort commit.
+                                self.gesture = 0;
+                                if (event.button == PointerEventButton.left && root.map-tool == 2 && root.map-tools-allowed &&
+                                    self.vertex-token == root.tracklist-vertex-token) {
+                                    root.map-vertex-finish(self.vertex-token,self.mouse-x / 1px,self.mouse-y / 1px);
+                                } else { root.map-vertex-cancel(); }
+                                root.cancel-map-gesture();
+                                return;
+                            }
+                            if (gesture == 11 || gesture == 12) {
+                                self.gesture = 0;
+                                if (gesture == 11) {
+                                    root.circle-release(event.button != PointerEventButton.left || (root.map-tool != 6 && root.map-tool != 8) || !root.map-tools-allowed);
+                                }
+                                root.cancel-map-gesture();
+                                return;
+                            }
                             if (gesture == 9) {
                                 // Commit only a genuine left release. Finishing
                                 // outside the map uses the sampled points; no
@@ -1731,8 +2102,8 @@ export component DesktopWindow inherits Window {
                                 } else if (click && !subtract) {
                                     root.map-vertex-click(self.vertex-token, x0, y0, event.modifiers.control || event.modifiers.meta, event.modifiers.shift);
                                 }
-                                // A normal drag starting on a vertex is
-                                // reserved for D6.7; do not move points yet.
+                                // A vertex move is handled only by the
+                                // captured threshold-crossing gesture above.
                             } else if (gesture == 7 && event.button == PointerEventButton.left && click && root.map-tool == 3 && root.map-tools-allowed) {
                                 root.map-waypoint-click(x0,y0);
                             } else if (gesture == 4 && event.button == PointerEventButton.right && click) {
@@ -1751,6 +2122,15 @@ export component DesktopWindow inherits Window {
                             else if (self.inside-map && !root.freehand-move(self.mouse-x / 1px,self.mouse-y / 1px,self.freehand-shift)) {
                                 root.cancel-map-gesture();
                             }
+                        } else if ((root.map-tool == 6 || root.map-tool == 8) && root.circle-active && root.map-tools-allowed &&
+                            !root.space-pan && !root.map-context-open && !root.search-open && self.inside-map &&
+                            (self.gesture == 0 || self.gesture == 11 || self.gesture == 12)) {
+                            root.circle-move(self.mouse-x / 1px,self.mouse-y / 1px);
+                        } else if (self.gesture == 10 || (self.gesture == 5 && self.beyond-threshold)) {
+                            if (root.map-tools-allowed && self.vertex-token == root.tracklist-vertex-token &&
+                                root.map-vertex-move(self.vertex-token,self.mouse-x / 1px,self.mouse-y / 1px,self.vertex-ctrl)) {
+                                self.gesture = 10; self.dragged = true;
+                            } else { root.cancel-map-gesture(); }
                         } else if (self.gesture != 0 && self.beyond-threshold) {
                             self.dragged = true;
                         }
@@ -2189,12 +2569,19 @@ export component DesktopWindow inherits Window {
                         selected-tracklist-available: root.tracks-selected-tracklist-available;
                         selected-cleanup-available: root.tracks-selected-cleanup-available;
                         selected-simplify-available: root.tracks-selected-simplify-available;
+                        selected-merge-available: root.tracks-selected-merge-available;
+                        selected-split-segments-available: root.tracks-selected-split-segments-available;
+                        structure-allowed: root.track-structure-allowed;
+                        track-structure-action(split) => { selection-keys.focus(); root.track-structure-action(split); }
                         processing-allowed: root.track-processing-allowed;
                         simplify-tenths <=> root.simplify-tenths;
                         simplify-selected => { selection-keys.focus(); root.simplify-selected(); }
                         cleanup-diagnostics: root.cleanup-diagnostics;
                         tracklist-available(id) => { return root.tracklist-available(id); }
                         cleanup-available(id) => { return root.cleanup-available(id); }
+                        track-edit-available(id) => { return root.track-edit-available(id); }
+                        area-edit-available(id) => { return root.area-edit-available(id); }
+                        area-conversion-available(id) => { return root.area-conversion-available(id); }
                         reset-click => { root.reset-sidebar-click(); }
                         context-action(id, action) => { selection-keys.focus(); root.object-menu-action(true, id, action); }
                         edit-item(index) => { root.reset-sidebar-click(); root.open-track-properties(index); }
@@ -2215,6 +2602,8 @@ export component DesktopWindow inherits Window {
                         all-visible: root.waypoints-all-visible;
                         selected-index: root.waypoints-selected-index;
                         selected-id: root.waypoints-selected-id;
+                        measure-available: root.waypoints-measure-available && root.track-structure-allowed;
+                        measure-waypoints => { selection-keys.focus(); root.measure-waypoints(); }
                         query <=> root.waypoints-query;
                         empty-text: root.english ? "No waypoints" : "Нет путевых точек";
                         items: root.waypoints;
@@ -2510,7 +2899,7 @@ export component DesktopWindow inherits Window {
     }
     // Keep a large part of the map visible during live preview. The overlay
     // consumes pointer input, while the transaction never changes saved data.
-    if root.prop-active && !root.prop-waypoint && !root.prop-projection : Rectangle {
+    if root.prop-active && !root.prop-waypoint && !root.prop-projection && !root.prop-measure : Rectangle {
         x: 0px; y: 0px; width: root.width; height: root.height;
         background: #00000018;
         TouchArea {
@@ -2592,7 +2981,7 @@ export component DesktopWindow inherits Window {
                         ComboBox {
                             horizontal-stretch: 1;
                             enabled: !root.prop-readonly && !root.prop-saving;
-                            model: root.english ? ["Solid", "Dash", "Dot", "Dash-dot", "Dash-dot-dot"] : ["Сплошная", "Штриховая", "Точечная", "Штрих-точка", "Штрих-точка-точка"];
+                            model: root.english ? ["Solid", "Dash", "Dot", "Dash-dot", "Dash-dot-dot"] : ["Сплошная", "Пунктирная", "Точечная", "Штрих-точка", "Штрих-точка-точка"];
                             current-index <=> root.prop-line-style-index;
                             selected(value) => {
                                 if self.current-index >= 0 && self.current-index < 5 {
@@ -2716,6 +3105,53 @@ export component DesktopWindow inherits Window {
         }
     }
 
+    if root.prop-active && root.prop-measure : Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        background: #00000018;
+        TouchArea {
+            width: parent.width; height: parent.height;
+            scroll-event(event) => { return accept; }
+        }
+        Rectangle {
+            width: min(500px, parent.width - 24px);
+            height: min(280px, parent.height - 24px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Palette.background;
+            border-width: 1px; border-color: Palette.border; border-radius: 6px;
+            TouchArea { width: parent.width; height: parent.height; }
+            VerticalLayout {
+                padding: 12px; spacing: 8px;
+                Text { text: root.english ? "Measure between waypoints" : "Измерение между точками"; color: Palette.foreground; font-weight: 600; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: root.english ? "From:" : "От:"; color: Palette.foreground; min-width: 40px; }
+                    Text { text: root.measure-from; color: Palette.foreground; wrap: word-wrap; horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: root.english ? "To:" : "До:"; color: Palette.foreground; min-width: 40px; }
+                    Text { text: root.measure-to; color: Palette.foreground; wrap: word-wrap; horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: root.english ? "Distance:" : "Расстояние:"; color: Palette.foreground; min-width: 128px; vertical-alignment: center; }
+                    Text { text: root.measure-distance; color: #2a7fff; font-size: 20px; horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: root.english ? "Mag. azimuth:" : "Магн. азимут:"; color: Palette.foreground; min-width: 128px; vertical-alignment: center; }
+                    Text { text: root.measure-bearing; color: #ff8c00; font-size: 20px; horizontal-stretch: 1; }
+                }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: root.english ? "Close" : "Закрыть"; clicked => { root.close-waypoint-measure(); } }
+                }
+            }
+        }
+    }
+
     if root.prop-active && root.prop-projection : Rectangle {
         x: 0px; y: 0px; width: root.width; height: root.height;
         background: #00000018;
@@ -2768,7 +3204,7 @@ export component DesktopWindow inherits Window {
         }
     }
 
-    if root.prop-active && root.prop-waypoint && !root.prop-projection : Rectangle {
+    if root.prop-active && root.prop-waypoint && !root.prop-projection && !root.prop-measure : Rectangle {
         x: 0px; y: 0px; width: root.width; height: root.height;
         background: #00000018;
         TouchArea {

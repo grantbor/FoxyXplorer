@@ -11,6 +11,7 @@ pub(crate) struct ViewFlags {
     pub utm: bool,
     pub labels: bool,
     pub wiki: bool,
+    pub area_labels: bool,
     pub dem: bool,
     pub dark: bool,
 }
@@ -19,6 +20,7 @@ impl ViewFlags {
     pub(crate) fn from_ui(ui: &DesktopWindow) -> Self {
         Self { grid: ui.get_show_grid(), utm: ui.get_show_utm_grid(),
             labels: ui.get_show_grid_labels(), wiki: ui.get_show_wiki(),
+            area_labels: ui.get_show_area_labels(),
             dem: ui.get_show_dem(), dark: ui.get_dark_mode() }
     }
 }
@@ -59,6 +61,7 @@ pub(crate) fn snapshot(state: &PreviewState, camera: Camera, flags: ViewFlags,
     result.view.show_utm_grid = flags.utm;
     result.view.show_labels = flags.labels;
     result.view.show_wiki = flags.wiki;
+    result.view.show_area_labels = flags.area_labels;
     result.view.show_dem = flags.dem;
     result.theme = Some(if flags.dark { "dark" } else { "light" }.into());
     if let Some((path, active)) = kit {
@@ -130,7 +133,7 @@ mod tests {
     use super::*;
 
     fn flags() -> ViewFlags {
-        ViewFlags { grid: true, utm: true, labels: false, wiki: false, dem: true, dark: true }
+        ViewFlags { grid: true, utm: true, labels: false, wiki: false, area_labels: false, dem: true, dark: true }
     }
 
     #[test]
@@ -147,6 +150,17 @@ mod tests {
         assert_eq!(loaded.kit_overlays, snapshot.kit_overlays);
         assert!(loaded.kit_overlays.is_some());
         assert!(loaded.last_session_file.is_none());
+    }
+
+    #[test]
+    fn area_label_visibility_is_now_a_live_session_flag() {
+        let mut original=empty_session();original.view.show_area_labels=false;
+        let state=PreviewState {session_metadata:Some(original),..Default::default()};
+        let mut live_flags=flags();live_flags.area_labels=true;
+        let result=snapshot(&state,crate::default_camera(),live_flags,None,None).unwrap();
+        assert!(result.view.show_area_labels);
+        let preview=crate::preview_from_session(Path::new("area-labels.foxy"),result);
+        assert!(preview.show_area_labels);
     }
 
     #[test]

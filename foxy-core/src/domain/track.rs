@@ -233,6 +233,36 @@ pub fn new_drawn_track(id: u64, name: String, color: [u8; 3], points: Vec<TrackP
     track
 }
 
+/// Install the existing Area representation: analytic kind plus a closed
+/// contour for ordinary rendering and export. The editor owns validation,
+/// permissions, closure and the history transaction.
+pub fn install_area_geometry(track: &mut Track, kind: AreaKind, ring: Vec<(f64, f64)>) {
+    track.area = Some(kind);
+    track.props.poly_type = PolyType::Polygon;
+    track.segments = vec![TrackSegment { points: ring.into_iter().map(|(lon, lat)| TrackPoint {
+        lon, lat, ele: None, time: None, hdop: None, speed_m_s: None,
+    }).collect() }].into();
+    recompute_track_stats(track);
+}
+
+/// Default style and provenance of a newly drawn Area, shared with Iced.
+pub fn new_area_track(id: u64, name: String, kind: AreaKind, ring: Vec<(f64, f64)>) -> Track {
+    let color = match &kind {
+        AreaKind::Circle { .. } => [0x2a, 0x7f, 0xff],
+        AreaKind::Polygon => [255, 140, 0],
+    };
+    let mut track = Track {
+        id, name: name.clone(), color, visible: true, segments: Default::default(),
+        source: FileSource::New,
+        props: TrackProps { description: name, line_color: color,
+            poly_type: PolyType::Polygon, fill_color: color, fill_type: FillType::Diagonal1,
+            ..Default::default() },
+        area: None, needs_simplification: false, cached_points: 0, cached_distance_m: 0.0,
+    };
+    install_area_geometry(&mut track, kind, ring);
+    track
+}
+
 /// The established DrawTrack/Freehand continuation rule: extend the last
 /// segment and invalidate all old elevation/time values. Other receiver
 /// fields, segment boundaries, ID, style and provenance are preserved.
@@ -269,6 +299,26 @@ fn drawn_track_constructor_and_empty_segment_continuation() {
     append_drawn_points(&mut track,points);
     assert_eq!(track.segments.len(),2); assert_eq!(track.cached_points,4);
     assert_eq!(track.segments[0].points.len(),2); assert_eq!(track.segments[1].points.len(),2);
+}
+
+#[cfg(test)]
+#[test]
+fn new_circle_area_uses_legacy_style_and_exact_closed_contour() {
+    let center_lon=11.4;let center_lat=47.2;let radius_m=1250.0;
+    let kind=AreaKind::Circle {center_lon,center_lat,radius_m};
+    let ring=crate::map::hit::circle_ring(center_lon,center_lat,radius_m);
+    let track=new_area_track(42,"Circle 42".into(),kind.clone(),ring.clone());
+    assert_eq!(track.area,Some(kind));assert_eq!(track.id,42);
+    assert_eq!(track.props.description,track.name);
+    assert_eq!(track.props.line_color,[0x2a,0x7f,0xff]);
+    assert_eq!(track.props.fill_color,track.props.line_color);
+    assert_eq!(track.props.fill_type,FillType::Diagonal1);assert_eq!(track.props.poly_type,PolyType::Polygon);
+    assert_eq!(track.source,FileSource::New);assert!(track.visible && !track.needs_simplification);
+    assert_eq!(track.segments.len(),1);assert_eq!(track.cached_points,129);
+    let points=&track.segments[0].points;
+    assert_eq!(points.iter().map(|p|(p.lon,p.lat)).collect::<Vec<_>>(),ring);
+    assert_eq!(ring.first(),ring.last());
+    assert!(points.iter().all(|p|p.ele.is_none()&&p.time.is_none()&&p.hdop.is_none()&&p.speed_m_s.is_none()));
 }
 
 /// Imported PLT is considered already prepared; locally created geometry is not marked.
@@ -824,6 +874,89 @@ pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * R * a.sqrt().asin()
 }
 
+/// Combine whole tracks in caller-supplied list order. The first source
+/// determines the resulting ID, name, visibility and properties. Segment
+/// boundaries (including empty segments) and every original fix survive.
+/// The result is not associated with an original file. Callers must
+/// validate explicit selection, managed slots and own the transaction.
+pub fn merge_tracks_in_order<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> Option<Track> {
+    let mut tracks = tracks.into_iter();
+    let first = tracks.next()?;
+    if first.area.is_some() || matches!(&first.source, FileSource::Synced { .. }) { return None; }
+    let mut merged = first.clone();
+    let mut count = 1;
+    for track in tracks {
+        if track.area.is_some() || matches!(&track.source, FileSource::Synced { .. }) { return None; }
+        merged.segments.extend(track.segments.iter().cloned());
+        merged.needs_simplification |= track.needs_simplification;
+        count += 1;
+    }
+    if count < 2 { return None; }
+    merged.source = FileSource::New;
+    recompute_track_stats(&mut merged);
+    Some(merged)
+}
+
+/// Separate each original segment into a whole track, in source order.
+/// Preserve the original ID on the first result and use a reserved range
+/// for the rest. The caller must ensure the range is session-wide unique.
+/// Return the advanced counter only on successful preparation.
+pub fn split_track_by_segments(source: &Track, first_new_id: u64) -> Option<(Vec<Track>, u64)> {
+    if source.area.is_some() || matches!(&source.source, FileSource::Synced { .. })
+        || source.segments.len() <= 1 || first_new_id <= source.id { return None; }
+    let count = u64::try_from(source.segments.len() - 1).ok()?;
+    let next = first_new_id.checked_add(count)?;
+    let tracks = source.segments.iter().enumerate().map(|(i, segment)| {
+        let mut track = source.clone();
+        track.id = if i == 0 { source.id } else { first_new_id + (i - 1) as u64 };
+        track.name = format!("{}_Segment_{}", source.name, i + 1);
+        track.props.description = track.name.clone();
+        track.segments = vec![segment.clone()].into();
+        track.source = FileSource::New;
+        recompute_track_stats(&mut track);
+        track
+    }).collect();
+    Some((tracks, next))
+}
+
+/// Whole-track split at an original vertex, not a projected edge point.
+/// Endpoints of the complete track cannot be split. Empty segments do not
+/// count as preceding/following fixes. An internal segment endpoint is valid.
+pub fn can_split_track_at_vertex(source: &Track, segment: usize, point: usize) -> bool {
+    if source.area.is_some() || matches!(&source.source, FileSource::Synced { .. }) { return false; }
+    let Some(points) = source.segments.get(segment).map(|s| &s.points) else { return false; };
+    if point >= points.len() { return false; }
+    (point > 0 || source.segments[..segment].iter().any(|s| !s.points.is_empty()))
+        && (point + 1 < points.len() || source.segments[segment + 1..].iter().any(|s| !s.points.is_empty()))
+}
+
+/// Split into two objects, sharing exactly the split fix. Preserve every
+/// original segment boundary, including empty segments, rather than flattening
+/// the source (which would invent edges across recording gaps). Keep the first
+/// object's identity and file association; the second is a new local object.
+/// The caller reserves a session-wide ID and supplies the legacy localized name.
+pub fn split_track_at_vertex(source: &Track, segment: usize, point: usize,
+    new_id: u64, new_name: String) -> Option<(Track, Track, u64)> {
+    if new_id <= source.id || !can_split_track_at_vertex(source, segment, point) { return None; }
+    let next = new_id.checked_add(1)?;
+    let original = &source.segments[segment].points;
+    let mut left = source.segments[..segment].to_vec();
+    left.push(TrackSegment { points: original[..=point].to_vec() });
+    let mut right = vec![TrackSegment { points: original[point..].to_vec() }];
+    right.extend(source.segments[segment + 1..].iter().cloned());
+    let mut first = source.clone();
+    first.segments = left.into();
+    let mut second = source.clone();
+    second.id = new_id;
+    second.name = new_name;
+    second.visible = true;
+    second.source = FileSource::New;
+    second.segments = right.into();
+    recompute_track_stats(&mut first);
+    recompute_track_stats(&mut second);
+    Some((first, second, next))
+}
+
 pub fn recompute_track_stats(track: &mut Track) {
     let mut points = 0usize;
     let mut dist = 0.0f64;
@@ -835,6 +968,143 @@ pub fn recompute_track_stats(track: &mut Track) {
     }
     track.cached_points = points;
     track.cached_distance_m = dist;
+}
+
+#[cfg(test)]
+mod whole_track_structure_tests {
+    use super::*;
+
+    fn fixture(id: u64) -> Track {
+        let point = |n: f64| TrackPoint { lon: 82.123456789 + n * 0.001, lat: 55.123456789,
+            ele: Some(n), time: Some(1000.25 + n), hdop: Some(0.75), speed_m_s: Some(2.5) };
+        let mut track = new_drawn_track(id, format!("Track {id}"), [1,2,3], vec![point(0.0),point(1.0)]);
+        track.segments.push(TrackSegment { points: vec![] });
+        track.segments.push(TrackSegment { points: vec![point(3.0)] });
+        track.source = FileSource::File { path: "original.plt".into(), read_only: false };
+        track.props.line_width = 12.5;
+        recompute_track_stats(&mut track);
+        track
+    }
+
+    #[test]
+    fn whole_track_merge_preserves_all_fixes_and_segment_boundaries_in_input_order() {
+        let mut a = fixture(8); let mut b = fixture(2);
+        a.visible = false; b.needs_simplification = true; b.color = [4,5,6];
+        let mut expected = a.segments.to_vec(); expected.extend(b.segments.iter().cloned());
+        let merged = merge_tracks_in_order([&a,&b]).unwrap();
+        assert_eq!(merged.id,8); assert_eq!(merged.name,a.name); assert_eq!(merged.props,a.props);
+        assert_eq!(merged.color,a.color); assert!(!merged.visible); assert!(merged.needs_simplification);
+        assert!(matches!(&merged.source,FileSource::New));
+        assert_eq!(serde_json::to_value(&merged.segments).unwrap(),serde_json::to_value(expected).unwrap());
+        assert_eq!(merged.cached_points,a.cached_points+b.cached_points);
+        assert!((merged.cached_distance_m-a.cached_distance_m-b.cached_distance_m).abs()<1e-8);
+        assert_eq!(a.segments.len(),3); assert_eq!(b.segments.len(),3);
+    }
+
+    #[test]
+    fn whole_track_split_preserves_empty_segments_properties_and_reserved_ids() {
+        let mut a = fixture(8); a.visible=false; a.needs_simplification=true;
+        let (parts,next)=split_track_by_segments(&a,30).unwrap();
+        assert_eq!(next,32);
+        assert_eq!(parts.iter().map(|t|t.id).collect::<Vec<_>>(),vec![8,30,31]);
+        for (i,t) in parts.iter().enumerate() {
+            assert_eq!(t.name,format!("Track 8_Segment_{}",i+1));
+            let mut props=a.props.clone();props.description=t.name.clone();
+            assert_eq!(t.props,props); assert_eq!(t.color,a.color); assert!(!t.visible);
+            assert!(t.needs_simplification); assert!(matches!(&t.source,FileSource::New));
+            assert_eq!(t.segments.len(),1);
+            assert_eq!(serde_json::to_value(&t.segments[0]).unwrap(),serde_json::to_value(&a.segments[i]).unwrap());
+            assert_eq!(t.cached_points,a.segments[i].points.len());
+        }
+        assert_eq!(parts[1].cached_points,0);
+        assert!((parts.iter().map(|t|t.cached_distance_m).sum::<f64>()-a.cached_distance_m).abs()<1e-8);
+        assert_eq!(a.name,"Track 8"); assert_eq!(a.segments.len(),3);
+    }
+
+    #[test]
+    fn whole_track_vertex_split_preserves_every_original_gap_and_metadata() {
+        let mut a = fixture(8);
+        // Split a segment with three points between earlier and later gaps.
+        let segment = a.segments[0].clone();
+        let mut middle = segment.clone();
+        middle.points.push(a.segments[2].points[0].clone());
+        a.segments.insert(2,middle);
+        a.segments.insert(3,TrackSegment {points:vec![]});
+        a.needs_simplification = true;
+        recompute_track_stats(&mut a);
+        let (first,second,next)=split_track_at_vertex(&a,2,1,30,"second".into()).unwrap();
+        assert_eq!(next,31); assert_eq!(first.id,8); assert_eq!(second.id,30);
+        assert_eq!(first.name,a.name); assert_eq!(second.name,"second");
+        assert_eq!(first.source,a.source); assert!(matches!(&second.source,FileSource::New));
+        for t in [&first,&second] {
+            assert_eq!(t.props,a.props); assert_eq!(t.color,a.color);
+            assert!(t.visible && t.needs_simplification);
+        }
+        let mut left=a.segments[..2].to_vec();
+        left.push(TrackSegment {points:a.segments[2].points[..=1].to_vec()});
+        let mut right=vec![TrackSegment {points:a.segments[2].points[1..].to_vec()}];
+        right.extend(a.segments[3..].iter().cloned());
+        assert_eq!(serde_json::to_value(&first.segments).unwrap(),serde_json::to_value(left).unwrap());
+        assert_eq!(serde_json::to_value(&second.segments).unwrap(),serde_json::to_value(right).unwrap());
+        assert_eq!(first.cached_points+second.cached_points,a.cached_points+1);
+        assert!((first.cached_distance_m+second.cached_distance_m-a.cached_distance_m).abs()<1e-8);
+        assert_eq!(a.segments.len(),5);
+    }
+
+    #[test]
+    fn whole_track_vertex_split_accepts_internal_boundaries_not_global_endpoints() {
+        let mut a=fixture(8);
+        a.segments.insert(0,TrackSegment {points:vec![]});
+        a.segments.push(TrackSegment {points:vec![]});
+        recompute_track_stats(&mut a);
+        assert!(!can_split_track_at_vertex(&a,1,0));
+        assert!(!can_split_track_at_vertex(&a,3,0));
+        assert!(!can_split_track_at_vertex(&a,0,0));
+        assert!(!can_split_track_at_vertex(&a,1,usize::MAX));
+        assert!(!can_split_track_at_vertex(&a,usize::MAX,0));
+        let (first,second,_)=split_track_at_vertex(&a,1,1,30,"second".into()).unwrap();
+        assert_eq!(first.segments.len(),2); assert_eq!(second.segments.len(),4);
+        assert_eq!(second.segments[0].points.len(),1);
+        assert_eq!(second.segments[1].points.len(),0);
+        assert_eq!(second.segments[2].points.len(),1);
+        assert!((first.cached_distance_m+second.cached_distance_m-a.cached_distance_m).abs()<1e-8);
+        // The first point of a later segment is also a valid interior fix.
+        let later=a.segments[1].clone();
+        a.segments[3]=later;
+        let (first,second,_)=split_track_at_vertex(&a,3,0,30,"second".into()).unwrap();
+        assert_eq!(first.segments.last().unwrap().points.len(),1);
+        assert_eq!(second.segments[0].points.len(),2);
+    }
+
+    #[test]
+    fn whole_track_vertex_split_rejects_protection_empty_geometry_and_exhausted_ids() {
+        let mut a=fixture(8);
+        assert!(split_track_at_vertex(&a,0,1,8,"second".into()).is_none());
+        assert!(split_track_at_vertex(&a,0,1,u64::MAX,"second".into()).is_none());
+        a.source=FileSource::Synced {path:"remote.plt".into()};
+        assert!(!can_split_track_at_vertex(&a,0,1));
+        a.source=FileSource::New;
+        a.area=Some(AreaKind::Polygon);
+        assert!(!can_split_track_at_vertex(&a,0,1));
+        a.area=None; a.segments.clear();
+        assert!(!can_split_track_at_vertex(&a,0,0));
+    }
+
+    #[test]
+    fn whole_track_structure_rejects_bad_count_protection_and_exhausted_ids() {
+        let a=fixture(8); let mut b=fixture(2);
+        assert!(merge_tracks_in_order([&a]).is_none());
+        assert!(split_track_by_segments(&a,8).is_none());
+        assert!(split_track_by_segments(&a,u64::MAX-1).is_none());
+        b.area=Some(AreaKind::Polygon);
+        assert!(merge_tracks_in_order([&a,&b]).is_none());
+        assert!(split_track_by_segments(&b,30).is_none());
+        b.area=None; b.source=FileSource::Synced {path:"remote.plt".into()};
+        assert!(merge_tracks_in_order([&b,&a]).is_none());
+        assert!(split_track_by_segments(&b,30).is_none());
+        b.source=FileSource::New; b.segments.truncate(1);
+        assert!(split_track_by_segments(&b,30).is_none());
+    }
 }
 
 #[cfg(test)]

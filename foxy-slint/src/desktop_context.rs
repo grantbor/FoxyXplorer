@@ -1,7 +1,10 @@
 //! Map context menus: immutable targets and an explicit inventory of actions.
 //! Keep pending editor commands visible but disabled until their own stages.
 use crate::DesktopMapMenuItem;
-use foxy_core::{domain::{Track, Waypoint}, map::xyz::{Camera, Viewport}, session::WikiPoint};
+use std::sync::Arc;
+use foxy_core::{domain::{Track, Waypoint, can_split_track_at_vertex},
+    map::{hit::{VertexRef, nearest_source_vertex_by_distance}, xyz::{Camera, Viewport, Projection, project_world}},
+    session::WikiPoint};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PlaceTarget { pub id: u64, pub name: String }
@@ -24,10 +27,20 @@ pub(crate) enum Command {
 
 struct Entry { command: Command, label: &'static str, available: bool }
 
+/// A delayed context action owns the immutable version it was picked on.
+/// A live track with the same ID but different geometry must not be split.
+#[derive(Clone)]
+pub(crate) struct SplitTarget {
+    pub source: Arc<Track>,
+    pub vertex: VertexRef,
+}
+
 pub(crate) struct Menu {
     pub target: Target,
     pub title: String,
     pub coordinates: Option<(f64, f64)>, // latitude, longitude, never rounded here
+    pub split_target: Option<SplitTarget>,
+    pub area_conversion_target: Option<Arc<Track>>,
     entries: Vec<Entry>,
 }
 
@@ -40,7 +53,7 @@ pub(crate) fn map_coordinates(v: Viewport, c: Camera, point: (f64,f64)) -> Optio
 
 impl Menu {
     fn new(target: Target, title: String, coordinates: Option<(f64,f64)>) -> Self {
-        Self { target, title, coordinates, entries: Vec::new() }
+        Self { target, title, coordinates, split_target: None, area_conversion_target: None, entries: Vec::new() }
     }
 
     fn add(&mut self, command: Command, english: bool, en: &'static str, ru: &'static str, available: bool) {
@@ -87,14 +100,61 @@ impl Menu {
         }
         menu.add(Command::Fit,en,"Fit to screen","Вместить в экран",true);
         if t.area.is_none() {
-            menu.add(Command::Split,en,"Split here (D6.7)","Разделить здесь (D6.7)",false);
-            if removable { menu.add(Command::EditTrack,en,"Edit track (D6.7)","Редактировать трек (D6.7)",false); }
+            menu.add(Command::Split,en,"Split here","Разделить здесь",false);
+            if removable && t.segments.iter().any(|s| !s.points.is_empty()) {
+                menu.add(Command::EditTrack,en,"Edit track","Редактировать трек",true);
+            }
         } else {
-            menu.add(Command::EditArea,en,"Edit area (D6.8)","Редактировать область (D6.8)",false);
-            menu.add(Command::AreaToTrack,en,"Convert area to track (D6.8)","Преобразовать в трек (D6.8)",false);
+            let editable=crate::desktop_areas::editable_area(t);
+            menu.add(Command::EditArea,en,"Edit area","Редактировать область",removable && editable);
+            menu.add(Command::AreaToTrack,en,"Convert to track","В трек",removable);
         }
         menu.delete(en,removable);
         menu
+    }
+
+    /// Match Iced: pick the nearest *original* vertex of the hit track in
+    /// screen space, even if it is an endpoint. Do not silently substitute
+    /// a different eligible vertex or split an interpolated/LOD position.
+    pub fn capture_split(mut self, track: &Arc<Track>, projection: Projection, pointer: (f64,f64)) -> Self {
+        if self.target != (Target::Object { track:true, id:track.id }) || !track.visible
+            || self.allowed(Command::Delete as i32).is_none() { return self; }
+        let Some(vertex) = nearest_source_vertex_by_distance(track, f64::MAX, |p| {
+            let Some(world) = project_world(p.lat,p.lon) else { return f64::INFINITY; };
+            let screen = projection.world_to_screen(world);
+            (screen.0-pointer.0).hypot(screen.1-pointer.1)
+        }) else { return self; };
+        if !can_split_track_at_vertex(track,vertex.segment,vertex.point) { return self; }
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.command == Command::Split) {
+            entry.available = true;
+            self.split_target = Some(SplitTarget { source:track.clone(),vertex });
+        }
+        self
+    }
+
+    /// Capture the exact Area version hit by the map. A stale context must
+    /// not change a replacement object that merely has the same ID.
+    pub fn capture_area_conversion(mut self, track: &Arc<Track>) -> Self {
+        if self.target == (Target::Object { track:true, id:track.id })
+            && track.visible && track.area.is_some()
+            && self.allowed(Command::AreaToTrack as i32).is_some() {
+            self.area_conversion_target = Some(track.clone());
+        } else { self.disable_area_conversion(); }
+        self
+    }
+
+    pub fn disable_area_conversion(&mut self) {
+        self.area_conversion_target = None;
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.command == Command::AreaToTrack) {
+            entry.available = false;
+        }
+    }
+
+    pub fn disable_split(&mut self) {
+        self.split_target = None;
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.command == Command::Split) {
+            entry.available = false;
+        }
     }
 
     pub fn reference(point: WikiPoint, en: bool) -> Self {

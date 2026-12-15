@@ -72,21 +72,28 @@ pub fn tracklist_edit_availability(table: &TrackTable, current: &Track,
 pub fn prepare_tracklist_edit(
     table: &TrackTable, current: &Track, selection: &Selection, command: TrackListEditCommand,
 ) -> Result<PreparedTrackListEdit, TrackListEditError> {
+    if !table.matches_geometry(current) { return Err(TrackListEditError::StaleGeometry); }
+    let selected = selection.points.iter().filter_map(|&(id, seg, point)|
+        (id == current.id).then_some((seg, point))).collect();
+    prepare_track_point_edit(current, &selected, command)
+}
+
+/// Shared structural edit preparation for an already validated live source.
+/// No TrackTable, row metrics or window is needed. The caller must enforce
+/// the current source identity, explicit edit scope and managed-slot policy.
+/// All supplied indices must be valid; no mutation on error or no effect.
+pub fn prepare_track_point_edit(current: &Track, selected: &HashSet<(usize, usize)>,
+    command: TrackListEditCommand) -> Result<PreparedTrackListEdit, TrackListEditError> {
     use TrackListEditCommand::*;
     use TrackListEditError::*;
-    if !table.matches_geometry(current) { return Err(StaleGeometry); }
     if current.area.is_some() || matches!(&current.source, FileSource::Synced { .. }) {
         return Err(ProtectedTrack);
     }
     if matches!(command, Break | Join) && current.props.poly_type != PolyType::Line {
         return Err(RequiresLine);
     }
-    let mut selected = HashSet::new();
-    for &key in &selection.points {
-        if key.0 != current.id { continue; }
-        if table.row_index(VertexRef::from(key)).is_none() { return Err(InvalidSelection); }
-        selected.insert((key.1, key.2));
-    }
+    if selected.iter().any(|&(seg, point)| current.segments.get(seg)
+        .is_none_or(|s| point >= s.points.len())) { return Err(InvalidSelection); }
     let mut stitch_endpoints = None;
     let mut joins = Vec::new();
     // Validate before detaching shared geometry, including all no-op cases.
@@ -107,10 +114,10 @@ pub fn prepare_tracklist_edit(
             stitch_endpoints = Some((a,b));
         }
         Break => {
-            if domain::selected_track_link_count(&current.segments, &selected) == 0 { return Err(NoEffect); }
+            if domain::selected_track_link_count(&current.segments, selected) == 0 { return Err(NoEffect); }
         }
         Join => {
-            joins = domain::selected_segment_joins(&current.segments, &selected);
+            joins = domain::selected_segment_joins(&current.segments, selected);
             if joins.is_empty() { return Err(NoEffect); }
         }
         Delete { .. } => {
@@ -131,9 +138,9 @@ pub fn prepare_tracklist_edit(
             stitch = Some(domain::stitch_segments_at_points(&mut track.segments, a, b).map_err(InvalidStitch)?);
             1
         }
-        Break => domain::break_selected_track_links(&mut track.segments, &selected),
+        Break => domain::break_selected_track_links(&mut track.segments, selected),
         Join => domain::join_segment_links(&mut track.segments, &joins),
-        Delete { leave_gap } => domain::remove_selected_track_points(&mut track.segments, &selected, leave_gap),
+        Delete { leave_gap } => domain::remove_selected_track_points(&mut track.segments, selected, leave_gap),
     };
     if affected == 0 { return Err(NoEffect); }
     domain::recompute_track_stats(&mut track);

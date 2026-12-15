@@ -1,6 +1,10 @@
 //! Interactive area editing and closed-contour helpers.
 use iced::Point;
-use crate::domain::{AreaKind, Track, TrackPoint, TrackSegment};
+use crate::domain::Track;
+#[cfg(test)]
+use crate::domain::AreaKind;
+pub(crate) use foxy_core::domain::install_area_geometry as install_geometry;
+pub(crate) use foxy_core::map::hit::{polygon_ring, polygon_area_m2};
 use crate::util::geo::{lonlat_of, merc_of};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,31 +24,6 @@ pub(crate) struct AreaEdit {
 /// actual vertices. Do not lose an actual last vertex on an unclosed input.
 pub(crate) fn vertices(track: &Track) -> Vec<(f64, f64)> {
     foxy_core::map::hit::area_vertices(track)
-}
-
-/// Close exactly at the first point, with no duplicate closing vertex in the
-/// editable list. A polygon needs at least three distinct finite vertices.
-pub(crate) fn polygon_ring(vertices: &[(f64, f64)]) -> Option<Vec<(f64, f64)>> {
-    let mut points = vertices.to_vec();
-    while points.len() > 1 && points.first() == points.last() { points.pop(); }
-    points.dedup();
-    if points.len() < 3 || points.iter().any(|&(lon, lat)| !lon.is_finite() || !lat.is_finite()) {
-        return None;
-    }
-    let a = points[0];
-    let b = points.iter().copied().find(|p| *p != a)?;
-    if !points.iter().any(|&p| p != a && p != b) { return None; }
-    points.push(a);
-    Some(points)
-}
-
-pub(crate) fn install_geometry(track: &mut Track, kind: AreaKind, ring: Vec<(f64, f64)>) {
-    track.area = Some(kind);
-    track.props.poly_type = crate::domain::PolyType::Polygon;
-    track.segments = vec![TrackSegment { points: ring.into_iter().map(|(lon, lat)| TrackPoint {
-        lon, lat, ele: None, time: None, hdop: None, speed_m_s: None,
-    }).collect() }].into();
-    crate::domain::recompute_track_stats(track);
 }
 
 /// Move by the same screen/Mercator displacement as the map. Reject a move
@@ -189,22 +168,6 @@ pub(crate) fn context_items(items: &mut Vec<crate::ContextMenuItem>, track: &Tra
         .unwrap_or(items.len());
     items.insert(index, ContextMenuItem::Action(crate::t!("area_edit").into(), Message::EditArea(id)));
     items.insert(index + 1, ContextMenuItem::Action(crate::t!("area_to_track").into(), Message::ConvertAreaToTrack(id)));
-}
-
-pub(crate) fn polygon_area_m2(points: &[(f64, f64)]) -> f64 {
-    if points.len() < 3 { return 0.0; }
-    let lat_c = points.iter().map(|p| p.1).sum::<f64>() / points.len() as f64;
-    let kx = 111320.0 * lat_c.to_radians().cos();
-    let ky = 111320.0;
-    let (lon0, lat0) = points[0];
-    let mut twice_area = 0.0;
-    for i in 0..points.len() {
-        let j = (i + 1) % points.len();
-        let (x1, y1) = ((points[i].0 - lon0) * kx, (points[i].1 - lat0) * ky);
-        let (x2, y2) = ((points[j].0 - lon0) * kx, (points[j].1 - lat0) * ky);
-        twice_area += x1 * y2 - x2 * y1;
-    }
-    (twice_area / 2.0).abs()
 }
 
 pub(crate) fn hit_interior(track: &Track, p: Point, size: iced::Size, cx: f64, cy: f64, scale: f64) -> bool {

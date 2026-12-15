@@ -79,6 +79,14 @@ impl TrackListSelection {
         true
     }
 
+    /// Only for a proven coordinate-only edit: source indices did not change.
+    /// A drag is not a last-click event; keep the existing anchor as in Iced.
+    pub fn reconcile_coordinates(&mut self, table: &TrackTable, selection: &Selection) {
+        let anchor = self.anchor;
+        self.reconcile(table, selection);
+        self.anchor = anchor.filter(|&row| row < table.len());
+    }
+
     // Consecutive display rows can straddle empty sections. Only actual
     // consecutive source sections are joinable, never across an empty one.
     fn pair(table: &TrackTable, left: usize, right: usize) -> (usize, usize) {

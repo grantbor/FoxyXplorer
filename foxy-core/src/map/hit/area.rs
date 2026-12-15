@@ -21,6 +21,39 @@ pub fn area_vertices(track: &Track) -> Vec<Point> {
     points
 }
 
+/// Close exactly at the first point, with no duplicate closing vertex in the
+/// editable list. A polygon needs at least three distinct finite vertices.
+pub fn polygon_ring(vertices: &[(f64, f64)]) -> Option<Vec<(f64, f64)>> {
+    let mut points = vertices.to_vec();
+    while points.len() > 1 && points.first() == points.last() { points.pop(); }
+    points.dedup();
+    if points.len() < 3 || points.iter().any(|&(lon, lat)| !lon.is_finite() || !lat.is_finite()) {
+        return None;
+    }
+    let a = points[0];
+    let b = points.iter().copied().find(|p| *p != a)?;
+    if !points.iter().any(|&p| p != a && p != b) { return None; }
+    points.push(a);
+    Some(points)
+}
+
+/// Original Iced local planar approximation (mean latitude). Not a spherical polygon area.
+pub fn polygon_area_m2(points: &[(f64, f64)]) -> f64 {
+    if points.len() < 3 { return 0.0; }
+    let lat_c = points.iter().map(|p| p.1).sum::<f64>() / points.len() as f64;
+    let kx = 111320.0 * lat_c.to_radians().cos();
+    let ky = 111320.0;
+    let (lon0, lat0) = points[0];
+    let mut twice_area = 0.0;
+    for i in 0..points.len() {
+        let j = (i + 1) % points.len();
+        let (x1, y1) = ((points[i].0 - lon0) * kx, (points[i].1 - lat0) * ky);
+        let (x2, y2) = ((points[j].0 - lon0) * kx, (points[j].1 - lat0) * ky);
+        twice_area += x1 * y2 - x2 * y1;
+    }
+    (twice_area / 2.0).abs()
+}
+
 /// Even-odd ring containment with implicit closure. Keep the original Iced
 /// arithmetic in f32, and XYZ in f64. The caller provides valid projected
 /// points in a common coordinate system. Boundary priority belongs to the
@@ -221,6 +254,19 @@ mod tests {
         assert!(ring_contains_by(closed.len(),|i| closed[i],(5.0,2.0)));
         assert!(!ring_contains_by(closed.len(),|i| closed[i],(5.0,8.0)));
         assert!(!ring_contains_by(0,|_| (0.0,0.0),(0.0,0.0)));
+    }
+
+    #[test]
+    fn polygon_closure_requires_three_distinct_finite_vertices() {
+        let a=(10.0,47.0);let b=(10.01,47.0);let c=(10.01,47.01);
+        assert_eq!(polygon_ring(&[a,b,a,b]),None);
+        assert_eq!(polygon_ring(&[a,b,(f64::NAN,0.0)]),None);
+        assert_eq!(polygon_ring(&[a,a,b,c,a,a]),Some(vec![a,b,c,a]));
+        let points=[a,b,c];let reversed=[c,b,a];
+        let area=polygon_area_m2(&points);
+        assert!(area>0.0);
+        assert!((polygon_area_m2(&reversed)-area).abs()<1e-8);
+        assert_eq!(polygon_area_m2(&[a,b]),0.0);
     }
 
     #[test]

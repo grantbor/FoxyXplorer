@@ -212,7 +212,7 @@ impl OpenTable {
         self.window.set_model_revision(self.revision.to_string().into());
     }
 
-    fn sync(&mut self, source: Arc<Track>, selection: &mut Selection, revision: &mut u64, english: bool, dark: bool) {
+    fn sync(&mut self, source: Arc<Track>, selection: &mut Selection, revision: &mut u64, english: bool, dark: bool, preserve_indices: bool) {
         let geometry_changed = !self.model.table.matches_geometry(&source);
         let locale_changed = english != self.english;
         let metadata_changed = !Arc::ptr_eq(&self.source, &source);
@@ -225,10 +225,14 @@ impl OpenTable {
                 // A same-ID geometry replacement can reuse in-range indices
                 // for different vertices. Switching to another ID must not
                 // clear that other track's pre-existing selection.
-                if source.id == self.source.id {
+                if source.id == self.source.id && !preserve_indices {
                     selection.points.retain(|&(id, _, _)| id != source.id);
                 }
-                *self.selection_view.borrow_mut() = TrackListSelection::from_selection(&table, selection);
+                if same_track && preserve_indices {
+                    self.selection_view.borrow_mut().reconcile_coordinates(&table, selection);
+                } else {
+                    *self.selection_view.borrow_mut() = TrackListSelection::from_selection(&table, selection);
+                }
                 self.invalidate_actions(revision);
             }
             self.model = Rc::new(RowModel::for_window(table, english));
@@ -270,7 +274,7 @@ impl TrackListDisplay {
         if self.open.as_ref().is_some_and(|t| t.closed.get()) { self.open = None; }
         if let Some(table) = self.open.as_mut() {
             let different_track = source.id != table.source.id;
-            table.sync(source, selection, &mut self.revision, english, dark);
+            table.sync(source, selection, &mut self.revision, english, dark, false);
             table.reopen(parent)?;
             table.focus_and_center(different_track);
             return Ok(());
@@ -352,7 +356,8 @@ impl TrackListDisplay {
 
     pub fn map_click(&self, tracks: &[Arc<Track>], selection: &mut Selection,
         revision: &str, hit: Option<&VertexHit>, ctrl: bool, shift: bool) -> bool {
-        if self.map_token(tracks) != revision.parse::<u64>().ok() { return false; }
+        if !self.active_track_id().is_some_and(|id| selection.tracks.contains(&id))
+            || self.map_token(tracks) != revision.parse::<u64>().ok() { return false; }
         let Some(table) = self.open.as_ref().filter(|t| !t.closed.get()) else { return false; };
         if !self.action_is_current(tracks, revision) { return false; }
         let Some(source) = live_target(tracks, table.source.id).filter(|t| t.visible) else { return false; };
@@ -373,7 +378,8 @@ impl TrackListDisplay {
     /// using the batch of source indices (including a genuine empty batch).
     pub fn map_marquee(&self, tracks: &[Arc<Track>], selection: &mut Selection,
         revision: &str, vertices: &[VertexRef], append: bool, subtract: bool) -> bool {
-        if self.map_token(tracks) != revision.parse::<u64>().ok() { return false; }
+        if !self.active_track_id().is_some_and(|id| selection.tracks.contains(&id))
+            || self.map_token(tracks) != revision.parse::<u64>().ok() { return false; }
         let Some(table) = self.open.as_ref().filter(|t| !t.closed.get()) else { return false; };
         if !self.action_is_current(tracks, revision) { return false; }
         let _span = GuiSpan::new("map_vertex_marquee", if subtract { 2 } else if append { 1 } else { 0 }, table.model.row_count());
@@ -390,7 +396,7 @@ impl TrackListDisplay {
         let track = live_target(tracks, table.source.id)?;
         if !table.model.table.matches_geometry(track) { return None; }
         let view = table.selection_view.borrow();
-        Some(MarkerSource { track:track.clone(), revision:table.revision,
+        Some(MarkerSource { track:track.clone(), revision:table.revision.checked_mul(2)?,
             selection_revision:view.rows_revision(), selected_count:view.len(),
             anchor:view.anchor().and_then(|row| table.model.table.vertex_at(row)) })
     }
@@ -504,6 +510,15 @@ impl TrackListDisplay {
         if changed { table.publish_selection(); }
     }
 
+    /// Only the coordinate-only move transaction may opt out of retiring
+    /// row indices. Rebuild numeric metrics and revoke the old event token.
+    pub fn sync_coordinate_edit(&mut self, source: Arc<Track>, selection: &mut Selection,
+        hit: VertexRef, english: bool, dark: bool) {
+        let Some(table) = self.open.as_mut().filter(|t| !t.closed.get() && t.source.id == source.id) else { return; };
+        table.sync(source, selection, &mut self.revision, english, dark, true);
+        table.reveal(table.model.table.row_index(hit), false);
+    }
+
     pub fn sync(&mut self, tracks: &[Arc<Track>], selection: &mut Selection, english: bool, dark: bool) {
         let Some(table) = self.open.as_mut() else { return; };
         if table.closed.get() { self.open = None; return; }
@@ -513,7 +528,7 @@ impl TrackListDisplay {
             self.close(); return;
         };
         if !Arc::ptr_eq(source, &table.source) || english != table.english || dark != table.dark {
-            table.sync(source.clone(), selection, &mut self.revision, english, dark);
+            table.sync(source.clone(), selection, &mut self.revision, english, dark, false);
         }
     }
 }

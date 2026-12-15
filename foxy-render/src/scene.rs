@@ -281,8 +281,10 @@ pub struct NativeGrid {
 // Match Iced's per-source-edge dash reset. Clip before expanding so a
 // world-spanning edge cannot produce millions of offscreen dashes. All
 // tiles compute the phase from the original endpoint, not the clip boundary.
-fn append_patterned_edge(path: &mut PathBuilder, a: Point, b: Point, v: Viewport,
-                         pattern: &[f32], dpi: f64, margin: f64) -> bool {
+pub(crate) fn for_patterned_edge(a: Point, b: Point, v: Viewport,
+                         pattern: &[f32], dpi: f64, margin: f64,
+                         mut emit: impl FnMut(Point,Point)) -> bool {
+    if pattern.is_empty() || pattern.iter().any(|&p|!p.is_finite() || p<=0.0) {return false;}
     let Some((start, end, _, _)) = clip_edge(a, b, v, margin) else { return false; };
     let dx = b.0-a.0;
     let dy = b.1-a.1;
@@ -304,8 +306,7 @@ fn append_patterned_edge(path: &mut PathBuilder, a: Point, b: Point, v: Viewport
     while pos < length {
         let next = (pos + f64::from(pattern[index])*dpi - phase).min(length);
         if index % 2 == 0 && next > pos {
-            path.move_to((start.0+ux*pos) as f32, (start.1+uy*pos) as f32);
-            path.line_to((start.0+ux*next) as f32, (start.1+uy*next) as f32);
+            emit((start.0+ux*pos,start.1+uy*pos),(start.0+ux*next,start.1+uy*next));
             any = true;
         }
         pos = next;
@@ -313,6 +314,13 @@ fn append_patterned_edge(path: &mut PathBuilder, a: Point, b: Point, v: Viewport
         phase = 0.0;
     }
     any
+}
+
+fn append_patterned_edge(path: &mut PathBuilder, a: Point, b: Point, v: Viewport,
+                         pattern: &[f32], dpi: f64, margin: f64) -> bool {
+    for_patterned_edge(a,b,v,pattern,dpi,margin,|a,b| {
+        path.move_to(a.0 as f32,a.1 as f32);path.line_to(b.0 as f32,b.1 as f32);
+    })
 }
 
 fn patterned_path(points: &[Point], pixel: &impl Fn(Point) -> Point, v: Viewport,

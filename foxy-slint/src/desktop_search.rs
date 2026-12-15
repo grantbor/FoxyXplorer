@@ -341,8 +341,8 @@ impl SearchDisplay {
             } else { result_camera(target,view.scale)? };
             let (id, waypoint, visible) = (hit.id, hit.kind == Kind::Waypoint, hit.visible);
             if !select_search_object(&mut live.selection, &mut live.tracks, &mut live.waypoints, waypoint, id, append) { return None; }
-            if !append { live.last_track_clicked = None; live.last_waypoint_clicked = None; }
-            if waypoint { live.last_waypoint_clicked = Some(id); }
+            if !append { live.last_track_clicked = None; live.last_waypoint_clicked = None; live.waypoint_measure_destination = None; }
+            if waypoint { live.last_waypoint_clicked = Some(id); live.waypoint_measure_destination = Some(id); }
             else { live.last_track_clicked = Some(id); }
             live.sidebar_double_click.reset();
             // Clear just the filter that hides this object; reveal the actual

@@ -1,20 +1,22 @@
 //! TrackList decoration adapter: one bounded in-flight raster request, two
 //! independently invalidated images, and a cheap current-camera crosshair.
 //! No Slint handle crosses the worker boundary. Source selection stays in core.
-use crate::{DesktopTile, DesktopWindow, desktop_tracklist::{TrackListDisplay, MarkerSource},
+use crate::{DesktopTile, DesktopWindow, desktop_tracklist::MarkerSource,
     desktop_view::{ViewRows, replace_rows}, geometry_tiles::background::image_from_raw, map::{Camera,Viewport}};
-use foxy_core::domain::Track;
-use foxy_render::{tiles::{PlacedTile,RawPixels},vertices::{PreparedVertices,VertexMask,VertexJob,VertexWorker,CROSSHAIR_SIZE,crosshair_position,crosshair_sprite}};
+use foxy_render::{tiles::{PlacedTile,RawPixels},vertices::{PreparedVertices,VertexMask,VertexJob,VertexSource,VertexWorker,CROSSHAIR_SIZE,crosshair_position,crosshair_sprite}};
 use slint::{Image,Model,VecModel};
-use std::{rc::Rc,sync::{Arc,mpsc}};
+use std::{rc::Rc,sync::mpsc};
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-struct Key { track:u64, revision:u64, color:[u8;3], selection:Option<u64> }
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct SourceKey { track:u64, revision:u64, color:[u8;3] }
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct Key { sources:Vec<SourceKey>, from_table:bool, selection:Option<Vec<u64>> }
 impl Key {
-    fn base(source:&MarkerSource) -> Self {
-        Self { track:source.track.id,revision:source.revision,color:source.track.props.line_color,selection:None }
+    fn base(sources:&[&MarkerSource],from_table:bool)->Self {
+        Self {sources:sources.iter().map(|s|SourceKey {track:s.track.id,revision:s.revision,
+            color:s.track.props.line_color}).collect(),from_table,selection:None}
     }
-    fn selected(self, revision:u64) -> Self { Self { selection:Some(revision),..self } }
+    fn selected(mut self,revisions:Vec<u64>)->Self {self.selection=Some(revisions);self}
 }
 
 struct Frame { v:Viewport,c:Camera, rows:ViewRows }
@@ -28,7 +30,7 @@ impl Frame {
 fn same_scale(old_v:Viewport,old_c:Camera,v:Viewport,c:Camera)->bool {
     old_v.dpi==v.dpi && old_c.zoom==c.zoom
 }
-fn accepts(key:Key,desired:Option<Key>,old_v:Viewport,old_c:Camera,v:Viewport,c:Camera)->bool {
+fn accepts(key:&Key,desired:Option<&Key>,old_v:Viewport,old_c:Camera,v:Viewport,c:Camera)->bool {
     desired==Some(key) && same_scale(old_v,old_c,v,c)
 }
 
@@ -62,8 +64,8 @@ impl Pass {
 
 #[derive(Default)]
 pub(crate) struct VertexLayer {
-    white:Pass, selected:Pass, mask:Option<VertexMask>,
-    prepared:Option<PreparedVertices>, worker:Option<VertexWorker<Key>>, pending:bool, worker_failed:bool,
+    white:Pass, selected:Pass, masks:Vec<VertexMask>,
+    prepared:Vec<PreparedVertices>, worker:Option<VertexWorker<Key>>, pending:bool, worker_failed:bool,
     last_selected_job:bool,
     crosshair:Rc<VecModel<DesktopTile>>, crosshair_image:Option<(f64,Image)>,
     crosshair_position:Option<(f64,f64,f64)>,
@@ -75,7 +77,7 @@ impl VertexLayer {
         ui.set_track_crosshair_tiles(self.crosshair.clone().into());
     }
     pub fn clear(&mut self) {
-        self.white.set_key(None); self.selected.set_key(None); self.mask=None; self.prepared=None;
+        self.white.set_key(None); self.selected.set_key(None); self.masks.clear(); self.prepared.clear();
         self.clear_crosshair(); self.crosshair_image=None;
         // The outstanding job, if any, drains before another is issued. Its
         // old table revision cannot be published into a new session/window.
@@ -97,22 +99,28 @@ impl VertexLayer {
         replace_rows(&self.crosshair,vec![DesktopTile {left:x as f32-CROSSHAIR_SIZE/2.0,
             top:y as f32-CROSSHAIR_SIZE/2.0,tile_width:CROSSHAIR_SIZE,tile_height:CROSSHAIR_SIZE,picture:image.clone()}]);
     }
-    pub fn update(&mut self,table:&TrackListDisplay,tracks:&[Arc<Track>],v:Viewport,c:Camera) {
-        let source=table.marker_source(tracks);
-        self.update_crosshair(source.as_ref(),v,c);
-        let visible=source.as_ref().filter(|s|s.track.visible);
-        let white_key=visible.map(Key::base);
-        let selected_key=visible.filter(|s|s.selected_count!=0).map(|s|Key::base(s).selected(s.selection_revision));
+    pub fn update(&mut self,sources:Vec<MarkerSource>,from_table:bool,
+        masks:impl FnOnce()->Vec<VertexMask>,v:Viewport,c:Camera) {
+        self.update_crosshair(sources.iter().find(|s|s.anchor.is_some()),v,c);
+        let visible:Vec<_>=sources.iter().filter(|s|s.track.visible).collect();
+        let white_key=(!visible.is_empty()).then(||Key::base(&visible,from_table));
+        let selected_key=white_key.clone().filter(|_|visible.iter().any(|s|s.selected_count!=0))
+            .map(|key|key.selected(visible.iter().map(|s|s.selection_revision).collect()));
         self.white.set_key(white_key);
-        if self.selected.set_key(selected_key) {self.mask=selected_key.map(|_|table.marker_mask());}
-        if self.prepared.as_ref().is_some_and(|p|visible.is_none_or(|s|!p.matches(&s.track))) {self.prepared=None;}
+        if self.selected.set_key(selected_key) {
+            self.masks=if self.selected.key.is_some() {
+                // The only hidden source can be the single table. With no
+                // visible source the selected pass above is disabled.
+                masks()
+            } else {Vec::new()};
+        }
         if self.pending {
             match self.worker.as_ref().expect("pending vertex worker").try_recv() {
                 Ok(done)=>{
                     self.pending=false;
-                    if visible.is_some_and(|s|done.prepared.matches(&s.track)) {self.prepared=Some(done.prepared);}
+                    self.prepared=done.prepared;
                     let pass=if done.key.selection.is_some(){&mut self.selected}else{&mut self.white};
-                    if accepts(done.key,pass.key,done.v,done.c,v,c) {pass.accept(done.v,done.c,done.tile);}
+                    if accepts(&done.key,pass.key.as_ref(),done.v,done.c,v,c) {pass.accept(done.v,done.c,done.tile);}
                 }
                 Err(mpsc::TryRecvError::Empty)=>{},
                 Err(mpsc::TryRecvError::Disconnected)=>{
@@ -121,47 +129,67 @@ impl VertexLayer {
                 }
             }
         }
+        // Reuse only projections of current sources; no retained cache of
+        // previous sessions or deselected tracks. Linear lookup by ID once.
+        if !self.prepared.is_empty() {
+            let by_id:std::collections::HashMap<_,_>=visible.iter().map(|s|(s.track.id,&s.track)).collect();
+            self.prepared.retain(|p|by_id.get(&p.track_id()).is_some_and(|t|p.matches(t)));
+        }
         self.white.publish(v,c);self.selected.publish(v,c);
-        let Some(source)=visible else {return;};
-        if self.pending || self.worker_failed {return;}
+        if visible.is_empty() || self.pending || self.worker_failed {return;}
         let white=self.white.needs(v,c);let selected=self.selected.needs(v,c);
         if !white && !selected {return;}
-        // Alternate passes if both are dirty during continuous navigation;
-        // an ordinary selection click never invalidates the white raster.
         let use_selected=selected && (!white || !self.last_selected_job && self.white.frame.is_some());
-        let key=if use_selected {self.selected.key}else{self.white.key}.expect("requested pass");
+        let key=(if use_selected {&self.selected.key}else{&self.white.key}).as_ref().expect("requested pass").clone();
         if self.worker.is_none() {
             match VertexWorker::new(std::env::var_os("FOXY_TRACKLIST_PERF").is_some_and(|s|s=="1")) {Ok(worker)=>self.worker=Some(worker),Err(error)=>{
                 self.worker_failed=true;eprintln!("[vertices] worker unavailable: {error}");return;
             }}
         }
-        let job=VertexJob {key,color:key.color,track:source.track.clone(),v,c,mask:if use_selected{self.mask.clone()}else{None},prepared:self.prepared.take()};
+        let sources=visible.iter().enumerate().map(|(i,s)|VertexSource {
+            track:s.track.clone(),color:s.track.props.line_color,
+            mask:use_selected.then(||self.masks.get(i).cloned().unwrap_or(VertexMask::None))
+        }).collect();
+        let job=VertexJob {key,sources,v,c,prepared:std::mem::take(&mut self.prepared)};
         if self.worker.as_ref().unwrap().submit(job) {self.pending=true;self.last_selected_job=use_selected;}
         else {self.worker=None;self.worker_failed=true;eprintln!("[vertices] worker send failed");}
     }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn key()->Key {
+        Key {sources:vec![SourceKey {track:42,revision:1,color:[0;3]}],from_table:false,selection:Some(vec![2])}
+    }
     #[test]
     fn reject_old_source_selection_and_scale_but_allow_same_scale_pan() {
-        let key=Key {track:42,revision:1,color:[0;3],selection:Some(2)};
+        let key=key();
         let v=Viewport::new(800.0,600.0,1.25).unwrap();
         let c=Camera::from_lat_lon(55.0,37.0,14.0).unwrap();
         let mut pan=c;pan.pan_by(20.0,10.0);
-        assert!(accepts(key,Some(key),v,c,v,pan));
-        assert!(!accepts(key,None,v,c,v,c));
-        for changed in [Key {revision:2,..key},Key {track:43,..key},Key {color:[1;3],..key},Key {selection:Some(3),..key}] {
-            assert!(!accepts(key,Some(changed),v,c,v,c));
-        }
-        assert!(!accepts(key,Some(key),v,c,Viewport::new(800.0,600.0,2.0).unwrap(),c));
-        assert!(!accepts(key,Some(key),v,c,v,Camera::from_lat_lon(55.0,37.0,15.0).unwrap()));
+        assert!(accepts(&key,Some(&key),v,c,v,pan));
+        assert!(!accepts(&key,None,v,c,v,c));
+        let mut different=key.clone(); different.sources[0].revision=2;
+        assert!(!accepts(&key,Some(&different),v,c,v,c));
+        different=key.clone(); different.sources[0].track=43;
+        assert!(!accepts(&key,Some(&different),v,c,v,c));
+        different=key.clone(); different.sources[0].color=[1;3];
+        assert!(!accepts(&key,Some(&different),v,c,v,c));
+        different=key.clone(); different.selection=Some(vec![3]);
+        assert!(!accepts(&key,Some(&different),v,c,v,c));
+        different=key.clone(); different.from_table=true;
+        assert!(!accepts(&key,Some(&different),v,c,v,c));
+        different=key.clone(); different.sources.push(SourceKey {track:43,revision:1,color:[0;3]});
+        assert!(!accepts(&key,Some(&different),v,c,v,c));
+        assert!(!accepts(&key,Some(&key),v,c,Viewport::new(800.0,600.0,2.0).unwrap(),c));
+        assert!(!accepts(&key,Some(&key),v,c,v,Camera::from_lat_lon(55.0,37.0,15.0).unwrap()));
     }
     #[test]
     fn base_key_independent_of_selection() {
-        let key=Key {track:42,revision:1,color:[0;3],selection:None};
-        let mut pass=Pass::default();assert!(pass.set_key(Some(key)));
+        let mut key=key(); key.selection=None;
+        let mut pass=Pass::default();assert!(pass.set_key(Some(key.clone())));
         let v=Viewport::new(800.0,600.0,1.0).unwrap();
         let c=Camera::from_lat_lon(55.0,37.0,14.0).unwrap();
         pass.accept(v,c,None);assert!(!pass.needs(v,c));

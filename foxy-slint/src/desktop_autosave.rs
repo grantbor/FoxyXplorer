@@ -184,7 +184,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let core = Autosave::new(SessionPaths::new(dir.path()));
         let state = PreviewState::default();
-        let flags = ViewFlags { grid: true, utm: false, labels: true, wiki: true, dem: false, dark: false };
+        let flags = ViewFlags { grid: true, utm: false, labels: true, wiki: true, area_labels: true, dem: false, dark: false };
         let session = desktop_session::local_snapshot(&state, default_camera(), flags, None, None).unwrap();
         let first = MapPreferences::default();
         save_checkpoint(&core, core.begin(), session.clone(), dir.path(), &first, false).unwrap().1.unwrap();

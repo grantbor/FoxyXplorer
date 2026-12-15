@@ -45,6 +45,8 @@ mod desktop_maps;
 mod desktop_properties;
 #[path = "../desktop_drawing.rs"]
 mod desktop_drawing;
+#[path = "../desktop_areas.rs"]
+mod desktop_areas;
 #[path = "../desktop_waypoint_properties.rs"]
 mod desktop_waypoint_properties;
 #[path = "../desktop_waypoint_labels.rs"]
@@ -53,6 +55,8 @@ mod desktop_waypoint_labels;
 mod desktop_selection_layer;
 #[path = "../desktop_vertex_layer.rs"]
 mod desktop_vertex_layer;
+#[path = "../desktop_map_vertices.rs"]
+mod desktop_map_vertices;
 #[path = "../desktop_search.rs"]
 mod desktop_search;
 #[path = "../desktop_context.rs"]
@@ -76,7 +80,7 @@ use foxy_core::{
     selection::{Selection, select_map_object, select_map_marquee, select_sidebar_click, selection_for_visible_objects},
     session::{KitOverlays, Session, WikiPoint, load_session_from, write_session_to},
     undo::{self, HistoryEntry, UndoState, UndoStorage},
-    tracklist::{TrackTable, TrackListEditCommand, TrackListEditError, prepare_tracklist_edit},
+    tracklist::{TrackTable, TrackListEditCommand, TrackListEditError, prepare_tracklist_edit, prepare_track_point_edit},
 };
 use slint::{CloseRequestResponse, ComponentHandle, LogicalSize, Model, Timer, TimerMode, VecModel};
 use std::{cell::{Cell, RefCell}, collections::HashSet, ffi::OsString, io::{self, Write}, path::{Path, PathBuf}, rc::Rc, sync::Arc, time::{Duration, Instant}};
@@ -290,6 +294,22 @@ struct VertexGesture {
     revision: u64,
 }
 
+struct VertexDrag {
+    press: VertexGesture,
+    plan: desktop_map_vertices::VertexMoveBatch,
+    preview: foxy_render::drawing::VertexMovePreview,
+    declination: Option<f64>,
+}
+
+impl VertexGesture {
+    fn current(self, v: Viewport, c: Camera, revision: u64) -> bool {
+        self.viewport == v && self.camera == c && self.revision == revision
+    }
+    fn delta(self, end: (f64,f64)) -> (f64,f64) {
+        (end.0-self.start.0, end.1-self.start.1)
+    }
+}
+
 // Both the CLI and the native chooser use the same decoder. Decode
 // completely before replacing any existing lists or the camera.
 struct SessionPreview {
@@ -303,6 +323,7 @@ struct SessionPreview {
     show_grid_labels: bool,
     show_dem: bool,
     show_wiki: bool,
+    show_area_labels: bool,
     name: String,
     tracks: Vec<Arc<Track>>,
     waypoints: Vec<Arc<Waypoint>>,
@@ -415,6 +436,28 @@ impl DrawError {
     }
 }
 
+/// Read-only measurement of two live WPTs. No preview object, history or ID.
+struct WaypointMeasurement<'a> {
+    from: &'a Waypoint,
+    to: &'a Waypoint,
+    distance_m: f64,
+    magnetic_bearing: Option<f64>,
+}
+
+impl WaypointMeasurement<'_> {
+    fn distance_text(&self, english: bool) -> String {
+        if self.distance_m >= 1000.0 {
+            format!("{:.2} {}", self.distance_m / 1000.0, if english { "km" } else { "км" })
+        } else {
+            format!("{:.0} {}", self.distance_m, if english { "m" } else { "м" })
+        }
+    }
+
+    fn endpoint_text(w: &Waypoint) -> String {
+        format!("{} ({:.6}, {:.6})", w.name, w.lat, w.lon)
+    }
+}
+
 struct WaypointProjection {
     source: Arc<Waypoint>,
     declination: f64,
@@ -469,6 +512,9 @@ struct PreviewState {
     undo_storage: UndoStorage,
     last_track_clicked: Option<u64>,
     last_waypoint_clicked: Option<u64>,
+    // Map clicks deliberately do not set the sidebar range anchor. Keep the
+    // measurement direction independent of that anchor.
+    waypoint_measure_destination: Option<u64>,
     sidebar_double_click: SidebarDoubleClick,
     track_rows: Rc<VecModel<DesktopObject>>,
     waypoint_rows: Rc<VecModel<DesktopObject>>,
@@ -479,9 +525,16 @@ struct PreviewState {
     waypoint_projection: Option<WaypointProjection>,
     drawing: Option<desktop_drawing::Draft>,
     drawing_layer: desktop_drawing::Layer,
+    circle_draft: Option<desktop_areas::CircleDraft>,
+    area_edit: Option<Arc<Track>>,
+    area_edit_invalid: bool,
+    polygon_edit_draft: Option<desktop_areas::PolygonEditDraft>,
+    polygon_draft: Vec<(f64,f64)>,
+    area_layer: desktop_areas::Layer,
     waypoint_labels: desktop_waypoint_labels::LabelLayer,
     selection_layer: desktop_selection_layer::SelectionLayer,
     vertex_layer: desktop_vertex_layer::VertexLayer,
+    map_vertices: desktop_map_vertices::MapVertices,
 }
 
 impl PreviewState {
@@ -513,13 +566,19 @@ impl PreviewState {
             &mut self.waypoints, &mut self.next_id)? else { return Ok(None); };
         // A successful history restore retires any uncommitted geometry.
         self.drawing = None;
+        self.circle_draft = None;
+        self.area_edit = None;
+        self.area_edit_invalid = false;
+        self.polygon_edit_draft=None;
+        self.polygon_draft.clear();
         self.track_centers = self.tracks.iter().map(|t| center_of(t.segments.iter()
             .flat_map(|seg| seg.points.iter()).map(|p| (p.lat, p.lon)))).collect();
         self.waypoint_centers = self.waypoints.iter().map(|w| center_of([(w.lat, w.lon)])).collect();
         self.selection.prune_after_history_restore(&self.tracks, &self.waypoints);
         self.tracklist.after_history_restore(&self.tracks, &mut self.selection);
+        self.map_vertices.clear();
         self.last_track_clicked = None;
-        self.last_waypoint_clicked = None;
+        self.last_waypoint_clicked = None; self.waypoint_measure_destination = None;
         self.sidebar_double_click.reset();
         self.waypoint_labels.invalidate();
         self.rebalance_history();
@@ -593,10 +652,153 @@ impl PreviewState {
         self.session_metadata.as_ref().is_some_and(|s| s.sync_track_slots.contains_key(&id))
     }
 
+    // Context EditTrack is an explicit object-selection action, not an
+    // expansion of D scope. Empty tracks have no editable vertices.
+    fn context_track_edit_allowed(&self, id: u64) -> bool {
+        !self.tracklist_slot_protected(id) && self.tracks.iter().any(|t| t.id == id
+            && t.area.is_none() && !matches!(&t.source, FileSource::Synced { .. })
+            && t.segments.iter().any(|s| !s.points.is_empty()))
+    }
+
+    /// The caller first completes the normal tool transition, without
+    /// holding a state borrow, and then revalidates the captured ID.
+    /// Return whether visibility changed; selection alone is not history.
+    fn begin_context_track_edit(&mut self, id: u64) -> Option<bool> {
+        if self.drawing.is_some() || !self.context_track_edit_allowed(id) { return None; }
+        let track = self.tracks.iter_mut().find(|t| t.id == id)?;
+        let revealed = !track.visible;
+        if revealed { Arc::make_mut(track).visible = true; }
+        // A table on a different track would otherwise restrict D to that
+        // track. Keep the matching table, but revoke its old action token.
+        if self.tracklist.active_track_id().is_some_and(|open| open != id) {
+            self.tracklist.close();
+        }
+        self.selection = Selection::default();
+        self.selection.tracks.insert(id);
+        self.last_track_clicked = None;
+        self.last_waypoint_clicked = None; self.waypoint_measure_destination = None;
+        self.sidebar_double_click.reset();
+        self.map_vertices.clear();
+        self.tracklist.after_history_restore(&self.tracks, &mut self.selection);
+        self.publish_selection();
+        Some(revealed)
+    }
+
+    fn area_edit_allowed(&self,id:u64)->bool {
+        !self.tracklist_slot_protected(id) && self.tracks.iter().any(|t|t.id==id
+            && !matches!(&t.source,FileSource::Synced{..}) && desktop_areas::editable_area(t))
+    }
+
+    // Conversion is a whole-object, explicitly targeted command. It is
+    // independent of the selected vertices and never rebuilds the contour.
+    fn area_conversion_allowed(&self, id: u64) -> bool {
+        self.drawing.is_none() && self.circle_draft.is_none() && self.polygon_draft.is_empty()
+            && self.area_edit.is_none() && self.polygon_edit_draft.is_none()
+            && self.track_edit.is_none() && self.waypoint_edit.is_none() && self.waypoint_projection.is_none()
+            && !self.tracklist_slot_protected(id)
+            && self.tracks.iter().any(|t| t.id == id && t.area.is_some()
+                && !matches!(&t.source, FileSource::Synced { .. }))
+    }
+
+    fn convert_area_to_track(&mut self, id: u64) -> bool {
+        if !self.area_conversion_allowed(id) { return false; }
+        let Some(index) = self.tracks.iter().position(|t| t.id == id) else { return false; };
+        let before = self.history_snapshot("area-to-track");
+        // Match Iced: clear only AreaKind. Preserve the exact shared ring,
+        // all metadata and style (including Polygon and fill), source and ID.
+        Arc::make_mut(&mut self.tracks[index]).area = None;
+        // Do not resurrect old vertex selections when an Area becomes editable.
+        self.selection.points.retain(|&(track, _, _)| track != id);
+        self.last_track_clicked = None;
+        self.sidebar_double_click.reset();
+        self.record_history(before);
+        true
+    }
+
+    fn selected_area_edit_id(&self)->Option<u64> {
+        if !self.selection.waypoints.is_empty() || self.selection.tracks.len()!=1 {return None;}
+        let id=*self.selection.tracks.iter().next()?;
+        (self.area_edit_allowed(id) && self.tracks.iter().any(|t|t.id==id&&t.visible)).then_some(id)
+    }
+
+    fn area_edit_current(&self)->bool {
+        !self.area_edit_invalid && self.area_edit.as_ref().is_some_and(|source| {
+            source.visible && self.selection.waypoints.is_empty() && self.selection.tracks.len()==1
+                && self.selection.tracks.contains(&source.id) && !self.tracklist_slot_protected(source.id)
+                && !matches!(&source.source,FileSource::Synced{..})
+                && self.tracks.iter().any(|t|Arc::ptr_eq(t,source))
+        })
+    }
+
+    fn begin_area_edit(&mut self,id:u64,explicit:bool)->Option<bool> {
+        if self.area_edit.is_some() || self.circle_draft.is_some() || self.drawing.is_some()
+            || !self.polygon_draft.is_empty() || !self.area_edit_allowed(id)
+            || (!explicit && self.selected_area_edit_id()!=Some(id)) {return None;}
+        let track=self.tracks.iter_mut().find(|t|t.id==id)?;
+        let circle=desktop_areas::CircleDraft::from_track(track);
+        let polygon=desktop_areas::PolygonEditDraft::from_track(track);
+        if circle.is_none() && polygon.is_none() {return None;}
+        let revealed=!track.visible;
+        if revealed {Arc::make_mut(track).visible=true;}
+        self.area_edit=Some(track.clone());self.area_edit_invalid=false;self.circle_draft=circle;self.polygon_edit_draft=polygon;
+        self.tracklist.close();
+        self.selection=Selection::default();self.selection.tracks.insert(id);
+        self.last_track_clicked=None;self.last_waypoint_clicked=None;self.waypoint_measure_destination=None;self.sidebar_double_click.reset();
+        self.map_vertices.clear();self.publish_selection();
+        Some(revealed)
+    }
+
+    fn finish_area_edit(&mut self)->Result<bool,DrawError> {
+        if !self.area_edit_current() || self.tracks.len()!=self.track_centers.len() {return Err(DrawError::Stale);}
+        let source=self.area_edit.as_ref().ok_or(DrawError::Stale)?;
+        let (kind,ring,changed)=if let Some(draft)=self.polygon_edit_draft.as_ref() {
+            let ring=draft.prepared().ok_or(DrawError::TooShort)?;
+            let changed=draft.points!=foxy_core::map::hit::area_vertices(source);
+            (foxy_core::domain::AreaKind::Polygon,ring,changed)
+        } else {
+            let (kind,ring)=self.circle_draft.as_ref().and_then(|d|d.prepared()).ok_or(DrawError::Invalid)?;
+            let changed=source.area.as_ref()!=Some(&kind);
+            (kind,ring,changed)
+        };
+        let id=source.id;
+        // An unchanged Area keeps its exact stored contour and any imported
+        // metadata; merely entering the editor is not an edit.
+        if changed {
+            let index=self.tracks.iter().position(|t|Arc::ptr_eq(t,source)).ok_or(DrawError::Stale)?;
+            let mut candidate=source.as_ref().clone();
+            foxy_core::domain::install_area_geometry(&mut candidate,kind,ring);
+            let center=center_of(candidate.segments.iter().flat_map(|seg|seg.points.iter()).map(|p|(p.lat,p.lon)));
+            let before=self.history_snapshot("area-edit");
+            self.tracks[index]=Arc::new(candidate);self.track_centers[index]=center;
+            self.selection.points.retain(|&(t,_,_)|t!=id);
+            self.record_history(before);
+        }
+        self.cancel_area_edit();
+        Ok(changed)
+    }
+
+    fn cancel_area_edit(&mut self) {
+        self.area_edit=None;self.area_edit_invalid=false;self.circle_draft=None;self.polygon_edit_draft=None;
+    }
+
+    fn discard_area_edit(&mut self,ui:&DesktopWindow) {
+        self.cancel_area_edit();
+        self.area_layer.clear_circle(ui);
+        self.sync_map_vertices();self.publish_tracklist_edit_controls(ui);
+        self.invalidate_geometry(ui);
+    }
+
     fn cleanup_allowed(&self, id: u64) -> bool {
         self.tracks.iter().any(|t| t.id == id && t.area.is_none() &&
             (self.cleanup_diagnostics || (!self.tracklist_slot_protected(id)
                 && !matches!(&t.source, FileSource::Synced { .. }))))
+    }
+
+    /// Keyboard Clean/Inspect must use the live single-object selection,
+    /// not a stale UI row or the currently open TrackList.
+    fn selected_cleanup_target(&self) -> Option<u64> {
+        let id = self.tracks.get(self.single_selected_index(true)?)?.id;
+        self.cleanup_allowed(id).then_some(id)
     }
 
     /// Run the existing ordinary pipeline synchronously, as in Iced. Prepare
@@ -621,7 +823,7 @@ impl PreviewState {
             self.selection.tracks.insert(id);
             self.tracklist.reset_anchor();
             self.last_track_clicked = None;
-            self.last_waypoint_clicked = None;
+            self.last_waypoint_clicked = None; self.waypoint_measure_destination = None;
             self.sidebar_double_click.reset();
             self.record_history(before);
         }
@@ -637,7 +839,7 @@ impl PreviewState {
         self.selection.tracks.insert(id);
         self.tracklist.reset_anchor();
         self.last_track_clicked = None;
-        self.last_waypoint_clicked = None;
+        self.last_waypoint_clicked = None; self.waypoint_measure_destination = None;
         self.sidebar_double_click.reset();
     }
 
@@ -645,13 +847,15 @@ impl PreviewState {
         let locked = self.tracklist.active_track_id().is_some_and(|id| self.tracklist_slot_protected(id));
         let busy = tracklist_busy(ui);
         self.tracklist.edit_controls(&self.tracks, locked, busy);
-        let token = if busy { None } else { self.tracklist.map_token(&self.tracks) };
+        ui.set_selected_area_edit_available(!busy && self.selected_area_edit_id().is_some());
+        let token = if busy || self.area_edit.is_some() { None } else { self.map_vertex_token() };
         let token: slint::SharedString = token.map(|r| r.to_string()).unwrap_or_default().into();
         if ui.get_tracklist_vertex_token() != token { ui.set_tracklist_vertex_token(token); }
     }
 
     fn sync_tracklist(&mut self, ui: &DesktopWindow) {
         self.tracklist.sync(&self.tracks, &mut self.selection, ui.get_english(), ui.get_dark_mode());
+        self.sync_map_vertices();
         self.publish_tracklist_edit_controls(ui);
     }
 
@@ -674,6 +878,54 @@ impl PreviewState {
         self.selection.points.retain(|&(track, _, _)| track != id);
         self.record_history(before);
         Ok((prepared.affected, prepared.stitch))
+    }
+
+    /// D structural edits use exactly the current map permission token, not
+    /// all point keys in Selection. Prepare every replacement before any
+    /// source or history is changed, without opening/building a TrackTable.
+    fn apply_map_point_edit(&mut self, revision: &str, command: TrackListEditCommand)
+        -> Result<usize, TrackListEditError> {
+        use TrackListEditError::*;
+        if !matches!(command, TrackListEditCommand::Delete { .. }
+            | TrackListEditCommand::Break | TrackListEditCommand::Join) { return Err(InvalidSelection); }
+        let scope = self.map_vertex_scope(revision).ok_or(StaleGeometry)?;
+        if scope.is_empty() || !scope.is_subset(&self.selection.tracks) { return Err(InvalidSelection); }
+        if self.track_centers.len() != self.tracks.len() { return Err(StaleGeometry); }
+        let mut by_track = std::collections::HashMap::<u64, HashSet<(usize, usize)>>::new();
+        for &(id, seg, point) in &self.selection.points {
+            if scope.contains(&id) { by_track.entry(id).or_default().insert((seg, point)); }
+        }
+        let mut replacements = Vec::new();
+        let mut affected = 0usize;
+        for (index, current) in self.tracks.iter().enumerate() {
+            let Some(keys) = by_track.remove(&current.id) else { continue; };
+            if !current.visible || current.area.is_some() { return Err(StaleGeometry); }
+            if self.tracklist_slot_protected(current.id) { return Err(ProtectedTrack); }
+            match prepare_track_point_edit(current, &keys, command) {
+                Ok(edit) => {
+                    let center = center_of(edit.track.segments.iter()
+                        .flat_map(|seg| seg.points.iter()).map(|p| (p.lat, p.lon)));
+                    affected += edit.affected;
+                    replacements.push((index, Arc::new(edit.track), center));
+                }
+                // A track may contain selected points but no eligible link.
+                // Keep its geometry and selection unchanged.
+                Err(NoEffect) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        if !by_track.is_empty() { return Err(StaleGeometry); }
+        if replacements.is_empty() { return Err(NoEffect); }
+        let before = self.history_snapshot(tracklist_history_key(command));
+        let changed: HashSet<_> = replacements.iter().map(|(_, t, _)| t.id).collect();
+        for (index, track, center) in replacements {
+            self.tracks[index] = track;
+            self.track_centers[index] = center;
+        }
+        self.selection.points.retain(|&(id, _, _)| !changed.contains(&id));
+        self.sidebar_double_click.reset();
+        self.record_history(before);
+        Ok(affected)
     }
 
     /// Iced applies the filter to the selected tracks as a batch, excluding
@@ -720,9 +972,129 @@ impl PreviewState {
         }
         self.sidebar_double_click.reset();
         self.last_track_clicked = None;
-        self.last_waypoint_clicked = None;
+        self.last_waypoint_clicked = None; self.waypoint_measure_destination = None;
         self.record_history(before);
         Ok((self.selection.tracks.len(), original_count, retained_count))
+    }
+
+    fn merge_selection(&self) -> Result<(), TrackListEditError> {
+        self.simplification_selection()?;
+        if self.selection.tracks.len() < 2 { return Err(TrackListEditError::InvalidSelection); }
+        Ok(())
+    }
+
+    fn segment_split_selection(&self) -> Result<(usize, u64), TrackListEditError> {
+        use TrackListEditError::*;
+        self.simplification_selection()?;
+        let index = self.single_selected_index(true).ok_or(InvalidSelection)?;
+        let count = self.tracks[index].segments.len();
+        if count <= 1 { return Err(NoEffect); }
+        let (first, _) = self.next_local_object_id().ok_or(InvalidSelection)?;
+        first.checked_add(u64::try_from(count - 1).map_err(|_| InvalidSelection)?)
+            .ok_or(InvalidSelection)?;
+        Ok((index, first))
+    }
+
+    fn apply_merge_tracks(&mut self) -> Result<usize, TrackListEditError> {
+        use TrackListEditError::*;
+        self.merge_selection()?;
+        if self.drawing.is_some() { return Err(InvalidSelection); }
+        let merged = foxy_core::domain::merge_tracks_in_order(self.tracks.iter()
+            .filter(|t| self.selection.tracks.contains(&t.id)).map(|t| t.as_ref())).ok_or(InvalidSelection)?;
+        let target = merged.id;
+        let affected = self.selection.tracks.clone();
+        let center = center_of(merged.segments.iter().flat_map(|s| s.points.iter()).map(|p| (p.lat,p.lon)));
+        let before = self.history_snapshot("track-merge");
+        // Prepare the result before mutating; preserve unrelated Arc identities
+        // and the relative list order of all remaining objects.
+        let mut tracks = Vec::with_capacity(self.tracks.len() - affected.len() + 1);
+        let mut centers = Vec::with_capacity(tracks.capacity());
+        let merged = Arc::new(merged);
+        for (track, old_center) in self.tracks.iter().zip(&self.track_centers) {
+            if track.id == target { tracks.push(merged.clone()); centers.push(center); }
+            else if !affected.contains(&track.id) { tracks.push(track.clone()); centers.push(*old_center); }
+        }
+        self.tracks = tracks;
+        self.track_centers = centers;
+        self.selection.tracks = HashSet::from([target]);
+        self.selection.points.retain(|&(id, _, _)| !affected.contains(&id));
+        if self.tracklist.active_track_id().is_some_and(|id| affected.contains(&id)) {
+            self.tracklist.reset_anchor();
+        }
+        self.tracklist.retire_unavailable(&self.tracks, &mut self.selection);
+        self.last_track_clicked = None;
+        self.sidebar_double_click.reset();
+        self.record_history(before);
+        Ok(affected.len())
+    }
+
+    fn apply_split_by_segments(&mut self) -> Result<usize, TrackListEditError> {
+        use TrackListEditError::*;
+        let (index, first_new_id) = self.segment_split_selection()?;
+        if self.drawing.is_some() { return Err(InvalidSelection); }
+        let id = self.tracks[index].id;
+        let (parts, next) = foxy_core::domain::split_track_by_segments(&self.tracks[index], first_new_id)
+            .ok_or(InvalidSelection)?;
+        let count = parts.len();
+        let centers: Vec<_> = parts.iter().map(|track| center_of(track.segments.iter()
+            .flat_map(|s| s.points.iter()).map(|p| (p.lat,p.lon)))).collect();
+        let before = self.history_snapshot("track-split-segments");
+        drop(self.tracks.splice(index..=index, parts.into_iter().map(Arc::new)));
+        drop(self.track_centers.splice(index..=index, centers));
+        self.next_id = next;
+        // Iced clears the track selection after a split. Do not retain
+        // any old point keys on the first (ID-preserving) result.
+        self.selection.tracks.clear();
+        self.selection.points.retain(|&(track, _, _)| track != id);
+        if self.tracklist.active_track_id() == Some(id) { self.tracklist.close(); }
+        self.last_track_clicked = None;
+        self.sidebar_double_click.reset();
+        self.record_history(before);
+        Ok(count)
+    }
+
+    fn current_split_index(&self, target: &desktop_context::SplitTarget) -> Result<usize, TrackListEditError> {
+        use TrackListEditError::*;
+        let id = target.vertex.track_id;
+        let index = self.tracks.iter().position(|t| t.id == id).ok_or(StaleGeometry)?;
+        let track = &self.tracks[index];
+        if self.tracklist_slot_protected(id) || matches!(&track.source,FileSource::Synced { .. }) { return Err(ProtectedTrack); }
+        if track.area.is_some() { return Err(RequiresLine); }
+        if self.track_centers.len() != self.tracks.len() || !track.visible || !Arc::ptr_eq(track,&target.source) {
+            return Err(StaleGeometry);
+        }
+        if !foxy_core::domain::can_split_track_at_vertex(track,target.vertex.segment,target.vertex.point) { return Err(NoEffect); }
+        Ok(index)
+    }
+
+    /// An explicit map context action targets one track independently of the
+    /// D selection scope. Do not change any unrelated object or point keys.
+    fn apply_split_at(&mut self, target: &desktop_context::SplitTarget, english: bool) -> Result<(), TrackListEditError> {
+        use TrackListEditError::*;
+        if self.drawing.is_some() { return Err(InvalidSelection); }
+        let index = self.current_split_index(target)?;
+        let id = target.vertex.track_id;
+        let (new_id, _) = self.next_local_object_id().ok_or(InvalidSelection)?;
+        let name = format!("{}_{}", self.tracks[index].name, if english { "Segment2" } else { "Сегмент2" });
+        let (first, second, next) = foxy_core::domain::split_track_at_vertex(&self.tracks[index],
+            target.vertex.segment,target.vertex.point,new_id,name).ok_or(InvalidSelection)?;
+        let center = |track: &Track| center_of(track.segments.iter().flat_map(|s| s.points.iter()).map(|p| (p.lat,p.lon)));
+        let first_center = center(&first);
+        let second_center = center(&second);
+        let before = self.history_snapshot("track-split-here");
+        self.tracks[index] = Arc::new(first);
+        self.track_centers[index] = first_center;
+        // Match Iced: the second result is appended to the list, unlike
+        // Split by segments, which replaces the original in place.
+        self.tracks.push(Arc::new(second));
+        self.track_centers.push(second_center);
+        self.next_id = next;
+        self.selection.points.retain(|&(track, _, _)| track != id);
+        if self.tracklist.active_track_id() == Some(id) { self.tracklist.close(); }
+        self.last_track_clicked = None;
+        self.sidebar_double_click.reset();
+        self.record_history(before);
+        Ok(())
     }
 
     fn single_selected_index(&self, track: bool) -> Option<usize> {
@@ -730,13 +1102,42 @@ impl PreviewState {
         else { single_selected_index(self.waypoints.iter().map(|w| w.id), &self.selection.waypoints) }
     }
 
+    /// Exactly two selected, currently existing waypoints, regardless of
+    /// sidebar filtering or visibility. Last explicit WPT click is the
+    /// destination; a marquee/select-all has no click order, so use list order.
+    fn selected_waypoint_pair(&self) -> Option<(&Waypoint, &Waypoint)> {
+        if self.selection.waypoints.len() != 2 { return None; }
+        let mut points = self.waypoints.iter().filter(|w| self.selection.waypoints.contains(&w.id));
+        let a = points.next()?.as_ref();
+        let b = points.next()?.as_ref();
+        if a.id == b.id || points.next().is_some() { return None; }
+        if self.waypoint_measure_destination == Some(a.id) { Some((b, a)) }
+        else { Some((a, b)) }
+    }
+
+    fn measure_waypoints(&self, declination: Option<f64>) -> Option<WaypointMeasurement<'_>> {
+        let (from, to) = self.selected_waypoint_pair()?;
+        if ![from, to].iter().all(|w| w.lat.abs() <= 90.0 && w.lon.abs() <= 180.0) { return None; }
+        let distance_m = foxy_core::domain::haversine_m(from.lat, from.lon, to.lat, to.lon);
+        if !distance_m.is_finite() { return None; }
+        // Same initial true bearing and centre declination as Iced. A zero
+        // length measurement or missing declination has no useful bearing.
+        let magnetic_bearing = declination.filter(|d| d.is_finite() && distance_m > 0.0)
+            .map(|d| (foxy_core::map::true_bearing(from.lat, from.lon, to.lat, to.lon) - d).rem_euclid(360.0))
+            .filter(|a| a.is_finite());
+        Some(WaypointMeasurement { from, to, distance_m, magnetic_bearing })
+    }
+
     fn publish_list_controls(&self, ui: &DesktopWindow, track: bool) {
         ui.set_objects_selected(!self.selection.tracks.is_empty() || !self.selection.waypoints.is_empty());
+        ui.set_selected_area_edit_available(!tracklist_busy(ui) && self.selected_area_edit_id().is_some());
         let index = self.single_selected_index(track);
         if track {
             ui.set_tracks_selected_tracklist_available(index.is_some_and(|i| desktop_tracklist::available(&self.tracks[i])));
-            ui.set_tracks_selected_cleanup_available(index.is_some_and(|i| self.cleanup_allowed(self.tracks[i].id)));
+            ui.set_tracks_selected_cleanup_available(self.selected_cleanup_target().is_some());
             ui.set_tracks_selected_simplify_available(self.simplification_selection().is_ok());
+            ui.set_tracks_selected_merge_available(self.merge_selection().is_ok());
+            ui.set_tracks_selected_split_segments_available(self.segment_split_selection().is_ok());
         }
         let id = index.map(|i| if track { self.tracks[i].id } else { self.waypoints[i].id });
         let index = index.and_then(|i| i32::try_from(i).ok()).unwrap_or(-1);
@@ -747,6 +1148,7 @@ impl PreviewState {
         } else {
             ui.set_waypoints_selected_index(index);
             ui.set_waypoints_selected_id(id.into());
+            ui.set_waypoints_measure_available(self.selected_waypoint_pair().is_some());
         }
     }
 
@@ -767,12 +1169,21 @@ impl PreviewState {
     }
 
     fn publish_selection(&mut self) {
+        if self.area_edit.is_some() && !self.area_edit_current() {self.area_edit_invalid=true;}
         self.tracklist.reconcile(&self.tracks, &self.selection);
+        if !self.sync_map_vertices() { self.map_vertices.refresh_selection(&self.selection); }
         self.publish_object_selection();
     }
 
+    fn sync_selection_layer(&mut self) {
+        if let Some(source)=self.area_edit.as_ref() {
+            let mut ids=self.selection.tracks.clone();ids.remove(&source.id);
+            self.selection_layer.sync(&ids,&self.tracks,self.track_edit.as_ref());
+        } else { self.selection_layer.sync(&self.selection.tracks,&self.tracks,self.track_edit.as_ref()); }
+    }
+
     fn publish_object_selection(&mut self) {
-        self.selection_layer.sync(&self.selection.tracks,&self.tracks,self.track_edit.as_ref());
+        self.sync_selection_layer();
         self.waypoint_labels.set_selected(&self.selection.waypoints);
         publish_selected_rows(&self.track_rows, &self.selection.tracks);
         publish_selected_rows(&self.waypoint_rows, &self.selection.waypoints);
@@ -784,7 +1195,7 @@ impl PreviewState {
         if !select_sidebar_click(&mut self.selection, &self.tracks, &self.waypoints,
             !track, id, query, anchor, ctrl, shift) { return false; }
         if track { self.last_track_clicked = Some(id); }
-        else { self.last_waypoint_clicked = Some(id); }
+        else { self.last_waypoint_clicked = Some(id); self.waypoint_measure_destination = Some(id); }
         self.publish_selection();
         true
     }
@@ -808,54 +1219,154 @@ impl PreviewState {
         // hidden filter-dependent range anchor.
         self.last_track_clicked = None;
         self.last_waypoint_clicked = None;
+        if !track && selected { self.waypoint_measure_destination = Some(id); }
+        else if self.waypoint_measure_destination.is_some_and(|id| !self.selection.waypoints.contains(&id)) {
+            self.waypoint_measure_destination = None;
+        }
         self.publish_selection();
         Some((track, id, selected))
     }
 
-    /// A valid vertex gesture is scoped to the current visible table, not
-    /// to the sidebar selection. A stale token is never a genuine miss.
-    fn tracklist_vertex_scope(&self, revision: &str) -> Option<u64> {
-        if !self.tracklist.action_is_current(&self.tracks, revision)
-            || self.tracklist.map_token(&self.tracks) != revision.parse::<u64>().ok() { return None; }
-        self.tracklist.active_track_id()
+    /// S (or explicit selection in the object list) defines the edit scope.
+    /// No selected eligible track means no vertex gesture, never all tracks.
+    /// An open TrackList still restricts map editing to its own selected line.
+    fn standalone_vertex_sources(&self) -> Vec<Arc<Track>> {
+        if self.tracklist.active_track_id().is_some() {return Vec::new();}
+        self.tracks.iter().filter(|t|t.visible && t.area.is_none()
+            && self.selection.tracks.contains(&t.id)
+            && t.segments.iter().any(|s|!s.points.is_empty())).cloned().collect()
     }
 
-    /// Read-only hit query using the original geometry and strict logical
-    /// pixel radius. Outer None means invalid, inner None means empty map.
-    fn tracklist_vertex_hit(&mut self, v: Viewport, c: Camera, x: f64, y: f64,
+    fn sync_map_vertices(&mut self) -> bool {
+        let sources=self.standalone_vertex_sources();
+        self.map_vertices.sync(&sources,&self.selection)
+    }
+
+    fn map_vertex_token(&self) -> Option<u64> {
+        if let Some(id)=self.tracklist.active_track_id() {
+            if !self.selection.tracks.contains(&id) {return None;}
+            self.tracklist.map_token(&self.tracks)?.checked_mul(2)
+        } else {
+            let sources=self.standalone_vertex_sources();
+            if !self.map_vertices.matches(&sources) {return None;}
+            self.map_vertices.token()
+        }
+    }
+
+    /// Reject a stale generation or invalid scope rather than treating it
+    /// as empty space. Even tokens belong to the table, odd to the map.
+    fn map_vertex_scope(&self,revision:&str)->Option<HashSet<u64>> {
+        let token=revision.parse::<u64>().ok()?;
+        if self.map_vertex_token()!=Some(token) {return None;}
+        if token%2==0 {
+            if !self.tracklist.action_is_current(&self.tracks,&(token/2).to_string()) {return None;}
+            Some(HashSet::from([self.tracklist.active_track_id()?]))
+        } else {Some(self.map_vertices.ids().clone())}
+    }
+
+    /// Read-only hit query using original geometry and logical-pixel radius.
+    /// Outer None means invalid, inner None means genuine empty map.
+    fn map_vertex_hit(&mut self, v: Viewport, c: Camera, x: f64, y: f64,
         revision: &str) -> Option<Option<VertexHit>> {
         if !(x >= 0.0 && x < v.w && y >= 0.0 && y < v.h) { return None; }
-        let id = self.tracklist_vertex_scope(revision)?;
-        Some(self.map_hit_index.hit_vertex(&self.tracks, &HashSet::from([id]),
+        let ids = self.map_vertex_scope(revision)?;
+        Some(self.map_hit_index.hit_vertex(&self.tracks, &ids,
             c.projection(v), (x,y)).hit)
     }
 
-    fn select_tracklist_vertex(&mut self, v: Viewport, c: Camera, x: f64, y: f64,
+    fn select_map_vertex(&mut self, v: Viewport, c: Camera, x: f64, y: f64,
         revision: &str, ctrl: bool, shift: bool) -> bool {
-        let Some(hit) = self.tracklist_vertex_hit(v,c,x,y,revision) else { return false; };
+        let Some(hit) = self.map_vertex_hit(v,c,x,y,revision) else { return false; };
         let previous_count = self.selection.tracks.len();
-        if !self.tracklist.map_click(&self.tracks, &mut self.selection, revision, hit.as_ref(), ctrl, shift) {
-            return false;
-        }
+        let token = revision.parse::<u64>().expect("validated map token");
+        let changed = if token % 2 == 0 {
+            self.tracklist.map_click(&self.tracks, &mut self.selection, &(token / 2).to_string(), hit.as_ref(), ctrl, shift)
+        } else {
+            self.map_vertices.click(&mut self.selection, hit.as_ref(), ctrl, shift)
+        };
+        if !changed { return false; }
         self.finish_tracklist_map_selection(previous_count);
         true
     }
 
+    fn begin_vertex_move(&mut self,press:VertexGesture,ctrl:bool)
+        ->Result<desktop_map_vertices::VertexMoveBatch,TrackListEditError> {
+        use TrackListEditError::*;
+        let revision=press.revision.to_string();
+        let ids=self.map_vertex_scope(&revision).ok_or(StaleGeometry)?;
+        let hit=self.map_vertex_hit(press.viewport,press.camera,press.start.0,press.start.1,&revision)
+            .flatten().ok_or(StaleGeometry)?;
+        let source=self.tracklist_target(hit.vertex.track_id).ok_or(StaleGeometry)?;
+        if hit.resolve_current(&source).is_none() {return Err(StaleGeometry);}
+        desktop_map_vertices::VertexMoveBatch::new(&self.tracks,ids,&self.selection,hit.vertex,ctrl,
+            |id|self.tracklist_slot_protected(id))
+    }
+
+    fn vertex_move_current(&self,batch:&desktop_map_vertices::VertexMoveBatch)->bool {
+        batch.scope_is_selected(&self.selection)
+            && batch.plans().iter().all(|plan|!self.tracklist_slot_protected(plan.source().id)
+            && self.tracks.iter().any(|t|t.id==plan.source().id && plan.matches_source(t)))
+    }
+
+    /// Prepare all coordinate-only replacements first, then install them as
+    /// one history transaction. Neither source nor selection can be partly
+    /// published if any track is stale, protected or outside the XYZ world.
+    fn apply_vertex_move(&mut self,batch:&desktop_map_vertices::VertexMoveBatch,delta:(f64,f64))
+        ->Result<(Vec<Arc<Track>>,usize),TrackListEditError> {
+        use TrackListEditError::*;
+        if self.track_centers.len()!=self.tracks.len() {return Err(StaleGeometry);}
+        // Preserve the single-source VertexMove validation order: a protected
+        // or replaced source must be rejected before comparing its selection.
+        // Preflight every moving source before preparing any geometry.
+        let mut indices=Vec::with_capacity(batch.plans().len());
+        for plan in batch.plans() {
+            let id=plan.source().id;
+            if self.tracklist_slot_protected(id) {return Err(ProtectedTrack);}
+            let index=self.tracks.iter().position(|t|t.id==id).ok_or(StaleGeometry)?;
+            let current=&self.tracks[index];
+            if current.area.is_some() || matches!(&current.source,FileSource::Synced { .. }) {
+                return Err(ProtectedTrack);
+            }
+            if !plan.matches_source(current) {return Err(StaleGeometry);}
+            indices.push(index);
+        }
+        if !batch.matches_selection(&self.selection) {return Err(InvalidSelection);}
+        let mut prepared=Vec::with_capacity(indices.len());
+        for (plan,index) in batch.plans().iter().zip(indices) {
+            let replacement=Arc::new(batch.prepare(plan,&self.tracks[index],delta)?);
+            let center=center_of(replacement.segments.iter().flat_map(|seg|seg.points.iter()).map(|p|(p.lat,p.lon)));
+            prepared.push((index,replacement,center));
+        }
+        let before=self.history_snapshot("vertex-move");
+        let mut moved=Vec::with_capacity(prepared.len());
+        for (index,replacement,center) in prepared {
+            self.tracks[index]=replacement.clone();self.track_centers[index]=center;moved.push(replacement);
+        }
+        batch.publish_selection(&mut self.selection);
+        self.last_track_clicked=None;self.last_waypoint_clicked=None;self.waypoint_measure_destination=None;self.sidebar_double_click.reset();
+        self.record_history(before);
+        Ok((moved,batch.len()))
+    }
+
     /// Commit only on release. The rectangle result has source refs, not
     /// raster pixels or LOD indices. Query and apply in one controller borrow.
-    fn select_tracklist_rect(&mut self, v: Viewport, c: Camera, start: (f64,f64), end: (f64,f64),
+    fn select_map_vertex_rect(&mut self, v: Viewport, c: Camera, start: (f64,f64), end: (f64,f64),
         revision: &str, append: bool, subtract: bool) -> bool {
         let Some(rect) = map_drag_rect(v,start,end) else { return false; };
-        let Some(id) = self.tracklist_vertex_scope(revision) else { return false; };
+        let Some(ids) = self.map_vertex_scope(revision) else { return false; };
         let hits = {
-            let count = self.tracks.iter().find(|t| t.id == id).map_or(0, |t| t.cached_points);
+            let count:usize = self.tracks.iter().filter(|t|ids.contains(&t.id)).map(|t|t.cached_points).sum();
             let _span = desktop_tracklist::GuiSpan::new("map_vertex_rect_query", if subtract { 2 } else if append { 1 } else { 0 }, count);
-            self.map_hit_index.vertices_in_rect(&self.tracks, &HashSet::from([id]), c.projection(v), rect)
+            self.map_hit_index.vertices_in_rect(&self.tracks, &ids, c.projection(v), rect)
         };
         let previous_count = self.selection.tracks.len();
-        if !self.tracklist.map_marquee(&self.tracks, &mut self.selection, revision, &hits.vertices, append, subtract) {
-            return false;
-        }
+        let token = revision.parse::<u64>().expect("validated map token");
+        let changed = if token % 2 == 0 {
+            self.tracklist.map_marquee(&self.tracks, &mut self.selection, &(token / 2).to_string(), &hits.vertices, append, subtract)
+        } else {
+            self.map_vertices.marquee(&mut self.selection, &hits.vertices, append, subtract)
+        };
+        if !changed { return false; }
         self.finish_tracklist_map_selection(previous_count);
         true
     }
@@ -863,8 +1374,11 @@ impl PreviewState {
     fn finish_tracklist_map_selection(&mut self, previous_count: usize) {
         self.sidebar_double_click.reset();
         self.last_track_clicked = None;
-        self.last_waypoint_clicked = None;
-        if self.selection.tracks.len() != previous_count { self.publish_object_selection(); }
+        self.last_waypoint_clicked = None; self.waypoint_measure_destination = None;
+        if self.selection.tracks.len() != previous_count {
+            self.sync_map_vertices();
+            self.publish_object_selection();
+        }
     }
 
     /// Commit a completed gesture, not a moving preview. Both corners are
@@ -883,7 +1397,7 @@ impl PreviewState {
         select_map_marquee(&mut self.selection,&hits.tracks,&hits.waypoints,append,subtract);
         self.sidebar_double_click.reset();
         self.last_track_clicked = None;
-        self.last_waypoint_clicked = None;
+        self.last_waypoint_clicked = None; self.waypoint_measure_destination = None;
         self.publish_selection();
         // A subtractive gesture never reveals a row. A filtered-out hit
         // must not redirect scrolling to an unrelated selected object.
@@ -911,7 +1425,12 @@ impl PreviewState {
                 let id=match hit { TrackHit::Line(h)=>h.track_id, TrackHit::AreaInterior{track_id}=>track_id };
                 let t=self.tracks.iter().find(|t|t.id==id && t.visible)?;
                 let removable=self.deletion_targets(&HashSet::from([id]),&HashSet::new()).2==0;
-                Menu::track(t,point,english,removable,self.cleanup_diagnostics)
+                let menu = Menu::track(t,point,english,removable,self.cleanup_diagnostics);
+                if t.area.is_some() {
+                    menu.capture_area_conversion(t)
+                } else if removable && self.drawing.is_none() && self.next_local_object_id().is_some() {
+                    menu.capture_split(t,c.projection(v),pointer)
+                } else { menu }
             }
             ContextHit::Grid(p)|ContextHit::Wiki(p)=>Menu::reference(p,english),
             ContextHit::EmptyMap=>Menu::map(point,place(),english),
@@ -928,6 +1447,18 @@ impl PreviewState {
             // Revalidate protection at dispatch as well as when opening the
             // menu. The final deletion handler still checks it independently.
             if command == desktop_context::Command::Clean && (!*track || !self.cleanup_allowed(*id)) { return None; }
+            if command == desktop_context::Command::EditTrack && (!*track || !self.context_track_edit_allowed(*id)) { return None; }
+            if command == desktop_context::Command::EditArea && (!*track || !self.area_edit_allowed(*id)) { return None; }
+            if command == desktop_context::Command::AreaToTrack {
+                let source = menu.area_conversion_target.as_ref()?;
+                if !*track || source.id != *id || !self.area_conversion_allowed(*id)
+                    || !self.tracks.iter().any(|t| Arc::ptr_eq(t, source)) { return None; }
+            }
+            if command == desktop_context::Command::Split {
+                let target = menu.split_target.as_ref()?;
+                if !*track || target.vertex.track_id != *id || self.current_split_index(target).is_err()
+                    || self.drawing.is_some() || self.next_local_object_id().is_none() { return None; }
+            }
             if command == desktop_context::Command::Delete {
                 let (tracks,waypoints) = if *track { (HashSet::from([*id]),HashSet::new()) }
                     else { (HashSet::new(),HashSet::from([*id])) };
@@ -937,14 +1468,19 @@ impl PreviewState {
         Some((menu,command))
     }
 
-    fn select_all_or_clear(&mut self, all: bool) {
+    fn select_all_or_clear(&mut self, all: bool, vertex_mode: bool) -> bool {
+        // Ctrl/Cmd+A is a whole-object shortcut, not a D gesture. It must
+        // never silently enlarge the explicitly chosen vertex edit scope.
+        // Ctrl/Cmd+D remains an explicit global clear (only shrinks scope).
+        if all && vertex_mode { return false; }
         self.sidebar_double_click.reset();
         self.tracklist.reset_anchor();
         self.selection = if all { selection_for_visible_objects(&self.tracks, &self.waypoints) }
             else { Selection::default() };
         self.last_track_clicked = None;
-        self.last_waypoint_clicked = None;
+        self.last_waypoint_clicked = None; self.waypoint_measure_destination = None;
         self.publish_selection();
+        true
     }
 
     fn filter(&mut self, ui: &DesktopWindow, track: bool, query: String) {
@@ -1046,7 +1582,7 @@ impl PreviewState {
 
     fn clear_drawing_selection(&mut self) {
         self.selection=Selection::default();
-        self.last_track_clicked=None; self.last_waypoint_clicked=None;
+        self.last_track_clicked=None; self.last_waypoint_clicked=None;self.waypoint_measure_destination=None;
         self.tracklist.reset_anchor();
         self.sidebar_double_click.reset();
     }
@@ -1133,10 +1669,49 @@ impl PreviewState {
             self.next_id=next;
             self.selection.tracks.clear(); self.selection.tracks.insert(id);
         }
-        self.last_track_clicked=None; self.last_waypoint_clicked=None;
+        self.last_track_clicked=None; self.last_waypoint_clicked=None;self.waypoint_measure_destination=None;
         self.sidebar_double_click.reset();
         self.record_history(before);
         Ok((id,append,count))
+    }
+
+    fn finish_circle(&mut self,english:bool)->Result<u64,DrawError> {
+        if self.area_edit.is_some() {return Err(DrawError::Invalid);}
+        let (kind,ring)=self.circle_draft.as_ref().and_then(|d|d.prepared()).ok_or(DrawError::Invalid)?;
+        let id=self.insert_area(kind,ring,english)?;
+        self.circle_draft=None;
+        Ok(id)
+    }
+
+    fn add_polygon_point(&mut self,point:(f64,f64))->bool {
+        if self.drawing.is_some() || self.area_edit.is_some() || self.circle_draft.is_some() || !desktop_drawing::Draft::valid_point(point) {return false;}
+        self.polygon_draft.push(point);
+        true
+    }
+
+    fn finish_polygon(&mut self,english:bool)->Result<u64,DrawError> {
+        if self.area_edit.is_some() {return Err(DrawError::Invalid);}
+        let ring=foxy_core::map::hit::polygon_ring(&self.polygon_draft).ok_or(DrawError::TooShort)?;
+        let id=self.insert_area(foxy_core::domain::AreaKind::Polygon,ring,english)?;
+        self.polygon_draft.clear();
+        Ok(id)
+    }
+
+    fn insert_area(&mut self,kind:foxy_core::domain::AreaKind,ring:Vec<(f64,f64)>,english:bool)->Result<u64,DrawError> {
+        if self.tracks.len()!=self.track_centers.len() {return Err(DrawError::Stale);}
+        let (id,next)=self.next_local_object_id().ok_or(DrawError::IdExhausted)?;
+        let (name,label)=match &kind {
+            foxy_core::domain::AreaKind::Circle {..}=>(desktop_areas::circle_name(id,english),"area-circle"),
+            foxy_core::domain::AreaKind::Polygon=>(desktop_areas::polygon_name(id,english),"area-polygon"),
+        };
+        let track=foxy_core::domain::new_area_track(id,name,kind,ring);
+        let center=center_of(track.segments.iter().flat_map(|seg|seg.points.iter()).map(|p|(p.lat,p.lon)));
+        let before=self.history_snapshot(label);
+        self.tracks.push(Arc::new(track));self.track_centers.push(center);self.next_id=next;
+        self.clear_drawing_selection();self.selection.tracks.insert(id);
+        self.tracks_query.clear();
+        self.record_history(before);
+        Ok(id)
     }
 
     fn new_waypoint(&self, lat: f64, lon: f64, name: impl FnOnce(u64) -> String) -> Option<Arc<Waypoint>> {
@@ -1163,7 +1738,7 @@ impl PreviewState {
             self.selection = Selection::default();
             self.selection.waypoints.insert(id);
             self.last_track_clicked = None;
-            self.last_waypoint_clicked = Some(id);
+            self.last_waypoint_clicked = Some(id); self.waypoint_measure_destination = Some(id);
             self.tracklist.reset_anchor();
             self.waypoints_query.clear();
         }
@@ -1191,7 +1766,7 @@ impl PreviewState {
         self.selection = Selection::default();
         self.selection.tracks.insert(id);
         self.last_track_clicked = None;
-        self.last_waypoint_clicked = None;
+        self.last_waypoint_clicked = None; self.waypoint_measure_destination = None;
         self.sidebar_double_click.reset();
         self.tracks_query.clear();
         self.record_history(before);
@@ -1239,7 +1814,7 @@ impl PreviewState {
         self.selection.points.retain(|(id, _, _)| !tracks.contains(id));
         self.tracklist.retire_unavailable(&self.tracks, &mut self.selection);
         if nt > 0 { self.last_track_clicked = None; }
-        if nw > 0 { self.last_waypoint_clicked = None; self.waypoint_labels.invalidate(); }
+        if nw > 0 { self.last_waypoint_clicked = None; self.waypoint_measure_destination = None; self.waypoint_labels.invalidate(); }
         self.sidebar_double_click.reset();
         if nt + nw > 0 { self.record_history(before); }
         (nt, nw, blocked)
@@ -1274,7 +1849,7 @@ impl PreviewState {
         // Retire changed/deleted source versions promptly, but keep the
         // scale-independent index for unchanged tracks (including hidden ones).
         if self.map_hit_index.cached_tracks() != 0 { self.map_hit_index.retain_current(&self.tracks); }
-        self.selection_layer.sync(&self.selection.tracks,&self.tracks,self.track_edit.as_ref());
+        self.sync_selection_layer();
         // Keep the published geometry, including the old visibility of the
         // changed objects, until the replacement covers the current view.
         // Do not publish an intermediate empty or partially built model.
@@ -1286,10 +1861,26 @@ impl PreviewState {
     }
 
     fn update_geometry(&mut self, ui: &DesktopWindow, v: Viewport, c: Camera) {
+        // Selection changes, replacement geometry or a blocking operation
+        // retire the edit instead of silently retargeting the draft.
+        if self.area_edit.is_some() && (ui.get_map_tool()!=8 || tracklist_busy(ui)
+            || ui.get_inspection_active() || !self.area_edit_current()) {
+            self.discard_area_edit(ui);
+            if ui.get_map_tool()==8 {ui.set_map_tool(1);}
+            ui.set_object_action_status(if ui.get_english(){"Area edit cancelled"}else{"Редактирование области отменено"}.into());
+        }
         // Labels follow the current camera even while line tiles are pending.
         self.waypoint_labels.update(&self.waypoints, self.waypoint_edit.as_ref(), v, c);
         self.selection_layer.update(v,c);
-        self.vertex_layer.update(&self.tracklist,&self.tracks,v,c);
+        let table_source=self.tracklist.marker_source(&self.tracks)
+            .filter(|s|ui.get_map_tool()!=2 || self.selection.tracks.contains(&s.track.id));
+        let from_table=table_source.is_some();
+        let sources=if let Some(source)=table_source {vec![source]}
+            else if ui.get_map_tool()==2 && self.tracklist.active_track_id().is_none() {self.map_vertices.marker_sources()}
+            else {Vec::new()};
+        let Self {vertex_layer,tracklist,map_vertices,..}=self;
+        vertex_layer.update(sources,from_table,||if from_table {vec![tracklist.marker_mask()]}
+            else {map_vertices.marker_masks()},v,c);
         // Never carry an append draft into a replaced/edited source track.
         let stale=self.drawing.as_ref().and_then(|d|d.target.as_ref()).is_some_and(|t|!self.drawing_target_current(t));
         let wrong_tool=self.drawing.as_ref().is_some_and(|d| if d.freehand {
@@ -1303,6 +1894,32 @@ impl PreviewState {
             let cursor=(!tracklist_busy(ui) && ui.get_draw_cursor_visible()).then(||(f64::from(ui.get_map_mouse_x()),f64::from(ui.get_map_mouse_y())));
             self.drawing_layer.update(ui,draft,v,c,cursor);
         } else if ui.get_draw_active() {self.drawing_layer.clear(ui);}
+        // The live outline and analytic measurement never enter the tile cache.
+        if (ui.get_map_tool()!=6 && ui.get_map_tool()!=8) || tracklist_busy(ui) || ui.get_inspection_active() {
+            self.circle_draft=None;
+        }
+        let cursor=ui.get_circle_cursor_visible().then(||(f64::from(ui.get_map_mouse_x()),f64::from(ui.get_map_mouse_y())));
+        if let Some(draft)=self.circle_draft.as_mut().filter(|d|!d.fixed) {
+            if let Some((lat,lon))=cursor.and_then(|p|desktop_context::map_coordinates(v,c,p)) {
+                draft.pointer_moved((lon,lat));
+            }
+        }
+        if let Some(draft)=self.circle_draft {
+            let id=self.area_edit.as_ref().map_or_else(||self.next_local_object_id().map_or(self.next_id,|(id,_)|id),|t|t.id);
+            self.area_layer.update_draft(ui,draft,id,self.area_edit.as_deref(),v,c,cursor);
+        } else if let (Some(draft),Some(source))=(&mut self.polygon_edit_draft,&self.area_edit) {
+            draft.cancel_if_view_changed(v,c);
+            self.area_layer.update_polygon_edit(ui,draft,source,v,c);
+        } else if ui.get_circle_active() {self.area_layer.clear_circle(ui);}
+        if ui.get_map_tool()!=7 || tracklist_busy(ui) || ui.get_inspection_active() {
+            self.polygon_draft.clear();
+        }
+        if !self.polygon_draft.is_empty() {
+            let cursor=ui.get_polygon_cursor_visible().then(||(f64::from(ui.get_map_mouse_x()),f64::from(ui.get_map_mouse_y())));
+            let id=self.next_local_object_id().map_or(self.next_id,|(id,_)|id);
+            self.area_layer.update_polygon(ui,&self.polygon_draft,id,v,c,cursor);
+        } else if ui.get_polygon_active() {self.area_layer.clear_polygon(ui);}
+        self.area_layer.update_labels(ui,&self.tracks,self.track_edit.as_ref(),self.area_edit.as_ref().map(|t|t.id),v,c);
         if self.rebuild_after.is_some() || self.pending_overlay.is_some() {
             if let Some(overlay) = self.overlay.as_mut() { overlay.reproject_held(v,c); }
             if let Some(deadline) = self.rebuild_after {
@@ -1311,7 +1928,10 @@ impl PreviewState {
                 if !idle || !pending_idle || Instant::now() < deadline { return; }
                 self.rebuild_after = None;
                 self.pending_overlay = None;
-                let geometry = if let Some(edit) = &self.track_edit {
+                let geometry = if let Some(source)=self.area_edit.as_ref() {
+                    let tracks=self.tracks.iter().filter(|t|t.id!=source.id).cloned().collect::<Vec<_>>();
+                    geometry::Geometry::from_session_objects(&tracks,&[])
+                } else if let Some(edit) = &self.track_edit {
                     let mut tracks = self.tracks.clone();
                     if let Some(track) = tracks.iter_mut().find(|t| t.id == edit.id()) {
                         *track = edit.render_track().clone();
@@ -1465,12 +2085,20 @@ fn history_label(label: &str, english: bool) -> &str {
         ("copy", true) => "Copy track", ("copy", false) => "Копирование трека",
         ("remove", true) => "Remove objects", ("remove", false) => "Удаление объектов",
         ("track-properties", true) => "Track properties", ("track-properties", false) => "Свойства трека",
+        ("area-edit", true) => "Edit area", ("area-edit", false) => "Редактировать область",
+        ("area-to-track", true) => "Convert to track", ("area-to-track", false) => "В трек",
+        ("area-circle", true) => "Create circle", ("area-circle", false) => "Создать окружность",
+        ("area-polygon", true) => "Create polygon", ("area-polygon", false) => "Создать многоугольник",
         ("track-draw", true) => "Draw track", ("track-draw", false) => "Нарисовать трек",
         ("track-freehand", true) => "Freehand", ("track-freehand", false) => "Свободное рисование",
         ("track-simplify", true) => "Simplify tracks", ("track-simplify", false) => "Упрощение треков",
+        ("track-merge", true) => "Join tracks", ("track-merge", false) => "Объединить треки",
+        ("track-split-segments", true) => "Split track by segments", ("track-split-segments", false) => "Разделить трек по сегментам",
+        ("track-split-here", true) => "Split track", ("track-split-here", false) => "Разделить трек",
         ("waypoint-create", true) => "Create waypoint", ("waypoint-create", false) => "Создание точки",
         ("waypoint-project", true) => "Project waypoint", ("waypoint-project", false) => "Проекция WPT",
         ("waypoint-properties", true) => "Waypoint properties", ("waypoint-properties", false) => "Свойства точки",
+        ("vertex-move", true) => "Move track points", ("vertex-move", false) => "Перемещение точек трека",
         ("tracklist-split", true) => "Split", ("tracklist-split", false) => "Разделить",
         ("tracklist-stitch", true) => "Stitch", ("tracklist-stitch", false) => "Сшить",
         ("tracklist-break", true) => "Break", ("tracklist-break", false) => "Разорвать",
@@ -1509,6 +2137,7 @@ fn preview_from_session(path: &Path, mut session: Session) -> SessionPreview {
         show_grid_labels: session.view.show_labels,
         show_dem: session.view.show_dem,
         show_wiki: session.view.show_wiki,
+        show_area_labels: session.view.show_area_labels,
         kit_overlays: session.kit_overlays.take(),
         track_centers: session.tracks.iter().map(|t| center_of(t.segments.iter()
             .flat_map(|seg| seg.points.iter()).map(|p| (p.lat,p.lon)))).collect(),
@@ -1561,6 +2190,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
     state.tracklist.close();
     state.drawing=None;
     state.drawing_layer.clear(ui);
+    state.cancel_area_edit();state.polygon_draft.clear();state.area_layer.clear(ui);
     if state.waypoint_edit.take().is_some() {
         ui.set_prop_active(false);
         ui.set_prop_waypoint(false);
@@ -1569,12 +2199,17 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
         ui.set_prop_active(false);
         ui.set_prop_projection(false);
     }
+    if ui.get_prop_measure() {
+        ui.set_prop_measure(false);
+        ui.set_prop_active(false);
+    }
     grids.set_session(preview.kit_overlays);
     ui.set_show_grid(preview.show_grid);
     ui.set_show_utm_grid(preview.show_utm_grid);
     ui.set_show_grid_labels(preview.show_grid_labels);
     ui.set_show_dem(preview.show_dem);
     ui.set_show_wiki(preview.show_wiki);
+    ui.set_show_area_labels(preview.show_area_labels);
     ui.set_session_camera(preview.camera.is_some());
     ui.set_session_name(preview.name.as_str().into());
     ui.set_session_error("".into());
@@ -1600,11 +2235,12 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
     ui.set_map_context_open(false);
     ui.set_map_tool(0);
     state.last_track_clicked = None;
-    state.last_waypoint_clicked = None;
+    state.last_waypoint_clicked = None; state.waypoint_measure_destination = None;
     state.sidebar_double_click.reset();
     state.waypoint_labels.clear();
     state.selection_layer.clear();
     state.vertex_layer.clear();
+    state.map_vertices.clear();
     state.track_centers = preview.track_centers;
     state.waypoint_centers = preview.waypoint_centers;
     state.tracks_query.clear();
@@ -2027,6 +2663,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 else { return 0; };
             state.publish_list_controls(&ui, true);
             state.publish_list_controls(&ui, false);
+            state.publish_tracklist_edit_controls(&ui);
             if selected {
                 // Reveal a currently listed row by stable ID, without clearing
                 // the user's filter or changing the camera.
@@ -2184,10 +2821,247 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    {
+        let state=preview_state.clone();let weak=ui.as_weak();let autosave=autosave.clone();
+        ui.on_begin_area_edit(move |object_id| {
+            let Some(ui)=weak.upgrade() else {return;};
+            if tracklist_busy(&ui) || ui.get_inspection_active() {return;}
+            let explicit=!object_id.as_str().is_empty();
+            let id=if explicit {object_id.as_str().parse::<u64>().ok()} else {state.borrow().selected_area_edit_id()};
+            let Some(id)=id else {return;};
+            if !state.borrow().area_edit_allowed(id) {return;}
+            // Reopening the same editor must not discard its changes.
+            if state.borrow().area_edit.as_ref().is_some_and(|t|t.id==id) {return;}
+            if explicit {ui.invoke_prepare_context_track_edit();}
+            if tracklist_busy(&ui) || ui.get_inspection_active() {return;}
+            let Ok(mut live)=state.try_borrow_mut() else {return;};
+            let Some(revealed)=live.begin_area_edit(id,explicit) else {return;};
+            live.sync_tracklist(&ui);live.publish_list(&ui,true);live.publish_list_controls(&ui,false);
+            live.invalidate_geometry(&ui);
+            if revealed {
+                ui.set_import_dirty(true);ui.set_session_save_status("".into());autosave.borrow_mut().request_soon();
+            }
+            let polygon=live.polygon_edit_draft.is_some();
+            let row=first_hit_row(&live.track_rows,&[id]);drop(live);
+            ui.set_map_tool(8);ui.set_circle_active(true);
+            ui.set_object_action_status(match (polygon,ui.get_english()) {
+                (true,true)=>"Drag center or vertex; Shift: insert; Ctrl: remove; Enter: apply; Esc: cancel",
+                (true,false)=>"Центр или вершина — перемещение; Shift — вставить; Ctrl — удалить; Enter — принять; Esc — отменить",
+                (false,true)=>"Drag center or edge; Enter: apply; Esc: cancel",
+                (false,false)=>"Центр — перемещение, контур — радиус. Enter — принять, Esc — отменить",
+            }.into());
+            if let Some(row)=row {ui.invoke_reveal_search_object(true,row);}
+        });
+    }
+    // Shared closed-area gestures. Circle creation locks the radius on the
+    // second press; saved Areas dispatch only to their own draft handles.
+    {
+        let state=preview_state.clone();let camera=camera.clone();let weak=ui.as_weak();
+        ui.on_circle_press(move |x,y,ctrl,shift| {
+            let Some(ui)=weak.upgrade() else {return 0;};
+            if (ui.get_map_tool()!=6 && ui.get_map_tool()!=8) || tracklist_busy(&ui) || ui.get_inspection_active() {return 0;}
+            let Some(v)=viewport(&ui) else {return 0;};let c=camera.get();
+            let p=(f64::from(x),f64::from(y));
+            if !(p.0>=0.0&&p.0<v.w&&p.1>=0.0&&p.1<v.h) {return 0;}
+            let Some((lat,lon))=desktop_context::map_coordinates(v,c,p) else {return 0;};
+            let Ok(mut state)=state.try_borrow_mut() else {return 0;};
+            if state.drawing.is_some() || !state.polygon_draft.is_empty() || (ui.get_map_tool()==6 && state.area_edit.is_some()) {return 0;}
+            if ui.get_map_tool()==8 {
+                if !state.area_edit_current() {return 0;}
+                if let Some(draft)=state.polygon_edit_draft.as_mut() {
+                    return match draft.press(v,c,p,ctrl,shift) {
+                        Ok(true)=>2,Ok(false)=>1,
+                        Err(())=>{
+                            ui.set_object_action_status(if ui.get_english(){"An area needs at least three distinct vertices"}else{"Область должна иметь не менее трёх различных вершин"}.into());1
+                        }
+                    };
+                }
+                return if state.circle_draft.as_mut().is_some_and(|d|d.start_edit_drag(v,c,p)) {2} else {1};
+            }
+            let action=match state.circle_draft.as_mut() {
+                None=>{
+                    state.circle_draft=desktop_areas::CircleDraft::new((lon,lat));
+                    if state.circle_draft.is_none() {return 0;}
+                    ui.set_object_action_status(if ui.get_english(){"Choose radius with the second click"}else{"Задайте радиус вторым щелчком"}.into());
+                    1
+                }
+                Some(draft) if !draft.fixed=>{
+                    let locked=draft.lock((lon,lat));
+                    ui.set_object_action_status(match (ui.get_english(),locked) {
+                        (true,true)=>"Drag edge to resize. Enter: apply; Esc: cancel.",
+                        (false,true)=>"Контур — радиус. Enter — принять, Esc — отменить.",
+                        (true,false)=>"Radius must be at least 1 m",(false,false)=>"Радиус должен быть не менее 1 м",
+                    }.into());1
+                }
+                Some(draft)=>if draft.start_edge_drag(v,c,p) {2} else {1},
+            };
+            ui.set_circle_active(true);action
+        });
+    }
+    {
+        let state=preview_state.clone();let camera=camera.clone();let weak=ui.as_weak();
+        ui.on_circle_move(move |x,y| {
+            let Some(ui)=weak.upgrade() else {return;};
+            if (ui.get_map_tool()!=6 && ui.get_map_tool()!=8) || tracklist_busy(&ui) || ui.get_inspection_active() {return;}
+            let Some(v)=viewport(&ui) else {return;};
+            let p=(f64::from(x),f64::from(y));
+            if !(p.0>=0.0&&p.0<v.w&&p.1>=0.0&&p.1<v.h) {return;}
+            let Some((lat,lon))=desktop_context::map_coordinates(v,camera.get(),p) else {return;};
+            let Ok(mut state)=state.try_borrow_mut() else {return;};
+            if ui.get_map_tool()==8 && !state.area_edit_current() {return;}
+            if let Some(draft)=state.polygon_edit_draft.as_mut() {draft.drag_to(v,camera.get(),p);}
+            else if let Some(draft)=state.circle_draft.as_mut() {draft.drag_to(v,camera.get(),p,(lon,lat));}
+        });
+    }
+    {
+        let state=preview_state.clone();let camera=camera.clone();let weak=ui.as_weak();
+        ui.on_circle_release(move |abort| {
+            let Ok(mut state)=state.try_borrow_mut() else {return;};
+            if let Some(draft)=state.circle_draft.as_mut() {
+                if abort {draft.abort_drag();} else {draft.release();}
+            }
+            if let Some(draft)=state.polygon_edit_draft.as_mut() {
+                if abort {draft.abort_drag();} else if let Some(v)=weak.upgrade().and_then(|ui|viewport(&ui)) {
+                    draft.cancel_if_view_changed(v,camera.get());draft.release();
+                } else {draft.abort_drag();}
+            }
+        });
+    }
+    {
+        let state=preview_state.clone();let weak=ui.as_weak();
+        ui.on_circle_cancel(move || {
+            let Some(ui)=weak.upgrade() else {return;};
+            let Ok(mut state)=state.try_borrow_mut() else {return;};
+            if state.area_edit.is_some() {
+                state.discard_area_edit(&ui);
+                drop(state);
+                if ui.get_map_tool()==8 {ui.set_map_tool(1);}
+                ui.set_object_action_status(if ui.get_english(){"Area edit cancelled"}else{"Редактирование области отменено"}.into());
+                return;
+            }
+            if state.circle_draft.take().is_some() {
+                state.area_layer.clear_circle(&ui);
+                ui.set_object_action_status(if ui.get_english(){"Area construction cancelled"}else{"Построение области отменено"}.into());
+            }
+        });
+    }
+    {
+        let state=preview_state.clone();let weak=ui.as_weak();let autosave=autosave.clone();let camera=camera.clone();
+        ui.on_circle_finish(move |leaving| {
+            let Some(ui)=weak.upgrade() else {return;};
+            if (ui.get_map_tool()!=6 && ui.get_map_tool()!=8) || tracklist_busy(&ui) || ui.get_inspection_active() {return;}
+            let Ok(mut state)=state.try_borrow_mut() else {return;};
+            if state.circle_draft.is_none() && state.polygon_edit_draft.is_none() {return;}
+            if leaving {
+                if let Some(draft)=state.circle_draft.as_mut() {draft.release();}
+                if let Some(draft)=state.polygon_edit_draft.as_mut() {
+                    if let Some(v)=viewport(&ui) {draft.cancel_if_view_changed(v,camera.get());draft.release();}
+                    else {draft.abort_drag();}
+                }
+            }
+            if state.area_edit.is_some() {
+                match state.finish_area_edit() {
+                    Ok(changed)=>{
+                        state.area_layer.clear_circle(&ui);state.sync_tracklist(&ui);state.publish_selection();
+                        state.publish_list(&ui,true);state.publish_list_controls(&ui,false);state.invalidate_geometry(&ui);
+                        if changed {
+                            ui.set_import_dirty(true);ui.set_session_save_status("".into());autosave.borrow_mut().request_soon();
+                        }
+                        ui.set_object_action_status(if ui.get_english(){"Area edit finished"}else{"Редактирование области завершено"}.into());
+                        drop(state);if !leaving {ui.set_map_tool(0);}
+                    }
+                    Err(error)=>{
+                        if leaving || error==DrawError::Stale {
+                            state.discard_area_edit(&ui);drop(state);
+                            if !leaving {ui.set_map_tool(1);}
+                        }
+                        ui.set_object_action_status(if error==DrawError::TooShort {
+                            if ui.get_english(){"An area needs at least three distinct vertices"}else{"Область должна иметь не менее трёх различных вершин"}
+                        } else {error.text(ui.get_english())}.into());
+                    }
+                }
+                return;
+            }
+            match state.finish_circle(ui.get_english()) {
+                Ok(id)=>{
+                    state.area_layer.clear_circle(&ui);
+                    ui.set_tracks_query("".into());
+                    state.sync_tracklist(&ui);state.publish_selection();
+                    state.publish_list(&ui,true);state.publish_list(&ui,false);
+                    state.publish_tracklist_edit_controls(&ui);state.invalidate_geometry(&ui);
+                    ui.set_import_dirty(true);ui.set_session_save_status("".into());autosave.borrow_mut().request_soon();
+                    ui.set_object_action_status(if ui.get_english(){"Area saved in session"}else{"Область сохранена в сеансе"}.into());
+                    let row=first_hit_row(&state.track_rows,&[id]);drop(state);
+                    if let Some(row)=row {ui.invoke_reveal_search_object(true,row);}
+                }
+                Err(error)=>{
+                    if leaving {state.circle_draft=None;state.area_layer.clear_circle(&ui);}
+                    ui.set_object_action_status(if error==DrawError::Invalid {
+                        if ui.get_english(){"Lock a radius of at least 1 m first"}else{"Сначала зафиксируйте радиус не менее 1 м"}
+                    } else {error.text(ui.get_english())}.into());
+                }
+            }
+        });
+    }
+    // New polygon: each press records a source coordinate. Only Enter
+    // closes the ring; tool changes and Escape discard the open ruler.
+    {
+        let state=preview_state.clone();let camera=camera.clone();let weak=ui.as_weak();
+        ui.on_polygon_point(move |x,y| {
+            let Some(ui)=weak.upgrade() else {return false;};
+            if ui.get_map_tool()!=7 || tracklist_busy(&ui) || ui.get_inspection_active() {return false;}
+            let Some(v)=viewport(&ui) else {return false;};
+            let p=(f64::from(x),f64::from(y));
+            if !(p.0>=0.0&&p.0<v.w&&p.1>=0.0&&p.1<v.h) {return false;}
+            let Some((lat,lon))=desktop_context::map_coordinates(v,camera.get(),p) else {return false;};
+            let Ok(mut state)=state.try_borrow_mut() else {return false;};
+            if !state.add_polygon_point((lon,lat)) {return false;}
+            ui.set_polygon_active(true);
+            ui.set_object_action_status(if ui.get_english(){"Enter: close polygon; Esc: cancel"}else{"Enter — замкнуть многоугольник, Esc — отменить"}.into());
+            true
+        });
+    }
+    {
+        let state=preview_state.clone();let weak=ui.as_weak();
+        ui.on_polygon_cancel(move || {
+            let Some(ui)=weak.upgrade() else {return;};
+            let Ok(mut state)=state.try_borrow_mut() else {return;};
+            if !state.polygon_draft.is_empty() {
+                state.polygon_draft.clear();state.area_layer.clear_polygon(&ui);
+                ui.set_object_action_status(if ui.get_english(){"Area construction cancelled"}else{"Построение области отменено"}.into());
+            }
+        });
+    }
+    {
+        let state=preview_state.clone();let weak=ui.as_weak();let autosave=autosave.clone();
+        ui.on_polygon_finish(move || {
+            let Some(ui)=weak.upgrade() else {return;};
+            if ui.get_map_tool()!=7 || tracklist_busy(&ui) || ui.get_inspection_active() {return;}
+            let Ok(mut state)=state.try_borrow_mut() else {return;};
+            if state.polygon_draft.is_empty() {return;}
+            match state.finish_polygon(ui.get_english()) {
+                Ok(id)=>{
+                    state.area_layer.clear_polygon(&ui);
+                    ui.set_tracks_query("".into());
+                    state.sync_tracklist(&ui);state.publish_selection();
+                    state.publish_list(&ui,true);state.publish_list(&ui,false);
+                    state.publish_tracklist_edit_controls(&ui);state.invalidate_geometry(&ui);
+                    ui.set_import_dirty(true);ui.set_session_save_status("".into());autosave.borrow_mut().request_soon();
+                    ui.set_object_action_status(if ui.get_english(){"Area saved in session"}else{"Область сохранена в сеансе"}.into());
+                    let row=first_hit_row(&state.track_rows,&[id]);drop(state);
+                    if let Some(row)=row {ui.invoke_reveal_search_object(true,row);}
+                }
+                Err(error)=>ui.set_object_action_status(if error==DrawError::TooShort {
+                    if ui.get_english(){"An area needs at least three distinct vertices"}else{"Область должна иметь не менее трёх различных вершин"}
+                } else {error.text(ui.get_english())}.into()),
+            }
+        });
+    }
     // The press chooses between a vertex click and a marquee candidate,
     // without modifying selection. A press on a vertex is reserved for
-    // later D6.7 geometry dragging; Alt bypasses that hit classification.
+    // coordinate translation; Alt bypasses that hit classification.
     let vertex_gesture = Rc::new(Cell::new(None::<VertexGesture>));
+    let vertex_drag = Rc::new(RefCell::new(None::<VertexDrag>));
     {
         let state = preview_state.clone();
         let camera = camera.clone();
@@ -2204,14 +3078,114 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let start = (f64::from(x),f64::from(y));
             if map_drag_rect(v,start,start).is_none() { return -1; }
             let hit = if subtract {
-                if state.tracklist_vertex_scope(revision.as_str()).is_none() { return -1; }
+                if state.map_vertex_scope(revision.as_str()).is_none() { return -1; }
                 false
             } else {
-                let Some(hit) = state.tracklist_vertex_hit(v,c,start.0,start.1,revision.as_str()) else { return -1; };
+                let Some(hit) = state.map_vertex_hit(v,c,start.0,start.1,revision.as_str()) else { return -1; };
                 hit.is_some()
             };
             capture.set(Some(VertexGesture { viewport:v, camera:c, start, revision:token }));
             if hit { 1 } else { 0 }
+        });
+    }
+    {
+        let drag=vertex_drag.clone(); let capture=vertex_gesture.clone(); let weak=ui.as_weak();
+        ui.on_map_vertex_cancel(move || {
+            drag.borrow_mut().take(); capture.set(None);
+            if let Some(ui)=weak.upgrade() {
+                desktop_drawing::clear_vertex_move(&ui);
+            }
+        });
+    }
+    {
+        let state=preview_state.clone(); let camera=camera.clone(); let capture=vertex_gesture.clone();
+        let drag=vertex_drag.clone(); let weak=ui.as_weak();
+        ui.on_map_vertex_move(move |revision,x,y,ctrl| {
+            let Some(ui)=weak.upgrade() else { return false; };
+            if ui.get_map_tool()!=2 || tracklist_busy(&ui) {return false;}
+            let Some(v)=viewport(&ui) else {return false;};
+            let Ok(token)=revision.as_str().parse::<u64>() else {return false;};
+            let c=camera.get(); let Some(press)=capture.get() else {return false;};
+            if !press.current(v,c,token) {return false;}
+            let delta=press.delta((f64::from(x),f64::from(y)));
+            if !delta.0.is_finite() || !delta.1.is_finite() {return false;}
+            let Ok(mut state)=state.try_borrow_mut() else {return false;};
+            if state.map_vertex_scope(revision.as_str()).is_none() {return false;}
+            let mut active=drag.borrow_mut();
+            if active.is_none() {
+                if delta.0.hypot(delta.1)<=3.0 {return false;}
+                let plan=match state.begin_vertex_move(press,ctrl) {
+                    Ok(plan)=>plan,
+                    Err(error)=>{ui.set_object_action_status(tracklist_edit_error(error,ui.get_english()).into());return false;}
+                };
+                let preview=foxy_render::drawing::VertexMovePreview::new_batch(plan.plans(),v,c);
+                let color=plan.primary().source().props.line_color;
+                ui.set_vertex_move_color(slint::Color::from_rgb_u8(color[0],color[1],color[2]));
+                if plan.len()>foxy_render::drawing::MOVE_PREVIEW_LIMIT {
+                    ui.set_object_action_status(format!("{}: {} ({} {})",history_label("vertex-move",ui.get_english()),plan.len(),
+                        if ui.get_english() {"preview up to"} else {"предпросмотр до"},foxy_render::drawing::MOVE_PREVIEW_LIMIT).into());
+                }
+                // The camera is captured for the entire drag. Calculate the
+                // same center declination as the drawing tool only once.
+                let declination=if plan.len()==1 {
+                    let (lat,lon)=c.lat_lon(); let (year,ordinal)=foxy_services::calendar::local_today();
+                    declination::declination_deg(lat,lon,year,ordinal).ok()
+                } else {None};
+                *active=Some(VertexDrag{press,plan,preview,declination});
+            }
+            let active=active.as_ref().unwrap();
+            if !state.vertex_move_current(&active.plan) {return false;}
+            let (line,markers)=active.preview.frame(delta);
+            ui.set_vertex_move_line(line.into()); ui.set_vertex_move_markers(markers.into());
+            if active.plan.len()==1 {
+                let measured=foxy_render::drawing::vertex_move_measurements(active.plan.primary(),v,c,delta,
+                    active.declination,ui.get_english());
+                ui.set_vertex_move_measurement_line(measured.line.into());
+                ui.set_vertex_move_labels(desktop_drawing::label_model(measured.labels));
+            }
+            true
+        });
+    }
+    {
+        let state=preview_state.clone(); let camera=camera.clone(); let capture=vertex_gesture.clone();
+        let drag=vertex_drag.clone(); let weak=ui.as_weak(); let autosave=autosave.clone();
+        ui.on_map_vertex_finish(move |revision,x,y| {
+            capture.set(None);
+            let active=drag.borrow_mut().take();
+            let Some(ui)=weak.upgrade() else {return;};
+            desktop_drawing::clear_vertex_move(&ui);
+            let Some(active)=active else {return;};
+            if ui.get_map_tool()!=2 || tracklist_busy(&ui) {return;}
+            let Some(v)=viewport(&ui) else {return;};
+            let Ok(token)=revision.as_str().parse::<u64>() else {return;};
+            let c=camera.get();
+            if !active.press.current(v,c,token) {return;}
+            let delta=active.press.delta((f64::from(x),f64::from(y)));
+            let delta=(delta.0/c.world_size(),delta.1/c.world_size());
+            let Ok(mut state)=state.try_borrow_mut() else {return;};
+            if state.map_vertex_scope(revision.as_str()).as_ref()!=Some(active.plan.scope()) {return;}
+            let _span=desktop_tracklist::GuiSpan::new("map_vertex_move",0,active.plan.plans().iter().map(|p|p.source().cached_points).sum());
+            match state.apply_vertex_move(&active.plan,delta) {
+                Ok((moved,count))=>{
+                    let english=ui.get_english();let dark=ui.get_dark_mode();
+                    if token%2==0 {
+                        let PreviewState {tracklist,selection,..}=&mut *state;
+                        tracklist.sync_coordinate_edit(moved[0].clone(),selection,active.plan.primary().hit(),english,dark);
+                    } else {
+                        let sources=state.standalone_vertex_sources();
+                        let PreviewState {map_vertices,selection,..}=&mut *state;
+                        map_vertices.sync_coordinate_edit(&sources,selection);
+                    }
+                    state.publish_selection();
+                    state.publish_tracklist_edit_controls(&ui);
+                    state.publish_list(&ui,true); state.publish_list_controls(&ui,false);
+                    state.invalidate_geometry(&ui);
+                    ui.set_import_dirty(true); ui.set_session_save_status("".into()); autosave.borrow_mut().request_soon();
+                    let message=format!("{}: {count}",history_label("vertex-move",english));
+                    state.tracklist.edit_status(&message); ui.set_object_action_status(message.into());
+                }
+                Err(error)=>ui.set_object_action_status(tracklist_edit_error(error,ui.get_english()).into()),
+            }
         });
     }
     {
@@ -2229,7 +3203,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let start = (f64::from(x),f64::from(y));
             if press != Some(VertexGesture { viewport:v, camera:c, start, revision:token }) { return; }
             let Ok(mut state) = state.try_borrow_mut() else { return; };
-            if state.select_tracklist_vertex(v, c, start.0, start.1, revision.as_str(), ctrl, shift) {
+            if state.select_map_vertex(v, c, start.0, start.1, revision.as_str(), ctrl, shift) {
                 state.publish_list_controls(&ui,true);
                 state.publish_list_controls(&ui,false);
                 state.publish_tracklist_edit_controls(&ui);
@@ -2251,10 +3225,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let start = (f64::from(x0),f64::from(y0));
             if press != Some(VertexGesture { viewport:v, camera:c, start, revision:token }) { return; }
             let Ok(mut state) = state.try_borrow_mut() else { return; };
-            if state.select_tracklist_rect(v,c,start,(f64::from(x1),f64::from(y1)),revision.as_str(),append,subtract) {
+            if state.select_map_vertex_rect(v,c,start,(f64::from(x1),f64::from(y1)),revision.as_str(),append,subtract) {
                 state.publish_list_controls(&ui,true);
                 state.publish_list_controls(&ui,false);
                 state.publish_tracklist_edit_controls(&ui);
+            }
+        });
+    }
+    {
+        let state = preview_state.clone(); let weak = ui.as_weak();
+        let drag = vertex_drag.clone(); let autosave = autosave.clone();
+        ui.on_map_point_edit(move |revision, action| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_map_tool() != 2 || tracklist_busy(&ui) || ui.get_inspection_active()
+                || ui.get_map_context_open() || drag.borrow().is_some() { return; }
+            let command = match action {
+                0 => TrackListEditCommand::Delete { leave_gap: false },
+                1 => TrackListEditCommand::Delete { leave_gap: true },
+                2 => TrackListEditCommand::Break,
+                3 => TrackListEditCommand::Join,
+                _ => return,
+            };
+            let Ok(mut state) = state.try_borrow_mut() else { return; };
+            let english = ui.get_english();
+            match state.apply_map_point_edit(revision.as_str(), command) {
+                Ok(affected) => {
+                    state.sync_tracklist(&ui);
+                    state.publish_selection();
+                    state.publish_list(&ui, true);
+                    state.publish_list_controls(&ui, false);
+                    state.invalidate_geometry(&ui);
+                    ui.set_import_dirty(true);
+                    ui.set_session_save_status("".into());
+                    autosave.borrow_mut().request_soon();
+                    let message = tracklist_edit_message(command, affected, None, english);
+                    state.tracklist.edit_status(&message);
+                    ui.set_object_action_status(message.into());
+                }
+                Err(error) => ui.set_object_action_status(tracklist_edit_error(error, english).into()),
             }
         });
     }
@@ -2272,6 +3280,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (f64::from(x0),f64::from(y0)),(f64::from(x1),f64::from(y1)),append,subtract) else { return; };
             state.publish_list_controls(&ui,true);
             state.publish_list_controls(&ui,false);
+            state.publish_tracklist_edit_controls(&ui);
             for (track,row) in [(true,track_row),(false,waypoint_row)] {
                 if let Some(row) = row { ui.invoke_reveal_search_object(track,row); }
             }
@@ -2285,7 +3294,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(ui) = weak.upgrade() else { return; };
             if tracklist_busy(&ui) { return; }
             let Ok(mut state) = state.try_borrow_mut() else { return; };
-            if state.drawing.is_some() { return; }
+            if state.drawing.is_some() || state.area_edit.is_some() || state.circle_draft.is_some() || !state.polygon_draft.is_empty() { return; }
             let tolerance_m = slider_simplify_tolerance(ui.get_simplify_tenths());
             match state.apply_simplification(tolerance_m) {
                 Ok((tracks, original, retained)) => {
@@ -2311,6 +3320,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let state = preview_state.clone();
         let weak = ui.as_weak();
+        let autosave = autosave.clone();
+        ui.on_track_structure_action(move |split| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if tracklist_busy(&ui) || !ui.get_track_structure_allowed() { return; }
+            let Ok(mut state) = state.try_borrow_mut() else { return; };
+            let result = if split { state.apply_split_by_segments() } else { state.apply_merge_tracks() };
+            match result {
+                Ok(count) => {
+                    state.sync_tracklist(&ui);
+                    state.publish_selection();
+                    state.publish_list(&ui, true);
+                    state.publish_list_controls(&ui, false);
+                    state.invalidate_geometry(&ui);
+                    ui.set_import_dirty(true);
+                    ui.set_session_save_status("".into());
+                    autosave.borrow_mut().request_soon();
+                    let message = match (split, ui.get_english()) {
+                        (false, true) => format!("Tracks joined: {count}"),
+                        (false, false) => format!("Объединено треков: {count}"),
+                        (true, true) => format!("Split into {count} tracks"),
+                        (true, false) => format!("Разделено на {count} треков"),
+                    };
+                    ui.set_object_action_status(message.into());
+                }
+                Err(error) => {
+                    let message = if matches!(error, TrackListEditError::InvalidSelection) {
+                        if ui.get_english() { "Invalid track selection or object ID limit reached" }
+                        else { "Недопустимый выбор треков или исчерпан диапазон ID" }
+                    } else { tracklist_edit_error(error, ui.get_english()) };
+                    ui.set_object_action_status(message.into());
+                }
+            }
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
         ui.on_select_object(move |track, object_id, ctrl, shift| {
             let Some(ui) = weak.upgrade() else { return; };
             if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
@@ -2325,6 +3371,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else if state.select_object(track, id, ctrl, shift) {
                 state.publish_list_controls(&ui, true);
                 state.publish_list_controls(&ui, false);
+                state.publish_tracklist_edit_controls(&ui);
             }
         });
     }
@@ -2349,7 +3396,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let state = state.clone(); let camera = camera.clone();
             let autosave = autosave.clone(); let grids = grids.clone();
             move |ui: &DesktopWindow, id: u64| {
-                if tracklist_busy(&ui) { return; }
+                if tracklist_busy(&ui) || ui.get_map_tool()==8 { return; }
                 let weak_state = Rc::downgrade(&state);
                 let weak_parent = ui.as_weak();
                 let mut state = state.borrow_mut();
@@ -2433,7 +3480,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // a large point selection again on every Ctrl-click.
                         if action == 4 {
                             state.last_track_clicked = None;
-                            state.last_waypoint_clicked = None;
+                            state.last_waypoint_clicked = None; state.waypoint_measure_destination = None;
                             state.sidebar_double_click.reset();
                         }
                         if action == 4 || state.selection.tracks.len() != previous_track_count {
@@ -2444,6 +3491,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         state.publish_tracklist_edit_controls(&ui);
                     });
                 }
+                state.sync_map_vertices();
                 state.publish_tracklist_edit_controls(&ui);
             }
         };
@@ -2465,6 +3513,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return;
             };
+            if track && action == 12 {
+                if tracklist_busy(&ui) || !ui.get_track_structure_allowed() { return; }
+                let mut live = state.borrow_mut();
+                if live.convert_area_to_track(id) {
+                    live.sync_tracklist(&ui);
+                    live.publish_selection();
+                    live.publish_list(&ui, true);
+                    live.publish_list_controls(&ui, false);
+                    live.invalidate_geometry(&ui);
+                    ui.set_import_dirty(true);
+                    ui.set_session_save_status("".into());
+                    autosave.borrow_mut().request_soon();
+                    ui.set_object_action_status(if ui.get_english() { "Area converted to track" }
+                        else { "Область преобразована в трек" }.into());
+                }
+                return;
+            }
+            if track && action == 11 {ui.invoke_begin_area_edit(id.to_string().into());return;}
+            if track && action == 10 {
+                if tracklist_busy(&ui) || ui.get_inspection_active() { return; }
+                if !state.borrow().context_track_edit_allowed(id) { return; }
+                // No RefCell borrow while Slint finishes/cancels a previous
+                // drawing or pointer gesture through its existing callbacks.
+                ui.invoke_prepare_context_track_edit();
+                if ui.get_map_tool() != 1 || tracklist_busy(&ui) || ui.get_inspection_active() { return; }
+                let mut live = state.borrow_mut();
+                let Some(revealed) = live.begin_context_track_edit(id) else { return; };
+                live.sync_tracklist(&ui);
+                live.publish_list(&ui, true);
+                live.publish_list_controls(&ui, false);
+                live.publish_tracklist_edit_controls(&ui);
+                if revealed {
+                    live.invalidate_geometry(&ui);
+                    ui.set_import_dirty(true);
+                    ui.set_session_save_status("".into());
+                    autosave.borrow_mut().request_soon();
+                }
+                let row = first_hit_row(&live.track_rows, &[id]);
+                let available = live.map_vertex_token().is_some();
+                drop(live);
+                if let Some(row) = row { ui.invoke_reveal_search_object(true, row); }
+                if available { ui.set_map_tool(2); }
+                return;
+            }
             if track && action == 6 {
                 if tracklist_busy(&ui) { return; }
                 let mut live = state.borrow_mut();
@@ -2608,18 +3700,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     {
+        let state = preview_state.clone(); let weak = ui.as_weak();
+        ui.on_cleanup_selected(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if tracklist_busy(&ui) || !ui.get_track_structure_allowed() { return; }
+            let id = state.try_borrow().ok().and_then(|state| state.selected_cleanup_target());
+            // Release the controller borrow before dispatching the same
+            // Clean/Inspect action used by the list and context menus.
+            if let Some(id) = id {
+                ui.invoke_object_menu_action(true, id.to_string().into(), 6);
+            }
+        });
+    }
+    {
         let state = preview_state.clone();
         ui.on_tracklist_available(move |id| id.as_str().parse::<u64>().ok()
             .is_some_and(|id| state.borrow().tracklist_target(id).is_some()));
         let state = preview_state.clone();
         ui.on_cleanup_available(move |id| id.as_str().parse::<u64>().ok()
             .is_some_and(|id| state.borrow().cleanup_allowed(id)));
+        let state = preview_state.clone();
+        ui.on_track_edit_available(move |id| id.as_str().parse::<u64>().ok()
+            .is_some_and(|id| state.borrow().context_track_edit_allowed(id)));
+        let state=preview_state.clone();
+        ui.on_area_edit_available(move |id| id.as_str().parse::<u64>().ok()
+            .is_some_and(|id| state.borrow().area_edit_allowed(id)));
+        let state=preview_state.clone();
+        ui.on_area_conversion_available(move |id| id.as_str().parse::<u64>().ok()
+            .is_some_and(|id| state.borrow().area_conversion_allowed(id)));
     }
     {
         let state = preview_state.clone();
         let weak = ui.as_weak();
         ui.on_delete_selected_objects(move || {
             let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_map_tool()==8 {return;}
             if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() || ui.get_wm_selected() { return; }
             let (tracks, waypoints) = { let s = state.borrow(); (s.selection.tracks.clone(), s.selection.waypoints.clone()) };
             delete_objects(&ui, state.as_ref(), tracks, waypoints);
@@ -2647,9 +3762,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(ui) = weak.upgrade() else { return; };
             if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let mut state = state.borrow_mut();
-            state.select_all_or_clear(all);
+            if !state.select_all_or_clear(all, ui.get_map_tool() == 2 || ui.get_map_tool()==8) { return; }
             state.publish_list_controls(&ui, true);
             state.publish_list_controls(&ui, false);
+            state.publish_tracklist_edit_controls(&ui);
         });
     }
     {
@@ -2668,6 +3784,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(ui) = weak.upgrade() else { return; };
             if tracklist_busy(&ui) { return; }
             let Ok(mut state) = state.try_borrow_mut() else { return; };
+            if state.area_edit.is_some() {
+                state.discard_area_edit(&ui);ui.set_map_tool(1);
+            }
+            state.circle_draft=None;state.polygon_draft.clear();state.area_layer.clear_draft(&ui);
             match state.history_step(redo) {
                 Ok(Some(label)) => {
                     state.drawing_layer.clear(&ui);
@@ -2907,6 +4027,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let state = preview_state.clone();
         let weak = ui.as_weak();
+        let camera = camera.clone();
+        ui.on_measure_waypoints(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            // Opening a read-only measurement must not cancel an active
+            // drawing/area edit or interrupt another gesture/modal.
+            if tracklist_busy(&ui) || !ui.get_track_structure_allowed() { return; }
+            let (lat, lon) = camera.get().lat_lon();
+            let (year, ordinal) = foxy_services::calendar::local_today();
+            let declination = declination::declination_deg(lat, lon, year, ordinal).ok();
+            let english = ui.get_english();
+            let values = {
+                let state = state.borrow();
+                if state.drawing.is_some() || state.circle_draft.is_some() || !state.polygon_draft.is_empty()
+                    || state.area_edit.is_some() || state.polygon_edit_draft.is_some()
+                    || state.track_edit.is_some() || state.waypoint_edit.is_some() || state.waypoint_projection.is_some() { return; }
+                let Some(result) = state.measure_waypoints(declination) else {
+                    ui.set_object_action_status(if english { "Select two waypoints with valid coordinates" }
+                        else { "Выберите две точки с допустимыми координатами" }.into());
+                    return;
+                };
+                (WaypointMeasurement::endpoint_text(result.from), WaypointMeasurement::endpoint_text(result.to),
+                    result.distance_text(english), result.magnetic_bearing.map_or_else(|| "—".to_string(), |a| format!("{a:.0}°")))
+            };
+            ui.set_measure_from(values.0.into());
+            ui.set_measure_to(values.1.into());
+            ui.set_measure_distance(values.2.into());
+            ui.set_measure_bearing(values.3.into());
+            ui.set_prop_measure(true);
+            ui.set_prop_active(true);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_close_waypoint_measure(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if !ui.get_prop_active() || !ui.get_prop_measure() { return; }
+            ui.set_prop_measure(false);
+            ui.set_prop_active(false);
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
         ui.on_edit_waypoint_projection(move |azimuth, distance| {
             let Some(ui) = weak.upgrade() else { return; };
             if !ui.get_prop_active() || !ui.get_prop_projection() { return; }
@@ -3093,12 +4256,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             s.sidebar_double_click.reset();
             s.map_context=None;
             let grids=grids.borrow();
-            let Some(menu)=s.context_at(v,c,pointer,ui.get_english(),
+            let Some(mut menu)=s.context_at(v,c,pointer,ui.get_english(),
                 || (ui.get_show_grid() && ui.get_grid_available()).then(||
                     grids.context_grid(v,c,pointer,ui.get_show_grid_labels())).flatten(),
                 || (ui.get_show_wiki() && ui.get_wiki_available()).then(||
                     grids.context_wiki(v,c,pointer,|name|ui.invoke_measure_wiki_label(name.into()))).flatten(),
                 || wm.borrow().context_place(&ui,v,c,pointer)) else { return false; };
+            if tracklist_busy(&ui) || !ui.get_track_structure_allowed() {
+                menu.disable_split();
+                menu.disable_area_conversion();
+            }
             ui.set_map_context_title(menu.title.as_str().into());
             ui.set_map_context_items(Rc::new(VecModel::from(menu.rows())).into());
             s.map_context=Some(menu);
@@ -3163,6 +4330,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ui.invoke_object_menu_action(false,id.to_string().into(),7);
                     }
                 }
+                Command::AreaToTrack => {
+                    if let Target::Object { track:true, id } = menu.target {
+                        ui.invoke_object_menu_action(true,id.to_string().into(),12);
+                    }
+                }
+                Command::EditArea => {
+                    if let Target::Object {track:true,id}=menu.target {ui.invoke_object_menu_action(true,id.to_string().into(),11);}
+                }
+                Command::EditTrack => {
+                    if let Target::Object { track:true, id } = menu.target {
+                        ui.invoke_object_menu_action(true,id.to_string().into(),10);
+                    }
+                }
+                Command::Split => {
+                    if tracklist_busy(&ui) || !ui.get_track_structure_allowed() { return Default::default(); }
+                    let Some(target) = menu.split_target.as_ref() else { return Default::default(); };
+                    let mut state = state.borrow_mut();
+                    match state.apply_split_at(target,ui.get_english()) {
+                        Ok(()) => {
+                            state.sync_tracklist(&ui);
+                            state.publish_selection();
+                            state.publish_list(&ui,true);
+                            state.publish_list_controls(&ui,false);
+                            state.invalidate_geometry(&ui);
+                            ui.set_import_dirty(true);
+                            ui.set_session_save_status("".into());
+                            autosave.borrow_mut().request_soon();
+                            ui.set_object_action_status(if ui.get_english() { "Track separated" } else { "Трек разделен на две части" }.into());
+                        }
+                        Err(error) => ui.set_object_action_status(tracklist_edit_error(error,ui.get_english()).into()),
+                    }
+                }
                 Command::Properties|Command::Fit|Command::Delete|Command::TrackList|Command::Clean => {
                     if let Target::Object{track,id}=menu.target {
                         let action=match command { Command::Properties=>0,Command::Fit=>2,Command::TrackList=>5,Command::Clean=>6,_=>4 };
@@ -3177,9 +4376,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                // Pending commands are not dispatchable until their editor
-                // stage enables them and supplies the actual action.
-                _=>{}
             }
             Default::default()
         });
@@ -3344,6 +4540,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         search_display.borrow_mut().tick(&ui, &preview_state.borrow(), &grids.borrow(), camera.get(), viewport(&ui), &garmin_cache.borrow().search);
         let Some(v) = viewport(&ui) else { return };
         let c = camera.get();
+        let retire_drag=vertex_drag.borrow().as_ref().is_some_and(|active| {
+            let state=preview_state.borrow();
+            tracklist_busy(&ui) || ui.get_map_tool()!=2 || !active.press.current(v,c,active.press.revision)
+                || state.map_vertex_scope(&active.press.revision.to_string()).as_ref()!=Some(active.plan.scope())
+                || !state.vertex_move_current(&active.plan)
+        });
+        if retire_drag {ui.invoke_abort_vertex_gesture();}
         let source = usize::try_from(ui.get_basemap_index()).ok().and_then(BasemapSource::from_index).unwrap_or(BasemapSource::Osm);
         preview_state.borrow_mut().update_geometry(&ui,v,c);
         grids.borrow_mut().update(&ui,v,c,local_cache.borrow().as_ref());
@@ -3486,6 +4689,340 @@ mod tests {
     }
 
     #[test]
+    fn polygon_creation_validates_closure_and_is_one_history_transaction() {
+        let mut state=history_fixture();let original=state.tracks.clone();
+        state.selection.tracks.insert(1);
+        let a=(82.987654321,55.123456789);let b=(83.01,55.12);let c=(83.02,55.15);
+        assert!(!state.add_polygon_point((f64::NAN,55.0)));
+        for p in [a,a,b,b] {assert!(state.add_polygon_point(p));}
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,area_labels:true,dem:false,dark:false};
+        let saved=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        assert_eq!(saved.tracks.len(),2);assert_eq!(saved.next_id,3);
+        assert_eq!(state.finish_polygon(false),Err(DrawError::TooShort));
+        assert_eq!(state.polygon_draft,vec![a,a,b,b]);assert!(state.undo_stack.is_empty());
+        assert_eq!(state.selection.tracks,HashSet::from([1]));
+        assert!(state.add_polygon_point(c));assert!(state.add_polygon_point(a));
+        assert_eq!(state.finish_polygon(false),Ok(3));
+        assert!(state.polygon_draft.is_empty());assert_eq!(state.next_id,4);
+        assert_eq!(state.selection.tracks,HashSet::from([3]));
+        for (old,new) in original.iter().zip(&state.tracks) {assert!(Arc::ptr_eq(old,new));}
+        let t=state.tracks.last().unwrap();
+        assert_eq!(t.name,"Многоугольник 3");assert_eq!(t.area.as_ref(),Some(&foxy_core::domain::AreaKind::Polygon));
+        assert_eq!(t.props.line_color,[255,140,0]);assert_eq!(t.props.fill_type,foxy_core::domain::FillType::Diagonal1);
+        assert_eq!(t.segments[0].points.iter().map(|p|(p.lon,p.lat)).collect::<Vec<_>>(),vec![a,b,c,a]);
+        assert_eq!(t.cached_points,4);assert_eq!(state.undo_stack.len(),1);
+        let snapshot=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        let temp=tempfile::tempdir().unwrap();let path=temp.path().join("polygon.foxy");
+        foxy_core::session::write_session_to(&snapshot,&path).unwrap();
+        let loaded=foxy_core::session::load_session_from(&path).unwrap();
+        assert_eq!(loaded.tracks[2].area.as_ref(),Some(&foxy_core::domain::AreaKind::Polygon));
+        assert_eq!(loaded.tracks[2].segments[0].points.iter().map(|p|(p.lon,p.lat)).collect::<Vec<_>>(),vec![a,b,c,a]);
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("area-polygon"));
+        assert_eq!(state.tracks.len(),2);assert_eq!(state.next_id,4);
+        assert_eq!(state.history_step(true).unwrap().as_deref(),Some("area-polygon"));
+        assert_eq!(state.tracks[2].area.as_ref(),Some(&foxy_core::domain::AreaKind::Polygon));
+    }
+
+    #[test]
+    fn polygon_cancel_exhaustion_and_other_draft_do_not_modify_session() {
+        let mut state=history_fixture();
+        let points=[(0.0,0.0),(0.01,0.0),(0.01,0.01)];
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,area_labels:true,dem:false,dark:false};
+        let mut metadata=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(40,1);metadata.sync_waypoint_slots.insert(30,2);
+        state.session_metadata=Some(metadata);
+        state.circle_draft=desktop_areas::CircleDraft::new(points[0]);
+        assert!(!state.add_polygon_point(points[0]));state.circle_draft=None;
+        for p in points {assert!(state.add_polygon_point(p));}
+        state.polygon_draft.clear();assert!(state.undo_stack.is_empty());assert_eq!(state.next_id,3);
+        for p in points {assert!(state.add_polygon_point(p));}
+        assert_eq!(state.finish_polygon(true),Ok(41));assert_eq!(state.tracks[2].name,"Polygon 41");
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("area-polygon"));
+        state.next_id=u64::MAX;
+        for p in points {assert!(state.add_polygon_point(p));}
+        assert_eq!(state.finish_polygon(true),Err(DrawError::IdExhausted));
+        assert_eq!(state.polygon_draft,points);
+        assert_eq!(state.tracks.len(),2);assert_eq!(state.redo_stack.len(),1);assert!(state.undo_stack.is_empty());
+    }
+
+    fn polygon_edit_fixture()->PreviewState {
+        let mut state=history_fixture();
+        let a=(0.0,0.0);let b=(0.02,0.0);let c=(0.02,0.02);let d=(0.0,0.02);
+        let mut t=foxy_core::domain::new_area_track(1,"Existing polygon".into(),foxy_core::domain::AreaKind::Polygon,vec![a,b,c,d,a]);
+        t.source=FileSource::File{path:"original.plt".into(),read_only:false};
+        t.props.line_color=[17,22,33];t.props.line_width=12.0;t.props.fill_type=foxy_core::domain::FillType::Solid;
+        state.tracks[0]=Arc::new(t);state.selection.tracks.insert(1);state
+    }
+
+    #[test]
+    fn polygon_edit_uses_shared_transaction_and_preserves_style_and_other_objects() {
+        use desktop_context::{Command,Menu};
+        let mut state=polygon_edit_fixture();let original=state.tracks.clone();
+        assert_eq!(Menu::track(&original[0],None,false,true,false).allowed(Command::EditArea as i32),Some(Command::EditArea));
+        assert_eq!(state.begin_area_edit(1,false),Some(false));assert!(state.circle_draft.is_none());
+        let draft=state.polygon_edit_draft.as_mut().unwrap();draft.points[0]=(-0.01,-0.01);
+        let ring=draft.prepared().unwrap();
+        let flags=desktop_session::ViewFlags{grid:true,utm:false,labels:true,wiki:true,area_labels:true,dem:false,dark:false};
+        let snapshot=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        assert_eq!(snapshot.tracks[0].segments[0].points[0].lon,0.0);
+        assert_eq!(state.finish_area_edit(),Ok(true));assert!(state.polygon_edit_draft.is_none());
+        assert_eq!(state.next_id,3);assert_eq!(state.tracks.len(),2);assert_eq!(state.undo_stack.len(),1);
+        let t=&state.tracks[0];assert_eq!(t.id,1);assert_eq!(t.name,original[0].name);
+        assert_eq!(t.props,original[0].props);assert_eq!(t.color,original[0].color);
+        assert_eq!(t.source,original[0].source);assert_eq!(t.area,original[0].area);
+        assert_eq!(t.segments[0].points.iter().map(|p|(p.lon,p.lat)).collect::<Vec<_>>(),ring);
+        assert!(Arc::ptr_eq(&state.tracks[1],&original[1]));
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("area-edit"));
+        assert_eq!(state.tracks[0].segments[0].points[0].lon,0.0);
+        assert_eq!(state.history_step(true).unwrap().as_deref(),Some("area-edit"));
+        assert_eq!(state.tracks[0].segments[0].points[0].lon,-0.01);
+    }
+
+    #[test]
+    fn polygon_edit_rejects_invalid_stale_and_protected_drafts_without_history() {
+        let mut state=polygon_edit_fixture();let original=state.tracks[0].clone();
+        assert_eq!(state.begin_area_edit(1,false),Some(false));assert_eq!(state.finish_area_edit(),Ok(false));
+        assert!(Arc::ptr_eq(&state.tracks[0],&original));
+        assert_eq!(state.begin_area_edit(1,false),Some(false));state.polygon_edit_draft.as_mut().unwrap().points.truncate(2);
+        assert_eq!(state.finish_area_edit(),Err(DrawError::TooShort));assert!(state.polygon_edit_draft.is_some());
+        state.cancel_area_edit();assert!(Arc::ptr_eq(&state.tracks[0],&original));
+        assert_eq!(state.begin_area_edit(1,false),Some(false));state.selection.tracks.insert(2);state.publish_selection();
+        state.selection.tracks.remove(&2);state.publish_selection();assert_eq!(state.finish_area_edit(),Err(DrawError::Stale));
+        state.cancel_area_edit();assert_eq!(state.begin_area_edit(1,false),Some(false));
+        let flags=desktop_session::ViewFlags{grid:true,utm:false,labels:true,wiki:true,area_labels:true,dem:false,dark:false};
+        let mut metadata=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(1,1);state.session_metadata=Some(metadata);
+        assert_eq!(state.finish_area_edit(),Err(DrawError::Stale));state.cancel_area_edit();
+        assert_eq!(state.begin_area_edit(1,true),None);assert!(state.undo_stack.is_empty());
+        assert!(Arc::ptr_eq(&state.tracks[0],&original));
+    }
+
+    fn circle_edit_fixture()->PreviewState {
+        let mut state=history_fixture();
+        let kind=foxy_core::domain::AreaKind::Circle{center_lon:82.0,center_lat:55.0,radius_m:1000.0};
+        let mut circle=foxy_core::domain::new_area_track(1,"Existing area".into(),kind,foxy_core::map::hit::circle_ring(82.0,55.0,1000.0));
+        circle.source=FileSource::File{path:"original.plt".into(),read_only:false};
+        circle.props.line_color=[17,22,33];circle.props.line_width=12.0;
+        circle.props.fill_type=foxy_core::domain::FillType::Solid;
+        state.tracks[0]=Arc::new(circle);state.selection.tracks.insert(1);
+        state
+    }
+
+    #[test]
+    fn area_conversion_preserves_exact_geometry_metadata_style_and_identity() {
+        for mut state in [circle_edit_fixture(), polygon_edit_fixture()] {
+            // Imported Area points may carry receiver metadata. Conversion
+            // must not regenerate them from the analytic AreaKind.
+            let t=Arc::make_mut(&mut state.tracks[0]);
+            let p=&mut t.segments[0].points[0];
+            p.ele=Some(123.25);p.time=Some(1712345678.0);p.hdop=Some(0.8);p.speed_m_s=Some(4.5);
+            let original=state.tracks.clone();
+            let centers=state.track_centers.clone();
+            let next=state.next_id;
+            state.selection.tracks.insert(2);
+            state.selection.points.insert((1,0,0));
+            assert!(state.tracklist_target(1).is_none());
+            assert!(state.convert_area_to_track(1));
+            let t=&state.tracks[0];
+            let mut expected=original[0].as_ref().clone();expected.area=None;
+            assert_eq!(serde_json::to_value(t.as_ref()).unwrap(),serde_json::to_value(&expected).unwrap());
+            assert_eq!(t.segments.identity(),original[0].segments.identity());
+            assert_eq!(t.cached_points,original[0].cached_points);
+            assert_eq!(t.cached_distance_m,original[0].cached_distance_m);
+            assert!(Arc::ptr_eq(&state.tracks[1],&original[1]));
+            assert_eq!(state.track_centers,centers);assert_eq!(state.next_id,next);
+            assert_eq!(state.selection.tracks,HashSet::from([1,2]));
+            assert!(!state.selection.points.contains(&(1,0,0)));
+            assert!(state.tracklist_target(1).is_some());assert!(state.context_track_edit_allowed(1));
+            assert!(!state.area_edit_allowed(1));
+            assert!(!state.convert_area_to_track(1));assert_eq!(state.undo_stack.len(),1);
+            assert_eq!(state.history_step(false).unwrap().as_deref(),Some("area-to-track"));
+            assert_eq!(state.tracks[0].area,original[0].area);
+            assert!(state.tracklist_target(1).is_none());
+            assert_eq!(state.history_step(true).unwrap().as_deref(),Some("area-to-track"));
+            assert!(state.tracks[0].area.is_none());assert_eq!(state.next_id,next);
+            assert_eq!(serde_json::to_value(state.tracks[0].as_ref()).unwrap(),serde_json::to_value(&expected).unwrap());
+        }
+    }
+
+    #[test]
+    fn area_conversion_of_hidden_explicit_target_survives_session_roundtrip() {
+        let mut state=polygon_edit_fixture();
+        Arc::make_mut(&mut state.tracks[0]).visible=false;
+        state.selection.tracks=HashSet::from([2]);
+        assert!(state.convert_area_to_track(1));
+        assert_eq!(state.selection.tracks,HashSet::from([2]));
+        assert!(!state.tracks[0].visible);
+        let flags=desktop_session::ViewFlags{grid:true,utm:false,labels:true,wiki:true,area_labels:true,dem:false,dark:false};
+        let snapshot=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        let temp=tempfile::tempdir().unwrap();let path=temp.path().join("converted.foxy");
+        foxy_core::session::write_session_to(&snapshot,&path).unwrap();
+        let loaded=foxy_core::session::load_session_from(&path).unwrap();
+        assert!(loaded.tracks[0].area.is_none());
+        assert_eq!(serde_json::to_value(&loaded.tracks[0]).unwrap(),serde_json::to_value(state.tracks[0].as_ref()).unwrap());
+        assert_eq!(loaded.next_id,state.next_id);
+    }
+
+    #[test]
+    fn area_conversion_rejects_drafts_protected_and_non_area_targets() {
+        let mut state=circle_edit_fixture();let original=state.tracks[0].clone();
+        assert!(!state.convert_area_to_track(2));assert!(!state.convert_area_to_track(99));
+        assert_eq!(state.begin_area_edit(1,false),Some(false));
+        state.circle_draft.as_mut().unwrap().radius_m=2000.0;
+        assert!(!state.convert_area_to_track(1));assert!(state.area_edit.is_some());
+        assert_eq!(state.circle_draft.as_ref().unwrap().radius_m,2000.0);
+        state.cancel_area_edit();
+        state.polygon_draft.push((0.0,0.0));assert!(!state.convert_area_to_track(1));state.polygon_draft.clear();
+        let flags=desktop_session::ViewFlags{grid:true,utm:false,labels:true,wiki:true,area_labels:true,dem:false,dark:false};
+        let mut metadata=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(1,1);state.session_metadata=Some(metadata);
+        assert!(!state.convert_area_to_track(1));assert!(Arc::ptr_eq(&state.tracks[0],&original));
+        state.session_metadata=None;
+        Arc::make_mut(&mut state.tracks[0]).source=FileSource::Synced{path:"managed.plt".into()};
+        let synced=state.tracks[0].clone();
+        assert!(!state.convert_area_to_track(1));assert!(Arc::ptr_eq(&state.tracks[0],&synced));
+        assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());assert_eq!(state.next_id,3);
+    }
+
+    #[test]
+    fn area_conversion_map_context_revalidates_exact_source_and_consumes_menu_once() {
+        use desktop_context::{Command,Menu};
+        let mut state=polygon_edit_fixture();
+        let action=Command::AreaToTrack as i32;
+        let menu=Menu::track(&state.tracks[0],None,true,true,false).capture_area_conversion(&state.tracks[0]);
+        assert_eq!(menu.allowed(action),Some(Command::AreaToTrack));
+        state.map_context=Some(menu);
+        Arc::make_mut(&mut state.tracks[0]).name="Replacement".into();
+        assert!(state.take_map_context(action).is_none());
+        let mut menu=Menu::track(&state.tracks[0],None,false,true,false).capture_area_conversion(&state.tracks[0]);
+        menu.disable_area_conversion();state.map_context=Some(menu);
+        assert!(state.take_map_context(action).is_none());
+        state.map_context=Some(Menu::track(&state.tracks[0],None,false,true,false).capture_area_conversion(&state.tracks[0]));
+        let flags=desktop_session::ViewFlags{grid:true,utm:false,labels:true,wiki:true,area_labels:true,dem:false,dark:false};
+        let mut metadata=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(1,1);state.session_metadata=Some(metadata);
+        assert!(state.take_map_context(action).is_none());state.session_metadata=None;
+        state.map_context=Some(Menu::track(&state.tracks[0],None,false,true,false).capture_area_conversion(&state.tracks[0]));
+        assert!(state.take_map_context(action).is_some());assert!(state.take_map_context(action).is_none());
+        assert!(state.undo_stack.is_empty());assert!(state.convert_area_to_track(1));
+    }
+
+    #[test]
+    fn circle_edit_commits_once_without_allocating_id_and_preserves_properties() {
+        let mut state=circle_edit_fixture();let original=state.tracks.clone();
+        assert_eq!(state.begin_area_edit(1,false),Some(false));
+        let draft=state.circle_draft.as_mut().unwrap();draft.center=(82.02,55.01);draft.radius_m=2200.0;
+        let (kind,ring)=draft.prepared().unwrap();
+        let flags=desktop_session::ViewFlags{grid:true,utm:false,labels:true,wiki:true,area_labels:true,dem:false,dark:false};
+        let snapshot=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        assert_eq!(snapshot.tracks[0].area,original[0].area);assert_eq!(snapshot.next_id,3);
+        assert_eq!(state.finish_area_edit(),Ok(true));assert!(state.area_edit.is_none());
+        assert_eq!(state.next_id,3);assert_eq!(state.tracks.len(),2);assert_eq!(state.undo_stack.len(),1);
+        let t=&state.tracks[0];assert_eq!(t.id,1);assert_eq!(t.name,original[0].name);
+        assert_eq!(t.props,original[0].props);assert_eq!(t.color,original[0].color);
+        assert_eq!(t.source,original[0].source);
+        assert_eq!(t.area.as_ref(),Some(&kind));assert_eq!(t.cached_points,129);
+        assert_eq!(t.segments[0].points.iter().map(|p|(p.lon,p.lat)).collect::<Vec<_>>(),ring);
+        assert!(Arc::ptr_eq(&state.tracks[1],&original[1]));
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("area-edit"));
+        assert_eq!(state.tracks[0].area,original[0].area);
+        assert_eq!(state.history_step(true).unwrap().as_deref(),Some("area-edit"));
+        assert_eq!(state.tracks[0].area.as_ref(),Some(&kind));
+    }
+
+    #[test]
+    fn circle_edit_noop_and_cancel_leave_geometry_and_history_unchanged() {
+        let mut state=circle_edit_fixture();let original=state.tracks[0].clone();
+        assert_eq!(state.begin_area_edit(1,false),Some(false));
+        assert_eq!(state.finish_area_edit(),Ok(false));assert!(Arc::ptr_eq(&state.tracks[0],&original));
+        assert_eq!(state.begin_area_edit(1,false),Some(false));
+        state.circle_draft.as_mut().unwrap().radius_m=2000.0;
+        state.cancel_area_edit();assert!(state.circle_draft.is_none());
+        assert!(Arc::ptr_eq(&state.tracks[0],&original));assert!(state.undo_stack.is_empty());assert_eq!(state.next_id,3);
+    }
+
+    #[test]
+    fn circle_edit_requires_explicit_scope_and_rejects_stale_and_managed_sources() {
+        use desktop_context::{Command,Menu};
+        let mut state=circle_edit_fixture();
+        assert_eq!(state.selected_area_edit_id(),Some(1));
+        state.selection.tracks.insert(2);assert_eq!(state.selected_area_edit_id(),None);
+        assert_eq!(state.begin_area_edit(1,false),None);
+        assert_eq!(state.begin_area_edit(1,true),Some(false));
+        assert_eq!(state.selection.tracks,HashSet::from([1]));
+        state.selection.tracks.insert(2);state.publish_selection();assert_eq!(state.finish_area_edit(),Err(DrawError::Stale));
+        state.selection.tracks.remove(&2);state.publish_selection();
+        assert_eq!(state.finish_area_edit(),Err(DrawError::Stale));state.cancel_area_edit();
+        assert_eq!(state.begin_area_edit(1,false),Some(false));Arc::make_mut(&mut state.tracks[0]).name="Changed".into();
+        assert_eq!(state.finish_area_edit(),Err(DrawError::Stale));state.cancel_area_edit();
+        let menu=Menu::track(&state.tracks[0],None,false,true,false);
+        assert_eq!(menu.allowed(Command::EditArea as i32),Some(Command::EditArea));
+        state.map_context=Some(menu);
+        let flags=desktop_session::ViewFlags{grid:true,utm:false,labels:true,wiki:true,area_labels:true,dem:false,dark:false};
+        let mut metadata=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(1,1);state.session_metadata=Some(metadata);
+        assert!(state.take_map_context(Command::EditArea as i32).is_none());assert_eq!(state.begin_area_edit(1,true),None);
+        state.session_metadata=None;
+        Arc::make_mut(&mut state.tracks[0]).source=FileSource::Synced{path:"synced.plt".into()};
+        assert_eq!(state.begin_area_edit(1,true),None);assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn circle_creation_keeps_draft_out_of_snapshot_and_commits_one_history_entry() {
+        let mut state=history_fixture();
+        let original=state.tracks.clone();
+        state.selection.tracks.insert(1);
+        let mut draft=desktop_areas::CircleDraft::new((82.987654321,55.123456789)).unwrap();
+        draft.pointer_moved((82.998765432,55.124567891));
+        state.circle_draft=Some(draft);
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,area_labels:true,dem:false,dark:false};
+        let saved=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        assert_eq!(saved.tracks.len(),2);assert_eq!(saved.next_id,3);
+        assert_eq!(state.finish_circle(true),Err(DrawError::Invalid));
+        assert!(state.circle_draft.is_some());assert!(state.undo_stack.is_empty());
+        assert_eq!(state.selection.tracks,HashSet::from([1]));
+        assert!(draft.lock((82.998765432,55.124567891)));state.circle_draft=Some(draft);
+        let (kind,ring)=draft.prepared().unwrap();
+        assert_eq!(state.finish_circle(true),Ok(3));
+        assert!(state.circle_draft.is_none());assert_eq!(state.next_id,4);
+        assert_eq!(state.selection.tracks,HashSet::from([3]));
+        for (old,new) in original.iter().zip(&state.tracks) {assert!(Arc::ptr_eq(old,new));}
+        let t=state.tracks.last().unwrap();
+        assert_eq!(t.name,"Circle 3");assert_eq!(t.area.as_ref(),Some(&kind));
+        assert_eq!(t.segments[0].points.iter().map(|p|(p.lon,p.lat)).collect::<Vec<_>>(),ring);
+        assert_eq!(t.cached_points,129);assert_eq!(state.undo_stack.len(),1);
+        let snapshot=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        let temp=tempfile::tempdir().unwrap();let path=temp.path().join("circle.foxy");
+        foxy_core::session::write_session_to(&snapshot,&path).unwrap();
+        let loaded=foxy_core::session::load_session_from(&path).unwrap();
+        assert_eq!(loaded.tracks[2].area.as_ref(),Some(&kind));
+        assert_eq!(loaded.tracks[2].segments[0].points.len(),129);
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("area-circle"));
+        assert_eq!(state.tracks.len(),2);assert_eq!(state.next_id,4);
+        assert_eq!(state.history_step(true).unwrap().as_deref(),Some("area-circle"));
+        assert_eq!(state.tracks[2].area.as_ref(),Some(&kind));
+    }
+
+    #[test]
+    fn circle_cancel_and_id_exhaustion_leave_history_and_sources_unchanged() {
+        let mut state=history_fixture();
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,area_labels:true,dem:false,dark:false};
+        let mut metadata=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(40,1);metadata.sync_waypoint_slots.insert(30,2);
+        state.session_metadata=Some(metadata);
+        let mut draft=desktop_areas::CircleDraft::new((0.0,0.0)).unwrap();
+        assert!(draft.lock((0.01,0.0)));state.circle_draft=Some(draft);
+        state.circle_draft.take();assert!(state.undo_stack.is_empty());assert_eq!(state.next_id,3);
+        state.circle_draft=Some(draft);assert_eq!(state.finish_circle(false),Ok(41));
+        assert_eq!(state.tracks[2].name,"Окружность 41");
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("area-circle"));
+        state.next_id=u64::MAX;state.circle_draft=Some(draft);
+        assert_eq!(state.finish_circle(false),Err(DrawError::IdExhausted));
+        assert_eq!(state.tracks.len(),2);assert_eq!(state.redo_stack.len(),1);
+        assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
     fn drawing_new_track_is_transient_and_commits_one_history_entry() {
         let mut state=history_fixture();
         state.selection.tracks.insert(1);
@@ -3498,7 +5035,7 @@ mod tests {
         assert_eq!(state.finish_drawing(true, DEFAULT_TOLERANCE_M),Err(DrawError::TooShort));
         state.add_drawing_point(a,false).unwrap(); state.add_drawing_point(b,false).unwrap();
         assert_eq!(state.history_snapshot("draft").tracks.len(),2);
-        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false};
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false};
         let saved=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
         assert_eq!(saved.tracks.len(),2); assert_eq!(saved.next_id,3);
         let color=state.drawing.as_ref().unwrap().color;
@@ -3571,7 +5108,7 @@ mod tests {
         Arc::make_mut(&mut state.tracks[0]).area=Some(foxy_core::domain::AreaKind::Polygon);
         assert_eq!(state.add_drawing_point(a,true),Err(DrawError::Protected));
         Arc::make_mut(&mut state.tracks[0]).area=None;
-        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false};
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false};
         let mut metadata=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
         metadata.sync_track_slots.insert(1,0);
         state.session_metadata=Some(metadata);
@@ -3649,7 +5186,7 @@ mod tests {
         let raw=state.drawing.as_ref().unwrap().points.clone();
         assert_eq!(raw.len(),4); assert_eq!(state.next_id,3);
         assert_eq!(state.history_snapshot("draft").tracks.len(),2);
-        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false};
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false};
         assert_eq!(desktop_session::snapshot(&state,c,flags,None,None).unwrap().tracks.len(),2);
         assert_eq!(state.finish_drawing(true, DEFAULT_TOLERANCE_M),Ok((3,false,2)));
         let track=&state.tracks[2];
@@ -3726,7 +5263,7 @@ mod tests {
         assert_eq!(state.sample_freehand(v,c,(405.0,300.0),true),Err(DrawError::Protected));
         assert!(state.drawing.is_none());
         Arc::make_mut(&mut state.tracks[0]).source=FileSource::New;
-        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false};
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false};
         let mut metadata=desktop_session::snapshot(&state,c,flags,None,None).unwrap();
         metadata.sync_track_slots.insert(1,0);
         state.session_metadata=Some(metadata);
@@ -3749,7 +5286,7 @@ mod tests {
         let lon = 82.987654321;
         state.selection.tracks.insert(1);
         let camera = Camera::from_lat_lon(lat,lon,13.0).unwrap();
-        let flags = desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false };
+        let flags = desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false };
         let original = state.new_waypoint(lat,lon,|id| format!("Point {id}")).unwrap();
         assert_eq!(original.id,3);
         assert_eq!(state.next_id,3);
@@ -3799,6 +5336,78 @@ mod tests {
         assert_eq!(state.next_id,4);
         state.next_id = u64::MAX;
         assert!(state.new_waypoint(55.0,82.0,|_| "exhausted".into()).is_none());
+    }
+
+    #[test]
+    fn waypoint_measurement_direction_and_units_are_deterministic() {
+        let mut state = history_fixture();
+        state.waypoints = vec![Arc::new(new_user_waypoint(3, "West".into(), 0.0, 0.0)),
+            Arc::new(new_user_waypoint(4, "East".into(), 0.01, 0.0))];
+        state.selection.waypoints = HashSet::from([3,4]);
+        let m = state.measure_waypoints(Some(10.0)).unwrap();
+        assert_eq!((m.from.id,m.to.id),(3,4));
+        assert!((m.distance_m - 1111.949266).abs() < 0.001);
+        assert_eq!(m.distance_text(true),"1.11 km");
+        assert_eq!(m.distance_text(false),"1.11 км");
+        assert!((m.magnetic_bearing.unwrap() - 80.0).abs() < 1e-8);
+        state.waypoint_measure_destination = Some(3);
+        let reversed = state.measure_waypoints(Some(10.0)).unwrap();
+        assert_eq!((reversed.from.id,reversed.to.id),(4,3));
+        assert!((reversed.magnetic_bearing.unwrap() - 260.0).abs() < 1e-8);
+        assert_eq!(WaypointMeasurement::endpoint_text(reversed.to),"West (0.000000, 0.000000)");
+        state.waypoint_measure_destination = None;
+        state.waypoints[1] = Arc::new(new_user_waypoint(4, "East".into(), 0.0001, 0.0));
+        let short = state.measure_waypoints(None).unwrap();
+        assert_eq!(short.distance_text(false),"11 м");
+        assert!(short.magnetic_bearing.is_none());
+    }
+
+    #[test]
+    fn waypoint_measurement_tracks_map_and_sidebar_click_order_without_changing_range_anchor() {
+        let (mut state,v,c) = map_selection_fixture();
+        state.waypoints.push(Arc::new(new_user_waypoint(9,"Second".into(),0.03,0.0)));
+        let (x,y) = c.projection(v).world_to_screen(foxy_core::map::xyz::project_world(0.0,0.03).unwrap());
+        assert_eq!(state.select_map_at(v,c,x,y,false,false),Some((false,9,true)));
+        assert_eq!(state.select_map_at(v,c,400.0,300.0,true,false),Some((false,8,true)));
+        let m = state.measure_waypoints(Some(0.0)).unwrap();
+        assert_eq!((m.from.id,m.to.id),(9,8));
+        assert_eq!(state.last_waypoint_clicked,None);
+        assert!(state.select_object(false,8,false,false));
+        assert!(state.select_object(false,9,true,false));
+        let m = state.measure_waypoints(Some(0.0)).unwrap();
+        assert_eq!((m.from.id,m.to.id),(8,9));
+        assert_eq!(state.last_waypoint_clicked,Some(9));
+        assert!(state.select_all_or_clear(true,false));
+        assert_eq!(state.waypoint_measure_destination,None);
+        let m = state.measure_waypoints(Some(0.0)).unwrap();
+        assert_eq!((m.from.id,m.to.id),(8,9));
+    }
+
+    #[test]
+    fn waypoint_measurement_is_read_only_and_rejects_missing_or_invalid_points() {
+        let mut state = history_fixture();
+        let a = Arc::new(new_user_waypoint(3, "A".into(), 82.0, 55.0));
+        let b = Arc::new(new_user_waypoint(4, "B".into(), 82.0, 55.0));
+        state.waypoints = vec![a.clone(), b.clone()];
+        state.waypoint_centers = vec![None;2];
+        state.next_id = 5;
+        state.selection.waypoints = HashSet::from([3,4]);
+        let selected = state.selection.waypoints.clone();
+        let before = (state.next_id, state.undo_stack.len(), state.redo_stack.len());
+        let m = state.measure_waypoints(Some(10.0)).unwrap();
+        assert_eq!(m.distance_m,0.0);
+        assert!(m.magnetic_bearing.is_none());
+        assert!(state.measure_waypoints(None).unwrap().magnetic_bearing.is_none());
+        assert_eq!(state.selection.waypoints,selected);
+        assert_eq!((state.next_id,state.undo_stack.len(),state.redo_stack.len()),before);
+        assert!(Arc::ptr_eq(&state.waypoints[0],&a) && Arc::ptr_eq(&state.waypoints[1],&b));
+        state.selection.waypoints.remove(&4);
+        assert!(state.measure_waypoints(Some(0.0)).is_none());
+        state.selection.waypoints.insert(99);
+        assert!(state.measure_waypoints(Some(0.0)).is_none());
+        state.selection.waypoints = HashSet::from([3,4]);
+        state.waypoints[1] = Arc::new(new_user_waypoint(4, "B".into(), 82.0, f64::NAN));
+        assert!(state.measure_waypoints(Some(0.0)).is_none());
     }
 
     #[test]
@@ -3872,7 +5481,7 @@ mod tests {
     fn named_reference_creation_uses_captured_position_and_skips_managed_ids() {
         let mut state = history_fixture();
         let camera = Camera::from_lat_lon(55.0,82.0,13.0).unwrap();
-        let flags = desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false };
+        let flags = desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false };
         let mut metadata = desktop_session::snapshot(&state,camera,flags,None,None).unwrap();
         metadata.sync_waypoint_slots.insert(30,2);
         metadata.sync_track_slots.insert(40,1);
@@ -3934,6 +5543,273 @@ mod tests {
         state.selection.tracks.extend([1,2]);
         state.selection.points.insert((2,0,0));
         state
+    }
+
+    #[test]
+    fn vertex_move_commits_once_preserves_selection_and_restores_original_geometry() {
+        use foxy_core::map::hit::VertexRef;
+        let mut state=tracklist_edit_fixture();
+        let original=state.tracks[0].clone(); let other=state.tracks[1].clone();
+        state.selection.points.extend([(1,0,0),(1,1,1)]);
+        let plan=desktop_map_vertices::VertexMoveBatch::new(&state.tracks,HashSet::from([1]),&state.selection,VertexRef::from((1,0,0)),false, |_|false).unwrap();
+        assert!(state.vertex_move_current(&plan));
+        // Preview construction and cancellation do not touch the live source.
+        assert!(state.undo_stack.is_empty()); assert!(Arc::ptr_eq(&original,&state.tracks[0]));
+        let (moved,count)=state.apply_vertex_move(&plan,(0.00001,-0.00002)).unwrap();
+        let moved=&moved[0];
+        assert_eq!(count,2); assert_eq!(state.undo_stack.len(),1);
+        assert_eq!(state.selection.points,HashSet::from([(1,0,0),(1,1,1),(2,0,0)]));
+        assert!(Arc::ptr_eq(&other,&state.tracks[1]));
+        assert_eq!(moved.cached_points,original.cached_points);
+        assert_eq!(moved.segments[0].points[0].time,original.segments[0].points[0].time);
+        assert_ne!(moved.segments[0].points[0].lon,original.segments[0].points[0].lon);
+        assert!(!state.vertex_move_current(&plan));
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("vertex-move"));
+        assert_eq!(state.tracks[0].segments[0].points[0].lon,original.segments[0].points[0].lon);
+        assert_eq!(state.history_step(true).unwrap().as_deref(),Some("vertex-move"));
+        assert_eq!(state.tracks[0].segments[0].points[0].lon,moved.segments[0].points[0].lon);
+    }
+
+    #[test]
+    fn vertex_move_rejects_managed_stale_and_changed_selection_without_history() {
+        use foxy_core::map::hit::VertexRef;
+        use TrackListEditError::*;
+        let mut state=tracklist_edit_fixture();
+        let source=state.tracks[0].clone();
+        let plan=desktop_map_vertices::VertexMoveBatch::new(&state.tracks,HashSet::from([1]),&state.selection,VertexRef::from((1,0,0)),false, |_|false).unwrap();
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false};
+        let mut metadata=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(1,0); state.session_metadata=Some(metadata);
+        assert!(matches!(state.apply_vertex_move(&plan,(0.00001,0.0)),Err(ProtectedTrack)));
+        assert!(!state.vertex_move_current(&plan));
+        state.session_metadata=None;
+        assert!(matches!(state.apply_vertex_move(&plan,(0.0,0.0)),Err(NoEffect)));
+        state.selection.points.insert((1,0,1));
+        assert!(matches!(state.apply_vertex_move(&plan,(0.00001,0.0)),Err(InvalidSelection)));
+        assert!(Arc::ptr_eq(&source,&state.tracks[0]));
+        Arc::make_mut(&mut state.tracks[0]).name="changed".into();
+        assert!(matches!(state.apply_vertex_move(&plan,(0.00001,0.0)),Err(StaleGeometry)));
+        assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn merge_whole_tracks_uses_list_order_keeps_unrelated_objects_and_undoes_once() {
+        let mut state=tracklist_edit_fixture();
+        let mut unrelated=state.tracks[0].as_ref().clone(); unrelated.id=3;
+        state.tracks.insert(1,Arc::new(unrelated));
+        state.track_centers.insert(1,state.track_centers[0]);
+        state.next_id=4;
+        // Put id=2 first, despite numeric order and insertion order of selection.
+        state.tracks.swap(0,2); state.track_centers.swap(0,2);
+        Arc::make_mut(&mut state.tracks[0]).visible=false;
+        Arc::make_mut(&mut state.tracks[2]).needs_simplification=true;
+        state.selection.points.extend([(1,0,1),(3,0,0)]);
+        state.selection.waypoints.insert(90);
+        let old=state.tracks.clone();
+        let expected=foxy_core::domain::merge_tracks_in_order([old[0].as_ref(),old[2].as_ref()]).unwrap();
+        assert_eq!(state.apply_merge_tracks(),Ok(2));
+        assert_eq!(state.tracks.iter().map(|t|t.id).collect::<Vec<_>>(),vec![2,3]);
+        let merged=&state.tracks[0];
+        assert_eq!(serde_json::to_value(merged.as_ref()).unwrap(),serde_json::to_value(&expected).unwrap());
+        assert_eq!(merged.cached_points,6); assert_eq!(merged.segments.len(),3);
+        assert!(Arc::ptr_eq(&state.tracks[1],&old[1]));
+        assert_eq!(state.selection.tracks,HashSet::from([2]));
+        assert_eq!(state.selection.points,HashSet::from([(3,0,0)]));
+        assert_eq!(state.selection.waypoints,HashSet::from([90]));
+        assert_eq!(state.next_id,4); assert_eq!(state.undo_stack.len(),1);
+        assert_eq!(state.track_centers.len(),2);
+        assert_eq!(state.track_centers[0],center_of(merged.segments.iter().flat_map(|s|s.points.iter()).map(|p|(p.lat,p.lon))));
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("track-merge"));
+        assert_eq!(state.tracks.iter().map(|t|t.id).collect::<Vec<_>>(),vec![2,3,1]);
+        for (restored,source) in state.tracks.iter().zip(&old) {
+            assert_eq!(serde_json::to_value(restored.as_ref()).unwrap(),serde_json::to_value(source.as_ref()).unwrap());
+        }
+        assert_eq!(state.history_step(true).unwrap().as_deref(),Some("track-merge"));
+        assert_eq!(state.tracks.len(),2); assert_eq!(state.tracks[0].cached_points,6);
+    }
+
+    #[test]
+    fn split_whole_track_reserves_ids_and_replaces_at_original_position() {
+        let mut state=tracklist_edit_fixture();
+        state.selection.tracks=HashSet::from([1]);
+        state.selection.points.insert((1,1,1));
+        let source=state.tracks[0].clone(); let other=state.tracks[1].clone();
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false};
+        let mut metadata=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(30,0); metadata.sync_waypoint_slots.insert(40,0);
+        state.session_metadata=Some(metadata);
+        assert_eq!(state.apply_split_by_segments(),Ok(2));
+        assert_eq!(state.tracks.iter().map(|t|t.id).collect::<Vec<_>>(),vec![1,41,2]);
+        assert_eq!(state.next_id,42); assert_eq!(state.undo_stack.len(),1);
+        assert_eq!(state.tracks[0].name,"Track 1_Segment_1");
+        assert_eq!(state.tracks[1].name,"Track 1_Segment_2");
+        assert_eq!(state.tracks[0].cached_points,3); assert_eq!(state.tracks[1].cached_points,2);
+        for (i,t) in state.tracks[..2].iter().enumerate() {
+            assert_eq!(serde_json::to_value(&t.segments[0]).unwrap(),serde_json::to_value(&source.segments[i]).unwrap());
+            assert_eq!(t.props.description,t.name); assert!(matches!(&t.source,FileSource::New));
+            assert_eq!(state.track_centers[i],center_of(t.segments.iter().flat_map(|s|s.points.iter()).map(|p|(p.lat,p.lon))));
+        }
+        assert!(Arc::ptr_eq(&state.tracks[2],&other));
+        assert!(state.selection.tracks.is_empty()); assert_eq!(state.selection.points,HashSet::from([(2,0,0)]));
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("track-split-segments"));
+        assert_eq!(state.tracks.len(),2); assert_eq!(state.tracks[0].segments.len(),2);
+        assert_eq!(state.next_id,42);
+        assert_eq!(state.history_step(true).unwrap().as_deref(),Some("track-split-segments"));
+        assert_eq!(state.tracks.iter().map(|t|t.id).collect::<Vec<_>>(),vec![1,41,2]);
+    }
+
+    #[test]
+    fn map_split_here_uses_captured_source_vertex_not_neighbor_or_display_position() {
+        use desktop_context::Command;
+        use foxy_core::map::{hit::VertexRef, xyz::project_world};
+        let mut state=tracklist_edit_fixture();
+        // The second track is explicitly selected; the context action names
+        // only the first track and must not select or edit other objects.
+        state.selection.tracks=HashSet::from([2]);
+        let v=Viewport::new(800.0,600.0,1.25).unwrap();
+        let source=state.tracks[0].clone();
+        let p=&source.segments[0].points[1];
+        let c=Camera::from_lat_lon(p.lat,p.lon,18.0).unwrap();
+        let screen=|p:&foxy_core::domain::TrackPoint| c.projection(v).world_to_screen(project_world(p.lat,p.lon).unwrap());
+        let click=screen(p);
+        let menu=state.context_at(v,c,(click.0+2.0,click.1),true,||None,||None,||None).unwrap();
+        let target=menu.split_target.as_ref().unwrap();
+        assert_eq!(target.vertex,VertexRef::from((1,0,1)));
+        assert!(Arc::ptr_eq(&target.source,&source));
+        assert_eq!(menu.allowed(Command::Split as i32),Some(Command::Split));
+        assert_eq!(state.selection.tracks,HashSet::from([2]));
+        let first_click=screen(&source.segments[0].points[0]);
+        let menu2=state.context_at(v,c,first_click,true,||None,||None,||None).unwrap();
+        assert_eq!(menu2.allowed(Command::Split as i32),None);
+        state.map_context=Some(menu);
+        let (menu,cmd)=state.take_map_context(Command::Split as i32).unwrap();
+        assert_eq!(cmd,Command::Split);
+        assert!(state.take_map_context(Command::Split as i32).is_none());
+        assert_eq!(state.apply_split_at(menu.split_target.as_ref().unwrap(),true),Ok(()));
+        assert_eq!(state.tracks[2].name,"Track 1_Segment2");
+        assert_eq!(state.selection.tracks,HashSet::from([2]));
+        assert_eq!(state.tracks[0].cached_points,2);
+        assert_eq!(state.tracks[2].cached_points,4);
+        assert_eq!(state.tracks[2].segments.len(),2);
+    }
+
+    #[test]
+    fn map_split_here_reserves_id_and_preserves_unrelated_objects_and_history() {
+        use desktop_context::SplitTarget;
+        let mut state=tracklist_edit_fixture();
+        let source=state.tracks[0].clone(); let other=state.tracks[1].clone();
+        state.selection.points.insert((1,1,1));
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false};
+        let mut metadata=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        metadata.sync_waypoint_slots.insert(40,0); state.session_metadata=Some(metadata);
+        let target=SplitTarget {source:source.clone(),vertex:(1,0,1).into()};
+        let (expected_first,expected_second,_)=foxy_core::domain::split_track_at_vertex(&source,0,1,41,"Track 1_Сегмент2".into()).unwrap();
+        assert_eq!(state.apply_split_at(&target,false),Ok(()));
+        assert_eq!(state.tracks.iter().map(|t|t.id).collect::<Vec<_>>(),vec![1,2,41]);
+        assert_eq!(state.next_id,42); assert_eq!(state.undo_stack.len(),1);
+        assert_eq!(serde_json::to_value(state.tracks[0].as_ref()).unwrap(),serde_json::to_value(&expected_first).unwrap());
+        assert_eq!(serde_json::to_value(state.tracks[2].as_ref()).unwrap(),serde_json::to_value(&expected_second).unwrap());
+        assert!(Arc::ptr_eq(&state.tracks[1],&other));
+        assert_eq!(state.selection.tracks,HashSet::from([1,2]));
+        assert_eq!(state.selection.points,HashSet::from([(2,0,0)]));
+        assert_eq!(state.track_centers.len(),3);
+        for (track,center) in state.tracks.iter().zip(&state.track_centers) {
+            assert_eq!(*center,center_of(track.segments.iter().flat_map(|s|s.points.iter()).map(|p|(p.lat,p.lon))));
+        }
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("track-split-here"));
+        assert_eq!(state.tracks.len(),2);
+        assert_eq!(serde_json::to_value(state.tracks[0].as_ref()).unwrap(),serde_json::to_value(source.as_ref()).unwrap());
+        assert_eq!(state.next_id,42);
+        assert_eq!(state.history_step(true).unwrap().as_deref(),Some("track-split-here"));
+        assert_eq!(state.tracks[2].id,41);
+    }
+
+    #[test]
+    fn map_split_here_rejects_stale_managed_endpoints_and_exhaustion_without_mutation() {
+        use desktop_context::{Command,Menu,SplitTarget};
+        use TrackListEditError::*;
+        let mut state=tracklist_edit_fixture();
+        let source=state.tracks[0].clone(); let other=state.tracks[1].clone();
+        let target=SplitTarget {source:source.clone(),vertex:(1,0,1).into()};
+        let invalid=SplitTarget {source:source.clone(),vertex:(1,0,0).into()};
+        assert_eq!(state.apply_split_at(&invalid,true),Err(NoEffect));
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false};
+        let mut metadata=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(1,0); state.session_metadata=Some(metadata);
+        assert_eq!(state.apply_split_at(&target,true),Err(ProtectedTrack));
+        state.session_metadata=None;
+        let v=Viewport::new(800.0,600.0,1.0).unwrap();
+        let p=&source.segments[0].points[1];
+        let c=Camera::from_lat_lon(p.lat,p.lon,18.0).unwrap();
+        let menu=Menu::track(&source,None,true,true,false).capture_split(&source,c.projection(v),(400.0,300.0));
+        assert_eq!(menu.allowed(Command::Split as i32),Some(Command::Split));
+        state.map_context=Some(menu);
+        Arc::make_mut(&mut state.tracks[0]).name="Changed".into();
+        assert!(state.take_map_context(Command::Split as i32).is_none());
+        assert_eq!(state.apply_split_at(&target,true),Err(StaleGeometry));
+        state.tracks[0]=source.clone(); state.next_id=u64::MAX;
+        assert_eq!(state.apply_split_at(&target,true),Err(InvalidSelection));
+        state.next_id=3;
+        Arc::make_mut(&mut state.tracks[0]).visible=false;
+        assert_eq!(state.apply_split_at(&target,true),Err(StaleGeometry));
+        state.tracks[0]=source.clone();
+        assert!(Arc::ptr_eq(&state.tracks[0],&source));
+        assert!(Arc::ptr_eq(&state.tracks[1],&other));
+        assert_eq!(state.selection.tracks,HashSet::from([1,2]));
+        assert_eq!(state.selection.points,HashSet::from([(2,0,0)]));
+        assert_eq!(state.tracks.len(),2); assert_eq!(state.next_id,3);
+        assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn whole_track_edits_reject_invalid_selection_area_managed_and_stale_sources_atomically() {
+        use TrackListEditError::*;
+        let mut state=tracklist_edit_fixture(); let original=state.tracks.clone();
+        assert_eq!(state.apply_split_by_segments(),Err(InvalidSelection));
+        state.selection.tracks=HashSet::from([2]);
+        assert_eq!(state.apply_split_by_segments(),Err(NoEffect));
+        assert_eq!(state.apply_merge_tracks(),Err(InvalidSelection));
+        state.selection.tracks=HashSet::from([1,2,99]);
+        assert_eq!(state.apply_merge_tracks(),Err(StaleGeometry));
+        state.selection.tracks.remove(&99);
+        Arc::make_mut(&mut state.tracks[0]).area=Some(foxy_core::domain::AreaKind::Polygon);
+        assert_eq!(state.apply_merge_tracks(),Err(RequiresLine));
+        state.selection.tracks=HashSet::from([1]);
+        assert_eq!(state.apply_split_by_segments(),Err(RequiresLine));
+        state.tracks[0]=original[0].clone();
+        Arc::make_mut(&mut state.tracks[0]).source=FileSource::Synced {path:"remote.plt".into()};
+        assert_eq!(state.apply_split_by_segments(),Err(ProtectedTrack));
+        state.selection.tracks.insert(2);
+        assert_eq!(state.apply_merge_tracks(),Err(ProtectedTrack));
+        state.tracks[0]=original[0].clone();
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false};
+        let mut metadata=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(1,0); state.session_metadata=Some(metadata);
+        assert_eq!(state.apply_merge_tracks(),Err(ProtectedTrack));
+        state.selection.tracks.remove(&2);
+        assert_eq!(state.apply_split_by_segments(),Err(ProtectedTrack));
+        state.session_metadata=None;
+        state.track_centers.pop();
+        assert_eq!(state.apply_split_by_segments(),Err(StaleGeometry));
+        state.track_centers.push(None); state.next_id=u64::MAX;
+        assert_eq!(state.apply_split_by_segments(),Err(InvalidSelection));
+        assert_eq!(state.selection.tracks,HashSet::from([1]));
+        assert_eq!(state.selection.points,HashSet::from([(2,0,0)]));
+        assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
+        for (a,b) in state.tracks.iter().zip(&original) {assert!(Arc::ptr_eq(a,b));}
+    }
+
+    #[test]
+    fn whole_track_split_preflights_full_id_range_without_consuming_history() {
+        let mut state=tracklist_edit_fixture();
+        state.selection.tracks=HashSet::from([1]);
+        Arc::make_mut(&mut state.tracks[0]).segments.push(foxy_core::domain::TrackSegment {points:vec![]});
+        state.next_id=u64::MAX-1;
+        let original=state.tracks[0].clone();
+        assert_eq!(state.apply_split_by_segments(),Err(TrackListEditError::InvalidSelection));
+        assert!(Arc::ptr_eq(&state.tracks[0],&original));
+        assert_eq!(state.next_id,u64::MAX-1);
+        assert_eq!(state.tracks.len(),2); assert!(state.undo_stack.is_empty());
     }
 
     #[test]
@@ -3999,7 +5875,7 @@ mod tests {
         Arc::make_mut(&mut state.tracks[1]).source = FileSource::Synced {path:"remote.plt".into()};
         assert_eq!(state.apply_simplification(2.2),Err(ProtectedTrack));
         state.tracks[1] = before[1].clone();
-        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false};
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false};
         let mut metadata=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
         metadata.sync_track_slots.insert(2,0);
         state.session_metadata=Some(metadata);
@@ -4018,6 +5894,165 @@ mod tests {
         assert_eq!(state.selection.points,HashSet::from([(2,0,0)]));
         assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
         assert_eq!(state.next_id,3);
+    }
+
+    #[test]
+    fn map_structural_commands_match_tracklist_and_ignore_deselected_points() {
+        use TrackListEditCommand::*;
+        let cases: [(TrackListEditCommand, &[(usize,usize)], &[usize]); 4] = [
+            (Break, &[(0,0),(0,1)], &[1,2,2]),
+            (Join, &[(0,2),(1,0)], &[5]),
+            (Delete { leave_gap: false }, &[(0,1)], &[2,2]),
+            (Delete { leave_gap: true }, &[(0,1)], &[1,1,2]),
+        ];
+        for (command, keys, expected) in cases {
+            let mut state = tracklist_edit_fixture();
+            state.selection.tracks.remove(&2);
+            state.selection.points.extend(keys.iter().map(|&(s,p)| (1,s,p)));
+            state.publish_selection();
+            let revision = state.map_vertex_token().unwrap().to_string();
+            let originals = state.tracks.clone();
+            let table = TrackTable::new(originals[0].clone());
+            let expected_edit = prepare_tracklist_edit(&table, &originals[0], &state.selection, command).unwrap();
+            let expected_data = serde_json::to_vec(&expected_edit.track.segments).unwrap();
+            assert_eq!(state.apply_map_point_edit(&revision, command), Ok(expected_edit.affected));
+            assert_eq!(state.selection.tracks, HashSet::from([1]));
+            assert_eq!(state.selection.points, HashSet::from([(2,0,0)]));
+            assert!(Arc::ptr_eq(&state.tracks[1], &originals[1]));
+            let changed = &state.tracks[0];
+            assert_eq!(changed.segments.iter().map(|s| s.points.len()).collect::<Vec<_>>().as_slice(), expected);
+            assert_eq!(serde_json::to_vec(&changed.segments).unwrap(), expected_data);
+            assert_eq!(changed.cached_points, expected_edit.track.cached_points);
+            assert_eq!(changed.cached_distance_m, expected_edit.track.cached_distance_m);
+            assert_eq!(changed.props, originals[0].props);
+            assert_eq!(changed.source, originals[0].source);
+            assert_eq!(state.next_id, 3);
+            assert_eq!(state.undo_stack.len(), 1);
+            assert_eq!(state.apply_map_point_edit(&revision, command), Err(TrackListEditError::StaleGeometry));
+            assert_eq!(state.history_step(false).unwrap().as_deref(), Some(tracklist_history_key(command)));
+            assert_eq!(serde_json::to_vec(&state.tracks[0].segments).unwrap(), serde_json::to_vec(&originals[0].segments).unwrap());
+            assert_eq!(state.history_step(true).unwrap().as_deref(), Some(tracklist_history_key(command)));
+            assert_eq!(serde_json::to_vec(&state.tracks[0].segments).unwrap(), expected_data);
+        }
+    }
+
+    #[test]
+    fn map_structural_batch_is_one_history_step_and_never_joins_different_tracks() {
+        use TrackListEditCommand::*;
+        let mut state = tracklist_edit_fixture();
+        let mut second = state.tracks[0].as_ref().clone();
+        second.id = 2;
+        state.tracks[1] = Arc::new(second);
+        let mut neighbor = state.tracks[0].as_ref().clone();
+        neighbor.id = 3;
+        state.tracks.push(Arc::new(neighbor));
+        state.track_centers = state.tracks.iter().map(|t| center_of(t.segments.iter()
+            .flat_map(|s| s.points.iter()).map(|p| (p.lat,p.lon)))).collect();
+        state.next_id = 4;
+        state.selection.points = HashSet::from([(1,0,2),(2,1,0),(3,0,1)]);
+        state.publish_selection();
+        let revision = state.map_vertex_token().unwrap().to_string();
+        let originals = state.tracks.clone();
+        // Selected ends of DIFFERENT tracks never create a new link.
+        assert_eq!(state.apply_map_point_edit(&revision, Join), Err(TrackListEditError::NoEffect));
+        state.selection.points.extend([(1,1,0),(2,0,2)]);
+        assert_eq!(state.apply_map_point_edit(&revision, Join), Ok(2));
+        for i in [0,1] {
+            let t = &state.tracks[i];
+            assert_eq!(t.segments.len(), 1);
+            assert_eq!(t.cached_points, 5);
+            let actual: Vec<_> = t.segments.iter().flat_map(|s| s.points.iter()).collect();
+            let expected: Vec<_> = originals[i].segments.iter().flat_map(|s| s.points.iter()).collect();
+            assert_eq!(serde_json::to_vec(&actual).unwrap(), serde_json::to_vec(&expected).unwrap());
+        }
+        assert!(Arc::ptr_eq(&state.tracks[2], &originals[2]));
+        assert_eq!(state.selection.points, HashSet::from([(3,0,1)]));
+        assert_eq!(state.selection.tracks, HashSet::from([1,2]));
+        assert_eq!(state.next_id, 4);
+        assert_eq!(state.undo_stack.len(), 1);
+        state.history_step(false).unwrap();
+        assert_eq!(state.tracks[0].segments.len(), 2);
+        assert_eq!(state.tracks[1].segments.len(), 2);
+        assert_eq!(state.redo_stack.len(), 1);
+        state.publish_selection();
+        let fresh = state.map_vertex_token().unwrap().to_string();
+        assert_eq!(state.apply_map_point_edit(&fresh, Break), Err(TrackListEditError::NoEffect));
+        assert_eq!(state.redo_stack.len(), 1);
+        state.history_step(true).unwrap();
+        assert_eq!(state.tracks[0].segments.len(), 1);
+        assert_eq!(state.tracks[1].segments.len(), 1);
+    }
+
+    #[test]
+    fn map_structural_batch_rejects_protected_invalid_and_stale_sources_atomically() {
+        use TrackListEditCommand::*;
+        use TrackListEditError::*;
+        let mut state = tracklist_edit_fixture();
+        state.selection.points.insert((1,0,1));
+        state.publish_selection();
+        let revision = state.map_vertex_token().unwrap().to_string();
+        let originals = state.tracks.clone();
+        let selection = state.selection.points.clone();
+        let flags = desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false };
+        let mut metadata = desktop_session::snapshot(&state, default_camera(), flags, None, None).unwrap();
+        metadata.sync_track_slots.insert(2,0);
+        state.session_metadata = Some(metadata);
+        let cmd = Delete { leave_gap: false };
+        assert_eq!(state.apply_map_point_edit(&revision, cmd), Err(ProtectedTrack));
+        state.session_metadata = None;
+        state.selection.points.insert((2,0,999));
+        assert_eq!(state.apply_map_point_edit(&revision, cmd), Err(InvalidSelection));
+        state.selection.points = selection.clone();
+        Arc::make_mut(&mut state.tracks[1]).source = FileSource::Synced { path:"managed.plt".into() };
+        assert_eq!(state.apply_map_point_edit(&revision, cmd), Err(StaleGeometry));
+        state.publish_selection();
+        let protected_revision = state.map_vertex_token().unwrap().to_string();
+        assert_eq!(state.apply_map_point_edit(&protected_revision, cmd), Err(ProtectedTrack));
+        state.tracks[1] = originals[1].clone();
+        state.publish_selection();
+        let revision = state.map_vertex_token().unwrap().to_string();
+        state.selection.tracks.remove(&2);
+        assert_eq!(state.apply_map_point_edit(&revision, cmd), Err(StaleGeometry));
+        state.selection.tracks.clear();
+        state.publish_selection();
+        assert!(state.map_vertex_token().is_none());
+        assert_eq!(state.apply_map_point_edit(&revision, cmd), Err(StaleGeometry));
+        assert!(Arc::ptr_eq(&state.tracks[0], &originals[0]));
+        assert!(Arc::ptr_eq(&state.tracks[1], &originals[1]));
+        assert_eq!(state.selection.points, selection);
+        assert_eq!(state.next_id, 3);
+        assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn map_structural_edit_ignores_hidden_area_and_no_effect_tracks() {
+        use TrackListEditCommand::*;
+        use TrackListEditError::*;
+        let mut state = tracklist_edit_fixture();
+        let mut hidden = state.tracks[0].as_ref().clone();
+        hidden.id = 3;
+        hidden.visible = false;
+        let mut area = state.tracks[0].as_ref().clone();
+        area.id = 4;
+        area.area = Some(foxy_core::domain::AreaKind::Polygon);
+        state.tracks.extend([Arc::new(hidden), Arc::new(area)]);
+        state.track_centers.extend([None,None]);
+        state.next_id = 5;
+        state.selection.tracks.extend([3,4]);
+        state.selection.points.extend([(3,0,0),(3,0,1),(4,0,0),(4,0,1)]);
+        state.publish_selection();
+        let revision = state.map_vertex_token().unwrap().to_string();
+        let originals = state.tracks.clone();
+        let selection = state.selection.points.clone();
+        assert_eq!(state.apply_map_point_edit(&revision, Break), Err(NoEffect));
+        assert!(state.undo_stack.is_empty());
+        state.selection.points.extend([(1,0,0),(1,0,1)]);
+        assert_eq!(state.apply_map_point_edit(&revision, Break), Ok(1));
+        assert_eq!(state.selection.points, selection);
+        assert_eq!(state.selection.tracks, HashSet::from([1,2,3,4]));
+        for i in [1,2,3] { assert!(Arc::ptr_eq(&state.tracks[i], &originals[i])); }
+        assert_eq!(state.tracks[0].cached_points, 5);
+        assert_eq!(state.undo_stack.len(), 1);
     }
 
     #[test]
@@ -4077,7 +6112,7 @@ mod tests {
         use TrackListEditError::*;
         let mut state = tracklist_edit_fixture();
         let table = TrackTable::new(state.tracks[0].clone());
-        let flags = desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false };
+        let flags = desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false };
         let mut metadata = desktop_session::snapshot(&state, default_camera(), flags, None, None).unwrap();
         metadata.sync_track_slots.insert(1,0);
         state.session_metadata = Some(metadata);
@@ -4166,7 +6201,7 @@ mod tests {
         assert!(Arc::ptr_eq(&original,&state.tracks[0]));
         assert!(state.undo_stack.is_empty());
         assert!(matches!(state.apply_cleanup(999),Err(StaleGeometry)));
-        let flags = desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false };
+        let flags = desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false };
         let mut metadata = desktop_session::snapshot(&state, default_camera(), flags, None, None).unwrap();
         metadata.sync_track_slots.insert(1,0);
         state.session_metadata = Some(metadata);
@@ -4278,7 +6313,7 @@ mod tests {
     fn map_context_navigation_and_dispatch_protect_sync_slot_targets() {
         use desktop_context::Command;
         let (mut state,v,c)=map_selection_fixture();
-        let flags=desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true,dem:false,dark:false };
+        let flags=desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false };
         let mut metadata=desktop_session::snapshot(&state,c,flags,None,None).unwrap();
         // A track which becomes managed after a menu was opened must still
         // be rejected. A waypoint already managed by its slot is disabled.
@@ -4301,6 +6336,94 @@ mod tests {
     }
 
     #[test]
+    fn context_track_edit_explicitly_replaces_scope_and_clears_old_vertex_selection() {
+        let (mut state, _, _) = map_selection_fixture();
+        state.selection.tracks.extend([1, 2]);
+        state.selection.waypoints.insert(8);
+        state.selection.points.extend([(1,0,0),(2,0,0)]);
+        state.publish_selection();
+        let old_token = state.map_vertex_token().unwrap();
+        let original = state.tracks.clone();
+        assert_eq!(state.begin_context_track_edit(2), Some(false));
+        assert_eq!(state.selection.tracks, HashSet::from([2]));
+        assert!(state.selection.points.is_empty());
+        assert!(state.selection.waypoints.is_empty());
+        assert!(state.map_vertex_scope(&old_token.to_string()).is_none());
+        let token = state.map_vertex_token().unwrap();
+        assert_eq!(state.map_vertex_scope(&token.to_string()), Some(HashSet::from([2])));
+        assert!(state.tracks.iter().zip(&original).all(|(a,b)| Arc::ptr_eq(a,b)));
+        assert!(state.undo_stack.is_empty());
+        // Explicitly editing the same track starts a fresh gesture scope.
+        assert_eq!(state.begin_context_track_edit(2), Some(false));
+        assert!(state.map_vertex_scope(&token.to_string()).is_none());
+    }
+
+    #[test]
+    fn context_track_edit_reveals_hidden_track_without_geometry_change_or_history() {
+        let (mut state, _, _) = map_selection_fixture();
+        Arc::make_mut(&mut state.tracks[0]).visible = false;
+        let original = state.tracks[0].clone();
+        let other = state.tracks[1].clone();
+        assert_eq!(state.begin_context_track_edit(1), Some(true));
+        assert!(state.tracks[0].visible);
+        assert_eq!(state.tracks[0].segments.identity(), original.segments.identity());
+        assert_eq!(state.tracks[0].segments[0].points[0].lon, original.segments[0].points[0].lon);
+        assert!(Arc::ptr_eq(&state.tracks[1], &other));
+        assert_eq!(state.selection.tracks, HashSet::from([1]));
+        assert!(state.map_vertex_token().is_some());
+        assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn context_track_edit_rejects_protected_area_empty_and_missing_targets() {
+        let (mut state, _, c) = map_selection_fixture();
+        state.selection.tracks.insert(2);
+        state.selection.points.insert((2,0,0));
+        let flags=desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false };
+        let mut metadata=desktop_session::snapshot(&state,c,flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(1,1);
+        state.session_metadata=Some(metadata);
+        assert_eq!(state.begin_context_track_edit(1), None);
+        state.session_metadata=None;
+        Arc::make_mut(&mut state.tracks[0]).source=FileSource::Synced{path:"synced.plt".into()};
+        assert_eq!(state.begin_context_track_edit(1), None);
+        Arc::make_mut(&mut state.tracks[0]).source=FileSource::New;
+        Arc::make_mut(&mut state.tracks[0]).area=Some(foxy_core::domain::AreaKind::Polygon);
+        assert_eq!(state.begin_context_track_edit(1), None);
+        Arc::make_mut(&mut state.tracks[0]).area=None;
+        Arc::make_mut(&mut state.tracks[0]).segments.clear();
+        assert_eq!(state.begin_context_track_edit(1), None);
+        assert_eq!(state.begin_context_track_edit(999), None);
+        assert_eq!(state.selection.tracks, HashSet::from([2]));
+        assert_eq!(state.selection.points, HashSet::from([(2,0,0)]));
+        assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn context_track_edit_menu_revalidates_captured_target_and_protection() {
+        use desktop_context::{Command,Menu};
+        let (mut state, _, c) = map_selection_fixture();
+        let action=Command::EditTrack as i32;
+        let menu=Menu::track(&state.tracks[0],None,false,true,false);
+        assert_eq!(menu.allowed(action),Some(Command::EditTrack));
+        state.map_context=Some(menu);
+        assert!(state.take_map_context(action).is_some());
+        assert!(state.take_map_context(action).is_none());
+        let menu=Menu::track(&state.tracks[0],None,true,true,false);
+        state.map_context=Some(menu);
+        let flags=desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false };
+        let mut metadata=desktop_session::snapshot(&state,c,flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(1,1);
+        state.session_metadata=Some(metadata);
+        assert!(state.take_map_context(action).is_none());
+        assert_eq!(Menu::track(&state.tracks[0],None,true,false,false).allowed(action),None);
+        state.session_metadata=None;
+        state.map_context=Some(Menu::track(&state.tracks[0],None,true,true,false));
+        Arc::make_mut(&mut state.tracks[0]).visible=false;
+        assert!(state.take_map_context(action).is_none());
+    }
+
+    #[test]
     fn map_context_area_has_area_commands_instead_of_track_editor_commands() {
         use desktop_context::{Command,Menu};
         let (mut state,_,_)=map_selection_fixture();
@@ -4308,7 +6431,8 @@ mod tests {
         let menu=Menu::track(&state.tracks[0],Some((0.0,0.0)),true,true,false);
         let rows=menu.rows();
         assert!(rows.iter().any(|r|r.action==Command::EditArea as i32 && !r.available));
-        assert!(rows.iter().any(|r|r.action==Command::AreaToTrack as i32 && !r.available));
+        assert!(rows.iter().any(|r|r.action==Command::AreaToTrack as i32 && r.available));
+        assert_eq!(Menu::track(&state.tracks[0],None,true,false,false).allowed(Command::AreaToTrack as i32),None);
         assert!(!rows.iter().any(|r|r.action==Command::TrackList as i32 || r.action==Command::Split as i32 || r.action==Command::EditTrack as i32 || r.action==Command::Clean as i32));
     }
 
@@ -4344,8 +6468,67 @@ mod tests {
         assert_eq!(state.select_map_at(v,c,800.0,300.0,false,false),None);
         // The gesture owner decides whether to clear a valid empty click.
         assert_eq!(state.selection.tracks,HashSet::from([1]));
-        state.select_all_or_clear(false);
+        assert!(state.select_all_or_clear(false, false));
         assert!(state.selection.tracks.is_empty());
+    }
+
+    #[test]
+    fn global_select_all_shortcut_never_expands_vertex_editor_scope() {
+        let (mut state, _, _) = map_selection_fixture();
+        state.selection.tracks.insert(1);
+        state.selection.points.extend([(1,0,0), (2,0,0)]);
+        state.selection.waypoints.insert(8);
+        state.publish_selection();
+        let token = state.map_vertex_token().unwrap();
+        assert!(!state.select_all_or_clear(true, true));
+        assert_eq!(state.selection.tracks, HashSet::from([1]));
+        assert_eq!(state.selection.points, HashSet::from([(1,0,0), (2,0,0)]));
+        assert_eq!(state.selection.waypoints, HashSet::from([8]));
+        assert_eq!(state.map_vertex_token(), Some(token));
+        assert_eq!(state.map_vertex_scope(&token.to_string()), Some(HashSet::from([1])));
+        // Explicit global clear remains safe even in D; the old token dies.
+        assert!(state.select_all_or_clear(false, true));
+        assert!(state.selection.tracks.is_empty());
+        assert!(state.selection.points.is_empty());
+        assert!(state.selection.waypoints.is_empty());
+        assert!(state.map_vertex_scope(&token.to_string()).is_none());
+        // Outside D, the existing select-all shortcut still works.
+        assert!(state.select_all_or_clear(true, false));
+        assert_eq!(state.selection.tracks, HashSet::from([1,2]));
+        assert_eq!(state.selection.waypoints, HashSet::from([8]));
+        assert!(state.selection.points.is_empty());
+        assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn cleanup_shortcut_requires_a_single_live_eligible_track() {
+        let (mut state, _, camera) = map_selection_fixture();
+        assert_eq!(state.selected_cleanup_target(), None);
+        state.selection.tracks.extend([1,2]);
+        assert_eq!(state.selected_cleanup_target(), None);
+        state.selection.tracks.remove(&2);
+        assert_eq!(state.selected_cleanup_target(), Some(1));
+        state.tracks_query = "not in filter".into();
+        assert_eq!(state.selected_cleanup_target(), Some(1));
+        let flags = desktop_session::ViewFlags { grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false };
+        let mut metadata = desktop_session::snapshot(&state, camera, flags, None, None).unwrap();
+        metadata.sync_track_slots.insert(1,1);
+        state.session_metadata = Some(metadata);
+        assert_eq!(state.selected_cleanup_target(), None);
+        // The opt-in expert shortcut may inspect, not edit, a managed track.
+        state.cleanup_diagnostics = true;
+        assert_eq!(state.selected_cleanup_target(), Some(1));
+        state.cleanup_diagnostics = false;
+        state.session_metadata = None;
+        Arc::make_mut(&mut state.tracks[0]).source = FileSource::Synced { path:"managed.plt".into() };
+        assert_eq!(state.selected_cleanup_target(), None);
+        state.cleanup_diagnostics = true;
+        assert_eq!(state.selected_cleanup_target(), Some(1));
+        Arc::make_mut(&mut state.tracks[0]).area = Some(foxy_core::domain::AreaKind::Polygon);
+        assert_eq!(state.selected_cleanup_target(), None);
+        state.selection.tracks = HashSet::from([999]);
+        assert_eq!(state.selected_cleanup_target(), None);
+        assert!(state.undo_stack.is_empty());
     }
 
     #[test]
@@ -4357,6 +6540,10 @@ mod tests {
         let mut moved = c;
         moved.pan_by(1.0,0.0);
         assert!(press != VertexGesture { camera:moved, ..press });
+        assert!(press.current(v,c,5));
+        assert!(!press.current(v,moved,5));
+        assert!(!press.current(v,c,6));
+        assert_eq!(press.delta((405.0,294.0)),(5.0,-6.0));
         assert!(press != VertexGesture { viewport:Viewport::new(800.0,600.0,2.0).unwrap(), ..press });
         assert!(press != VertexGesture { revision:6, ..press });
         assert!(press != VertexGesture { start:(401.0,300.0), ..press });
@@ -4367,13 +6554,338 @@ mod tests {
     }
 
     #[test]
-    fn vertex_marquee_without_live_table_never_clears_selection_or_builds_index() {
+    fn vertex_marquee_without_valid_scope_never_clears_selection_or_builds_index() {
         let (mut state,v,c) = map_selection_fixture();
         state.selection.points.insert((1,0,0));
-        assert!(state.tracklist_vertex_hit(v,c,400.0,300.0,"0").is_none());
-        assert!(!state.select_tracklist_rect(v,c,(10.0,10.0),(790.0,590.0),"0",false,false));
+        assert!(state.map_vertex_hit(v,c,400.0,300.0,"0").is_none());
+        assert!(!state.select_map_vertex_rect(v,c,(10.0,10.0),(790.0,590.0),"0",false,false));
         assert!(state.selection.points.contains(&(1,0,0)));
         assert_eq!(state.map_hit_index.cached_tracks(),0);
+        assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn standalone_vertex_scope_rejects_stale_events_and_hidden_or_area_tracks() {
+        let (mut state,v,c)=map_selection_fixture();
+        assert_eq!(state.map_vertex_token(),None);
+        state.selection.tracks.insert(1);
+        assert!(state.sync_map_vertices());
+        let token=state.map_vertex_token().unwrap();
+        assert_eq!(token % 2,1);
+        assert_eq!(state.map_vertex_scope(&token.to_string()),Some(HashSet::from([1])));
+        assert!(state.map_vertex_scope(&(token-1).to_string()).is_none());
+        assert!(!state.sync_map_vertices());
+        state.selection.tracks.insert(2);
+        assert!(state.map_vertex_scope(&token.to_string()).is_none());
+        assert!(!state.select_map_vertex_rect(v,c,(10.0,10.0),(790.0,590.0),&token.to_string(),false,false));
+        state.sync_map_vertices();
+        state.selection.tracks.remove(&2);
+        state.sync_map_vertices();
+        let next=state.map_vertex_token().unwrap();
+        assert_ne!(token,next);
+        assert!(state.map_vertex_scope(&token.to_string()).is_none());
+        Arc::make_mut(&mut state.tracks[0]).visible=false;
+        assert!(state.map_vertex_scope(&next.to_string()).is_none());
+        state.sync_map_vertices();
+        Arc::make_mut(&mut state.tracks[0]).visible=true;
+        Arc::make_mut(&mut state.tracks[0]).area=Some(foxy_core::domain::AreaKind::Polygon);
+        state.sync_map_vertices();
+        assert_eq!(state.map_vertex_token(),None);
+        assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn standalone_click_range_and_marquee_share_selection_and_raster_mask() {
+        use foxy_core::map::hit::{VertexRef,vertex_position};
+        use foxy_render::vertices::VertexMask;
+        let (mut state,v,c)=map_selection_fixture();
+        state.selection.tracks.insert(1);
+        state.selection.points.insert((2,0,0));
+        state.publish_selection();
+        let token=state.map_vertex_token().unwrap().to_string();
+        let left=vertex_position(&state.tracks[0],VertexRef::from((1,0,0)),c.projection(v)).unwrap();
+        let right=vertex_position(&state.tracks[0],VertexRef::from((1,0,1)),c.projection(v)).unwrap();
+        assert!(state.select_map_vertex(v,c,left.0,left.1,&token,false,false));
+        assert_eq!(state.selection.points,HashSet::from([(1,0,0),(2,0,0)]));
+        assert!(matches!(state.map_vertices.marker_masks()[0],VertexMask::Bits(_)));
+        assert!(state.select_map_vertex(v,c,right.0,right.1,&token,false,true));
+        assert_eq!(state.selection.points,HashSet::from([(1,0,0),(1,0,1),(2,0,0)]));
+        assert!(matches!(state.map_vertices.marker_masks()[0],VertexMask::All));
+        let marker=state.map_vertices.marker_sources().remove(0);
+        assert_eq!(marker.selected_count,2);
+        assert!(marker.anchor.is_none());
+        assert!(state.select_map_vertex(v,c,left.0,left.1,&token,true,false));
+        assert!(!state.selection.points.contains(&(1,0,0)));
+        assert!(state.select_map_vertex_rect(v,c,(left.0-2.0,left.1-2.0),(left.0+2.0,left.1+2.0),&token,true,false));
+        assert_eq!(state.map_vertices.marker_sources().remove(0).selected_count,2);
+        assert!(state.select_map_vertex_rect(v,c,(right.0-2.0,right.1-2.0),(right.0+2.0,right.1+2.0),&token,true,true));
+        assert_eq!(state.selection.points,HashSet::from([(1,0,0),(2,0,0)]));
+        assert!(state.select_map_vertex(v,c,400.0,300.0,&token,false,false));
+        assert_eq!(state.selection.points,HashSet::from([(2,0,0)]));
+        assert!(matches!(state.map_vertices.marker_masks()[0],VertexMask::None));
+        assert_eq!(state.map_vertex_token().unwrap().to_string(),token);
+        assert!(state.undo_stack.is_empty());
+        assert!(state.tracklist.active_track_id().is_none());
+    }
+
+    #[test]
+    fn standalone_drag_reuses_coordinate_transaction_and_revokes_old_scope() {
+        use foxy_core::map::hit::{VertexRef,vertex_position};
+        let (mut state,v,c)=map_selection_fixture();
+        state.selection.tracks.insert(1);
+        state.selection.points.extend([(1,0,0),(1,0,1),(2,0,0)]);
+        state.publish_selection();
+        let source=state.tracks[0].clone();
+        let other=state.tracks[1].clone();
+        let start=vertex_position(&source,VertexRef::from((1,0,0)),c.projection(v)).unwrap();
+        let token=state.map_vertex_token().unwrap();
+        let press=VertexGesture{viewport:v,camera:c,start,revision:token};
+        let plan=state.begin_vertex_move(press,false).unwrap();
+        assert_eq!(plan.len(),2);
+        assert!(state.undo_stack.is_empty());
+        let (moved,count)=state.apply_vertex_move(&plan,(0.00001,-0.00001)).unwrap();
+        let moved=&moved[0];
+        assert_eq!(count,2);
+        assert_ne!(moved.segments[0].points[0].lon,source.segments[0].points[0].lon);
+        assert!(Arc::ptr_eq(&other,&state.tracks[1]));
+        assert_eq!(state.undo_stack.len(),1);
+        let sources=state.standalone_vertex_sources();
+        state.map_vertices.sync_coordinate_edit(&sources,&state.selection);
+        assert!(state.map_vertex_scope(&token.to_string()).is_none());
+        assert_eq!(state.map_vertices.marker_sources().remove(0).selected_count,2);
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("vertex-move"));
+        assert_eq!(state.tracks[0].segments[0].points[0].lon,source.segments[0].points[0].lon);
+        assert!(state.map_vertex_token().is_none());
+        state.sync_map_vertices();
+        assert_ne!(state.map_vertex_token(),Some(token));
+        assert_eq!(state.history_step(true).unwrap().as_deref(),Some("vertex-move"));
+        assert_eq!(state.tracks[0].segments[0].points[0].lon,moved.segments[0].points[0].lon);
+    }
+
+    #[test]
+    fn standalone_protected_source_is_inspectable_but_not_movable() {
+        use foxy_core::map::hit::{VertexRef,vertex_position};
+        let (mut state,v,c)=map_selection_fixture();
+        state.selection.tracks.insert(1);
+        Arc::make_mut(&mut state.tracks[0]).source=FileSource::Synced{path:"remote.plt".into()};
+        state.sync_map_vertices();
+        let start=vertex_position(&state.tracks[0],VertexRef::from((1,0,0)),c.projection(v)).unwrap();
+        let revision=state.map_vertex_token().unwrap();
+        assert!(state.select_map_vertex(v,c,start.0,start.1,&revision.to_string(),false,false));
+        let press=VertexGesture{viewport:v,camera:c,start,revision};
+        assert!(matches!(state.begin_vertex_move(press,false),Err(TrackListEditError::ProtectedTrack)));
+        assert!(state.selection.points.contains(&(1,0,0)));
+        assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn multi_vertex_range_rectangle_and_click_are_scoped_to_selected_lines() {
+        use foxy_core::map::hit::{VertexRef,vertex_position};
+        use foxy_render::vertices::VertexMask;
+        let (mut state,v,c)=map_selection_fixture();
+        state.selection.tracks.extend([1,2]); state.publish_selection();
+        let token=state.map_vertex_token().unwrap().to_string();
+        assert_eq!(state.map_vertex_scope(&token),Some(HashSet::from([1,2])));
+        assert_eq!(state.map_vertices.marker_sources().len(),2);
+        let a=vertex_position(&state.tracks[0],VertexRef::from((1,0,1)),c.projection(v)).unwrap();
+        let b=vertex_position(&state.tracks[1],VertexRef::from((2,0,0)),c.projection(v)).unwrap();
+        assert!(state.select_map_vertex(v,c,a.0,a.1,&token,false,false));
+        assert!(state.select_map_vertex(v,c,b.0,b.1,&token,false,true));
+        assert_eq!(state.selection.points,HashSet::from([(1,0,1),(2,0,0)]));
+        assert!(state.map_vertices.marker_masks().iter().all(|m|matches!(m,VertexMask::Bits(_))));
+        assert!(state.select_map_vertex_rect(v,c,(270.0,230.0),(530.0,310.0),&token,false,false));
+        assert_eq!(state.selection.points.len(),4);
+        assert!(state.map_vertices.marker_masks().iter().all(|m|matches!(m,VertexMask::All)));
+        assert!(state.select_map_vertex_rect(v,c,(270.0,230.0),(530.0,255.0),&token,false,true));
+        assert_eq!(state.selection.points,HashSet::from([(1,0,0),(1,0,1)]));
+        assert!(state.select_map_vertex(v,c,b.0,b.1,&token,false,false));
+        assert_eq!(state.selection.points,HashSet::from([(2,0,0)]));
+        assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn no_selected_track_means_no_vertex_scope_or_hit_index_work() {
+        let (mut state,v,c)=map_selection_fixture();
+        // Existing dormant vertex selection must not implicitly select a track.
+        state.selection.points.insert((2,0,0));
+        state.selection.waypoints.insert(8);
+        state.sync_map_vertices();
+        assert_eq!(state.map_vertex_token(),None);
+        assert!(state.map_vertices.marker_sources().is_empty());
+        for (append,subtract) in [(false,false),(true,false),(false,true),(true,true)] {
+            assert!(!state.select_map_vertex_rect(v,c,(270.0,230.0),(530.0,310.0),"1",append,subtract));
+        }
+        assert!(state.map_vertex_hit(v,c,283.0,300.0,"1").is_none());
+        assert!(!state.select_map_vertex(v,c,283.0,300.0,"1",false,false));
+        assert!(state.selection.tracks.is_empty());
+        assert_eq!(state.selection.points,HashSet::from([(2,0,0)]));
+        assert_eq!(state.selection.waypoints,HashSet::from([8]));
+        assert_eq!(state.map_hit_index.cached_tracks(),0);
+        assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn vertex_gestures_never_enlarge_object_scope_or_touch_unselected_vertices() {
+        use foxy_core::map::hit::{VertexRef,vertex_position};
+        let (mut state,v,c)=map_selection_fixture();
+        state.selection.tracks.insert(1);
+        state.selection.points.insert((2,0,0));
+        state.publish_selection();
+        let token=state.map_vertex_token().unwrap();
+        let revision=token.to_string();
+        let other=vertex_position(&state.tracks[1],VertexRef::from((2,0,1)),c.projection(v)).unwrap();
+        assert!(matches!(state.map_vertex_hit(v,c,other.0,other.1,&revision),Some(None)));
+        for (ctrl,shift) in [(false,false),(true,false),(false,true)] {
+            assert!(state.select_map_vertex(v,c,other.0,other.1,&revision,ctrl,shift));
+            assert_eq!(state.selection.tracks,HashSet::from([1]));
+            assert_eq!(state.selection.points,HashSet::from([(2,0,0)]));
+        }
+        for (append,subtract) in [(false,false),(true,false),(false,true)] {
+            assert!(state.select_map_vertex_rect(v,c,(270.0,230.0),(530.0,310.0),&revision,append,subtract));
+            assert_eq!(state.selection.tracks,HashSet::from([1]));
+            assert!(state.selection.points.contains(&(2,0,0)));
+            assert!(!state.selection.points.contains(&(2,0,1)));
+            assert_eq!(state.selection.points.len(),if subtract {1}else{3});
+        }
+        let press=VertexGesture{viewport:v,camera:c,start:other,revision:token};
+        assert!(matches!(state.begin_vertex_move(press,true),Err(TrackListEditError::StaleGeometry)));
+        // An old gesture cannot be reused after deselecting the last track.
+        state.selection.tracks.clear();
+        assert!(state.map_vertex_scope(&revision).is_none());
+        assert!(!state.select_map_vertex_rect(v,c,(270.0,230.0),(530.0,310.0),&revision,true,false));
+        state.sync_map_vertices();
+        assert!(state.map_vertex_token().is_none());
+        assert!(state.selection.tracks.is_empty());
+        assert_eq!(state.selection.points,HashSet::from([(2,0,0)]));
+        assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn hidden_or_area_only_selection_does_not_fall_back_to_other_tracks() {
+        for area in [false,true] {
+            let (mut state,v,c)=map_selection_fixture();
+            if area {Arc::make_mut(&mut state.tracks[1]).area=Some(foxy_core::domain::AreaKind::Polygon);}
+            else {Arc::make_mut(&mut state.tracks[1]).visible=false;}
+            state.selection.tracks.insert(2);
+            state.sync_map_vertices();
+            assert!(state.map_vertex_token().is_none());
+            assert!(!state.select_map_vertex_rect(v,c,(270.0,230.0),(530.0,310.0),"1",false,false));
+            assert_eq!(state.selection.tracks,HashSet::from([2]));
+            assert!(state.selection.points.is_empty());
+            state.selection.tracks.insert(1);
+            state.sync_map_vertices();
+            let token=state.map_vertex_token().unwrap().to_string();
+            assert_eq!(state.map_vertex_scope(&token),Some(HashSet::from([1])));
+            assert!(state.select_map_vertex_rect(v,c,(270.0,230.0),(530.0,310.0),&token,false,false));
+            assert_eq!(state.selection.tracks,HashSet::from([1,2]));
+            assert_eq!(state.selection.points,HashSet::from([(1,0,0),(1,0,1)]));
+        }
+    }
+
+    #[test]
+    fn vertex_move_rejects_unselected_scope_and_deselection_before_commit() {
+        use foxy_core::map::hit::VertexRef;
+        use TrackListEditError::*;
+        let mut state=tracklist_edit_fixture();
+        state.selection.points.insert((1,0,0));
+        let originals=state.tracks.clone();
+        let points=state.selection.points.clone();
+        let scope=HashSet::from([1,2]);
+        let hit=VertexRef::from((1,0,0));
+        let batch=desktop_map_vertices::VertexMoveBatch::new(&state.tracks,scope.clone(),
+            &state.selection,hit,false, |_|false).unwrap();
+        state.selection.tracks.remove(&2);
+        assert!(matches!(desktop_map_vertices::VertexMoveBatch::new(&state.tracks,scope,
+            &state.selection,hit,true, |_|false),Err(InvalidSelection)));
+        assert!(!state.vertex_move_current(&batch));
+        assert!(matches!(state.apply_vertex_move(&batch,(0.00001,0.0)),Err(InvalidSelection)));
+        assert!(state.tracks.iter().zip(&originals).all(|(a,b)|Arc::ptr_eq(a,b)));
+        assert_eq!(state.selection.tracks,HashSet::from([1]));
+        assert_eq!(state.selection.points,points);
+        assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
+        // A dormant point selection on the deselected track cannot join Ctrl drag.
+        let single=desktop_map_vertices::VertexMoveBatch::new(&state.tracks,HashSet::from([1]),
+            &state.selection,hit,true, |_|false).unwrap();
+        assert_eq!(single.len(),1);
+        state.apply_vertex_move(&single,(0.00001,0.0)).unwrap();
+        assert!(Arc::ptr_eq(&state.tracks[1],&originals[1]));
+        assert_eq!(state.selection.tracks,HashSet::from([1]));
+        assert_eq!(state.selection.points,points);
+        assert_eq!(state.undo_stack.len(),1);
+    }
+
+    #[test]
+    fn multi_vertex_move_is_one_transaction_and_preserves_receiver_metadata() {
+        use foxy_core::map::{hit::VertexRef,xyz::project_world};
+        let mut state=tracklist_edit_fixture();
+        state.selection.points.insert((1,0,0));
+        let originals=state.tracks.clone();
+        let batch=desktop_map_vertices::VertexMoveBatch::new(&state.tracks,HashSet::from([1,2]),
+            &state.selection,VertexRef::from((1,0,0)),false, |_|false).unwrap();
+        assert_eq!(batch.len(),2); assert_eq!(batch.plans().len(),2);
+        let (moved,count)=state.apply_vertex_move(&batch,(0.00001,-0.00002)).unwrap();
+        assert_eq!(count,2); assert_eq!(moved.len(),2);assert_eq!(state.undo_stack.len(),1);
+        for (old,new) in originals.iter().zip(&state.tracks) {
+            let p=&old.segments[0].points[0];let q=&new.segments[0].points[0];
+            let a=project_world(p.lat,p.lon).unwrap();let b=project_world(q.lat,q.lon).unwrap();
+            assert!((b.0-a.0-0.00001).abs()<1e-12 && (b.1-a.1+0.00002).abs()<1e-12);
+            assert_eq!((p.ele,p.time,p.hdop,p.speed_m_s),(q.ele,q.time,q.hdop,q.speed_m_s));
+            assert_eq!((old.id,&old.name,old.cached_points),(new.id,&new.name,new.cached_points));
+            assert_eq!(old.segments.len(),new.segments.len());
+        }
+        assert_eq!(state.tracks[0].segments[0].points[1].lon,originals[0].segments[0].points[1].lon);
+        assert_eq!(state.selection.points,HashSet::from([(1,0,0),(2,0,0)]));
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("vertex-move"));
+        assert!(state.tracks.iter().zip(&originals).all(|(a,b)|a.segments[0].points[0].lon==b.segments[0].points[0].lon));
+        assert_eq!(state.history_step(true).unwrap().as_deref(),Some("vertex-move"));
+        assert!(state.tracks.iter().zip(&moved).all(|(a,b)|a.segments[0].points[0].lon==b.segments[0].points[0].lon));
+    }
+
+    #[test]
+    fn multi_vertex_move_plain_replaces_ctrl_adds_and_protection_is_atomic() {
+        use foxy_core::map::hit::VertexRef;
+        use TrackListEditError::*;
+        for ctrl in [false,true] {
+            let mut state=tracklist_edit_fixture();
+            let other=state.tracks[1].clone();
+            let batch=desktop_map_vertices::VertexMoveBatch::new(&state.tracks,HashSet::from([1,2]),
+                &state.selection,VertexRef::from((1,0,0)),ctrl, |_|false).unwrap();
+            assert_eq!(batch.len(),if ctrl {2}else{1});
+            state.apply_vertex_move(&batch,(0.00001,0.0)).unwrap();
+            assert_eq!(Arc::ptr_eq(&other,&state.tracks[1]),!ctrl);
+            assert_eq!(state.selection.points.contains(&(2,0,0)),ctrl);
+        }
+        let mut state=tracklist_edit_fixture();
+        state.selection.points.insert((1,0,0));
+        let batch=desktop_map_vertices::VertexMoveBatch::new(&state.tracks,HashSet::from([1,2]),
+            &state.selection,VertexRef::from((1,0,0)),false, |_|false).unwrap();
+        let originals=state.tracks.clone();
+        assert!(matches!(desktop_map_vertices::VertexMoveBatch::new(&state.tracks,HashSet::from([1,2]),
+            &state.selection,VertexRef::from((1,0,0)),false,|id|id==2),Err(ProtectedTrack)));
+        let flags=desktop_session::ViewFlags {grid:true,utm:false,labels:true,wiki:true, area_labels: true,dem:false,dark:false};
+        let mut metadata=desktop_session::snapshot(&state,default_camera(),flags,None,None).unwrap();
+        metadata.sync_track_slots.insert(2,0);state.session_metadata=Some(metadata);
+        assert!(matches!(state.apply_vertex_move(&batch,(0.00001,0.0)),Err(ProtectedTrack)));
+        assert!(state.tracks.iter().zip(&originals).all(|(a,b)|Arc::ptr_eq(a,b)));
+        // Even a changed selection must not mask a managed source.
+        state.selection.points.insert((1,0,1));
+        assert!(matches!(state.apply_vertex_move(&batch,(0.00001,0.0)),Err(ProtectedTrack)));
+        state.session_metadata=None;
+        assert!(matches!(state.apply_vertex_move(&batch,(0.00001,0.0)),Err(InvalidSelection)));
+        state.selection.points.remove(&(1,0,1));
+        assert!(matches!(state.apply_vertex_move(&batch,(1.0,0.0)),Err(InvalidSelection)));
+        assert!(state.tracks.iter().zip(&originals).all(|(a,b)|Arc::ptr_eq(a,b)));
+        Arc::make_mut(&mut state.tracks[1]).name="changed".into();
+        assert!(matches!(state.apply_vertex_move(&batch,(0.00001,0.0)),Err(StaleGeometry)));
+        // A replaced secondary source takes precedence over stale selection,
+        // just as it does for the single-source transaction.
+        state.selection.points.insert((1,0,1));
+        let changed=state.tracks.clone();
+        let selected=state.selection.points.clone();
+        assert!(matches!(state.apply_vertex_move(&batch,(0.00001,0.0)),Err(StaleGeometry)));
+        assert!(state.tracks.iter().zip(&changed).all(|(a,b)|Arc::ptr_eq(a,b)));
+        assert!(Arc::ptr_eq(&state.tracks[0],&originals[0]));
+        assert_eq!(state.selection.points,selected);
         assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
     }
 
@@ -4563,7 +7075,7 @@ mod tests {
         let mut state = PreviewState::default();
         state.waypoints = vec![make_point(5, source.clone()), make_point(7, source)];
         state.waypoint_centers = vec![Some((0.2,0.3)), Some((0.4,0.5))];
-        let flags = desktop_session::ViewFlags { grid: true, utm: false, labels: true, wiki: true, dem: false, dark: false };
+        let flags = desktop_session::ViewFlags { grid: true, utm: false, labels: true, wiki: true, area_labels: true, dem: false, dark: false };
         let mut metadata = desktop_session::snapshot(&state, default_camera(), flags, None, None).unwrap();
         metadata.sync_waypoint_slots.insert(7, 1);
         state.session_metadata = Some(metadata);
@@ -4744,11 +7256,11 @@ mod tests {
         assert_eq!(state.selection.waypoints, HashSet::from([5]));
         // Ctrl+A ignores the name filter and replaces hidden selections.
         state.tracks_query = "no matches".into();
-        state.select_all_or_clear(true);
+        assert!(state.select_all_or_clear(true, false));
         assert_eq!(state.selection.tracks, state.tracks.iter().filter(|t| t.visible).map(|t| t.id).collect::<HashSet<_>>());
         assert_eq!(state.selection.waypoints, state.waypoints.iter().filter(|w| w.visible).map(|w| w.id).collect::<HashSet<_>>());
         assert_eq!((state.last_track_clicked, state.last_waypoint_clicked), (None, None));
-        state.select_all_or_clear(false);
+        assert!(state.select_all_or_clear(false, false));
         assert!(state.selection.tracks.is_empty() && state.selection.waypoints.is_empty());
         state.tracks_query.clear();
         // Toggle a hidden track and point, then all points (including those
@@ -4773,7 +7285,7 @@ mod tests {
         // and must not overwrite the source when saving a different file.
         let copy = temp.path().join("copy.foxy");
         let flags = desktop_session::ViewFlags { grid: true, utm: false, labels: true,
-            wiki: true, dem: false, dark: false };
+            wiki: true, area_labels: true, dem: false, dark: false };
         let saved = desktop_session::snapshot(&state, preview.camera.unwrap(), flags, None, None).unwrap();
         write_session_to(&saved, &copy).unwrap();
         let reloaded = load_session_from(&copy).unwrap();

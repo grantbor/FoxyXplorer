@@ -5,7 +5,10 @@ use crate::selection::Selection;
 use std::{ops::Range, sync::Arc};
 
 mod edit;
-pub use edit::{prepare_tracklist_edit, tracklist_edit_availability, PreparedTrackListEdit, TrackListEditAvailability, TrackListEditCommand, TrackListEditError};
+pub use edit::{prepare_tracklist_edit, prepare_track_point_edit, tracklist_edit_availability, PreparedTrackListEdit, TrackListEditAvailability, TrackListEditCommand, TrackListEditError};
+
+mod move_vertices;
+pub use move_vertices::VertexMove;
 
 mod selection;
 pub use selection::{TrackListAction, TrackListSelection, TrackListUpdate};

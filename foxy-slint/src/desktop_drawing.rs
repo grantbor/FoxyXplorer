@@ -57,6 +57,18 @@ impl Draft {
     }
 }
 
+pub(crate) fn label_model(labels:Vec<drawing::DraftLabel>)->slint::ModelRc<DesktopDraftLabel> {
+    let rows=labels.into_iter().map(|l|DesktopDraftLabel {left:l.left as f32,top:l.top as f32,
+        label_width:l.width as f32,label_height:l.height as f32,text:l.text.into(),total:l.total}).collect::<Vec<_>>();
+    Rc::new(VecModel::from(rows)).into()
+}
+
+pub(crate) fn clear_vertex_move(ui:&DesktopWindow) {
+    ui.set_vertex_move_line("".into()); ui.set_vertex_move_markers("".into());
+    ui.set_vertex_move_measurement_line("".into());
+    ui.set_vertex_move_labels(label_model(Vec::new()));
+}
+
 #[derive(Default)]
 pub(crate) struct Layer {
     previous: Option<(usize,Viewport,Camera,Option<Point>,bool,bool)>,
@@ -88,10 +100,8 @@ impl Layer {
         ui.set_draw_color(Color::from_rgb_u8(draft.color[0],draft.color[1],draft.color[2]));
         ui.set_draw_line(frame.line.into()); ui.set_draw_pending(frame.pending.into());
         let markers=frame.markers.into_iter().map(|(x,y)|DesktopDraftMarker {x:x as f32,y:y as f32}).collect::<Vec<_>>();
-        let labels=frame.labels.into_iter().map(|l|DesktopDraftLabel {left:l.left as f32,top:l.top as f32,
-            label_width:l.width as f32,label_height:l.height as f32,text:l.text.into(),total:l.total}).collect::<Vec<_>>();
         ui.set_draw_markers(Rc::new(VecModel::from(markers)).into());
-        ui.set_draw_labels(Rc::new(VecModel::from(labels)).into());
+        ui.set_draw_labels(label_model(frame.labels));
         ui.set_draw_active(true);
     }
 }

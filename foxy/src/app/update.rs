@@ -1779,24 +1779,12 @@ impl App {
             self.status = t!("area_done").into();
             return;
         }
-        let (name, color, undo_label) = match &kind {
-            domain::AreaKind::Circle { .. } => (crate::tf!("msg_0633", id = self.next_id),
-                [0x2a, 0x7f, 0xff], t!("msg_0632")),
-            domain::AreaKind::Polygon => (crate::tf!("area_polygon_name", id = self.next_id),
-                [255, 140, 0], t!("area_create_polygon")),
+        let (name, undo_label) = match &kind {
+            domain::AreaKind::Circle { .. } => (crate::tf!("msg_0633", id = self.next_id), t!("msg_0632")),
+            domain::AreaKind::Polygon => (crate::tf!("area_polygon_name", id = self.next_id), t!("area_create_polygon")),
         };
         self.push_undo(undo_label);
-        let mut track = domain::Track {
-            id: self.next_id,
-            name: name.clone(), color, visible: true, segments: Default::default(),
-            source: domain::FileSource::New,
-            props: domain::TrackProps { description: name, line_color: color,
-                poly_type: domain::PolyType::Polygon,
-                fill_color: color, fill_type: domain::FillType::Diagonal1,
-                ..Default::default() },
-            area: None, needs_simplification: false, cached_points: 0, cached_distance_m: 0.0,
-        };
-        crate::area::install_geometry(&mut track, kind, ring);
+        let track = foxy_core::domain::new_area_track(self.next_id, name, kind, ring);
         let id = track.id;
         self.next_id += 1;
         self.tracks.push(Arc::new(track));
@@ -4146,110 +4134,42 @@ impl App {
                 self.status = format!("{} {} {})", t!("msg_0231"), self.simplify_tolerance, t!("msg_0221"));
             }
             Message::MergeTracks => {
-                // Нужно минимум 2 выделенных трека
                 if self.selection.tracks.len() < 2 { return; }
-
-                // «Первый» = самый верхний в списке (порядок `self.tracks`).
-                // HashSet не хранит порядок, поэтому ориентируемся на позицию в UI.
-                let Some(target_id) = self.tracks.iter()
-                    .find(|t| self.selection.tracks.contains(&t.id))
-                    .map(|t| t.id)
-                else { return };
-
+                // List order, not HashSet order, defines the first source.
+                let selected: Vec<_> = self.tracks.iter()
+                    .filter(|t| self.selection.tracks.contains(&t.id)).collect();
+                if selected.len() != self.selection.tracks.len()
+                    || selected.iter().any(|t| self.sync_track_slots.contains_key(&t.id)) { return; }
+                let Some(merged) = domain::merge_tracks_in_order(selected.iter().map(|t| t.as_ref())) else { return; };
+                let count = selected.len();
+                let target_id = merged.id;
                 self.push_undo(t!("msg_0047"));
-
-                // Собираем сегменты и id остальных выделенных в порядке списка
-                let mut extra_segments: Vec<domain::TrackSegment> = Vec::new();
-                let mut other_ids: Vec<u64> = Vec::new();
-                let mut needs_simplification = false;
-                for t in &self.tracks {
-                    if t.id == target_id { continue; }
-                    if !self.selection.tracks.contains(&t.id) { continue; }
-                    for seg in &t.segments {
-                        extra_segments.push(domain::TrackSegment { points: seg.points.clone() });
-                    }
-                    needs_simplification |= t.needs_simplification;
-                    other_ids.push(t.id);
+                self.tracks.retain(|t| t.id == target_id || !self.selection.tracks.contains(&t.id));
+                if let Some(target) = self.tracks.iter_mut().find(|t| t.id == target_id) {
+                    *target = Arc::new(merged);
                 }
-
-                if extra_segments.is_empty() && other_ids.is_empty() {
-                    // Защита: если выделены только id, которых нет в списке
-                    return;
-                }
-
-                // Дописываем сегменты в целевой трек, помечаем как New
-                if let Some(t_mut) = self.tracks.iter_mut().find(|t| t.id == target_id) {
-                    let t_m = Arc::make_mut(t_mut);
-                    for seg in extra_segments {
-                        t_m.segments.push(seg);
-                    }
-                    // После объединения источник-файл больше не соответствует содержимому
-                    t_m.source = domain::FileSource::New;
-                    t_m.needs_simplification |= needs_simplification;
-                    domain::recompute_track_stats(t_m);
-                }
-
-                // Удаляем остальные
-                self.tracks.retain(|t| !other_ids.contains(&t.id));
-
-                // Выделение — только целевой трек
+                let affected = &self.selection.tracks;
+                self.selection.points.retain(|(id, _, _)| !affected.contains(id));
                 self.selection.tracks.clear();
                 self.selection.tracks.insert(target_id);
-
                 self.tracks_cache.clear();
-                self.status = format!("{} {}", t!("msg_0232"), other_ids.len() + 1);
+                self.status = format!("{} {}", t!("msg_0232"), count);
             }
-            
+
             Message::SplitTrackBySegments => {
-                // Только для одного выделенного трека с >1 сегментов.
                 if self.selection.tracks.len() != 1 { return; }
                 let id = *self.selection.tracks.iter().next().unwrap();
-
-                let Some(track_arc) = self.tracks.iter().find(|t| t.id == id).cloned() else { return };
-                let track = track_arc.as_ref();
-                let n_segments = track.segments.len();
-                if n_segments <= 1 { return; }
-
+                let Some(pos) = self.tracks.iter().position(|t| t.id == id) else { return; };
+                if self.sync_track_slots.contains_key(&id) { return; }
+                let next = self.sync_track_slots.keys().chain(self.sync_waypoint_slots.keys()).copied().max()
+                    .map_or(self.next_id, |id| self.next_id.max(id.saturating_add(1)));
+                let Some((first_new_id, _)) = next_object_id(next, &self.tracks, &self.waypoints) else { return; };
+                let Some((parts, next)) = domain::split_track_by_segments(&self.tracks[pos], first_new_id) else { return; };
+                let n_segments = parts.len();
                 self.push_undo(t!("msg_0048"));
-
-                let original_name = track.name.clone();
-                let color = track.color;
-                let visible = track.visible;
-                let base_props = track.props.clone();
-                let segments: Vec<_> = track.segments.to_vec();
-                let pos = self.tracks.iter().position(|t| t.id == id).unwrap();
-
-                let mut new_tracks: Vec<Arc<domain::Track>> = Vec::new();
-                for (i, seg) in segments.into_iter().enumerate() {
-                    let new_name = format!("{}_Segment_{}", original_name, i + 1);
-                    let mut new_props = base_props.clone();
-                    new_props.description = new_name.clone();
-
-                    // Первый сегмент сохраняет исходный id (rename), остальные — новые.
-                    // Source = New для всех: файл-источник больше не соответствует ни
-                    // одному треку после разбиения. Save As — правильный путь.
-                    let mut nt = domain::Track {
-                        id: if i == 0 { id } else { self.next_id },
-                        name: new_name,
-                        color,
-                        visible,
-                        segments: vec![seg].into(),
-                        source: domain::FileSource::New,
-                        props: new_props,
-                        area: None, needs_simplification: track.needs_simplification, cached_points: 0,
-                        cached_distance_m: 0.0,
-                    };
-                    if i != 0 { self.next_id += 1; }
-                    domain::recompute_track_stats(&mut nt);
-                    new_tracks.push(Arc::new(nt));
-                }
-
-                // Вставляем разбиение на место оригинала, порядок сохраняется.
-                self.tracks.remove(pos);
-                for (i, t) in new_tracks.into_iter().enumerate() {
-                    self.tracks.insert(pos + i, t);
-                }
-
+                drop(self.tracks.splice(pos..=pos, parts.into_iter().map(Arc::new)));
+                self.next_id = next;
+                self.selection.points.retain(|&(track, _, _)| track != id);
                 self.selection.tracks.clear();
                 self.tracks_cache.clear();
                 self.status = format!("{} {} {}", t!("msg_0233"), n_segments, t!("msg_0234"));
@@ -4377,54 +4297,23 @@ impl App {
                 self.update_tracks(Message::FitTrackToScreen);
             }
             Message::SplitTrackAt(id, seg_idx, pt_idx) => {
-                self.push_undo(t!("msg_0053"));
-
-                let Some(track_arc) = self.tracks.iter().find(|t| t.id == id).cloned() else { return };
-                let track = track_arc.as_ref();
-
-                // Собираем плоский список точек
-                let mut all_points: Vec<domain::TrackPoint> = Vec::new();
-                for seg in &track.segments {
-                    all_points.extend(seg.points.iter().cloned());
-                }
-
-                // Глобальный индекс
-                let mut global_idx = 0;
-                for s in 0..seg_idx {
-                    global_idx += track.segments[s].points.len();
-                }
-                global_idx += pt_idx;
-
-                if global_idx == 0 || global_idx >= all_points.len() - 1 { return; }
-
-                let part1: Vec<_> = all_points[..=global_idx].to_vec();
-                let part2: Vec<_> = all_points[global_idx..].to_vec();
-
+                let Some(pos) = self.tracks.iter().position(|t| t.id == id) else { return; };
+                if self.sync_track_slots.contains_key(&id) { return; }
+                let next = self.sync_track_slots.keys().chain(self.sync_waypoint_slots.keys()).copied().max()
+                    .map_or(self.next_id, |id| self.next_id.max(id.saturating_add(1)));
+                let Some((new_id, _)) = next_object_id(next, &self.tracks, &self.waypoints) else { return; };
+                let track = &self.tracks[pos];
                 let new_name = crate::tf!("msg_0387", name = track.name);
-                let new_color = track.color;
-                let new_props = track.props.clone();
-
-                if let Some(t_mut) = self.tracks.iter_mut().find(|t| t.id == id) {
-                    let t = Arc::make_mut(t_mut);
-                    t.segments = vec![domain::TrackSegment { points: part1 }].into();
-                    domain::recompute_track_stats(t);
+                let Some((first, second, next)) = domain::split_track_at_vertex(track, seg_idx, pt_idx, new_id, new_name)
+                    else { return; };
+                self.push_undo(t!("msg_0053"));
+                self.tracks[pos] = Arc::new(first);
+                self.tracks.push(Arc::new(second));
+                self.next_id = next;
+                self.clear_track_point_selection(id);
+                if matches!(&self.modal, Some(Modal::TrackList(state)) if state.track_id == id) {
+                    self.modal = None;
                 }
-
-                let mut new_track = domain::Track {
-                    id: self.next_id,
-                    name: new_name,
-                    color: new_color,
-                    visible: true,
-                    segments: vec![domain::TrackSegment { points: part2 }].into(),
-                    source: domain::FileSource::New,
-                    props: new_props,
-                    area: None, needs_simplification: track.needs_simplification, cached_points: 0,
-                    cached_distance_m: 0.0,
-                };
-                domain::recompute_track_stats(&mut new_track);
-                self.next_id += 1;
-                self.tracks.push(Arc::new(new_track));
-
                 self.tracks_cache.clear();
                 self.status = t!("msg_0054").into();
             }
