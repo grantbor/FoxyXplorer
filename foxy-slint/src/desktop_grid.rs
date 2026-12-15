@@ -198,6 +198,12 @@ impl GridDisplay {
         self.current().and_then(|g| g.source.as_ref())
     }
 
+    /// FTP must compare the newly opened kit, not an embedded grid retained
+    /// from the current portable session when the kit has no grid of its own.
+    pub(crate) fn kit_grid(&self) -> Option<&grid::Grid> {
+        self.kit.as_ref().and_then(|g| g.source.as_ref())
+    }
+
     /// Same reverse paint order, marker radius and label bounds as the
     /// visible GPX grid. Return original coordinates, not rounded SVG pixels.
     pub(crate) fn context_grid(&self, v:Viewport, c:Camera, pointer:XY, names:bool) -> Option<WikiPoint> {
@@ -433,6 +439,37 @@ mod tests {
         assert_eq!(labels[0].text.as_str(),"A1");
         assert!((labels[0].left-406.0).abs()<0.01);
         assert!((labels[0].top-275.0).abs()<0.01);
+    }
+
+    #[test]
+    fn explicit_session_clear_retires_both_kit_and_embedded_overlays() {
+        let kit = grid::Grid { nodes: vec![grid::Node { name: "kit".into(), lat: 55.0, lon: 83.0 }] };
+        let embedded = grid::Grid { nodes: vec![grid::Node { name: "embedded".into(), lat: 56.0, lon: 84.0 }] };
+        let wiki = vec![WikiPoint { name: "old wiki".into(), lat: 55.0, lon: 83.0 }];
+        let mut display = GridDisplay::default();
+        display.set_kit(Some((kit, Vec::new())), wiki.clone());
+        display.set_session(Some(KitOverlays::capture(Some(&embedded), &[], &wiki)));
+        assert!(display.kit_grid().is_some() && display.import_grid().is_some());
+        display.set_session(None);
+        display.restore_kit(None);
+        assert!(display.kit_grid().is_none() && display.import_grid().is_none());
+        assert!(display.wiki.session_points().is_empty());
+        assert!(display.wiki.kit_points().is_empty());
+        assert!(display.session_overlays().is_none());
+    }
+
+    #[test]
+    fn ftp_reference_grid_is_from_kit_not_embedded_session() {
+        let old = grid::Grid { nodes: vec![grid::Node { name: "old".into(), lat: 55.0, lon: 83.0 }] };
+        let new = grid::Grid { nodes: vec![grid::Node { name: "new".into(), lat: 56.0, lon: 84.0 }] };
+        let mut display = GridDisplay::default();
+        display.set_session(Some(KitOverlays::capture(Some(&old), &[], &[])));
+        display.set_kit(None, vec![]);
+        assert_eq!(display.import_grid().unwrap().nodes, old.nodes);
+        assert!(display.kit_grid().is_none());
+        display.set_kit(Some((new.clone(), Vec::new())), vec![]);
+        assert_eq!(display.kit_grid().unwrap().nodes, new.nodes);
+        assert_eq!(display.import_grid().unwrap().nodes, new.nodes);
     }
 
     #[test]

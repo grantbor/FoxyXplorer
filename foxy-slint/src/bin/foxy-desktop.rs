@@ -43,6 +43,8 @@ mod desktop_autosave;
 mod desktop_maps;
 #[path = "../desktop_kit_download.rs"]
 mod desktop_kit_download;
+#[path = "../desktop_ftp.rs"]
+mod desktop_ftp;
 #[path = "../desktop_properties.rs"]
 mod desktop_properties;
 #[path = "../desktop_drawing.rs"]
@@ -227,6 +229,7 @@ fn capture_preferences(ui: &DesktopWindow, normal: (f32, f32), maximized: bool) 
 struct Options {
     cache: Option<PathBuf>,
     session: Option<PathBuf>,
+    simulated_kit: Option<PathBuf>,
     help: bool,
     img_perf: bool,
     autosave_test: bool,
@@ -264,13 +267,17 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
             Some("--session") if opts.session.is_none() => {
                 opts.session = Some(args.next().filter(|x| !x.is_empty()).ok_or("--session requires a file")?.into());
             }
+            Some("--simulate-kit") if opts.simulated_kit.is_none() => {
+                opts.simulated_kit = Some(args.next().filter(|x| !x.is_empty() && !x.to_string_lossy().starts_with("--"))
+                    .ok_or("--simulate-kit requires a local kit directory")?.into());
+            }
             _ => return Err(format!("unknown or repeated argument: {}", arg.to_string_lossy())),
         }
     }
     if opts.tracklist_fixture.is_some() && opts.tracklist_bench.is_none() {
         return Err("--tracklist-fixture requires --tracklist-bench".into());
     }
-    if opts.tracklist_bench.is_some() && (opts.cache.is_some() || opts.session.is_some()
+    if opts.tracklist_bench.is_some() && (opts.cache.is_some() || opts.session.is_some() || opts.simulated_kit.is_some()
         || opts.img_perf || opts.img_timer_camera || opts.autosave_test || opts.cleanup_diagnostics) {
         return Err("--tracklist-bench cannot be combined with desktop/session options".into());
     }
@@ -567,6 +574,30 @@ impl PreviewState {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.undo_storage = UndoStorage::default();
+    }
+
+    /// Explicit new workspace, not a kit switch and not an undoable deletion.
+    /// Keep the attached Slint models and monotonic vertex/table revisions;
+    /// callbacks from the old workspace must not target a reused object ID.
+    fn clear_session_data(&mut self) {
+        self.tracklist.close();
+        self.map_vertices.clear();
+        self.waypoint_labels.clear();
+        self.selection_layer.clear();
+        self.vertex_layer.clear();
+        *self = Self {
+            cleanup_diagnostics: self.cleanup_diagnostics,
+            track_rows: self.track_rows.clone(),
+            waypoint_rows: self.waypoint_rows.clone(),
+            tracklist: std::mem::take(&mut self.tracklist),
+            map_vertices: std::mem::take(&mut self.map_vertices),
+            waypoint_labels: std::mem::take(&mut self.waypoint_labels),
+            selection_layer: std::mem::take(&mut self.selection_layer),
+            vertex_layer: std::mem::take(&mut self.vertex_layer),
+            ..Default::default()
+        };
+        self.track_rows.set_vec(Vec::new());
+        self.waypoint_rows.set_vec(Vec::new());
     }
 
     fn history_step(&mut self, redo: bool) -> io::Result<Option<String>> {
@@ -2310,7 +2341,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D7a.2\n--cleanup    read-only expert inspection (experimental)\n--tracklist-bench N    headless TrackList benchmark (3..1000000 points)\n--tracklist-fixture DIR    optionally write a synthetic tracklist.foxy into a NEW directory; requires --tracklist-bench\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Interactive map editing, track/waypoint/Area creation and editing, TrackList, and global Undo/Redo are available. HTTPS map kit download is available; FTP kit retrieval, live FoxySync, FoxyDrop and FoxyUpload are not yet migrated.");
+        println!("FoxyXplorer Desktop D7a.3.2b\n--simulate-kit DIR    local download simulation; no HTTPS; FTP remains explicit\n--cleanup    read-only expert inspection (experimental)\n--tracklist-bench N    headless TrackList benchmark (3..1000000 points)\n--tracklist-fixture DIR    optionally write a synthetic tracklist.foxy into a NEW directory; requires --tracklist-bench\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Interactive map editing, track/waypoint/Area creation and editing, TrackList, and global Undo/Redo are available. HTTPS map kit download and opt-in FTP preflight are available; confirmed FTP kit retrieval, live FoxySync, FoxyDrop and FoxyUpload are not yet migrated.");
         return Ok(());
     }
     if let Some(count) = opts.tracklist_bench {
@@ -2360,7 +2391,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let search_display = Rc::new(RefCell::new(desktop_search::SearchDisplay::default()));
     let importer = Rc::new(RefCell::new(ImportDisplay::default()));
     let exporter = Rc::new(RefCell::new(ExportDisplay::default()));
-    let kit_download = Rc::new(RefCell::new(desktop_kit_download::DownloadDisplay::default()));
+    let simulated_kit = opts.simulated_kit.map(|path| std::path::absolute(path)).transpose()?;
+    ui.set_kit_download_simulated(simulated_kit.is_some());
+    if simulated_kit.is_some() { println!("[desktop-kit] simulation enabled (HTTPS disabled for kit downloads)"); }
+    let kit_download = Rc::new(RefCell::new(desktop_kit_download::DownloadDisplay::new(simulated_kit)));
     let export_kit = Rc::new(RefCell::new(None::<PathBuf>));
     grids.borrow().attach(&ui);
     {
@@ -2586,9 +2620,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let export_kit = export_kit.clone();
         let search = search_display.clone();
         let autosave = autosave.clone();
-        Rc::new(move |ui: &DesktopWindow, path: &Path| -> io::Result<()> {
+        Rc::new(move |ui: &DesktopWindow, path: &Path, downloaded: bool| -> io::Result<()> {
             let path = std::path::absolute(path)?;
-            let kit = PreparedKit::read(&path)?;
+            let kit = if downloaded { PreparedKit::read_downloaded(&path)? } else { PreparedKit::read(&path)? };
             search.borrow_mut().reset_source(ui);
             let fit = kit.install(ui, &path, &mut local_cache.borrow_mut(), &mut grids.borrow_mut(), None);
             if let Some(next) = fit { initial.set(next); camera.set(next); }
@@ -2614,7 +2648,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .set_title(if ui.get_english() { "Open map kit (read-only)" } else { "Открыть комплект (только чтение)" });
             if let Some(dir) = last_dir.borrow().as_ref() { dialog = dialog.set_directory(dir); }
             let Some(path) = dialog.pick_folder() else { return };
-            if let Err(error) = install_kit(&ui, &path) {
+            if let Err(error) = install_kit(&ui, &path, false) {
                 eprintln!("[desktop-ozf] cannot open {}: {error}", path.display());
                 ui.set_kit_error(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().as_ref().into());
             }
@@ -2683,12 +2717,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let download = kit_download.clone();
         let weak = ui.as_weak();
+        ui.on_kit_download_ftp_settings(move || {
+            if let Some(ui) = weak.upgrade() {
+                if !NativeDialogGuard::active() { download.borrow_mut().edit_profile(&ui); }
+            }
+        });
+    }
+    {
+        let download = kit_download.clone();
+        let weak = ui.as_weak();
+        ui.on_kit_download_ftp_save(move || {
+            if let Some(ui) = weak.upgrade() {
+                if !NativeDialogGuard::active() { download.borrow_mut().save_profile(&ui); }
+            }
+        });
+    }
+    {
+        let download = kit_download.clone();
+        let current_kit = export_kit.clone();
+        let grids = grids.clone();
+        let weak = ui.as_weak();
+        ui.on_kit_download_ftp_fetch(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if NativeDialogGuard::active() || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            download.borrow_mut().start_ftp_fetch(&ui, current_kit.borrow().as_deref(), grids.borrow().kit_grid());
+        });
+    }
+    {
+        let download = kit_download.clone();
+        let current_kit = export_kit.clone();
+        let grids = grids.clone();
+        let importer = importer.clone();
+        let weak = ui.as_weak();
+        ui.on_kit_download_ftp_import(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if NativeDialogGuard::active() || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            let paths = download.borrow_mut().take_ftp_import(&ui, current_kit.borrow().as_deref());
+            if let Some(paths) = paths {
+                // The normal importer owns parsing, duplicate resolution,
+                // protected-object checks, live IDs, history and publishing.
+                importer.borrow_mut().start(&ui, paths, grids.borrow().import_grid());
+            }
+        });
+    }
+    {
+        let download = kit_download.clone();
+        let grids = grids.clone();
+        let weak = ui.as_weak();
         ui.on_kit_download_install(move || {
             let Some(ui) = weak.upgrade() else { return; };
             let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let Some(path) = download.borrow().open_path() else { return; };
-            match desktop_kit_download::prepare_open(&path).and_then(|_| install_kit(&ui, &path)) {
-                Ok(()) => download.borrow_mut().close(&ui),
+            match desktop_kit_download::prepare_open(&path).and_then(|_| install_kit(&ui, &path, true)) {
+                Ok(()) => {
+                    // Do not mistake retained portable session overlays for
+                    // the newly installed kit's own reference grid.
+                    let local_grid = grids.borrow().kit_grid().cloned();
+                    download.borrow_mut().after_open(&ui, &path, local_grid);
+                }
                 Err(error) => ui.set_kit_download_detail(format!("{}: {error}", if ui.get_english() { "Cannot open the downloaded kit" } else { "Не удалось открыть скачанный комплект" }).into()),
             }
         });
@@ -4378,6 +4464,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let exporter = exporter.clone();
+        let export_kit = export_kit.clone();
         let weak = ui.as_weak();
         ui.on_export_write(move || {
             let Some(ui) = weak.upgrade().filter(|ui| ui.get_export_stage() == 1) else { return };
@@ -4549,6 +4636,100 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_wm_open(move || wm.borrow().open_url());
     }
     ui.on_refresh_tiles({ let refresh = refresh.clone(); move || refresh.set(true) });
+
+    // Clear is deliberately independent of opening/downloading a kit. Never
+    // dispatch this callback from those paths or remove a user's source files.
+    {
+        let weak = ui.as_weak();
+        let state = preview_state.clone();
+        let grids = grids.clone();
+        let local_cache = local_cache.clone();
+        let export_kit = export_kit.clone();
+        let garmin_cache = garmin_cache.clone();
+        let camera = camera.clone();
+        let initial = initial.clone();
+        let search = search_display.clone();
+        let inspection = inspection.clone();
+        let capture_session = capture_session.clone();
+        let autosave = autosave.clone();
+        let vertex_gesture = vertex_gesture.clone();
+        let vertex_drag = vertex_drag.clone();
+        ui.on_clear_session(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if tracklist_busy(&ui) || state.borrow().track_save.is_some() { return; }
+            let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
+            let english = ui.get_english();
+            let parent = ui.window().window_handle();
+            let answer = rfd::MessageDialog::new().set_parent(&parent)
+                .set_title(if english { "Clear session?" } else { "Очистить сессию?" })
+                .set_description(if english {
+                    "Clear all objects, kit maps, reference grid and Undo/Redo history? Unsaved session changes will be lost. Source files and separately saved sessions will not be deleted. This cannot be undone."
+                } else {
+                    "Очистить все объекты, карты комплекта, сетку привязки и историю Undo/Redo? Несохранённые изменения сессии будут потеряны. Исходные файлы и отдельно сохранённые сессии останутся на диске. Отменить очистку нельзя."
+                })
+                .set_level(rfd::MessageLevel::Warning)
+                .set_buttons(rfd::MessageButtons::OkCancel).show();
+            if answer != rfd::MessageDialogResult::Ok { return; }
+
+            vertex_gesture.set(None);
+            vertex_drag.borrow_mut().take();
+            desktop_drawing::clear_vertex_move(&ui);
+            inspection.borrow_mut().close(&ui);
+            search.borrow_mut().reset_source(&ui);
+            ui.set_search_query("".into());
+            {
+                let mut state = state.borrow_mut();
+                state.drawing_layer.clear(&ui);
+                state.area_layer.clear(&ui);
+                state.clear_session_data();
+                state.replace_overlay(&ui, geometry::Geometry::from_session_objects(&[], &[]));
+            }
+            ui.set_map_context_open(false);
+            ui.set_map_tool(0);
+            ui.set_tracks_query("".into());
+            ui.set_waypoints_query("".into());
+            {
+                let state = state.borrow();
+                state.publish_list(&ui, true);
+                state.publish_list(&ui, false);
+                state.publish_tracklist_edit_controls(&ui);
+            }
+            // Forget both embedded and kit overlays. The shared kit restore
+            // also drops the old map cache and export/import destination.
+            grids.borrow_mut().set_session(None);
+            restore_session_kit(&ui, &state.borrow(), &mut local_cache.borrow_mut(),
+                &mut grids.borrow_mut(), &mut export_kit.borrow_mut());
+            // Preserve the configured regional map and chosen XYZ provider.
+            // Do not turn on network access just because a session was cleared.
+            let use_img = {
+                let cache = garmin_cache.borrow();
+                cache.preferred_path().is_some() && !cache.unavailable()
+            };
+            ui.set_garmin_active(use_img);
+            let next = default_camera();
+            initial.set(next);
+            camera.set(next);
+            ui.set_session_name("".into());
+            ui.set_session_camera(false);
+            ui.set_session_error("".into());
+            ui.set_import_status("".into());
+            ui.set_export_status("".into());
+            ui.set_object_action_status("".into());
+            ui.set_import_dirty(false);
+            // Replace only the internal recovery checkpoint. Serialize after
+            // clearing metadata and the kit, and join any older writer first.
+            // Portable files, recovery backups and disk caches are untouched.
+            let maps = MapPreferences::capture(&ui, &garmin_cache.borrow());
+            let result = autosave.borrow_mut().flush(&ui, capture_session(&ui, true), maps);
+            if result.is_err() { autosave.borrow_mut().request_soon(); }
+            ui.set_session_save_status(match (result.is_ok(), english) {
+                (true, true) => "Session cleared",
+                (true, false) => "Сессия очищена",
+                (false, true) => "Session cleared in memory; autosave failed",
+                (false, false) => "Сессия очищена в памяти; ошибка автосохранения",
+            }.into());
+        });
+    }
 
     // Save the real geometry while the window still exists, not after hide().
     let normal_size = Rc::new(Cell::new((prefs.window_width, prefs.window_height)));
@@ -4859,6 +5040,75 @@ mod tests {
         state.track_centers = vec![None; 2];
         state.next_id = 3;
         state
+    }
+
+    #[test]
+    fn clear_session_retires_objects_metadata_history_and_old_checkpoint() {
+        use foxy_core::session::{Autosave, SessionPaths};
+        let dir = tempfile::tempdir().unwrap();
+        let kit = dir.path().join("kit");
+        std::fs::create_dir(&kit).unwrap();
+        let source = kit.join("original.plt");
+        std::fs::write(&source, b"original source").unwrap();
+        let portable = dir.path().join("named.foxy");
+        let mut state = history_fixture();
+        state.cleanup_diagnostics = true;
+        Arc::make_mut(&mut state.tracks[0]).source = FileSource::File { path: source.clone(), read_only: false };
+        state.waypoints.push(Arc::new(new_user_waypoint(3, "Point".into(), 83.0, 55.0)));
+        state.waypoint_centers.push(Some((55.0, 83.0)));
+        state.next_id = 4;
+        state.session_path = Some(portable.clone());
+        state.selection.tracks.insert(1);
+        state.selection.waypoints.insert(3);
+        state.selection.points.insert((1, 0, 0));
+        state.tracks_query = "old tracks".into();
+        state.waypoints_query = "old points".into();
+        state.drawing = Some(desktop_drawing::Draft::new(None));
+        state.polygon_draft.push((83.0, 55.0));
+        state.record_history(state.history_snapshot("import"));
+        let flags = desktop_session::ViewFlags { grid: true, utm: false, labels: true,
+            wiki: true, area_labels: true, dem: false, dark: true };
+        let mut old = desktop_session::local_snapshot(&state, default_camera(), flags, None,
+            Some((&kit, 0))).unwrap();
+        old.ftp_remote_folder = "old-remote".into();
+        old.foxydrop_folder = "old-drop".into();
+        old.sync_track_slots.insert(77, 3);
+        write_session_to(&old, &portable).unwrap();
+        let portable_bytes = std::fs::read(&portable).unwrap();
+        state.session_metadata = Some(old.clone());
+        let paths = SessionPaths::new(dir.path());
+        let saver = Autosave::new(paths.clone());
+        saver.run(saver.begin(), old.clone(), true).unwrap().1.unwrap();
+        let stale_generation = saver.begin();
+        let track_rows = state.track_rows.clone();
+        let waypoint_rows = state.waypoint_rows.clone();
+        state.clear_session_data();
+        assert!(Rc::ptr_eq(&state.track_rows, &track_rows));
+        assert!(Rc::ptr_eq(&state.waypoint_rows, &waypoint_rows));
+        assert!(state.cleanup_diagnostics);
+        assert!(state.tracks.is_empty() && state.waypoints.is_empty());
+        assert!(state.track_centers.is_empty() && state.waypoint_centers.is_empty());
+        assert!(state.selection.tracks.is_empty() && state.selection.waypoints.is_empty() && state.selection.points.is_empty());
+        assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
+        assert!(state.history_step(false).unwrap().is_none());
+        assert!(state.session_path.is_none() && state.session_metadata.is_none());
+        assert!(state.drawing.is_none() && state.polygon_draft.is_empty());
+        assert!(state.tracks_query.is_empty() && state.waypoints_query.is_empty());
+        assert_eq!(state.local_id_floor(), 0);
+        let fresh = desktop_session::local_snapshot(&state, default_camera(), flags, None, None).unwrap();
+        assert!(fresh.last_kit.is_none() && fresh.last_session_file.is_none());
+        assert!(fresh.ftp_remote_folder.is_empty() && fresh.foxydrop_folder.is_empty());
+        assert!(fresh.sync_track_slots.is_empty() && fresh.sync_waypoint_slots.is_empty());
+        assert_eq!(fresh.kit_overlays, Some(KitOverlays::capture(None, &[], &[])));
+        saver.run(saver.begin(), fresh, true).unwrap().1.unwrap();
+        assert!(saver.run(stale_generation, old, true).is_none());
+        let (recovered, issue) = paths.load_session();
+        assert!(issue.is_none());
+        let recovered = recovered.unwrap();
+        assert!(recovered.tracks.is_empty() && recovered.waypoints.is_empty());
+        assert!(recovered.last_kit.is_none() && recovered.last_session_file.is_none());
+        assert_eq!(std::fs::read(&portable).unwrap(), portable_bytes);
+        assert_eq!(std::fs::read(&source).unwrap(), b"original source");
     }
 
     #[test]
@@ -7726,6 +7976,12 @@ mod tests {
         assert_eq!(opts.cache, Some(PathBuf::from("some cache")));
         assert_eq!(opts.session, Some(PathBuf::from("a file.foxy")));
         assert!(options([OsString::from("--session")]).is_err());
+        assert_eq!(options(["--simulate-kit", "a kit directory"].map(OsString::from)).unwrap().simulated_kit,
+            Some(PathBuf::from("a kit directory")));
+        for args in [&["--simulate-kit"][..], &["--simulate-kit", "--help"],
+            &["--simulate-kit", "one", "--simulate-kit", "two"]] {
+            assert!(options(args.iter().copied().map(OsString::from)).is_err());
+        }
         assert!(options([OsString::from("--online")]).is_err());
         assert!(options([OsString::from("--img-perf")]).unwrap().img_perf);
         assert!(options([OsString::from("--autosave-test")]).unwrap().autosave_test);
@@ -7741,6 +7997,7 @@ mod tests {
             &["--tracklist-bench"][..], &["--tracklist-bench", "0"],
             &["--tracklist-bench", "1000001"], &["--tracklist-fixture", "dir"],
             &["--tracklist-bench", "1000", "--session", "existing.foxy"],
+            &["--tracklist-bench", "1000", "--simulate-kit", "kit"],
             &["--tracklist-bench", "1000", "--tracklist-bench", "1001"],
         ] { assert!(parse(args).is_err(), "{args:?}"); }
     }

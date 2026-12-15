@@ -20,8 +20,8 @@ pub struct Plan {
     entries: Vec<Entry>,
 }
 
-/// Select root entries only. All children of a selected directory are
-/// transferred by the original recursive downloader, with no second filter.
+/// Select root entries only. Selected directories are recursive except
+/// 10-Tracks, a reserved local work directory, always empty on HTTPS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {
     Minimal,
@@ -321,6 +321,64 @@ fn archive_path(name: &str) -> Result<PathBuf, Error> {
     Ok(result)
 }
 
+/// Read authoritative GPX bytes from the points archive itself. Extracted
+/// files can be absent, or replaced by a later ZIP with the same member name.
+/// Keep an optional, safe extracted path solely for the adjacent Wiki layer.
+/// Never re-extract or read GPX contents from the working directory here.
+pub(crate) fn points_grid_members(root: &Path) -> Result<Vec<(Option<PathBuf>, Vec<u8>)>, Error> {
+    use std::io::Read;
+    const MAX_GRID: u64 = 32 * 1024 * 1024;
+    const MAX_GRIDS: u64 = 64 * 1024 * 1024;
+    const MAX_GPX_ENTRIES: usize = 1024;
+    let archive = root.join("3-Points.zip");
+    let meta = std::fs::symlink_metadata(&archive).map_err(fail)?;
+    if !meta.is_file() || meta.file_type().is_symlink() { return Err(fail("Unsafe points archive")); }
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive).map_err(fail)?).map_err(fail)?;
+    if zip.len() > MAX_ENTRIES { return Err(fail("Too many ZIP entries")); }
+    zip.validate_header_consistency().map_err(fail)?;
+    let mut members = BTreeMap::new();
+    let mut total = 0u64;
+    for i in 0..zip.len() {
+        let mut item = zip.by_index(i).map_err(fail)?;
+        let name = item.name().map_err(fail)?;
+        if item.is_dir() || name.ends_with('\\') { continue; }
+        let relative = archive_path(name.as_ref())?;
+        if !relative.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gpx")) { continue; }
+        if item.unix_mode().is_some_and(|m| !matches!(m & 0o170000, 0 | 0o100000)) {
+            return Err(fail("Unsupported points ZIP entry type"));
+        }
+        if members.contains_key(&relative) { return Err(fail("Duplicate points GPX entry")); }
+        let size = item.size();
+        total = total.saturating_add(size);
+        if size > MAX_GRID || total > MAX_GRIDS || members.len() >= MAX_GPX_ENTRIES {
+            return Err(fail("Points GPX size or count limit exceeded"));
+        }
+        let mut bytes = Vec::new();
+        (&mut item).take(size + 1).read_to_end(&mut bytes).map_err(fail)?;
+        if bytes.len() as u64 != size { return Err(fail("Incomplete points GPX entry")); }
+        // Missing extracted files do not prevent reading the archive. Reject
+        // unsafe existing paths and never search Wiki through symlinked parents.
+        let mut path = root.to_path_buf();
+        let mut components = relative.components().peekable();
+        let mut present = true;
+        while let Some(component) = components.next() {
+            path.push(component.as_os_str());
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    let expected_type = if components.peek().is_some() { meta.is_dir() } else { meta.is_file() };
+                    if meta.file_type().is_symlink() || !expected_type {
+                        return Err(fail("Unsafe extracted points path"));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => { present = false; break; }
+                Err(error) => return Err(fail(error)),
+            }
+        }
+        members.insert(relative, (present.then_some(path), bytes));
+    }
+    Ok(members.into_values().collect())
+}
+
 #[derive(Default)]
 struct ExtractionBudget { bytes: u64, entries: usize }
 
@@ -475,6 +533,16 @@ async fn transfer(plan: Plan, parent: &Path, destination: &Path, progress: &Prog
         progress.check_cancelled()?;
         count += 1;
         if count > MAX_ENTRIES { return Err(fail("Too many files")); }
+        // The HTTPS kit server always leaves its root 10-Tracks empty.
+        // Never request that listing (nor any descendants), even if the
+        // remote server unexpectedly advertises files there. Keep the same
+        // priority and local directory/symlink checks as for other entries.
+        if entry.path == Path::new("10-Tracks") {
+            if !entry.directory { return Err(fail("10-Tracks is not a directory")); }
+            target_directory(destination, &entry.path)?;
+            progress.update(|p| p.pending_directories -= 1);
+            continue;
+        }
         if entry.directory {
             progress.update(|p| p.phase = ProgressPhase::Scanning);
             let children = tokio::select! {
@@ -531,6 +599,10 @@ async fn transfer(plan: Plan, parent: &Path, destination: &Path, progress: &Prog
             p.core_ready = published_required.iter().all(|ready| *ready);
         });
     }
+    // A server listing may omit the empty folder. Ensure a complete kit is
+    // usable locally in every scope, without a network request or overwrite.
+    progress.check_cancelled()?;
+    target_directory(destination, Path::new("10-Tracks"))?;
     progress.update(|p| p.phase = ProgressPhase::Publishing);
     Ok(())
 }
@@ -632,6 +704,84 @@ mod tests {
             .compression_method(zip::CompressionMethod::Deflated)).unwrap();
         writer.write_all(data).unwrap();
         writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn downloaded_kit_uses_points_archive_not_an_unrelated_larger_grid() {
+        const REFERENCE: &[u8] = br#"<gpx><wpt lat="55" lon="83"><name>A1</name></wpt></gpx>"#;
+        const UNRELATED: &[u8] = br#"<gpx><wpt lat="56" lon="84"><name>B1</name></wpt><wpt lat="56" lon="85"><name>B2</name></wpt></gpx>"#;
+        // Root, ordinary Data, and arbitrary nested archive layouts must
+        // behave the same, even without any Ozi raster map.
+        for member in ["reference.GPX", "Data/reference.gpx", "Points/Nested/reference.gpx"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::create_dir(root.join("10-Tracks")).unwrap();
+            std::fs::write(root.join("10-Tracks/unrelated.gpx"), UNRELATED).unwrap();
+            let archive = root.join("3-Points.zip");
+            std::fs::write(&archive, zip_bytes(member, REFERENCE)).unwrap();
+            extract_all(&[archive.clone()]).unwrap();
+            let source = root.join(member);
+            let kit = crate::local_kit::read_downloaded_kit(root).unwrap();
+            assert!(kit.layers.is_empty());
+            assert_eq!(kit.grid_source.as_ref(), Some(&source));
+            assert_eq!(kit.grid.as_ref().unwrap().0.nodes.len(), 1);
+            assert_eq!(kit.grid.as_ref().unwrap().0.nodes[0].name, "A1");
+            // Legacy/manual opening is unchanged.
+            assert_eq!(crate::local_kit::read_kit(root).unwrap().grid.unwrap().0.nodes.len(), 2);
+            // Manual reopening prefers the archive too, while the Iced
+            // legacy reader above remains unchanged. A collision with a
+            // later extracted archive cannot change the reference nodes.
+            std::fs::write(&source, UNRELATED).unwrap();
+            for kit in [crate::local_kit::read_downloaded_kit(root).unwrap(),
+                        crate::local_kit::read_kit_prefer_points(root).unwrap()] {
+                assert_eq!(kit.grid.unwrap().0.nodes[0].name, "A1");
+            }
+            std::fs::remove_file(source).unwrap();
+            let kit = crate::local_kit::read_downloaded_kit(root).unwrap();
+            assert_eq!(kit.grid.unwrap().0.nodes[0].name, "A1");
+            assert!(kit.grid_source.is_none());
+            std::fs::write(&archive, b"invalid zip").unwrap();
+            assert!(crate::local_kit::read_downloaded_kit(root).unwrap().grid.is_none());
+            assert!(crate::local_kit::read_kit_prefer_points(root).unwrap().grid.is_none());
+            assert_eq!(std::fs::read(root.join("10-Tracks/unrelated.gpx")).unwrap(), UNRELATED);
+        }
+    }
+
+    #[test]
+    fn points_archive_without_gpx_reports_missing_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("10-Tracks")).unwrap();
+        std::fs::write(root.join("10-Tracks/old.gpx"), br#"<gpx><wpt lat="55" lon="83"><name>A1</name></wpt></gpx>"#).unwrap();
+        std::fs::write(root.join("3-Points.zip"), zip_bytes("points.wpt", b"not GPX")).unwrap();
+        let kit = crate::local_kit::read_downloaded_kit(root).unwrap();
+        assert!(kit.grid.is_none());
+        assert!(kit.notes.iter().any(|note| matches!(note,
+            crate::local_kit::KitNote::Detail(text) if text.contains("0 GPX member(s)"))));
+    }
+
+    #[test]
+    fn direct_points_read_rejects_traversal_without_extracting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("kit");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("3-Points.zip"), zip_bytes("../escape.gpx", b"grid")).unwrap();
+        assert!(points_grid_members(&root).is_err());
+        assert!(!dir.path().join("escape.gpx").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extracted_points_symlink_is_not_a_reference_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let archive = root.join("3-Points.zip");
+        std::fs::write(&archive, zip_bytes("Data/reference.gpx", b"grid")).unwrap();
+        extract_all(&[archive]).unwrap();
+        std::fs::remove_file(root.join("Data/reference.gpx")).unwrap();
+        std::fs::write(root.join("other.gpx"), b"not the extracted file").unwrap();
+        std::os::unix::fs::symlink(root.join("other.gpx"), root.join("Data/reference.gpx")).unwrap();
+        assert!(points_grid_members(root).is_err());
     }
 
     #[test]
@@ -739,12 +889,12 @@ mod tests {
         let at_coords = kit.clone();
         let at_points = kit.clone();
         let at_garmin = kit.clone();
-        let at_tracks = kit.clone();
+        let at_nested = kit.clone();
         let at_last = kit.clone();
         let cancel_progress = Progress::default();
         let cancel_at_server = cancel_progress.clone();
         // Intentionally unsorted listing and a numbered nested directory.
-        let root_html = "<a href='10-Tracks/'>T</a><a href='11-Last.txt'>L</a><a href='4-Garmin.zip'>G</a><a href='2-Coordinates.txt'>C</a><a href='1-Read_Me_ver_3.txt'>M</a><a href='3-Points.zip'>P</a>";
+        let root_html = "<a href='10-Tracks/'>T</a><a href='9-Print/'>P</a><a href='11-Last.txt'>L</a><a href='4-Garmin.zip'>G</a><a href='2-Coordinates.txt'>C</a><a href='1-Read_Me_ver_3.txt'>M</a><a href='3-Points.zip'>P</a>";
         let router = Router::new()
             .route("/maps/test/", get(move || async move { root_html }))
             .route("/maps/test/1-Read_Me_ver_3.txt", get(move || async move {
@@ -764,13 +914,14 @@ mod tests {
                 assert_eq!(std::fs::read(at_garmin.join("Data/points.gpx")).unwrap(), b"points");
                 zip_bytes("Garmin/map.img", b"map")
             }))
-            .route("/maps/test/10-Tracks/", get(move || async move {
-                assert!(at_tracks.join("Garmin/map.img").is_file());
-                "<a href='../'>Parent</a><a href='track.plt'>Track</a>"
+            .route("/maps/test/9-Print/", get(move || async move {
+                assert!(at_nested.join("Garmin/map.img").is_file());
+                "<a href='../'>Parent</a><a href='sheet.pdf'>Print</a>"
             }))
-            .route("/maps/test/10-Tracks/track.plt", get(|| async { "track" }))
+            .route("/maps/test/9-Print/sheet.pdf", get(|| async { "sheet" }))
             .route("/maps/test/11-Last.txt", get(move || async move {
-                assert_eq!(std::fs::read(at_last.join("10-Tracks/track.plt")).unwrap(), b"track");
+                assert_eq!(std::fs::read(at_last.join("9-Print/sheet.pdf")).unwrap(), b"sheet");
+                assert_eq!(std::fs::read_dir(at_last.join("10-Tracks")).unwrap().count(), 0);
                 "last"
             }))
             .route("/maps/test/5-damaged.zip", get(|| async { "not a ZIP archive" }))
@@ -795,7 +946,8 @@ mod tests {
         assert_eq!(snapshot.percent(), 100.0);
         assert!(snapshot.bytes > 0);
         assert_eq!(std::fs::read(dest.join("Data/points.gpx")).unwrap(), b"points");
-        assert_eq!(std::fs::read(dest.join("10-Tracks/track.plt")).unwrap(), b"track");
+        assert_eq!(std::fs::read(dest.join("9-Print/sheet.pdf")).unwrap(), b"sheet");
+        assert_eq!(std::fs::read_dir(dest.join("10-Tracks")).unwrap().count(), 0);
         assert!(dest.join("3-Points.zip").is_file());
         // A pre-existing kit is still rejected without changing its files.
         assert!(matches!(download(plan.clone(), dir.path().to_path_buf(), Progress::default()).await, Err(Error::AlreadyExists)));
@@ -849,13 +1001,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scoped_download_only_requests_selected_roots_and_all_track_children() {
+    async fn scoped_download_only_requests_selected_roots_and_never_lists_tracks() {
         use axum::{Router, routing::get};
         use std::sync::atomic::{AtomicUsize, Ordering};
         let optional_requests = Arc::new(AtomicUsize::new(0));
         let print_requests = Arc::new(AtomicUsize::new(0));
         let optional_at_server = optional_requests.clone();
         let print_at_server = print_requests.clone();
+        let tracks_requests = Arc::new(AtomicUsize::new(0));
+        let tracks_at_server = tracks_requests.clone();
         let cancel_early = Progress::default();
         let cancel_at_server = cancel_early.clone();
         let dir = tempfile::tempdir().unwrap();
@@ -864,7 +1018,7 @@ mod tests {
             .route("/kit/", get(move || async move { html }))
             .route("/kit/1-Readme.txt", get(|| async { "readme" }))
             .route("/kit/2-Coordinates.txt", get(|| async { "coords" }))
-            .route("/kit/3-Points.zip", get(|| async { zip_bytes("Data/points.gpx", b"grid") }))
+            .route("/kit/3-Points.zip", get(|| async { zip_bytes("Data/points.gpx", br#"<gpx><wpt lat="55" lon="83"><name>A1</name></wpt></gpx>"#) }))
             .route("/kit/4-Garmin.zip", get(|| async { zip_bytes("Garmin/map.img", b"map") }))
             .route("/kit/6-Optional.txt", get(move || async move {
                 optional_at_server.fetch_add(1, Ordering::Relaxed);
@@ -878,15 +1032,16 @@ mod tests {
                 cancel_at_server.cancel();
                 zip_bytes("Garmin/map.img", b"map")
             }))
-            .route("/kit/10-Tracks/", get(|| async { "<a href='nested/'>nested</a>" }))
-            .route("/kit/10-Tracks/nested/", get(|| async { "<a href='track.plt'>track</a>" }))
-            .route("/kit/10-Tracks/nested/track.plt", get(|| async { "track" }));
+            .route("/kit/10-Tracks/", get(move || async move {
+                tracks_at_server.fetch_add(1, Ordering::Relaxed);
+                "<a href='nested/'>nested</a>"
+            }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let root = Url::parse(&format!("http://{address}/kit/")).unwrap();
         let entries = read_listing(&client().unwrap(), &root, &root).await.unwrap();
-        for (scope, expected) in [(Scope::Minimal, 5), (Scope::WithoutPrint, 6), (Scope::Full, 7)] {
+        for (scope, expected) in [(Scope::Minimal, 4), (Scope::WithoutPrint, 5), (Scope::Full, 6)] {
             let plan = Plan { root: root.clone(), name: format!("kit-{}", scope.index()), entries: entries.clone() };
             let progress = Progress::default();
             let dest = download_scoped(plan, dir.path().to_path_buf(), scope, progress.clone()).await.unwrap();
@@ -894,12 +1049,22 @@ mod tests {
             assert_eq!(progress.snapshot().files, expected);
             assert!(progress.snapshot().core_ready);
             assert_eq!(progress.snapshot().percent(), 100.0);
-            assert_eq!(std::fs::read(dest.join("10-Tracks/nested/track.plt")).unwrap(), b"track");
+            assert_eq!(std::fs::read_dir(dest.join("10-Tracks")).unwrap().count(), 0);
             assert_eq!(dest.join("6-Optional.txt").is_file(), scope != Scope::Minimal);
             assert_eq!(dest.join("9-Print.txt").is_file(), scope == Scope::Full);
+            let kit = crate::local_kit::read_downloaded_kit(&dest).unwrap();
+            assert_eq!(kit.grid_source.as_deref(), Some(dest.join("Data/points.gpx").as_path()));
+            assert_eq!(kit.grid.unwrap().0.nodes[0].name, "A1");
         }
         assert_eq!(optional_requests.load(Ordering::Relaxed), 2);
         assert_eq!(print_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(tracks_requests.load(Ordering::Relaxed), 0);
+        // A missing root listing entry is also OK; prepare the local folder.
+        let without_tracks = entries.iter().filter(|e| e.path != Path::new("10-Tracks")).cloned().collect();
+        let dest = download_scoped(Plan { root: root.clone(), name: "no-tracks-entry".into(), entries: without_tracks },
+            dir.path().to_path_buf(), Scope::Minimal, Progress::default()).await.unwrap();
+        assert_eq!(std::fs::read_dir(dest.join("10-Tracks")).unwrap().count(), 0);
+        assert_eq!(tracks_requests.load(Ordering::Relaxed), 0);
         let mut early = entries.clone();
         early.iter_mut().find(|e| e.path == Path::new("4-Garmin.zip")).unwrap().url = root.join("cancel.zip").unwrap();
         let result = download_scoped(Plan { root: root.clone(), name: "early-cancel".into(), entries: early }, dir.path().to_path_buf(), Scope::Minimal, cancel_early.clone()).await;

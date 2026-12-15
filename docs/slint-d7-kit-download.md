@@ -289,3 +289,178 @@ FTP folder, and cancel a larger operation. Use test credentials and copies of
 kits. Verify Slint still downloads all three HTTPS scopes and opens kits as
 in D7a.2. Do not run any FTP action from Slint yet. Record actual owner results;
 no compilation, live transfer or GUI acceptance by the patch author is claimed.
+
+
+## D7a.3.2 — Slint development FTP profile and explicit preflight
+
+Baseline: owner snapshot `bab054f8d2931138344f20e2fc1feac71fe79edf`;
+owner reported all 12 D7a.3.1 manual regression checks passed on Linux.
+
+The download dialog now has a separate **FTP settings** button and a
+**Check FTP for tracks and waypoints** checkbox, off every time the dialog
+opens. The settings use native keyring service
+`FoxyXplorer.SlintDev.FoxyUpload`, account `ftp-connection`, with the shared
+FTP profile schema. Never read or overwrite the Iced production entry.
+All fields stay out of preferences, sessions and logs; the saved password is
+never filled into the UI. Leaving the password blank retains it only for
+unchanged connection fields. Credential operations run off the UI thread;
+a cancelled read cannot start a scan later, and a native save is allowed to
+finish before leaving its dialog. No plaintext fallback. Plain FTP itself
+remains unencrypted.
+
+After an entirely successful HTTPS transfer and explicit successful **Open
+kit**, an opted-in operation loads the Slint profile and uses the existing
+shared FTP read-only scan. It lists PLT/WPT and downloads only GPX needed
+for the reference-grid check. Report counts and matching, missing or different
+(unverifiable) remote grid; a different or unverifiable grid blocks retrieval.
+Missing folder, empty folder, missing profile, error and cancellation leave
+the installed kit usable; missing FTP folder is not created. Do not fetch
+PLT/WPT, import anything, or upload from Slint yet: the actual confirmed
+retrieval/import is D7a.3.3. Partial or cancelled HTTPS downloads never
+start FTP, even if the required files suffice for opening. Keep normal modal
+and cancellation guards active until scan completion or abandoned keyring read.
+
+Owner clarifications supersede the D7a.2 directory policy above:
+
+- Root `10-Tracks` on HTTPS is always empty. All three scopes create it
+  locally on successful download, even if omitted in the listing; never
+  request its listing or descendants. Other selected directories remain
+  recursive. For a partial result the existing explicit-open fallback
+  creates it if needed. No overwrite or symlink following is introduced.
+- When explicitly opening a newly downloaded kit, choose the reference grid
+  only among extracted GPX members of `3-Points.zip` (including nested
+  layouts, using the existing largest valid grid rule among those members).
+  If the archive/member is missing, damaged or unsafe, do not substitute a
+  GPX from another archive or `10-Tracks`. Compare FTP to the new kit's own
+  grid rather than an embedded session grid. Manual opening and session
+  restoration retain their established behavior; Iced grid selection is
+  unchanged.
+
+Automated coverage: zero HTTP requests to the reserved work directory in
+all scopes, missing directory entry, recursive non-work directory transfer,
+core readiness, competing GPX in 10-Tracks and missing/damaged points archive,
+symlink rejection, separate credential namespace, profile validation and
+password retention, explicit translation, FTP offer classification and a
+loopback scan with no PLT/WPT retrieval or upload. Run the same five locked
+commands listed for D7a.3.1. No dependency or Cargo.lock change. Live FTP,
+native keyring/GUI, compilation and platform verification remain owner tests.
+
+
+## D7a.3.2a — explicit Clear session command
+
+Owner requested a separate **Clear session / Очистить сессию** button next
+to Save session; no automatic clearing on kit selection or HTTPS download.
+Confirm the irreversible operation before retiring live objects, embedded
+and kit overlays, history, local kit destination, filters, transient edits,
+selection, inspection and TrackList, and the previous portable-session pointer.
+Keep the development profile and credentials, regional IMG and selected XYZ
+provider, language, theme, preferences and all user files. Reset to the
+existing startup camera and Pan tool; XYZ stays offline. A configured usable
+IMG becomes active, as in Iced. The internal autosave is replaced with an
+empty checkpoint using the existing serialized final-flush path (rather than
+removing the recovery file); failed checkpoint writes are reported and retried
+where possible. No separately saved session, source geodata, kit, backup or
+disk cache is deleted. This is not Undoable. Disable the command during
+import/export/download, property dialogs, native dialogs and active gestures.
+
+Owner reported D7a.3.2 manual checks 18/20 successful; the two untested cases
+(full/without-print HTTPS scope, and FTP missing reference grid) remain deferred
+for later acceptance. Automated coverage for the new command checks state,
+metadata, history, overlays, stale checkpoint generation and preservation of
+source/portable files. Run `cargo test -p foxy-slint --locked` and
+`cargo build -p foxy-slint --bin foxy-desktop --release --locked`.
+
+
+## D7a.3.2b — minimal-kit reference grid and developer download simulation
+
+Owner accepted D7a.3.2a with fix1: 11/11 manual checks successful. Reported
+that a minimal kit did not show its GPX reference grid or move the camera;
+a kit with raster maps worked. Source inspection confirms the old camera
+fit was raster-only. The real points archive was not supplied, so its GPX
+members and format are not assumed to be verified.
+
+- A fresh/simulated download now reads bounded GPX member bytes directly
+  from the validated `3-Points.zip` (32 MiB/member, 64 MiB total, at most
+  1024 GPX members). A missing or overwritten extracted GPX does not change
+  the reference grid. Existing unsafe/symlinked extracted paths and duplicate
+  member paths are rejected; an existing regular extracted member path is
+  only used for the adjacent Wiki layer. No re-extraction or source write.
+  Diagnostic notes report the number of GPX members and usable grid nodes.
+  No usable grid produces a visible warning, not a substitute from 10-Tracks.
+- Slint manual opening/restoration prefers this same archive when present.
+  Manual raster kits keep their legacy grid search if that archive has no
+  usable grid; legacy kits without the archive and Iced keep the old search.
+  Fresh/simulated download remains strict even if raster maps are present.
+  This supersedes the extracted-member selection in D7a.3.2 above.
+- Explicit opening fits Ozi bounds as before, falling back to the new kit's
+  own reference-node bounds if there is no usable raster fit. Cap the
+  grid-only fit at continuous zoom 16 (for tiny/single-node grids). Session
+  restoration does not recenter; saved cameras and visibility flags remain
+  authoritative. No automatic clearing or network enabling is introduced.
+- Development CLI: `./target/release/foxy-desktop --simulate-kit "/path/to/kit"`.
+  The existing Download button becomes Simulate kit. The input shows the
+  fixed local directory, keeps the normal explicit FTP checkbox and settings,
+  and validates the three required regular files and optional work directory.
+  Clicking Simulate download goes to the normal result/Open kit stage without
+  issuing a single HTTPS check/download, extracting or overwriting anything.
+  The explicit Open kit handler creates 10-Tracks only if needed and installs
+  the kit exactly as for a real download. FTP, if opted in, is real and uses
+  the directory basename; use a disposable test copy with the corresponding
+  remote folder name. The mode is process-local; normal launch is unchanged.
+  It tests post-download installation/FTP, not actual HTTPS transfer/scopes.
+
+Tests cover archive-only reading, replaced extracted GPX, nested layouts,
+missing/damaged/unsafe archive, no usable GPX and legacy raster fallback,
+mapless fit including one node, CLI option validation, and local simulation
+validation without file creation until explicit open. No new dependencies,
+Cargo.lock changes, Iced behavior changes, or protocol changes. Run the five
+locked commands from D7a.3.1; native compilation and live-kit verification
+remain owner checks. If a real kit still lacks GPX, report the terminal line
+containing `3-Points.zip: ... GPX member(s); ... usable grid nodes` (or its
+archive error), without private coordinates or FTP credentials.
+
+
+## D7a.3.3 — confirmed FTP retrieval and ordinary geodata import
+
+Owner accepted D7a.3.2b: 10/10 manual checks successful, including the
+mapless kit's grid, camera fit and local simulation with/without FTP.
+The two deferred D7a.3.2 cases remain in the acceptance list; the missing
+remote grid can now be checked as part of this retrieval stage.
+
+- A preflight result retains exactly the checked profile (in memory only),
+  kit path and remote manifest. No PLT/WPT is retrieved until the explicit
+  **Download from FTP / Скачать с FTP** action. A missing remote grid needs
+  a deliberate confirmation of the displayed warning, as in Iced. A changed
+  or unverifiable remote grid, empty/missing directory, cancelled or failed
+  check never enables retrieval. Check the current kit path and grid again
+  before consuming the offer. Do not retry a consumed offer automatically.
+- Reuse `foxy_services::ftp::fetch_kit`, not a second FTP implementation.
+  The existing read-only worker rechecks the remote manifest before transfer
+  and again before publication, stages PLT/WPT together, preserves existing
+  local names (numbered suffix on collision), and rolls back its own partial
+  publication on ordinary failure/cancellation. The Slint adapter checks
+  the required local files and directory safety before starting retrieval.
+  No upload, remote folder creation, GPX replacement or protocol change.
+- The modal shows the bounded, credential-redacted transport log, completed
+  files / total and elapsed time. Cancel closes registered FTP sockets and
+  signals the outer runtime; wait for its terminal result before dismissing.
+  The progress count describes transferred files, not necessarily publication.
+  A late cancellation racing with a successful publication reports the saved
+  files and never launches an import. On failure keep the already opened kit.
+- The successful result keeps the journal visible and offers a separate
+  **Import into session / Импортировать в сессию** action. Closing that result
+  leaves the saved files for normal manual import. On confirmation, hand only
+  the published paths from this batch (not the whole 10-Tracks directory) to
+  the existing `ImportDisplay`. Its parsing, WPT duplicate choices, protected
+  object checks, history, live IDs and session publication are unchanged.
+  Cancelling that import retains the downloaded files. No automatic clearing.
+- Local fixture coverage exercises scan versus confirmed retrieval, successful
+  PLT/WPT transfer and normal parser/application/duplicate skip, absent remote
+  grid, changed manifest before and after transfer, cancellation after one
+  file has been staged, preservation of a colliding local file and redaction
+  of echoed credentials. The offer and import handoff reject a different
+  active kit. Iced and shared transport code are unchanged; no Cargo.lock
+  or dependency changes. Run `cargo test -p foxy-slint --locked` and
+  `cargo build -p foxy-slint --bin foxy-desktop --release --locked`.
+  Native compilation and execution remain owner checks. Use disposable
+  local kits and a test FTP folder with the same basename via --simulate-kit.

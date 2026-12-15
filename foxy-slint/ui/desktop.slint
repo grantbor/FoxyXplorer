@@ -1,5 +1,5 @@
 // D5.3a: desktop shell. The S1/S2/S3 benchmark windows remain separate.
-import { Button, ComboBox, LineEdit, ListView, Palette, Slider, TextEdit } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, Slider, TextEdit } from "std-widgets.slint";
 
 export struct DesktopTile {
     left: float,
@@ -853,9 +853,12 @@ export component DesktopWindow inherits Window {
     in property <bool> waypoints-measure-available;
     in property <bool> tracks-all-visible: true;
     in property <bool> waypoints-all-visible: true;
-    // D7a.2: 0 closed, 1 input, 2 checking, 3 checked/destination,
-    // 4 transferring, 5 terminal result. Worker never owns the UI.
+    // D7a.3.2: 0 closed, 1 input, 2 checking, 3 checked/destination,
+    // 4 transferring, 5 HTTPS result, 6 FTP settings, 7 credential task,
+    // 8 FTP preflight, 9 FTP offer, 10 FTP retrieval, 11 retrieval result.
+    // Workers never own the UI.
     in property <int> kit-download-stage;
+    in property <bool> kit-download-simulated;
     in-out property <string> kit-download-input;
     in-out property <int> kit-download-scope: 2;
     in property <string> kit-download-message;
@@ -863,6 +866,19 @@ export component DesktopWindow inherits Window {
     in property <float> kit-download-percent;
     in property <bool> kit-download-cancelling;
     in property <bool> kit-download-can-open;
+    in-out property <bool> kit-download-check-ftp;
+    in-out property <string> kit-download-ftp-host;
+    in-out property <string> kit-download-ftp-port: "21";
+    in-out property <string> kit-download-ftp-user;
+    in-out property <string> kit-download-ftp-password;
+    in property <bool> kit-download-ftp-stored;
+    in property <bool> kit-download-ftp-can-fetch;
+    in property <bool> kit-download-ftp-can-import;
+    in property <string> kit-download-ftp-log;
+    callback kit-download-ftp-fetch();
+    callback kit-download-ftp-import();
+    callback kit-download-ftp-settings();
+    callback kit-download-ftp-save();
     callback kit-download-open();
     callback kit-download-check();
     callback kit-download-choose();
@@ -911,6 +927,7 @@ export component DesktopWindow inherits Window {
     in property <string> attribution;
     in property <string> kit-name;
     in property <string> kit-error;
+    in property <bool> kit-grid-warning;
     in property <[string]> local-maps;
     in-out property <int> local-index: -1;
     in-out property <bool> local-active: false;
@@ -1157,6 +1174,7 @@ export component DesktopWindow inherits Window {
     callback refresh-tiles();
     callback open-session();
     callback save-session();
+    callback clear-session();
     callback import-files();
     callback import-resolve(int);
     callback export-files();
@@ -1500,7 +1518,7 @@ export component DesktopWindow inherits Window {
         HorizontalLayout {
             spacing: 5px;
             Button { text: root.english ? "Map kit" : "Комплект"; enabled: root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.open-kit(); } }
-            Button { text: root.english ? "Download kit" : "Скачать"; enabled: root.track-structure-allowed && !root.prop-saving; clicked => { root.kit-download-open(); } }
+            Button { text: root.kit-download-simulated ? (root.english ? "Simulate kit" : "Имитация") : (root.english ? "Download kit" : "Скачать"); enabled: root.track-structure-allowed && !root.prop-saving; clicked => { root.kit-download-open(); } }
             Button { text: root.english ? "Import" : "Импорт"; enabled: root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.import-files(); } }
             Button { text: root.english ? "Export" : "Экспорт"; enabled: root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && (root.tracks-count > 0 || root.waypoints-count > 0); clicked => { root.export-files(); } }
             Button { text: root.english ? "Open session" : "Открыть сессию"; enabled: root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.open-session(); } }
@@ -2687,6 +2705,11 @@ export component DesktopWindow inherits Window {
                 vertical-alignment: center;
                 font-size: 12px;
             }
+            Button {
+                text: root.english ? "Clear session" : "Очистить сессию";
+                enabled: root.map-input-allowed && !root.prop-saving && !root.wm-selected && map-touch.gesture == 0 && !root.space-pan;
+                clicked => { root.clear-session(); }
+            }
             Button { text: root.english ? "Save session…" : "Сохранить сессию…"; enabled: root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.save-session(); } }
         }
         if root.import-dirty : Text {
@@ -2720,6 +2743,10 @@ export component DesktopWindow inherits Window {
             text: (root.english ? "Cannot open map kit: " : "Не удалось открыть комплект: ") + root.kit-error;
             overflow: elide;
             font-size: 12px;
+        }
+        if root.kit-grid-warning : Text {
+            text: root.english ? "No usable GPX reference grid in 3-Points.zip (see terminal)." : "В 3-Points.zip нет пригодной сетки GPX (см. терминал).";
+            color: Palette.foreground; font-size: 12px; wrap: word-wrap;
         }
         if root.garmin-error != "" : Text {
             color: Palette.foreground;
@@ -2824,7 +2851,7 @@ export component DesktopWindow inherits Window {
         }
         Rectangle {
             width: min(660px, parent.width - 32px);
-            height: root.kit-download-stage == 1 ? min(350px, parent.height - 32px) : min(300px, parent.height - 32px);
+            height: min(root.kit-download-stage == 10 || root.kit-download-stage == 11 ? 475px : root.kit-download-stage == 6 ? 455px : root.kit-download-stage == 1 ? 425px : 300px, parent.height - 32px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             background: Palette.background;
@@ -2832,12 +2859,20 @@ export component DesktopWindow inherits Window {
             TouchArea { width: parent.width; height: parent.height; }
             VerticalLayout {
                 padding: 12px; spacing: 8px;
-                Text { text: root.english ? "Download map kit" : "Загрузка комплекта карт"; color: Palette.foreground; font-weight: 600; }
-                if root.kit-download-stage == 1 : Text {
+                Text { text: root.kit-download-simulated ? (root.english ? "Simulated download (no HTTPS)" : "Имитация загрузки (без HTTPS)") : (root.english ? "Download map kit" : "Загрузка комплекта карт"); color: Palette.foreground; font-weight: 600; }
+                if root.kit-download-stage == 1 && root.kit-download-simulated : Text {
+                    text: (root.english ? "Existing local kit: " : "Локальный комплект: ") + root.kit-download-input;
+                    color: Palette.foreground; wrap: word-wrap;
+                }
+                if root.kit-download-stage == 1 && root.kit-download-simulated : Text {
+                    text: root.english ? "No HTTPS check, download, or extraction. If selected, FTP checks the real folder named after this kit. Use a test kit." : "Без проверки HTTPS, скачивания и распаковки. При включённой проверке FTP используется настоящая папка с именем этого комплекта. Используйте тестовый комплект.";
+                    color: Palette.foreground; wrap: word-wrap;
+                }
+                if root.kit-download-stage == 1 && !root.kit-download-simulated : Text {
                     text: root.english ? "Map kit link or short name (maps.lizaalert.ru):" : "Ссылка или короткое имя комплекта (maps.lizaalert.ru):";
                     color: Palette.foreground; wrap: word-wrap;
                 }
-                if root.kit-download-stage == 1 : DesktopLineEdit {
+                if root.kit-download-stage == 1 && !root.kit-download-simulated : DesktopLineEdit {
                     text <=> root.kit-download-input;
                     placeholder-text: "https://maps.lizaalert.ru/maps/…";
                     navigation-key(event) => {
@@ -2846,45 +2881,99 @@ export component DesktopWindow inherits Window {
                         return false;
                     }
                 }
-                if root.kit-download-stage == 1 : Text {
+                if root.kit-download-stage == 1 && !root.kit-download-simulated : Text {
                     text: root.english ? "Download contents:" : "Состав комплекта:"; color: Palette.foreground;
                 }
-                if root.kit-download-stage == 1 : ComboBox {
+                if root.kit-download-stage == 1 && !root.kit-download-simulated : ComboBox {
                     model: root.english ? ["Minimal (1–4, 10-Tracks)", "Without print (1–8, 10-Tracks)", "Full (all available files)"] : ["Минимальный (1–4, 10-Tracks)", "Без печати (1–8, 10-Tracks)", "Полный (всё содержимое)"];
                     current-index <=> root.kit-download-scope;
                 }
-                if root.kit-download-stage == 1 : Text {
-                    text: root.english ? "Optional files are downloaded only if present. All selected directories include their nested files." : "Необязательные файлы загружаются при наличии. Выбранные папки скачиваются вместе с вложенными файлами.";
+                if root.kit-download-stage == 1 && !root.kit-download-simulated : Text {
+                    text: root.english ? "Optional files are downloaded if present. 10-Tracks is created locally without scanning the server." : "Необязательные файлы загружаются при наличии. 10-Tracks создаётся локально без обхода на сервере.";
                     color: Palette.foreground; wrap: word-wrap;
+                }
+                if root.kit-download-stage == 1 : HorizontalLayout {
+                    spacing: 8px;
+                    CheckBox {
+                        text: root.english ? "Check FTP for tracks and waypoints" : "Проверить треки и точки на FTP";
+                        checked <=> root.kit-download-check-ftp;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: root.english ? "FTP settings…" : "Настройки FTP…";
+                        clicked => { root.kit-download-ftp-settings(); }
+                    }
                 }
                 if root.kit-download-stage == 1 && root.kit-download-message != "" : DesktopTextEdit {
                     text: root.kit-download-message; read-only: true; wrap: word-wrap; vertical-stretch: 1;
                 }
                 if root.kit-download-stage == 1 && root.kit-download-message == "" : Rectangle { vertical-stretch: 1; }
-                if root.kit-download-stage == 3 || root.kit-download-stage == 5 : DesktopTextEdit {
+                if root.kit-download-stage == 6 : Text {
+                    text: root.english ? "Separate development FTP profile (not Iced). Standard FTP is unencrypted." : "Отдельный FTP-профиль разработки (не Iced). Обычный FTP не шифруется.";
+                    color: Palette.foreground; wrap: word-wrap;
+                }
+                if root.kit-download-stage == 6 : HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: root.english ? "Server:" : "Сервер:"; color: Palette.foreground; vertical-alignment: center; }
+                    DesktopLineEdit { horizontal-stretch: 1; text <=> root.kit-download-ftp-host; placeholder-text: "ftp.example.com"; }
+                    Text { text: root.english ? "Port:" : "Порт:"; color: Palette.foreground; vertical-alignment: center; }
+                    DesktopLineEdit { width: 80px; text <=> root.kit-download-ftp-port; }
+                }
+                if root.kit-download-stage == 6 : Text { text: root.english ? "Username:" : "Логин:"; color: Palette.foreground; }
+                if root.kit-download-stage == 6 : DesktopLineEdit { text <=> root.kit-download-ftp-user; }
+                if root.kit-download-stage == 6 : Text { text: root.english ? "Password:" : "Пароль:"; color: Palette.foreground; }
+                if root.kit-download-stage == 6 : DesktopLineEdit {
+                    input-type: InputType.password;
+                    text <=> root.kit-download-ftp-password;
+                    navigation-key(event) => {
+                        if (event.text == Key.Escape) { root.kit-download-cancel(); return true; }
+                        if (event.text == Key.Return) { if (!event.repeat) { root.kit-download-ftp-save(); } return true; }
+                        return false;
+                    }
+                }
+                if root.kit-download-stage == 6 : Text {
+                    text: root.kit-download-ftp-stored ? (root.english ? "Leave the password empty to retain it only if the connection fields are unchanged." : "Оставьте пароль пустым, чтобы сохранить его при неизменных параметрах подключения.") : (root.english ? "Enter a password. All fields are stored only in the system credential store." : "Введите пароль. Все поля сохраняются только в системном хранилище учётных данных.");
+                    color: Palette.foreground; wrap: word-wrap;
+                }
+                if root.kit-download-stage == 6 && root.kit-download-message != "" : DesktopTextEdit {
                     text: root.kit-download-message; read-only: true; wrap: word-wrap; vertical-stretch: 1;
+                }
+                if root.kit-download-stage == 6 && root.kit-download-message == "" : Rectangle { vertical-stretch: 1; }
+                if root.kit-download-stage == 3 || root.kit-download-stage == 5 || root.kit-download-stage == 9 : DesktopTextEdit {
+                    text: root.kit-download-message; read-only: true; wrap: word-wrap; vertical-stretch: 1;
+                }
+                if root.kit-download-stage == 3 && root.kit-download-check-ftp : Text {
+                    text: root.english ? "FTP will be checked only after a complete download and opening the new kit." : "FTP будет проверен только после полной загрузки и открытия нового комплекта.";
+                    color: Palette.foreground; wrap: word-wrap;
                 }
                 if root.kit-download-stage == 3 : Text {
                     text: root.english ? "Choose a parent folder. A new kit folder will be created inside it. Existing folders are never overwritten." : "Выберите родительскую папку. Внутри будет создана новая папка комплекта. Существующие папки не перезаписываются.";
                     color: Palette.foreground; wrap: word-wrap;
                 }
-                if root.kit-download-stage == 2 || root.kit-download-stage == 4 : Text {
+                if root.kit-download-stage == 2 || root.kit-download-stage == 4 || root.kit-download-stage == 7 || root.kit-download-stage == 8 || root.kit-download-stage == 10 || root.kit-download-stage == 11 : Text {
                     text: root.kit-download-message; color: Palette.foreground; wrap: word-wrap;
                 }
-                if root.kit-download-stage == 4 : Rectangle {
+                if root.kit-download-stage == 4 || root.kit-download-stage == 10 : Rectangle {
                     height: 12px; background: Palette.alternate-background; border-radius: 3px;
                     Rectangle { x: 0px; y: 0px; width: parent.width * root.kit-download-percent / 100; height: parent.height; background: #3685d4; border-radius: 3px; }
                 }
-                if root.kit-download-stage == 4 || root.kit-download-stage == 5 : Text {
+                if root.kit-download-stage == 4 || root.kit-download-stage == 5 || root.kit-download-stage == 9 || root.kit-download-stage == 10 || root.kit-download-stage == 11 : Text {
                     text: root.kit-download-detail; color: Palette.foreground; wrap: word-wrap;
                 }
-                if root.kit-download-stage == 2 || root.kit-download-stage == 4 : Rectangle { vertical-stretch: 1; }
+                if root.kit-download-stage == 10 || root.kit-download-stage == 11 : DesktopTextEdit {
+                    text: root.kit-download-ftp-log; read-only: true; wrap: word-wrap; vertical-stretch: 1;
+                }
+                if root.kit-download-stage == 2 || root.kit-download-stage == 4 || root.kit-download-stage == 7 || root.kit-download-stage == 8 : Rectangle { vertical-stretch: 1; }
                 HorizontalLayout {
                     spacing: 6px;
                     Rectangle { horizontal-stretch: 1; }
+                    if root.kit-download-stage == 6 : Button {
+                        text: root.english ? "Save FTP profile" : "Сохранить FTP-профиль";
+                        clicked => { root.kit-download-ftp-save(); }
+                    }
                     if root.kit-download-stage == 1 : Button {
-                        text: root.english ? "Check" : "Проверить";
-                        enabled: root.kit-download-input != "";
+                        text: root.kit-download-simulated ? (root.english ? "Simulate download" : "Имитировать загрузку") : (root.english ? "Check" : "Проверить");
+                        enabled: root.kit-download-simulated || root.kit-download-input != "";
                         clicked => { root.kit-download-check(); }
                     }
                     if root.kit-download-stage == 3 : Button {
@@ -2895,13 +2984,21 @@ export component DesktopWindow inherits Window {
                         text: root.english ? "Open kit" : "Открыть комплект";
                         clicked => { root.kit-download-install(); }
                     }
+                    if root.kit-download-stage == 9 && root.kit-download-ftp-can-fetch : Button {
+                        text: root.english ? "Download from FTP" : "Скачать с FTP";
+                        clicked => { root.kit-download-ftp-fetch(); }
+                    }
+                    if root.kit-download-stage == 11 && root.kit-download-ftp-can-import : Button {
+                        text: root.english ? "Import into session" : "Импортировать в сессию";
+                        clicked => { root.kit-download-ftp-import(); }
+                    }
                     if root.kit-download-stage == 3 || root.kit-download-stage == 5 : Button {
                         text: root.english ? "Back" : "Назад";
                         clicked => { root.kit-download-back(); }
                     }
                     Button {
-                        text: (root.kit-download-stage == 2 || root.kit-download-stage == 4) ? (root.english ? "Cancel" : "Отмена") : (root.english ? "Close" : "Закрыть");
-                        enabled: !(root.kit-download-stage == 2 || root.kit-download-stage == 4) || !root.kit-download-cancelling;
+                        text: (root.kit-download-stage == 2 || root.kit-download-stage == 4 || root.kit-download-stage == 6 || root.kit-download-stage == 7 || root.kit-download-stage == 8 || root.kit-download-stage == 10) ? (root.english ? "Cancel" : "Отмена") : (root.english ? "Close" : "Закрыть");
+                        enabled: !(root.kit-download-stage == 2 || root.kit-download-stage == 4 || root.kit-download-stage == 7 || root.kit-download-stage == 8 || root.kit-download-stage == 10) || !root.kit-download-cancelling;
                         clicked => { root.kit-download-cancel(); }
                     }
                 }

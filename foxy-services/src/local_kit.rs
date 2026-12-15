@@ -60,6 +60,43 @@ pub fn looks_like_map_kit(root: &Path) -> bool {
 /// Open raster headers, georeferencing and the best named-waypoint GPX.
 /// Does not copy the grid, load Wiki WPT, or modify any source file.
 pub fn read_kit(root: &Path) -> Result<LocalKit, KitLoadError> {
+    read_kit_impl(root, None, false)
+}
+
+/// Explicit opening of a freshly downloaded HTTPS kit. Its reference grid
+/// comes from 3-Points.zip even in a minimal, raster-free download. Never
+/// substitute an unrelated GPX from 10-Tracks or another archive.
+#[cfg(feature = "kit-download")]
+pub fn read_downloaded_kit(root: &Path) -> Result<LocalKit, KitLoadError> {
+    read_points_kit(root, false)
+}
+
+/// Desktop manual reopening of a downloaded directory prefers the same
+/// archive. Keep the legacy raster-kit fallback for older full kits, and
+/// the entire legacy search for kits without the points archive. Never use
+/// arbitrary work GPX as a fallback for a mapless kit with the archive.
+#[cfg(feature = "kit-download")]
+pub fn read_kit_prefer_points(root: &Path) -> Result<LocalKit, KitLoadError> {
+    match std::fs::symlink_metadata(root.join("3-Points.zip")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => read_kit(root),
+        _ => read_points_kit(root, true),
+    }
+}
+
+#[cfg(feature = "kit-download")]
+fn read_points_kit(root: &Path, legacy_raster_fallback: bool) -> Result<LocalKit, KitLoadError> {
+    match crate::kit_download::points_grid_members(root) {
+        Ok(members) => read_kit_impl(root, Some(members), legacy_raster_fallback),
+        Err(error) => {
+            let mut kit = read_kit_impl(root, Some(Vec::new()), legacy_raster_fallback)?;
+            kit.notes.push(KitNote::Detail(format!("3-Points.zip: {error}")));
+            Ok(kit)
+        }
+    }
+}
+
+fn read_kit_impl(root: &Path, grid_members: Option<Vec<(Option<PathBuf>, Vec<u8>)>>,
+    legacy_raster_fallback: bool) -> Result<LocalKit, KitLoadError> {
     let mut notes = Vec::new();
 
     let mut map_dirs: Vec<PathBuf> = Vec::new();
@@ -160,21 +197,45 @@ pub fn read_kit(root: &Path) -> Result<LocalKit, KitLoadError> {
         return Err(KitLoadError { map_dirs, notes });
     }
 
-    let mut gpxs: Vec<PathBuf> = Vec::new();
-    for d in &data_dirs {
-        if let Ok(entries) = std::fs::read_dir(d) {
-            for e in entries.flatten() {
-                let p = e.path();
-                let ext = p.extension().and_then(|s| s.to_str()).map(|s| s.to_lowercase());
-                if ext.as_deref() == Some("gpx") { gpxs.push(p); }
+    let read_legacy = || {
+        let mut paths = Vec::new();
+        for d in &data_dirs {
+            if let Ok(entries) = std::fs::read_dir(d) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    let ext = p.extension().and_then(|s| s.to_str()).map(|s| s.to_lowercase());
+                    if ext.as_deref() == Some("gpx") { paths.push(p); }
+                }
             }
         }
-    }
+        select_grid(paths.into_iter().filter_map(|path| {
+            std::fs::read(&path).ok().map(|bytes| (Some(path), bytes))
+        }))
+    };
+    let (best, best_source) = if let Some(members) = grid_members {
+        let count = members.len();
+        let (grid, source) = select_grid(members.into_iter());
+        notes.push(KitNote::Detail(format!("3-Points.zip: {count} GPX member(s); {} usable grid nodes",
+            grid.as_ref().map_or(0, |(g, _)| g.nodes.len()))));
+        if grid.is_none() && legacy_raster_fallback && !layers.is_empty() {
+            notes.push(KitNote::Detail("No usable reference grid in 3-Points.zip; trying legacy raster-kit data".into()));
+            read_legacy()
+        } else {
+            (grid, source)
+        }
+    } else {
+        let result = read_legacy();
+        if result.0.is_none() && !empty_kit { notes.push(KitNote::NoGrid { directories: data_dirs }); }
+        result
+    };
 
+    Ok(LocalKit { layers, grid: best, grid_source: best_source, notes })
+}
+
+fn select_grid(candidates: impl Iterator<Item = (Option<PathBuf>, Vec<u8>)>) -> (Option<GridData>, Option<PathBuf>) {
     let mut best: Option<GridData> = None;
     let mut best_source: Option<PathBuf> = None;
-    for p in &gpxs {
-        let Ok(bytes) = std::fs::read(p) else { continue };
+    for (source, bytes) in candidates {
         let Ok(g) = grid::Grid::from_gpx(&geoio::text::decode(&bytes)) else { continue; };
         if best.as_ref().map_or(true, |(b, _)| g.nodes.len() > b.nodes.len()) {
             let mut lines: Vec<Vec<(f64, f64)>> = Vec::new();
@@ -194,14 +255,10 @@ pub fn read_kit(root: &Path) -> Result<LocalKit, KitLoadError> {
                 .collect();
             crate::grid_geometry::align_grid_lines_to_nodes(&mut lines, &grid_nodes);
             best = Some((g, lines));
-            best_source = Some(p.clone());
+            best_source = source;
         }
     }
-    if best.is_none() && !empty_kit {
-        notes.push(KitNote::NoGrid { directories: data_dirs });
-    }
-
-    Ok(LocalKit { layers, grid: best, grid_source: best_source, notes })
+    (best, best_source)
 }
 
 #[cfg(test)]
@@ -319,5 +376,24 @@ mod tests {
         assert!(matches!(&kit.notes[..], [KitNote::NoGrid { .. }]));
         assert!(!root.join("10-Tracks").exists());
         assert_eq!(std::fs::read(&source).unwrap(), raster);
+
+        // Older manually opened raster kits may have no GPX in 3-Points.
+        // Their legacy grid is still usable, but not for a fresh download's
+        // strict FTP preflight (which never substitutes raster data).
+        #[cfg(feature = "kit-download")]
+        {
+            use std::io::Write;
+            let data = root.join("Topo/Data");
+            std::fs::create_dir(&data).unwrap();
+            std::fs::write(data.join("legacy.gpx"), br#"<gpx><wpt lat="55" lon="83"><name>A1</name></wpt></gpx>"#).unwrap();
+            let archive = std::fs::File::create(root.join("3-Points.zip")).unwrap();
+            let mut writer = zip::ZipWriter::new(archive);
+            writer.start_file("points.wpt", zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(b"not GPX").unwrap();
+            writer.finish().unwrap();
+            let manual = read_kit_prefer_points(&root).unwrap();
+            assert_eq!(manual.grid.unwrap().0.nodes[0].name, "A1");
+            assert!(read_downloaded_kit(&root).unwrap().grid.is_none());
+        }
     }
 }

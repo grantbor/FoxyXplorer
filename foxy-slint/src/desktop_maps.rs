@@ -3,7 +3,7 @@
 //! encoded into that slot. No network permissions are persisted here.
 use crate::{DesktopWindow, PreviewState, desktop_grid::GridDisplay,
     desktop_ozf::LocalCache, desktop_garmin::GarminCache};
-use foxy_core::{map::xyz::Camera, session::{GridData, WikiPoint}};
+use foxy_core::{map::{self, xyz::{Camera, Viewport}}, session::{GridData, WikiPoint}};
 use foxy_services::{local_kit, online_tiles::BasemapSource};
 use slint::VecModel;
 use std::{io::{self, Write}, path::{Path, PathBuf}, rc::Rc};
@@ -83,20 +83,31 @@ pub(crate) struct PreparedKit {
     names: Vec<String>,
     grid: Option<GridData>,
     wiki: Vec<WikiPoint>,
+    grid_warning: bool,
 }
 
 impl PreparedKit {
     pub(crate) fn read(path: &Path) -> io::Result<Self> {
+        Self::read_impl(path, false)
+    }
+
+    pub(crate) fn read_downloaded(path: &Path) -> io::Result<Self> {
+        Self::read_impl(path, true)
+    }
+
+    fn read_impl(path: &Path, downloaded: bool) -> io::Result<Self> {
         if !local_kit::looks_like_map_kit(path) { return Err(io::Error::other("not a map kit")); }
-        let kit = local_kit::read_kit(path).map_err(|error| io::Error::other(format!("{error:?}")))?;
+        let kit = if downloaded { local_kit::read_downloaded_kit(path) } else { local_kit::read_kit_prefer_points(path) }
+            .map_err(|error| io::Error::other(format!("{error:?}")))?;
         for note in &kit.notes { eprintln!("[desktop-ozf] {note:?}"); }
+        let grid_warning = kit.grid.is_none() && (downloaded || std::fs::symlink_metadata(path.join("3-Points.zip")).is_ok());
         let (cache, names) = if kit.layers.is_empty() { (None, Vec::new()) } else {
             let (cache, names) = LocalCache::new(kit.layers)?;
             (Some(cache), names)
         };
         let wiki = kit.grid_source.as_deref().map(|source| foxy_services::wiki::load_for_grid(source)
             .unwrap_or_else(|error| { eprintln!("[desktop-wiki] {error}"); Vec::new() })).unwrap_or_default();
-        Ok(Self { cache, names, grid: kit.grid, wiki })
+        Ok(Self { cache, names, grid: kit.grid, wiki, grid_warning })
     }
 
     pub(crate) fn install(self, ui: &DesktopWindow, path: &Path, local: &mut Option<LocalCache>,
@@ -106,7 +117,12 @@ impl PreparedKit {
             None => self.cache.as_ref().map(|_| 0),
         };
         let fit = if session_slot.is_none() {
-            self.cache.as_ref().and_then(|cache| crate::viewport(ui).and_then(|v| cache.fit_camera(0, v)))
+            crate::viewport(ui).and_then(|v| {
+                // Preserve the established raster fit. Minimal kits have no
+                // raster; use their own reference grid, not the old camera.
+                self.cache.as_ref().and_then(|cache| cache.fit_camera(0, v))
+                    .or_else(|| self.grid.as_ref().and_then(|(grid, _)| fit_reference_grid(grid, v)))
+            })
         } else { None }; // restoration must not recenter the saved camera
         let index = selected.or_else(|| self.cache.as_ref().map(|_| 0)).map_or(-1, |i| i as i32);
         *local = self.cache;
@@ -124,9 +140,23 @@ impl PreparedKit {
         ui.set_local_limited(false);
         ui.set_kit_name(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().as_ref().into());
         ui.set_kit_error("".into());
+        ui.set_kit_grid_warning(self.grid_warning);
         if selected.is_some() { ui.set_network_enabled(false); }
         fit
     }
+}
+
+/// Fit reference nodes in logical pixels, leaving context around a single
+/// node or tiny grid. No raster, tile request or previous-session data.
+fn fit_reference_grid(grid: &grid::Grid, v: Viewport) -> Option<Camera> {
+    let points = grid.nodes.iter()
+        .filter(|node| Camera::from_lat_lon(node.lat, node.lon, 0.0).is_some())
+        .map(|node| map::merc_of(node.lon, node.lat));
+    let mut xyz = map::fit_mercator_points(points, (v.w, v.h))?.to_xyz()?;
+    xyz.x = xyz.x.clamp(0.0, 1.0);
+    xyz.y = xyz.y.clamp(0.0, 1.0);
+    xyz.zoom = xyz.zoom.min(16.0);
+    Camera::from_xyz_clamped_zoom(xyz)
 }
 
 fn clear_kit(ui: &DesktopWindow, local: &mut Option<LocalCache>, grids: &mut GridDisplay) {
@@ -139,6 +169,7 @@ fn clear_kit(ui: &DesktopWindow, local: &mut Option<LocalCache>, grids: &mut Gri
     ui.set_garmin_active(false);
     ui.set_kit_name("".into());
     ui.set_kit_error("".into());
+    ui.set_kit_grid_warning(false);
 }
 
 /// A session replaces the previous kit, even if its own kit is absent or
@@ -190,6 +221,23 @@ mod tests {
         assert_eq!(MapPreferences::decode(br#"[1,99,"",true]"#).unwrap(), MapPreferences::default());
         assert!(MapPreferences::decode(br#"[2,0,null,false]"#).is_err());
         assert!(MapPreferences::decode(b"not json").is_err());
+    }
+
+    #[test]
+    fn mapless_grid_fits_reference_nodes_without_a_raster() {
+        let v = Viewport::new(900.0, 600.0, 1.0).unwrap();
+        let grid = grid::Grid::from_gpx(r#"<gpx><wpt lat="55" lon="83"><name>A1</name></wpt><wpt lat="55.01" lon="83.02"><name>B2</name></wpt></gpx>"#).unwrap();
+        let camera = fit_reference_grid(&grid, v).unwrap();
+        let (lat, lon) = camera.lat_lon();
+        assert!((lat - 55.005).abs() < 0.00001 && (lon - 83.01).abs() < 0.00001);
+        let view = camera.to_mercator().unwrap();
+        for node in &grid.nodes {
+            let (x, y) = view.mercator_to_screen((v.w, v.h), map::merc_of(node.lon, node.lat));
+            assert!((0.0..=v.w).contains(&x) && (0.0..=v.h).contains(&y));
+        }
+        let one = grid::Grid { nodes: vec![grid.nodes[0].clone()] };
+        assert!(fit_reference_grid(&one, v).unwrap().zoom <= 16.0);
+        assert!(fit_reference_grid(&grid::Grid { nodes: Vec::new() }, v).is_none());
     }
 
     #[test]
