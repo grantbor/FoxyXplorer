@@ -400,7 +400,7 @@ impl App {
         let col_width = |i: usize| Length::Fixed(column_space * weights[i] / weight_sum);
         let editable_line = self.tracks.iter().find(|t| t.id == state.track_id).is_some_and(|t| {
             t.area.is_none() && t.props.poly_type == crate::domain::PolyType::Line
-                && !matches!(&t.source, crate::domain::FileSource::Synced { .. })
+                && !self.readonly_track(t.id)
         });
         let can_break = editable_line && state.selected_links > 0;
         let can_join = editable_line && state.selected_joins > 0;

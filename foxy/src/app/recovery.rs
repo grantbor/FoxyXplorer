@@ -735,6 +735,7 @@ impl App {
             }
             Message::InspectionCreateCopy => {
                 let Some(inspect) = &self.track_inspection else { return Task::none() };
+                if self.readonly_track(inspect.track_id) || self.next_id.checked_add(1).is_none() { return Task::none(); }
                 // Enforce preview on the model path too, not just in the button.
                 if inspect.preview_segments.is_none() { return Task::none(); }
                 let Some(original) = self.tracks.iter().find(|t| t.id == inspect.track_id).cloned() else {

@@ -133,6 +133,7 @@ pub struct Session {
     #[serde(default)]
     pub sync_dismissed: crate::dismissed::Dismissed,
     /// Original zero-based slot in the source file, indexed by runtime object ID.
+    /// Absent managed IDs remain reserved until the session is cleared.
     #[serde(default)]
     pub sync_track_slots: std::collections::HashMap<u64, usize>,
     #[serde(default)]
@@ -577,6 +578,24 @@ mod binary_session_tests {
         session.kit_overlays = Some(KitOverlays::capture(Some(&grid), &[vec![(1.0, 2.0), (3.0, 4.0)]],
             &[WikiPoint { name: "Wiki".into(), lat: 55.1, lon: 83.1 }]));
         session
+    }
+
+    #[test]
+    fn retired_slot_reservations_and_dismissals_round_trip_without_schema_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retired.foxy");
+        let mut session = sample();
+        session.sync_track_slots.insert(70, 2);
+        session.sync_waypoint_slots.insert(80, 4);
+        session.next_id = 9; // deliberately stale legacy counter
+        write_session_to(&session, &path).unwrap();
+        let restored = load_session_from(&path).unwrap();
+        assert_eq!(restored.sync_track_slots, session.sync_track_slots);
+        assert_eq!(restored.sync_waypoint_slots, session.sync_waypoint_slots);
+        assert_eq!(restored.sync_dismissed, session.sync_dismissed);
+        let slots = crate::sync_policy::Slots { tracks: &restored.sync_track_slots,
+            waypoints: &restored.sync_waypoint_slots };
+        assert_eq!(slots.id_floor(restored.next_id, &restored.tracks, &restored.waypoints), 81);
     }
 
     // Exact eight-field Track representation used before version 3.

@@ -838,8 +838,10 @@ pub(crate) fn build_session(app: &App) -> session::Session {
             AppTheme::Light => "light".to_string(),
             AppTheme::Dark  => "dark".to_string(),
         }),
-        tracks: committed_tracks(&app.tracks, app.modal.as_ref(), app.track_backup.as_ref()),
-        waypoints: committed_waypoints(&app.waypoints, app.modal.as_ref(), app.waypoint_backup.as_ref()),
+        tracks: committed_tracks(&app.tracks, app.modal.as_ref(), app.track_backup.as_ref()
+            .filter(|b| !app.sync_track_slots.contains_key(&b.id))),
+        waypoints: committed_waypoints(&app.waypoints, app.modal.as_ref(), app.waypoint_backup.as_ref()
+            .filter(|b| !app.sync_waypoint_slots.contains_key(&b.id))),
         next_id: app.next_id,
         sync_dismissed: app.sync_dismissed.clone(),
         sync_track_slots: app.sync_track_slots.clone(),
@@ -1277,6 +1279,9 @@ impl App {
 
         if !force_osm {
             if let Some(session) = restored {
+                let next_id = foxy_core::sync_policy::Slots {
+                    tracks: &session.sync_track_slots, waypoints: &session.sync_waypoint_slots,
+                }.id_floor(session.next_id, &session.tracks, &session.waypoints);
                 let mut app = App {
                     layers: Vec::new(), garmin: garmin_map::State::default(), global_search: global_search::State::default(), active: 0, grid: None, lines: Vec::new(), wiki_points: Vec::new(), retain_session_overlays: false, show_wiki: true, show_area_labels: true, dem: dem::State::default(), wikimapia: wikimapia::new_state(),
                     show_grid: true, show_utm_grid: false, grid_color: cfg.grid_color, grid_color_manual: cfg.grid_color_manual, show_labels: true, declination: 0.0, format: CoordFormat::Decimal,
@@ -1315,7 +1320,7 @@ impl App {
                     osm_cache: osm::OsmCache::new(&cache_cfg), osm_client: osm::client(), osm_z: 0,
                     tracks: session.tracks,
                     waypoints: session.waypoints,
-                    next_id: session.next_id, selection: Selection::default(),
+                    next_id, selection: Selection::default(),
                     ftp_enabled: cfg.ftp_enabled, ftp_job: None, ftp_remote_folder: session.ftp_remote_folder.clone(), last_kit: session.last_kit.clone(), last_session_file: session.last_session_file.clone(), modifiers: iced::keyboard::Modifiers::default(),
                     last_track_clicked: None, last_waypoint_clicked: None,
                     sidebar_drag: None, sidebar_tracks_y: 0.0, sidebar_waypoints_y: 0.0, search_tracks: String::new(), search_waypoints: String::new(), search_focused: false,

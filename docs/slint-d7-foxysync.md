@@ -200,3 +200,55 @@ Slint has no FoxySync UI. If the second peer is unavailable, exercise the
 Coordinator's local 10-Tracks scan with test files and defer real transfer
 cases explicitly. Tests and native builds remain owner work; full editor
 protection/Undo and stale GUI callbacks are still D7d.5/Slint acceptance.
+
+### D7d.4 — owner acceptance
+
+Owner reported 14/14 manual checks passed, including live incoming data,
+source update/dismissal, session reload and cancellation on stop/switch.
+The follow-up D7d.4-fix1 gates the legacy `load_user_file` helper to tests.
+
+## D7d.5 — shared editor ownership, guarded import and history (extraction)
+
+- Introduce GUI-independent `foxy_core::sync_policy::Slots`: protect both
+  `FileSource::Synced` and IDs owned by the automatic importer, reserve
+  absent IDs, preserve dismissal by source ordinal, and make an independent
+  editable track copy. Ordinary local objects outside managed slots are
+  unchanged. Do not invent slot metadata for legacy sources.
+- Keep slot reservations when an object disappears from an updated file or
+  is dismissed. These use the existing session fields, not a new schema.
+  Normalize the next ID after loading and guard allocation against exhaustion.
+  A reservation can persist until session reset; no reuse is intended.
+- Stage Undo/Redo before consuming the old snapshot. Restore ordinary local
+  edits while retaining current managed objects (including visibility) and
+  excluding absent managed objects from historical snapshots. Reject ID
+  exhaustion without consuming history; remap legacy local ID collisions.
+  Managed dismissal remains outside ordinary Undo. The old provisional WPT
+  editor may still consume an ID when cancelled; do not reuse that ID.
+- Stage the existing duplicate-resolution batch in memory before applying
+  it in Iced. A Replace touching a protected waypoint rejects the entire
+  batch, with no partial additions or Undo entry; Skip and Load all keep
+  their existing semantics. Check managed source overwrite destinations in
+  existing export/FoxyUpload entry points. This is an application policy,
+  not filesystem access control against external programs or hard links.
+- Recheck edit/preview/commit entry points in Iced; discard stale property
+  drafts and retire affected edit gestures when a source is replaced. Keep
+  Iced UI dispatch, TrackList refresh, rendering and networking adapters.
+  No changes to the protocol, credentials, dependency versions or schema.
+- Add core history and session tests, guarded batch tests and a shrink/update
+  source-slot regression. Slint continues using the ordinary history API;
+  its live FoxySync slot maps, editor callbacks and full integration are
+  deferred until the D8/test-package milestone agreed with the owner.
+
+### D7d.5 — owner acceptance (pending)
+
+Run the locked D7d.1 test/build set plus `cargo test -p foxy-core --locked`.
+Use disposable test kits/receipts and, if available, the existing independent
+peer. Check protected track/waypoint edits and stale dialogs, ordinary local
+edits, independent track copy, mixed-history Undo/Redo across incoming
+updates and source shrink/dismissal, atomic protected Replace with a new
+object in the same import, normal Skip/Load all, safe export destination,
+source file preservation and session reload. Confirm Slint ordinary edits
+and history still work with FoxySync absent. Do not disrupt production peers
+or overwrite real geodata to exercise failure cases. Tests and native builds
+are owner work. The Iced extraction is an intermediate milestone only;
+D7d.3, remaining Slint-specific D7d.4/5 and D7d.6/D7e await test packages.

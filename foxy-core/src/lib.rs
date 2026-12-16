@@ -23,3 +23,5 @@ pub mod global_search;
 pub mod measurement_color;
 
 pub mod tracklist;
+
+pub mod sync_policy;

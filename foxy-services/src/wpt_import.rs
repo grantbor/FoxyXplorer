@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use foxy_core::domain::{Track, Waypoint};
+use foxy_core::sync_policy::Slots;
 use crate::geodata::{Error, LoadedContent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +51,21 @@ pub struct Stats {
     pub added: usize,
     pub replaced: usize,
     pub skipped: usize,
+}
+
+/// A batch is prepared on Arc vectors before the editor commits it. A
+/// protected replacement or exhausted counter cannot change model/history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardError {
+    ProtectedReplace,
+    IdExhausted,
+}
+
+pub struct PreparedBatch {
+    pub tracks: Vec<Arc<Track>>,
+    pub waypoints: Vec<Arc<Waypoint>>,
+    pub next_id: u64,
+    pub stats: Stats,
 }
 
 /// The Ozi WPT writer serializes latitude and longitude with six fractional
@@ -294,6 +310,33 @@ impl Batch {
         false
     }
 
+    /// Re-evaluate the exact duplicate policy against the live session, not
+    /// the state when a file picker or conflict dialog opened. Preparation is
+    /// entirely in memory. Geometry remains shared until a real change.
+    pub fn prepare_guarded(
+        mut self, tracks: &[Arc<Track>], waypoints: &[Arc<Waypoint>],
+        next_id: u64, slots: Slots<'_>, action: Resolution,
+    ) -> Result<PreparedBatch, GuardError> {
+        let count = self.files.iter().try_fold(0u64, |n, file| {
+            n.checked_add(u64::try_from(file.content.tracks.len()).ok()?)?
+                .checked_add(u64::try_from(file.content.waypoints.len()).ok()?)
+        }).ok_or(GuardError::IdExhausted)?;
+        let next = slots.id_floor(next_id, tracks, waypoints);
+        next.checked_add(count).ok_or(GuardError::IdExhausted)?;
+        let mut prepared = PreparedBatch {
+            tracks: tracks.to_vec(), waypoints: waypoints.to_vec(), next_id,
+            stats: Stats::default(),
+        };
+        self.assign_ids(next);
+        prepared.stats = self.apply(&mut prepared.tracks, &mut prepared.waypoints,
+            &mut prepared.next_id, action);
+        if action == Resolution::Replace && waypoints.iter().zip(&prepared.waypoints)
+            .any(|(old, new)| !Arc::ptr_eq(old, new) && slots.waypoint_protected(old)) {
+            return Err(GuardError::ProtectedReplace);
+        }
+        Ok(prepared)
+    }
+
     /// Mutate only after the caller has recorded one Undo snapshot.
     /// Multiple identical GPX/WPT points: first wins for Skip, last wins for Replace,
     /// and all are added for LoadAll. Same-coordinate points with different
@@ -384,6 +427,46 @@ mod tests {
             ],
             next_id: 15,
         }
+    }
+
+    #[test]
+    fn guarded_replace_rejects_entire_batch_for_received_and_managed_points() {
+        let track_slots = HashMap::from([(90, 0)]);
+        for received in [true, false] {
+            let mut original = wp(20, "existing", 40.0, 50.0);
+            original.source = if received { FileSource::Synced { path: "remote.wpt".into() } }
+                else { FileSource::File { path: "local.wpt".into(), read_only: false } };
+            let existing = vec![Arc::new(original)];
+            let point_slots = if received { HashMap::new() } else { HashMap::from([(20, 0)]) };
+            let slots = Slots { tracks: &track_slots, waypoints: &point_slots };
+            assert!(matches!(batch().prepare_guarded(&[], &existing, 21, slots, Resolution::Replace),
+                Err(GuardError::ProtectedReplace)));
+            assert_eq!(existing.len(), 1);
+            assert_eq!(existing[0].id, 20);
+            // Skip and LoadAll still follow the existing duplicate rules.
+            let skipped = batch().prepare_guarded(&[], &existing, 21, slots, Resolution::Skip).unwrap();
+            assert_eq!((skipped.stats.added, skipped.stats.replaced, skipped.stats.skipped), (2, 0, 2));
+            assert!(Arc::ptr_eq(&skipped.waypoints[0], &existing[0]));
+            assert!(skipped.waypoints[1..].iter().all(|w| w.id >= 91));
+            let all = batch().prepare_guarded(&[], &existing, 21, slots, Resolution::LoadAll).unwrap();
+            assert_eq!(all.stats.added, 4);
+            assert!(Arc::ptr_eq(&all.waypoints[0], &existing[0]));
+            assert_eq!(all.next_id, 95);
+        }
+    }
+
+    #[test]
+    fn guarded_import_checks_id_capacity_and_still_allows_local_replace() {
+        let existing = vec![Arc::new(wp(20, "existing", 40.0, 50.0))];
+        let empty = HashMap::new();
+        let slots = Slots { tracks: &empty, waypoints: &empty };
+        assert!(matches!(batch().prepare_guarded(&[], &existing, u64::MAX, slots, Resolution::LoadAll),
+            Err(GuardError::IdExhausted)));
+        let prepared = batch().prepare_guarded(&[], &existing, 21, slots, Resolution::Replace).unwrap();
+        assert_eq!(prepared.stats.replaced, 2);
+        assert_eq!(prepared.waypoints[0].id, 20);
+        assert!(!Arc::ptr_eq(&prepared.waypoints[0], &existing[0]));
+        assert_eq!(existing.len(), 1);
     }
 
     #[test]

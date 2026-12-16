@@ -1,5 +1,5 @@
 //! Iced adapter for the shared undo history implementation.
-pub(crate) use foxy_core::undo::{HistoryEntry, UndoStorage, rebalance, push_state, transfer_step};
+pub(crate) use foxy_core::undo::{HistoryEntry, UndoStorage, rebalance, push_state, transfer_step_with_slots};
 
 #[cfg(test)]
 pub(crate) use foxy_core::undo::pop;

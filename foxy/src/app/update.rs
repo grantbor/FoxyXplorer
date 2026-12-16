@@ -23,7 +23,8 @@ use crate::undo;
 use crate::undo::HistoryEntry;
 use foxy_core::map::MercatorView;
 use foxy_core::commands::{VisibilityCommand, apply_track_visibility, apply_waypoint_visibility,
-    move_to_index, unique_track_copy_name, independent_track_copy, next_object_id, remove_objects_by_ids};
+    move_to_index, unique_track_copy_name, next_object_id, remove_objects_by_ids};
+use foxy_core::sync_policy::{self, Slots};
 use foxy_core::selection::{selection_for_visible_objects, select_search_object, select_sidebar_click, apply_marquee_selection};
 use foxy_core::undo::{track_properties_before, waypoint_properties_before};
 use crate::{AppTheme, theme_for};
@@ -243,6 +244,11 @@ impl App {
                     let safe = crate::foxyupload::safe_filename(name);
                     let path = directory.join(format!("{safe}.plt"));
                     if !used.insert(path.clone()) { return Err(format!("{}: {safe}", crate::t!("msg_0325"))); }
+                    if self.is_synced_output_path(&path) {
+                        return Err(if crate::i18n::current_lang() == "ru" {
+                            "FoxySync: исходный файл защищён. Выберите другое имя"
+                        } else { "FoxySync: source file is protected. Choose another name" }.into());
+                    }
                     planned.push((track, path));
                 }
                 if planned.is_empty() { return Err(crate::t!("msg_0326").into()); }
@@ -252,6 +258,11 @@ impl App {
             }
             crate::FtpKind::WaypointsNew(path) | crate::FtpKind::WaypointsAppend(path) => {
                 let path = self.ftp_path_in_upload_dir(path)?;
+                if self.is_synced_output_path(&path) {
+                    return Err(if crate::i18n::current_lang() == "ru" {
+                            "FoxySync: исходный файл защищён. Выберите другое имя"
+                        } else { "FoxySync: source file is protected. Choose another name" }.into());
+                }
                 let selected: Vec<_> = self.waypoints.iter()
                     .filter(|w| self.selection.waypoints.contains(&w.id))
                     .map(|w| w.as_ref()).collect();
@@ -395,10 +406,13 @@ impl App {
         Task::none()
     }
 
-    /// Read-only is a property of the object source, not a suffix in its name.
-    fn readonly_track(&self, id: u64) -> bool {
-        self.tracks.iter().any(|t| t.id == id
-            && matches!(&t.source, domain::FileSource::Synced { .. }))
+    fn sync_slots(&self) -> Slots<'_> {
+        Slots { tracks: &self.sync_track_slots, waypoints: &self.sync_waypoint_slots }
+    }
+
+    /// Received data and managed slots belong to the automatic importer.
+    pub(crate) fn readonly_track(&self, id: u64) -> bool {
+        self.tracks.iter().any(|t| t.id == id && self.sync_slots().track_protected(t))
     }
 
     fn is_area(&self, id: u64) -> bool {
@@ -427,28 +441,19 @@ impl App {
     }
 
     fn readonly_waypoint(&self, id: u64) -> bool {
-        self.waypoints.iter().any(|w| w.id == id
-            && matches!(&w.source, domain::FileSource::Synced { .. }))
+        self.waypoints.iter().any(|w| w.id == id && self.sync_slots().waypoint_protected(w))
     }
 
     fn dismiss_sync_track(&mut self, id: u64) -> bool {
-        let Some(slot) = self.sync_track_slots.remove(&id) else { return false; };
-        let Some(path) = self.tracks.iter().find(|t| t.id == id).and_then(|t| match &t.source {
-            domain::FileSource::Synced { path } | domain::FileSource::File { path, .. } => Some(path.clone()),
-            domain::FileSource::New => None,
-        }) else { return false; };
-        self.sync_dismissed.hide_track(&path, slot);
-        true
+        let Some(track) = self.tracks.iter().find(|t| t.id == id) else { return false; };
+        Slots { tracks: &self.sync_track_slots, waypoints: &self.sync_waypoint_slots }
+            .dismiss_track(track, &mut self.sync_dismissed)
     }
 
     fn dismiss_sync_waypoint(&mut self, id: u64) -> bool {
-        let Some(slot) = self.sync_waypoint_slots.remove(&id) else { return false; };
-        let Some(path) = self.waypoints.iter().find(|w| w.id == id).and_then(|w| match &w.source {
-            domain::FileSource::Synced { path } | domain::FileSource::File { path, .. } => Some(path.clone()),
-            domain::FileSource::New => None,
-        }) else { return false; };
-        self.sync_dismissed.hide_waypoint(&path, slot);
-        true
+        let Some(wp) = self.waypoints.iter().find(|w| w.id == id) else { return false; };
+        Slots { tracks: &self.sync_track_slots, waypoints: &self.sync_waypoint_slots }
+            .dismiss_waypoint(wp, &mut self.sync_dismissed)
     }
 
     fn has_readonly_track_selection(&self) -> bool {
@@ -457,10 +462,18 @@ impl App {
     }
 
     fn is_synced_output_path(&self, path: &Path) -> bool {
-        self.tracks.iter().any(|t| matches!(&t.source,
-            domain::FileSource::Synced { path: p } if p.as_path() == path))
-        || self.waypoints.iter().any(|w| matches!(&w.source,
-            domain::FileSource::Synced { path: p } if p.as_path() == path))
+        let canonical = path.canonicalize().ok();
+        let mut checked = std::collections::HashSet::new();
+        let mut same_path = |source: &Path| source == path || (canonical.is_some()
+            && checked.insert(source.to_path_buf())
+            && source.canonicalize().ok().as_ref() == canonical.as_ref());
+        let slots = self.sync_slots();
+        self.tracks.iter().any(|t| slots.track_protected(t)
+            && sync_policy::source_path(&t.source).is_some_and(|p| same_path(p)))
+        || self.waypoints.iter().any(|w| slots.waypoint_protected(w)
+            && sync_policy::source_path(&w.source).is_some_and(|p| same_path(p)))
+        || self.sync_dismissed.tracks.keys().chain(self.sync_dismissed.waypoints.keys())
+            .any(|p| same_path(p))
     }
 
     /// Check at the message dispatcher, including keyboard shortcuts and
@@ -470,7 +483,8 @@ impl App {
         // and overwriting the synchronized source file remain forbidden.
         if is_session_removal_message(message) { return false; }
         match message {
-            Message::SplitTrackAt(id, _, _) | Message::EditTrack(id) => self.readonly_track(*id),
+            Message::SplitTrackAt(id, _, _) | Message::EditTrack(id)
+            | Message::EditArea(id) | Message::ConvertAreaToTrack(id) => self.readonly_track(*id),
             Message::InspectTrack(id) => self.readonly_track(*id),
             Message::SimplifyTracks | Message::MergeTracks
             | Message::SplitTrackBySegments
@@ -521,6 +535,10 @@ impl App {
         let Some(kit) = self.sync_kit.as_deref() else { return; };
         let directory = crate::foxysync::tracks_dir(kit);
         let path = directory.join(&stamp.path);
+        let affected_tracks: HashSet<_> = self.tracks.iter().filter(|t|
+            sync_policy::source_path(&t.source) == Some(path.as_path())).map(|t| t.id).collect();
+        let affected_wps: HashSet<_> = self.waypoints.iter().filter(|w|
+            sync_policy::source_path(&w.source) == Some(path.as_path())).map(|w| w.id).collect();
         let mut model = crate::foxysync::auto_import::ImportState {
             tracks: &mut self.tracks,
             waypoints: &mut self.waypoints,
@@ -533,10 +551,38 @@ impl App {
             self.status = format!("FoxySync: {}: {error}", stamp.path.display());
             return;
         }
-        if self.track_inspection.as_ref().is_some_and(|inspection|
-            self.tracks.iter().any(|t| t.id == inspection.track_id
-                && matches!(&t.source, domain::FileSource::Synced { path: p } if p == &path))) {
+        // A live update wins over drafts for the previous object version.
+        // Do not call ordinary Cancel, which would restore a stale backup.
+        let stale_props = match &self.modal {
+            Some(Modal::TrackProps { track_id, .. }) => affected_tracks.contains(track_id),
+            Some(Modal::WaypointProps { waypoint_id, .. }) => affected_wps.contains(waypoint_id),
+            _ => false,
+        };
+        if stale_props {
+            self.modal = None;
+            self.track_backup = None;
+            self.waypoint_backup = None;
+            self.show_color_picker = None;
+            self.waypoint_crosshair = None;
+        }
+        if self.track_inspection.as_ref().is_some_and(|i| affected_tracks.contains(&i.track_id)) {
             self.track_inspection = None;
+        }
+        if self.area_edit.as_ref().is_some_and(|e| affected_tracks.contains(&e.track_id)) {
+            self.cancel_area_draft();
+        }
+        if self.drawing_track.as_ref().and_then(|d| d.target_track_id)
+            .is_some_and(|id| affected_tracks.contains(&id)) {
+            self.drawing_track = None;
+            self.freehand_is_drawing = false;
+        }
+        if self.point_pressed_key.is_some_and(|(id, _, _)| affected_tracks.contains(&id))
+            || self.selection.points.iter().any(|(id, _, _)| affected_tracks.contains(id)) {
+            self.moving_points = false;
+            self.move_start_cursor = None;
+            self.point_press_start = None;
+            self.point_pressed_key = None;
+            self.point_is_dragging = false;
         }
         self.prune_selection_after_history_restore();
         self.tracks_cache.clear();
@@ -680,7 +726,7 @@ impl App {
             return Task::none();
         }
         if self.sync_edit_is_blocked(&m) {
-            self.status = "FoxySync: полученные от ОК объекты защищены. Для изменений создайте копию".into();
+            self.status = "FoxySync: управляемые объекты защищены. Для изменений создайте копию".into();
             return Task::none();
         }
         let old_layout = (self.compact_view, self.fullscreen_lists.open, self.track_inspection.is_some());
@@ -1025,9 +1071,10 @@ impl App {
             self.cancel_area_draft();
             return;
         }
-        let label = match undo::transfer_step(
+        let label = match undo::transfer_step_with_slots(
             &mut self.undo_stack, &mut self.redo_stack,
             &mut self.tracks, &mut self.waypoints, &mut self.next_id,
+            Slots { tracks: &self.sync_track_slots, waypoints: &self.sync_waypoint_slots },
         ) {
             Ok(Some(label)) => label,
             Ok(None) => return,
@@ -1045,9 +1092,10 @@ impl App {
 
     fn perform_redo(&mut self) {
         if self.area_edit.is_some() { self.cancel_area_draft(); }
-        let label = match undo::transfer_step(
+        let label = match undo::transfer_step_with_slots(
             &mut self.redo_stack, &mut self.undo_stack,
             &mut self.tracks, &mut self.waypoints, &mut self.next_id,
+            Slots { tracks: &self.sync_track_slots, waypoints: &self.sync_waypoint_slots },
         ) {
             Ok(Some(label)) => label,
             Ok(None) => return,
@@ -1080,7 +1128,7 @@ impl App {
     fn commit_track_properties_undo(&mut self, label: &str) {
         let Some(Modal::TrackProps { track_id, .. }) = &self.modal else { return; };
         let Some(backup) = self.track_backup.take() else { return; };
-        if backup.id != *track_id { return; }
+        if backup.id != *track_id || self.readonly_track(*track_id) { return; }
         if let Some(tracks) = track_properties_before(&self.tracks, backup) {
             self.push_undo_state(UndoState {
                 tracks, waypoints: self.waypoints.clone(), next_id: self.next_id,
@@ -1094,7 +1142,7 @@ impl App {
         let id = *waypoint_id;
         let is_new = *is_new;
         let Some(backup) = self.waypoint_backup.take() else { return; };
-        if backup.id != id { return; }
+        if backup.id != id || self.readonly_waypoint(id) { return; }
         let (before, label) = if is_new {
             (crate::waypoints_before_creation(&self.waypoints, id), t!("msg_0058"))
         } else {
@@ -1169,7 +1217,7 @@ impl App {
         self.reset_sync_imports();
         self.tracks = sess.tracks;
         self.waypoints = sess.waypoints;
-        self.next_id = sess.next_id;
+        self.next_id = self.sync_slots().id_floor(sess.next_id, &self.tracks, &self.waypoints);
         for t in &mut self.tracks {
             domain::recompute_track_stats(Arc::make_mut(t));
         }
@@ -1290,6 +1338,7 @@ impl App {
     }
 
         fn handle_add_waypoint(&mut self, p: Point) {
+        if self.next_id.checked_add(1).is_none() { return; }
         let sz = self.last_bounds.get();
         let mx = self.cx + (p.x as f64 - sz.width as f64 / 2.0) * self.scale;
         let my = self.cy - (p.y as f64 - sz.height as f64 / 2.0) * self.scale;
@@ -1658,6 +1707,7 @@ impl App {
                 return;
             }
         }
+        if dt.target_track_id.is_none() && self.next_id.checked_add(1).is_none() { return; }
         self.push_undo(t!("msg_0018"));
 
         if let Some(target_id) = dt.target_track_id {
@@ -1701,6 +1751,7 @@ impl App {
     fn commit_area(&mut self, kind: domain::AreaKind, ring: Vec<(f64, f64)>) {
         if let Some(edit) = self.area_edit.as_ref() {
             let id = edit.track_id;
+            if self.readonly_track(id) { self.cancel_area_draft(); return; }
             let Some(index) = self.tracks.iter().position(|t| t.id == id && t.area.is_some()) else {
                 self.cancel_area_draft();
                 return;
@@ -1719,6 +1770,7 @@ impl App {
             self.status = t!("area_done").into();
             return;
         }
+        if self.next_id.checked_add(1).is_none() { return; }
         let (name, undo_label) = match &kind {
             domain::AreaKind::Circle { .. } => (crate::tf!("msg_0633", id = self.next_id), t!("msg_0632")),
             domain::AreaKind::Polygon => (crate::tf!("area_polygon_name", id = self.next_id), t!("area_create_polygon")),
@@ -1967,6 +2019,7 @@ impl App {
                 return;
             }
         }
+        if dt.target_track_id.is_none() && self.next_id.checked_add(1).is_none() { return; }
         self.push_undo(t!("msg_0019"));
 
         let new_pts: Vec<domain::TrackPoint> = dt.points.iter()
@@ -2509,16 +2562,16 @@ impl App {
         if !has_tracks && !has_waypoints { return; }
         let dismissing_synced = self.tracks.iter().any(|t|
             self.selection.tracks.contains(&t.id)
-                && matches!(&t.source, domain::FileSource::Synced { .. }))
+                && self.sync_slots().track_protected(t))
             || self.waypoints.iter().any(|w|
                 self.selection.waypoints.contains(&w.id)
-                    && matches!(&w.source, domain::FileSource::Synced { .. }));
+                    && self.sync_slots().waypoint_protected(w));
         let deleting_local = self.tracks.iter().any(|t|
             self.selection.tracks.contains(&t.id)
-                && !matches!(&t.source, domain::FileSource::Synced { .. }))
+                && !self.sync_slots().track_protected(t))
             || self.waypoints.iter().any(|w|
                 self.selection.waypoints.contains(&w.id)
-                    && !matches!(&w.source, domain::FileSource::Synced { .. }));
+                    && !self.sync_slots().waypoint_protected(w));
 
         let label = match (has_tracks, has_waypoints) {
             (true, true) => crate::t!("msg_0337"),
@@ -3945,7 +3998,7 @@ impl App {
             return;
         }
         if self.sync_edit_is_blocked(&m) {
-            self.status = "FoxySync: данные от ОК доступны только для просмотра".into();
+            self.status = "FoxySync: управляемые данные доступны только для просмотра".into();
             return;
         }
 
@@ -4006,9 +4059,9 @@ impl App {
              Message::DeleteSelectedTracks => {
                 let ids = self.selection.tracks.clone();
                 let has_local = self.tracks.iter().any(|t| ids.contains(&t.id)
-                    && !matches!(&t.source, domain::FileSource::Synced { .. }));
+                    && !self.sync_slots().track_protected(t));
                 let has_synced = self.tracks.iter().any(|t| ids.contains(&t.id)
-                    && matches!(&t.source, domain::FileSource::Synced { .. }));
+                    && self.sync_slots().track_protected(t));
                 if has_local { self.push_undo(t!("msg_0044")); }
                 let dismissed = ids.iter().any(|id| self.sync_track_slots.contains_key(id));
                 for id in &ids { self.dismiss_sync_track(*id); }
@@ -4045,7 +4098,8 @@ impl App {
             Message::CloseTrackProps => {
                 self.modal_drag_offset = Point::ORIGIN;
                 if let Some(backup) = self.track_backup.take() {
-                    if let Some(t) = self.tracks.iter_mut().find(|t| t.id == backup.id) {
+                    if let Some(t) = self.tracks.iter_mut().find(|t| t.id == backup.id
+                        && !sync_policy::protected(&t.source, t.id, &self.sync_track_slots)) {
                         *t = Arc::new(backup);
                         self.tracks_cache.clear();
                     }
@@ -4205,6 +4259,7 @@ impl App {
                 self.finish_freehand();
             }
             Message::DeleteTrackById(id) => {
+                if !self.tracks.iter().any(|t| t.id == id) { return; }
                 let synced = self.readonly_track(id);
                 if !synced { self.push_undo(t!("msg_0052")); }
                 let dismissed = self.dismiss_sync_track(id);
@@ -4221,9 +4276,10 @@ impl App {
                 let copy_label = if crate::i18n::current_lang() == "en" { "copy" } else { "копия" };
                 let name = unique_track_copy_name(&original.name,
                     self.tracks.iter().map(|t| t.name.as_str()), copy_label);
-                let Some((id, next)) = next_object_id(self.next_id, &self.tracks, &self.waypoints) else { return; };
+                let floor = self.sync_slots().id_floor(self.next_id, &self.tracks, &self.waypoints);
+                let Some((id, next)) = next_object_id(floor, &self.tracks, &self.waypoints) else { return; };
+                let copy = self.sync_slots().copy_track(original.as_ref(), id, name.clone());
                 self.push_undo(t!("msg_0648"));
-                let copy = independent_track_copy(original.as_ref(), id, name.clone());
                 self.next_id = next;
                 let new_id = copy.id;
                 self.tracks.push(Arc::new(copy));
@@ -4268,7 +4324,7 @@ impl App {
     // =========================================================================
     fn update_track_modal(&mut self, m: Message) {
         if self.sync_edit_is_blocked(&m) {
-            self.status = "FoxySync: данные от ОК доступны только для просмотра".into();
+            self.status = "FoxySync: управляемые данные доступны только для просмотра".into();
             return;
         }
 
@@ -4319,7 +4375,7 @@ impl App {
     // =========================================================================
     fn update_waypoints(&mut self, m: Message) -> Task<Message> {
         if self.sync_edit_is_blocked(&m) {
-            self.status = "FoxySync: данные от ОК доступны только для просмотра".into();
+            self.status = "FoxySync: управляемые данные доступны только для просмотра".into();
             return Task::none();
         }
 
@@ -4363,9 +4419,9 @@ impl App {
             Message::DeleteSelectedWaypoints => {
                 let ids = self.selection.waypoints.clone();
                 let has_local = self.waypoints.iter().any(|w| ids.contains(&w.id)
-                    && !matches!(&w.source, domain::FileSource::Synced { .. }));
+                    && !self.sync_slots().waypoint_protected(w));
                 let has_synced = self.waypoints.iter().any(|w| ids.contains(&w.id)
-                    && matches!(&w.source, domain::FileSource::Synced { .. }));
+                    && self.sync_slots().waypoint_protected(w));
                 if has_local { self.push_undo(t!("msg_0056")); }
                 let dismissed = ids.iter().any(|id| self.sync_waypoint_slots.contains_key(id));
                 for id in &ids { self.dismiss_sync_waypoint(*id); }
@@ -4411,7 +4467,8 @@ impl App {
                     }
                 }
                 if let Some(backup) = self.waypoint_backup.take() {
-                    if let Some(w) = self.waypoints.iter_mut().find(|w| w.id == backup.id) {
+                    if let Some(w) = self.waypoints.iter_mut().find(|w| w.id == backup.id
+                        && !sync_policy::protected(&w.source, w.id, &self.sync_waypoint_slots)) {
                         *w = Arc::new(backup);
                     }
                 }
@@ -4488,6 +4545,7 @@ impl App {
                 self.modal = None;
             }
             Message::DeleteWaypointById(id) => {
+                if !self.waypoints.iter().any(|w| w.id == id) { return Task::none(); }
                 let synced = self.readonly_waypoint(id);
                 if !synced { self.push_undo(t!("msg_0060")); }
                 let dismissed = self.dismiss_sync_waypoint(id);
@@ -4500,6 +4558,7 @@ impl App {
                 if dismissed { save_session(self); }
             }
             Message::AddWaypointAt(lon, lat) => {
+                if self.next_id.checked_add(1).is_none() { return Task::none(); }
                 let new_wp = new_user_waypoint(
                     self.next_id, crate::tf!("msg_0376", id = self.next_id), lon, lat,
                 );
@@ -4515,6 +4574,7 @@ impl App {
                 self.tracks_cache.clear();
             }
             Message::AddNamedWaypoint(name, lon, lat) => {
+                if self.next_id.checked_add(1).is_none() { return Task::none(); }
                 // Copy a grid node or Wiki-WPT into the editable waypoint list.
                 // Do not modify the original grid or the informational Wiki layer.
                 self.push_undo(t!("msg_0247"));
@@ -4569,6 +4629,7 @@ impl App {
                         }
 
                         if let Some(w) = self.waypoints.iter().find(|w| w.id == from_id) {
+                            if self.next_id.checked_add(1).is_none() { return Task::none(); }
                             let Some(new_wp) = domain::project_waypoint(w, self.next_id, az, dist, self.declination) else {
                                 self.status = t!("msg_0061").into();
                                 return Task::none();
@@ -4598,7 +4659,7 @@ impl App {
     // =========================================================================
     fn update_wp_modal(&mut self, m: Message) {
         if self.sync_edit_is_blocked(&m) {
-            self.status = "FoxySync: данные от ОК доступны только для просмотра".into();
+            self.status = "FoxySync: управляемые данные доступны только для просмотра".into();
             return;
         }
 
@@ -4651,7 +4712,7 @@ impl App {
     // =========================================================================
     fn update_save(&mut self, m: Message) -> Task<Message> {
         if self.sync_edit_is_blocked(&m) {
-            self.status = "FoxySync: данные от ОК доступны только для просмотра".into();
+            self.status = "FoxySync: управляемые данные доступны только для просмотра".into();
             return Task::none();
         }
 
@@ -4928,16 +4989,35 @@ impl App {
     // 8. Системные операции
     // =========================================================================
     /// Record only a real change; an all-duplicate GPX/WPT import with Skip has no Undo step.
-    fn apply_wpt_import_batch(&mut self, mut batch: Batch, resolution: Resolution) {
+    fn apply_wpt_import_batch(&mut self, batch: Batch, resolution: Resolution) {
         if !batch.would_change(&self.waypoints, resolution) {
             self.status = crate::tf!("msg_0646", added = 0, replaced = 0, skipped = batch.checked_waypoint_count());
             return;
         }
-        batch.assign_ids(self.next_id);
-        self.push_undo(t!("msg_0637"));
-        let stats = batch.apply(&mut self.tracks, &mut self.waypoints, &mut self.next_id, resolution);
-        self.prune_selection_after_history_restore();
-        self.tracks_cache.clear();
+        let prepared = match batch.prepare_guarded(&self.tracks, &self.waypoints,
+            self.next_id, self.sync_slots(), resolution) {
+            Ok(prepared) => prepared,
+            Err(foxy_services::wpt_import::GuardError::ProtectedReplace) => {
+                self.status = if crate::i18n::current_lang() == "en" {
+                    "FoxySync: import cancelled: Replace would modify a protected waypoint"
+                } else { "FoxySync: импорт отменён: замена затрагивает защищённую точку" }.into();
+                return;
+            }
+            Err(foxy_services::wpt_import::GuardError::IdExhausted) => {
+                self.status = if crate::i18n::current_lang() == "en" { "Object ID limit reached" }
+                    else { "Исчерпаны идентификаторы объектов" }.into();
+                return;
+            }
+        };
+        let stats = prepared.stats;
+        if stats.added > 0 || stats.replaced > 0 {
+            self.push_undo(t!("msg_0637"));
+            self.tracks = prepared.tracks;
+            self.waypoints = prepared.waypoints;
+            self.next_id = prepared.next_id;
+            self.prune_selection_after_history_restore();
+            self.tracks_cache.clear();
+        }
         self.status = crate::tf!("msg_0646", added = stats.added, replaced = stats.replaced, skipped = stats.skipped);
     }
 
@@ -5621,7 +5701,7 @@ impl App {
             return Task::none();
         }
         if self.sync_edit_is_blocked(&m) {
-            self.status = "FoxySync: данные от ОК доступны только для просмотра".into();
+            self.status = "FoxySync: управляемые данные доступны только для просмотра".into();
             return Task::none();
         }
 
@@ -5952,6 +6032,7 @@ impl App {
                 }
             }
             Message::DeleteTrackById(id) => {
+                if !self.tracks.iter().any(|t| t.id == id) { return Task::none(); }
                 let synced = self.readonly_track(id);
                 if !synced { self.push_undo(t!("msg_0052")); }
                 let dismissed = self.dismiss_sync_track(id);
@@ -5995,6 +6076,7 @@ impl App {
     // 9. Вспомогательные методы
     // =========================================================================
     pub(crate) fn update_track_preview(&mut self, id: u64) {
+        if self.readonly_track(id) { return; }
         if let Some(Modal::TrackProps { track_id, draft }) = &mut self.modal {
             if *track_id == id && properties::preview_track(&mut self.tracks, id, draft) {
                 self.tracks_cache.clear();
@@ -6023,6 +6105,7 @@ impl App {
     }
 
     pub(crate) fn update_waypoint_preview(&mut self, id: u64) {
+        if self.readonly_waypoint(id) { return; }
         if let Some(Modal::WaypointProps { waypoint_id, draft, .. }) = &self.modal {
             if *waypoint_id == id && properties::preview_waypoint(&mut self.waypoints, id, draft) {
                 self.tracks_cache.clear();

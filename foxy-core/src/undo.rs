@@ -1,6 +1,6 @@
 //! RAM-bounded undo history. Track versions share unchanged geometry; older
 //! states are serialized to private MessagePack files and read on demand.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{self, Track, Waypoint};
+use crate::sync_policy::Slots;
 
 #[derive(Clone)]
 pub struct UndoState {
@@ -140,13 +141,10 @@ impl UndoStorage {
 }
 
 /// A failed read must not consume the history step: the user can retry.
-pub fn pop(stack: &mut Vec<HistoryEntry>) -> io::Result<Option<UndoState>> {
+fn read_last(stack: &[HistoryEntry]) -> io::Result<Option<UndoState>> {
     match stack.last() {
         None => Ok(None),
-        Some(HistoryEntry::Memory(_)) => {
-            let Some(HistoryEntry::Memory(state)) = stack.pop() else { unreachable!() };
-            Ok(Some(state))
-        }
+        Some(HistoryEntry::Memory(state)) => Ok(Some(state.clone())),
         Some(HistoryEntry::Disk(slot)) => {
             let input = File::open(&slot.path)?;
             let mut reader = BufReader::with_capacity(64 * 1024, input);
@@ -156,20 +154,20 @@ pub fn pop(stack: &mut Vec<HistoryEntry>) -> io::Result<Option<UndoState>> {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "trailing undo snapshot data"));
             }
             let tracks = snapshot.tracks.into_iter().map(|mut track| {
-                // Cached values are excluded from serialization by Track.
                 domain::recompute_track_stats(&mut track);
                 Arc::new(track)
             }).collect();
-            let state = UndoState {
-                tracks,
+            Ok(Some(UndoState { tracks,
                 waypoints: snapshot.waypoints.into_iter().map(Arc::new).collect(),
-                next_id: snapshot.next_id,
-                label: snapshot.label,
-            };
-            stack.pop(); // DiskSlot::drop deletes the file after a successful read.
-            Ok(Some(state))
+                next_id: snapshot.next_id, label: snapshot.label }))
         }
     }
+}
+
+pub fn pop(stack: &mut Vec<HistoryEntry>) -> io::Result<Option<UndoState>> {
+    let state = read_last(stack)?;
+    if state.is_some() { stack.pop(); }
+    Ok(state)
 }
 
 // Count each Track and geometry allocation independently, excluding any
@@ -308,61 +306,91 @@ pub fn rebalance(
     }
 }
 
-/// Restore a history snapshot while keeping the currently synchronized objects.
-/// Preserve the monotonically increasing ID counter for asynchronous consumers.
-pub fn restore_snapshot(
-    live_tracks: &mut Vec<Arc<Track>>, live_waypoints: &mut Vec<Arc<Waypoint>>,
-    next_id: &mut u64, state: UndoState,
-) -> String {
-    let protected_tracks: Vec<_> = live_tracks.iter().filter(|t|
-        matches!(&t.source, domain::FileSource::Synced { .. })).cloned().collect();
-    let protected_wps: Vec<_> = live_waypoints.iter().filter(|w|
-        matches!(&w.source, domain::FileSource::Synced { .. })).cloned().collect();
-    *live_tracks = state.tracks;
-    *live_waypoints = state.waypoints;
-    *next_id = (*next_id).max(state.next_id);
-    restore_protected_sync_objects(live_tracks, live_waypoints, next_id, protected_tracks, protected_wps);
-    state.label
+/// Prepare a history transition without changing either stack or live state.
+/// Current managed objects keep their actual Arc, visibility and stable ID.
+/// Historical managed/received objects never return, even after dismissal or
+/// when the source has fewer slots. The session's slot maps are not rolled back.
+fn prepare_restore(
+    live_tracks: &[Arc<Track>], live_waypoints: &[Arc<Waypoint>], next_id: u64,
+    mut state: UndoState, slots: Slots<'_>,
+) -> io::Result<UndoState> {
+    let protected_tracks: Vec<_> = live_tracks.iter().filter(|t| slots.track_protected(t)).cloned().collect();
+    let protected_wps: Vec<_> = live_waypoints.iter().filter(|w| slots.waypoint_protected(w)).cloned().collect();
+    let mut occupied = HashSet::new();
+    for id in protected_tracks.iter().map(|t| t.id).chain(protected_wps.iter().map(|w| w.id)) {
+        if !occupied.insert(id) {
+            return Err(io::Error::other("duplicate protected object ID"));
+        }
+    }
+    let mut next = slots.id_floor(next_id.max(state.next_id), live_tracks, live_waypoints);
+    next = slots.id_floor(next, &state.tracks, &state.waypoints);
+    state.tracks.retain(|t| !slots.reserved(t.id) && !slots.track_protected(t));
+    state.waypoints.retain(|w| !slots.reserved(w.id) && !slots.waypoint_protected(w));
+    // Legacy sessions without slot metadata can contain an ID collision.
+    // Keep the protected object's ID, not the historical local object's ID.
+    // Allocation is checked and above all existing IDs, across both kinds.
+    let mut claim = |id: u64| -> io::Result<u64> {
+        if occupied.insert(id) { return Ok(id); }
+        let fresh = next;
+        next = next.checked_add(1).ok_or_else(|| io::Error::other("object ID limit reached"))?;
+        occupied.insert(fresh);
+        Ok(fresh)
+    };
+    for t in &mut state.tracks {
+        let id = claim(t.id)?;
+        if id != t.id { Arc::make_mut(t).id = id; }
+    }
+    for w in &mut state.waypoints {
+        let id = claim(w.id)?;
+        if id != w.id { Arc::make_mut(w).id = id; }
+    }
+    state.tracks.extend(protected_tracks);
+    state.waypoints.extend(protected_wps);
+    state.next_id = next;
+    Ok(state)
 }
 
-fn restore_protected_sync_objects(
-    live_tracks: &mut Vec<Arc<Track>>, live_waypoints: &mut Vec<Arc<Waypoint>>,
-    next_id: &mut u64, tracks: Vec<Arc<Track>>, waypoints: Vec<Arc<Waypoint>>,
-) {
-    live_tracks.retain(|t| !matches!(&t.source, domain::FileSource::Synced { .. }));
-    live_waypoints.retain(|w| !matches!(&w.source, domain::FileSource::Synced { .. }));
-    let mut occupied_tracks: std::collections::HashSet<u64> = live_tracks.iter().map(|t| t.id).collect();
-    for track in tracks {
-        let mut item = track.as_ref().clone();
-        if occupied_tracks.contains(&item.id) { item.id = *next_id; *next_id += 1; }
-        occupied_tracks.insert(item.id);
-        *next_id = (*next_id).max(item.id.saturating_add(1));
-        live_tracks.push(Arc::new(item));
-    }
-    let mut occupied_waypoints: std::collections::HashSet<u64> = live_waypoints.iter().map(|w| w.id).collect();
-    for wp in waypoints {
-        let mut item = wp.as_ref().clone();
-        if occupied_waypoints.contains(&item.id) { item.id = *next_id; *next_id += 1; }
-        occupied_waypoints.insert(item.id);
-        *next_id = (*next_id).max(item.id.saturating_add(1));
-        live_waypoints.push(Arc::new(item));
-    }
+/// Transfer one local Undo/Redo step while retaining live FoxySync ownership.
+/// A bad disk snapshot or ID exhaustion leaves both stacks and model untouched.
+/// The GUI remains responsible for selection, cache and draft invalidation.
+pub fn transfer_step_with_slots(
+    from: &mut Vec<HistoryEntry>, to: &mut Vec<HistoryEntry>,
+    tracks: &mut Vec<Arc<Track>>, waypoints: &mut Vec<Arc<Waypoint>>, next_id: &mut u64,
+    slots: Slots<'_>,
+) -> io::Result<Option<String>> {
+    let Some(state) = read_last(from)? else { return Ok(None); };
+    let prepared = prepare_restore(tracks, waypoints, *next_id, state, slots)?;
+    to.push(HistoryEntry::Memory(UndoState {
+        tracks: tracks.clone(), waypoints: waypoints.clone(),
+        next_id: *next_id, label: prepared.label.clone(),
+    }));
+    from.pop();
+    *tracks = prepared.tracks;
+    *waypoints = prepared.waypoints;
+    *next_id = prepared.next_id;
+    Ok(Some(prepared.label))
 }
 
-/// Execute one history transition in either direction. A failed disk read
-/// does not change the live state or the destination stack. Do not call
-/// push_state here: transferring a step must not clear the opposite branch.
-/// The adapter is responsible for selection/UI cleanup and history rebalancing.
+/// Ordinary editor history, also protecting legacy Synced sources without
+/// slot metadata. Adapters with slot maps use transfer_step_with_slots.
 pub fn transfer_step(
     from: &mut Vec<HistoryEntry>, to: &mut Vec<HistoryEntry>,
     tracks: &mut Vec<Arc<Track>>, waypoints: &mut Vec<Arc<Waypoint>>, next_id: &mut u64,
 ) -> io::Result<Option<String>> {
-    let Some(state) = pop(from)? else { return Ok(None); };
-    to.push(HistoryEntry::Memory(UndoState {
-        tracks: tracks.clone(), waypoints: waypoints.clone(),
-        next_id: *next_id, label: state.label.clone(),
-    }));
-    Ok(Some(restore_snapshot(tracks, waypoints, next_id, state)))
+    let empty = HashMap::new();
+    transfer_step_with_slots(from, to, tracks, waypoints, next_id, Slots { tracks: &empty, waypoints: &empty })
+}
+
+#[cfg(test)]
+fn restore_snapshot(
+    tracks: &mut Vec<Arc<Track>>, waypoints: &mut Vec<Arc<Waypoint>>, next_id: &mut u64, state: UndoState,
+) -> String {
+    let empty = HashMap::new();
+    let prepared = prepare_restore(tracks, waypoints, *next_id, state, Slots { tracks: &empty, waypoints: &empty }).unwrap();
+    *tracks = prepared.tracks;
+    *waypoints = prepared.waypoints;
+    *next_id = prepared.next_id;
+    prepared.label
 }
 
 /// Record a committed edit; a new edit invalidates the redo branch.
@@ -472,6 +500,89 @@ mod tests {
     }
 
     #[test]
+    fn managed_history_preserves_current_versions_and_never_revives_absent_slots() {
+        let local = |id| FileSource::File { path: format!("local-{id}.gpx").into(), read_only: false };
+        let mut before = state(1);
+        let mut old = state(10).tracks.remove(0);
+        Arc::make_mut(&mut old).source = local(10);
+        let mut absent = state(11).tracks.remove(0);
+        Arc::make_mut(&mut absent).source = local(11);
+        before.tracks.extend([old.clone(), absent]);
+        before.waypoints = vec![waypoint(20, local(20)), waypoint(21, local(21))];
+        let mut updated = old.clone();
+        Arc::make_mut(&mut updated).name = "latest track".into();
+        Arc::make_mut(&mut updated).visible = false;
+        let mut live_point = waypoint(20, local(20));
+        Arc::make_mut(&mut live_point).lon = 22.0;
+        let mut tracks = state(2).tracks;
+        tracks.push(updated.clone());
+        let mut waypoints = vec![live_point.clone()];
+        let track_slots = HashMap::from([(10, 0), (11, 1), (90, 2)]);
+        let wp_slots = HashMap::from([(20, 0), (21, 1)]);
+        let slots = Slots { tracks: &track_slots, waypoints: &wp_slots };
+        let mut next = 25;
+        let mut undo = vec![HistoryEntry::Memory(before)];
+        let mut redo = Vec::new();
+        transfer_step_with_slots(&mut undo, &mut redo, &mut tracks, &mut waypoints, &mut next, slots).unwrap();
+        assert_eq!(tracks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 10]);
+        assert!(Arc::ptr_eq(&tracks[1], &updated));
+        assert!(Arc::ptr_eq(&waypoints[0], &live_point));
+        assert_eq!(waypoints.len(), 1);
+        assert_eq!(next, 91);
+        // A second external update arrived after Undo. Redo must keep it too.
+        Arc::make_mut(&mut tracks[1]).name = "second update".into();
+        let latest = tracks[1].clone();
+        transfer_step_with_slots(&mut redo, &mut undo, &mut tracks, &mut waypoints, &mut next, slots).unwrap();
+        assert_eq!(tracks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![2, 10]);
+        assert!(Arc::ptr_eq(&tracks[1], &latest));
+        assert!(!tracks[1].visible);
+        assert!(Arc::ptr_eq(&waypoints[0], &live_point));
+        assert_eq!(next, 91);
+    }
+
+    #[test]
+    fn managed_dismissal_retains_reservation_and_copy_is_independent() {
+        let mut original = state(7).tracks.remove(0);
+        Arc::make_mut(&mut original).source = FileSource::File { path: "source.gpx".into(), read_only: false };
+        let track_slots = HashMap::from([(7, 2)]);
+        let wp_slots = HashMap::from([(9, 3)]);
+        let slots = Slots { tracks: &track_slots, waypoints: &wp_slots };
+        let mut dismissed = crate::dismissed::Dismissed::default();
+        assert!(slots.track_protected(&original));
+        let copy = slots.copy_track(&original, 10, "copy".into());
+        assert_eq!(copy.source, FileSource::New);
+        assert!(!slots.track_protected(&copy));
+        assert!(slots.dismiss_track(&original, &mut dismissed));
+        assert!(dismissed.track_hidden(std::path::Path::new("source.gpx"), 2));
+        let point = waypoint(9, FileSource::Synced { path: "point.gpx".into() });
+        assert!(slots.dismiss_waypoint(&point, &mut dismissed));
+        assert!(dismissed.waypoint_hidden(std::path::Path::new("point.gpx"), 3));
+        assert!(slots.reserved(7) && slots.reserved(9));
+        assert_eq!(slots.id_floor(1, &[], &[]), 10);
+        assert!(!slots.dismiss_track(&copy, &mut dismissed));
+    }
+
+    #[test]
+    fn exhausted_collision_does_not_consume_disk_history_or_live_object() {
+        let mut storage = UndoStorage::default();
+        let slot = storage.spill(&state(1)).unwrap();
+        let path = slot.path.clone();
+        let mut undo = vec![HistoryEntry::Disk(slot)];
+        let mut redo = Vec::new();
+        let mut tracks = state(1).tracks;
+        Arc::make_mut(&mut tracks[0]).source = FileSource::Synced { path: "legacy.plt".into() };
+        let original = tracks[0].clone();
+        let mut waypoints = Vec::new();
+        let mut next = u64::MAX;
+        assert!(transfer_step(&mut undo, &mut redo, &mut tracks, &mut waypoints, &mut next).is_err());
+        assert_eq!(undo.len(), 1);
+        assert!(path.exists());
+        assert!(redo.is_empty());
+        assert!(Arc::ptr_eq(&tracks[0], &original));
+        assert_eq!(next, u64::MAX);
+    }
+
+    #[test]
     fn history_transfer_read_error_leaves_live_state_and_both_stacks_intact() {
         let mut storage = UndoStorage::default();
         let slot = storage.spill(&state(1)).unwrap();
@@ -507,8 +618,8 @@ mod tests {
         let mut waypoints = vec![waypoint(2, FileSource::Synced { path: "current.wpt".into() })];
         let mut next_id = 100;
         assert_eq!(restore_snapshot(&mut tracks, &mut waypoints, &mut next_id, snapshot), "Step 1");
-        assert_eq!(tracks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 100]);
-        assert_eq!(waypoints.iter().map(|w| w.id).collect::<Vec<_>>(), vec![2, 101]);
+        assert_eq!(tracks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![100, 1]);
+        assert_eq!(waypoints.iter().map(|w| w.id).collect::<Vec<_>>(), vec![101, 2]);
         assert_eq!(tracks[1].source, FileSource::Synced { path: "current.plt".into() });
         assert_eq!(waypoints[1].source, FileSource::Synced { path: "current.wpt".into() });
         assert_eq!(next_id, 102);

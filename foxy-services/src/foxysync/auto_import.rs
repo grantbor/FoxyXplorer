@@ -168,12 +168,9 @@ impl ImportState<'_> {
         // An Undo restore or legacy session may have a stale next_id. IDs
         // of absent managed slots are still reserved, too. Allocate from a
         // local counter and commit it only when the whole replacement is ready.
-        let reserved = self.tracks.iter().map(|t| t.id)
-            .chain(self.waypoints.iter().map(|w| w.id))
-            .chain(self.sync_track_slots.keys().copied())
-            .chain(self.sync_waypoint_slots.keys().copied())
-            .max().map_or(0, |id| id.saturating_add(1));
-        let mut next_id = (*self.next_id).max(reserved);
+        let mut next_id = foxy_core::sync_policy::Slots {
+            tracks: self.sync_track_slots, waypoints: self.sync_waypoint_slots,
+        }.id_floor(*self.next_id, self.tracks, self.waypoints);
         let mut tracks = Vec::new();
         let mut track_slots = Vec::new();
         for (index, mut track) in content.tracks.into_iter().enumerate() {
@@ -211,8 +208,14 @@ impl ImportState<'_> {
             waypoint_slots.push((wp.id, index));
             waypoints.push(Arc::new(wp));
         }
-        for old in &previous_tracks { self.sync_track_slots.remove(&old.id); }
-        for old in &previous_wps { self.sync_waypoint_slots.remove(&old.id); }
+        // Retire missing slots without recycling their IDs. An Undo snapshot
+        // may still contain the former local source. Preserve its reservation.
+        for (fallback, old) in previous_tracks.iter().enumerate() {
+            self.sync_track_slots.entry(old.id).or_insert(fallback);
+        }
+        for (fallback, old) in previous_wps.iter().enumerate() {
+            self.sync_waypoint_slots.entry(old.id).or_insert(fallback);
+        }
         self.sync_track_slots.extend(track_slots);
         self.sync_waypoint_slots.extend(waypoint_slots);
         // Do not touch unrelated local or manually loaded objects.
@@ -488,6 +491,28 @@ mod tests {
         assert!(model.waypoints.iter().zip(&before_points).all(|(a, b)| Arc::ptr_eq(a, b)));
         assert_eq!(model.track_slots, before_track_slots);
         assert_eq!(model.waypoint_slots, before_waypoint_slots);
+    }
+
+    #[test]
+    fn shrinking_source_retires_old_ids_without_releasing_reservations() {
+        let root = Path::new("kit/10-Tracks");
+        let stamp = stamp("local.gpx");
+        let path = root.join(&stamp.path);
+        let mut model = Model::default();
+        model.install(root, &stamp, None, None, fixture(&path, 2, 0.0)).unwrap();
+        let first = model.tracks[0].id;
+        let gone_track = model.tracks[1].id;
+        let gone_point = model.waypoints[1].id;
+        model.install(root, &stamp, None, None, fixture(&path, 1, 0.5)).unwrap();
+        assert_eq!(model.tracks.len(), 1);
+        assert_eq!(model.waypoints.len(), 1);
+        assert_eq!(model.tracks[0].id, first);
+        assert_eq!(model.track_slots.get(&gone_track), Some(&1));
+        assert_eq!(model.waypoint_slots.get(&gone_point), Some(&1));
+        model.install(root, &stamp, None, None, fixture(&path, 2, 1.0)).unwrap();
+        assert_eq!(model.tracks[0].id, first);
+        assert_ne!(model.tracks[1].id, gone_track);
+        assert_ne!(model.waypoints[1].id, gone_point);
     }
 
     #[test]
