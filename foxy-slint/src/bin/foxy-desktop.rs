@@ -94,6 +94,7 @@ use slint::{CloseRequestResponse, ComponentHandle, LogicalSize, Model, Timer, Ti
 use std::{cell::{Cell, RefCell}, collections::HashSet, ffi::OsString, io::{self, Write}, path::{Path, PathBuf}, rc::Rc, sync::Arc, time::{Duration, Instant}};
 use desktop_tiles::DesktopCache;
 use foxy_services::online_tiles::BasemapSource;
+use foxy_services::track_display::Mode as TrackDisplay;
 use desktop_maps::{MapPreferences, PreparedKit, restore_session_kit};
 use foxy_services::kit_download::Scope as KitDownloadScope;
 use desktop_ozf::LocalCache;
@@ -112,6 +113,7 @@ struct Preferences {
     english: bool,
     dark: bool,
     sidebar_visible: bool,
+    grid_color: i32,
     sidebar_width: f32,
     window_width: f32,
     window_height: f32,
@@ -124,7 +126,7 @@ struct Preferences {
 
 impl Default for Preferences {
     fn default() -> Self {
-        Self { english: false, dark: false, sidebar_visible: true, sidebar_width: 320.0,
+        Self { english: false, dark: false, grid_color: 0, sidebar_visible: true, sidebar_width: 320.0,
             window_width: 1200.0, window_height: 800.0, maximized: false,
             simplify_tolerance_m: DEFAULT_TOLERANCE_M, kit_download_scope: KitDownloadScope::Full,
             drop_port: desktop_foxydrop::PREFERRED_PORT, ftp_enabled: false }
@@ -141,6 +143,9 @@ impl Preferences {
                 ("language", "ru") => prefs.english = false,
                 ("theme", "dark") => prefs.dark = true,
                 ("theme", "light") => prefs.dark = false,
+                ("grid_color", value) => {
+                    if let Ok(index @ 0..=5) = value.parse::<i32>() { prefs.grid_color = index; }
+                }
                 ("sidebar", "hidden") => prefs.sidebar_visible = false,
                 ("sidebar", "shown") => prefs.sidebar_visible = true,
                 ("sidebar_width", width) => {
@@ -186,11 +191,11 @@ impl Preferences {
     fn save(self, profile: &Path) -> io::Result<()> {
         std::fs::create_dir_all(profile)?;
         let mut tmp = tempfile::NamedTempFile::new_in(profile)?;
-        writeln!(tmp, "language={}\ntheme={}\nsidebar={}\nsidebar_width={}\nwindow_width={}\nwindow_height={}\nmaximized={}\nsimplify_tolerance_m={:.1}\nkit_download_scope={}\ndrop_port={}\nftp_enabled={}",
+        writeln!(tmp, "language={}\ntheme={}\nsidebar={}\nsidebar_width={}\nwindow_width={}\nwindow_height={}\nmaximized={}\nsimplify_tolerance_m={:.1}\nkit_download_scope={}\ndrop_port={}\nftp_enabled={}\ngrid_color={}",
             if self.english { "en" } else { "ru" },
             if self.dark { "dark" } else { "light" },
             if self.sidebar_visible { "shown" } else { "hidden" }, self.sidebar_width,
-            self.window_width, self.window_height, self.maximized, self.simplify_tolerance_m, self.kit_download_scope.index(), self.drop_port, self.ftp_enabled)?;
+            self.window_width, self.window_height, self.maximized, self.simplify_tolerance_m, self.kit_download_scope.index(), self.drop_port, self.ftp_enabled, self.grid_color)?;
         tmp.as_file().sync_all()?;
         tmp.persist(profile.join("desktop-prefs.txt")).map_err(|e| e.error)?;
         Ok(())
@@ -230,6 +235,7 @@ fn remember_normal_size(ui: &DesktopWindow, last: &Cell<(f32, f32)>) {
 fn capture_preferences(ui: &DesktopWindow, normal: (f32, f32), maximized: bool, drop_port: u16) -> Preferences {
     Preferences {
         english: ui.get_english(), dark: ui.get_dark_mode(),
+        grid_color: ui.get_grid_color_index().clamp(0, 5),
         sidebar_visible: ui.get_sidebar_visible(), sidebar_width: ui.get_sidebar_width().clamp(180.0, 8192.0),
         window_width: normal.0, window_height: normal.1, maximized,
         simplify_tolerance_m: slider_simplify_tolerance(ui.get_simplify_tenths()),
@@ -527,6 +533,9 @@ struct PreviewState {
     cleanup_diagnostics: bool,
     session_path: Option<PathBuf>,
     next_id: u64,
+    // The alternate colors never enter the editor, history, session or export.
+    track_display: TrackDisplay,
+    display_colors: std::collections::HashMap<u64, [u8; 3]>,
     overlay: Option<desktop_overlay::Overlay>,
     pending_overlay: Option<desktop_overlay::Overlay>,
     tracks: Vec<Arc<Track>>,
@@ -1226,6 +1235,7 @@ impl PreviewState {
     }
 
     fn publish_list_controls(&self, ui: &DesktopWindow, track: bool) {
+        ui.set_vertices_selected(!self.selection.points.is_empty());
         ui.set_objects_selected(!self.selection.tracks.is_empty() || !self.selection.waypoints.is_empty());
         ui.set_upload_tracks_selected(!self.selection.tracks.is_empty());
         ui.set_upload_points_selected(!self.selection.waypoints.is_empty());
@@ -1253,6 +1263,8 @@ impl PreviewState {
 
     fn publish_list(&self, ui: &DesktopWindow, track: bool) {
         self.publish_history(ui);
+        ui.set_visible_objects(self.tracks.iter().any(|t| t.visible)
+            || self.waypoints.iter().any(|w| w.visible));
         self.publish_list_controls(ui, track);
         if track {
             let rows = filtered_rows(self.tracks.iter().map(|t| (t.id, t.name.as_str(), t.visible)), &self.tracks_query, &self.selection.tracks);
@@ -1274,7 +1286,25 @@ impl PreviewState {
         self.publish_object_selection();
     }
 
+    // SharedSegments keeps the vertex buffers shared even in a styled copy.
+    fn display_track(&self, source: &Arc<Track>) -> Arc<Track> {
+        let track = self.track_edit.as_ref().filter(|e| e.id() == source.id)
+            .map(|e| e.render_track()).unwrap_or(source);
+        let Some(&color) = self.display_colors.get(&track.id) else { return track.clone() };
+        let mut copy = track.as_ref().clone();
+        copy.props.line_color = color;
+        Arc::new(copy)
+    }
+
     fn sync_selection_layer(&mut self) {
+        if !self.display_colors.is_empty() {
+            let selected: Vec<_> = self.tracks.iter()
+                .filter(|t| t.visible && self.selection.tracks.contains(&t.id))
+                .filter(|t| self.area_edit.as_ref().is_none_or(|a| a.id != t.id))
+                .map(|t| self.display_track(t)).collect();
+            self.selection_layer.sync(&self.selection.tracks, &selected, None);
+            return;
+        }
         if let Some(source)=self.area_edit.as_ref() {
             let mut ids=self.selection.tracks.clone();ids.remove(&source.id);
             self.selection_layer.sync(&ids,&self.tracks,self.track_edit.as_ref());
@@ -1954,6 +1984,7 @@ impl PreviewState {
         // Retire changed/deleted source versions promptly, but keep the
         // scale-independent index for unchanged tracks (including hidden ones).
         if self.map_hit_index.cached_tracks() != 0 { self.map_hit_index.retain_current(&self.tracks); }
+        self.display_colors = self.track_display.colors(&self.tracks);
         self.sync_selection_layer();
         // Keep the published geometry, including the old visibility of the
         // changed objects, until the replacement covers the current view.
@@ -2033,7 +2064,12 @@ impl PreviewState {
                 if !idle || !pending_idle || Instant::now() < deadline { return; }
                 self.rebuild_after = None;
                 self.pending_overlay = None;
-                let geometry = if let Some(source)=self.area_edit.as_ref() {
+                let geometry = if !self.display_colors.is_empty() {
+                    let tracks: Vec<_> = self.tracks.iter().filter(|t| t.visible)
+                        .filter(|t| self.area_edit.as_ref().is_none_or(|a| a.id != t.id))
+                        .map(|t| self.display_track(t)).collect();
+                    geometry::Geometry::from_session_objects(&tracks, &[])
+                } else if let Some(source)=self.area_edit.as_ref() {
                     let tracks=self.tracks.iter().filter(|t|t.id!=source.id).cloned().collect::<Vec<_>>();
                     geometry::Geometry::from_session_objects(&tracks,&[])
                 } else if let Some(edit) = &self.track_edit {
@@ -2137,7 +2173,7 @@ fn tracklist_busy(ui: &DesktopWindow) -> bool {
 }
 
 fn other_operation_busy(ui: &DesktopWindow) -> bool {
-    NativeDialogGuard::active() || ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
+    NativeDialogGuard::active() || ui.get_toolbar_dialog() != 0 || ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
         || ui.get_prop_active() || ui.get_prop_saving() || ui.get_wm_selected()
 }
 
@@ -2385,6 +2421,9 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
     ui.set_session_save_status("".into());
     state.clear_history();
     state.next_id = preview.next_id;
+    state.track_display = TrackDisplay::default();
+    state.display_colors.clear();
+    ui.set_track_display_mode(0);
     state.tracks = preview.tracks;
     state.waypoints = preview.waypoints;
     state.selection = Selection::default();
@@ -2454,6 +2493,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     ui.set_english(prefs.english);
+    ui.set_grid_color_index(prefs.grid_color);
+    ui.set_desktop_version(env!("CARGO_PKG_VERSION").into());
     ui.set_cleanup_diagnostics(opts.cleanup_diagnostics);
     ui.set_dark_mode(prefs.dark);
     ui.set_sidebar_visible(prefs.sidebar_visible);
@@ -2529,7 +2570,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cache = DesktopCache::new(root, extra)?;
     ui.set_attribution(desktop_tiles::attribution(BasemapSource::Osm).into());
     let camera = Rc::new(Cell::new(initial.get()));
-    let refresh = Rc::new(Cell::new(false));
     let local_cache = Rc::new(RefCell::new(None::<LocalCache>));
     let garmin_cache = Rc::new(RefCell::new(GarminCache::default()));
     // Load the kit for the already installed session, without fitting its
@@ -2638,10 +2678,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let camera = camera.clone();
-        let initial = initial.clone();
+        let grids = grids.clone();
         let weak = ui.as_weak();
-        ui.on_reset_view(move || {
-            if weak.upgrade().is_some_and(|ui| !ui.get_foxydrop_dialog_open() && ui.get_kit_download_stage() == 0) { camera.set(initial.get()); }
+        ui.on_fit_map(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if tracklist_busy(&ui) { return; }
+            let Some(v) = viewport(&ui) else { return };
+            let fit = grids.borrow().fit_camera(v);
+            if let Some(next) = fit {
+                camera.set(next);
+            } else if ui.get_garmin_active() {
+                ui.invoke_fit_garmin_map();
+            } else if ui.get_local_active() {
+                ui.invoke_fit_local_map();
+            }
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        ui.on_cycle_track_display(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if tracklist_busy(&ui) { return; }
+            let Ok(mut state) = state.try_borrow_mut() else { return };
+            state.track_display = state.track_display.next();
+            ui.set_track_display_mode(match &state.track_display {
+                TrackDisplay::Properties => 0,
+                TrackDisplay::Rainbow(_) => 1,
+                TrackDisplay::Chronology => 2,
+            });
+            state.invalidate_geometry(&ui);
         });
     }
     {
@@ -4916,7 +4982,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let wm=wikimapia.clone();
         ui.on_wm_open(move || wm.borrow().open_url());
     }
-    ui.on_refresh_tiles({ let refresh = refresh.clone(); move || refresh.set(true) });
 
     // Clear is deliberately independent of opening/downloading a kit. Never
     // dispatch this callback from those paths or remove a user's source files.
@@ -4978,6 +5043,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     state.drawing_layer.clear(&ui);
                     state.area_layer.clear(&ui);
                     state.clear_session_data();
+                    ui.set_track_display_mode(0);
                     state.replace_overlay(&ui, geometry::Geometry::from_session_objects(&[], &[]));
                 }
                 ui.set_map_context_open(false);
@@ -5221,13 +5287,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let source = usize::try_from(ui.get_basemap_index()).ok().and_then(BasemapSource::from_index).unwrap_or(BasemapSource::Osm);
         preview_state.borrow_mut().update_geometry(&ui,v,c);
         grids.borrow_mut().update(&ui,v,c,local_cache.borrow().as_ref());
-        let reload = refresh.replace(false);
         // Independent terrain overlay: poll before the IMG/OZF early returns.
-        dem.borrow_mut().update(&ui, v, c, reload);
+        dem.borrow_mut().update(&ui, v, c, false);
         wikimapia.borrow_mut().update(&ui,v,c,local_cache.borrow().as_ref());
         // Garmin uses the same basemap image model, never a network overlay.
         // Poll file-open jobs even when another map has been selected.
-        garmin_cache.borrow_mut().update(&ui,&rows,v,c,reload);
+        garmin_cache.borrow_mut().update(&ui,&rows,v,c,false);
         if ui.get_garmin_active() && garmin_cache.borrow().unavailable() {
             // An inaccessible IMG must not strand the restored session on a
             // blank map or enable network requests. Keep the error visible.
@@ -5263,7 +5328,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     previous=None;
                     keys.clear();
                     ui.set_attribution(ui.get_local_maps().row_data(index).unwrap_or_default());
-                    local.update(&ui,&rows,index,v,c,reload);
+                    local.update(&ui,&rows,index,v,c,false);
                     return;
                 }
             }
@@ -5285,11 +5350,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             distance(a).total_cmp(&distance(b))
         });
         let ids: Vec<_> = prioritized.iter().map(|p| p.id).collect();
-        let changed = cache.update(source, online, &ids, reload);
+        let changed = cache.update(source, online, &ids, false);
         ui.set_tile_pending(cache.pending() as i32);
         ui.set_tile_failed(cache.failed() as i32);
         ui.set_provider_pause(cache.cooling_down());
-        if previous == Some(key) && !changed && !reload { return; }
+        if previous == Some(key) && !changed { return; }
         let had_online_view = previous.is_some();
         if previous.is_none_or(|(_, _, old_source, _)| old_source != source) {
             ui.set_attribution(desktop_tiles::attribution(source).into());
@@ -5382,6 +5447,34 @@ mod tests {
         assert!(!confirmation_pending());
         assert!(PENDING_CONFIRMATION.with(|slot| slot.borrow_mut().take()).is_none());
         assert!(NativeDialogGuard::enter().is_some());
+    }
+
+    #[test]
+    fn grid_color_defaults_to_auto_and_rejects_bad_preferences() {
+        for value in ["", "grid_color=-1", "grid_color=6", "grid_color=abc"] {
+            assert_eq!(Preferences::parse(value).grid_color, 0);
+        }
+        for index in 0..=5 {
+            assert_eq!(Preferences::parse(&format!("grid_color={index}")).grid_color, index);
+        }
+    }
+
+    #[test]
+    fn display_modes_leave_session_and_geometry_intact() {
+        let mut state = history_fixture();
+        let first = state.tracks[0].clone();
+        let stored = first.props.line_color;
+        state.track_display = state.track_display.next();
+        state.display_colors = state.track_display.colors(&state.tracks);
+        let painted = state.display_track(&first);
+        assert_eq!(painted.props.line_color, state.display_colors[&first.id]);
+        assert_eq!(painted.segments.identity(), first.segments.identity());
+        assert_eq!(first.props.line_color, stored);
+        assert!(Arc::ptr_eq(&state.tracks[0], &first));
+        state.track_display = state.track_display.next().next();
+        state.display_colors = state.track_display.colors(&state.tracks);
+        assert!(Arc::ptr_eq(&state.display_track(&first), &first));
+        assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
     }
 
     fn history_fixture() -> PreviewState {
@@ -7936,7 +8029,7 @@ mod tests {
     #[test]
     fn prefs_clamp_and_ignore_invalid_values() {
         let prefs = Preferences::parse("language=en\ntheme=dark\nsidebar=hidden\nsidebar_width=999\nsidebar_width=NaN\nwindow_width=100\nwindow_height=99999\nmaximized=true\nunknown=x");
-        assert_eq!(prefs, Preferences { english: true, dark: true, sidebar_visible: false, sidebar_width: 999.0, window_width: 860.0, window_height: 8192.0, maximized: true, simplify_tolerance_m: DEFAULT_TOLERANCE_M, kit_download_scope: KitDownloadScope::Full, drop_port: desktop_foxydrop::PREFERRED_PORT, ftp_enabled: false });
+        assert_eq!(prefs, Preferences { english: true, dark: true, sidebar_visible: false, sidebar_width: 999.0, grid_color: 0, window_width: 860.0, window_height: 8192.0, maximized: true, simplify_tolerance_m: DEFAULT_TOLERANCE_M, kit_download_scope: KitDownloadScope::Full, drop_port: desktop_foxydrop::PREFERRED_PORT, ftp_enabled: false });
         assert_eq!(Preferences::parse("theme=invalid\nsidebar_width=inf\nwindow_width=NaN\nwindow_height=inf"), Preferences::default());
     }
 
@@ -7998,7 +8091,7 @@ mod tests {
         let sentinel = other.join("session.foxy");
         std::fs::write(&sentinel, b"untouched").unwrap();
         let profile = temp.path().join("foxy-slint-dev");
-        let prefs = Preferences { english: true, dark: true, sidebar_visible: false, sidebar_width: 950.0, window_width: 1536.0, window_height: 920.0, maximized: true, simplify_tolerance_m: 6.7, kit_download_scope: KitDownloadScope::WithoutPrint, drop_port: 18070, ftp_enabled: true };
+        let prefs = Preferences { english: true, dark: true, sidebar_visible: false, sidebar_width: 950.0, grid_color: 4, window_width: 1536.0, window_height: 920.0, maximized: true, simplify_tolerance_m: 6.7, kit_download_scope: KitDownloadScope::WithoutPrint, drop_port: 18070, ftp_enabled: true };
         prefs.save(&profile).unwrap();
         assert_eq!(Preferences::load(&profile), prefs);
         let text = std::fs::read_to_string(profile.join("desktop-prefs.txt")).unwrap();

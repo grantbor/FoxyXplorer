@@ -1,5 +1,5 @@
 // D5.3a: desktop shell. The S1/S2/S3 benchmark windows remain separate.
-import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, Slider, TextEdit } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, Slider, TextEdit } from "std-widgets.slint";
 
 export struct DesktopTile {
     left: float,
@@ -741,8 +741,50 @@ component ObjectList inherits Rectangle {
     }
 }
 
+// Keep the Fluent button hit target, keyboard handling and focus border.
+// Draw the glyph separately to avoid the text button's horizontal padding.
+component CommandButton inherits Rectangle {
+    in property <string> hint;
+    in property <image> glyph;
+    in property <bool> enabled: true;
+    in property <bool> layer-active;
+    in property <bool> logo;
+    in property <bool> running;
+    callback clicked();
+    width: 32px;
+    height: 32px;
+    Button {
+        width: parent.width; height: parent.height;
+        enabled: root.enabled;
+        accessible-label: root.hint;
+        clicked => { root.clicked(); }
+    }
+    Image {
+        width: root.logo ? 24px : 19px; height: self.width;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.glyph;
+        colorize: root.logo ? transparent : root.running ? #20aa65 :
+            root.layer-active && root.enabled ? #e98116 : Palette.foreground;
+        opacity: root.enabled ? 1 : 0.38;
+        accessible-role: none;
+    }
+    Tooltip { text: @markdown("\{root.hint}"); }
+}
+
+component ToolbarButton inherits Button {
+    in property <string> hint;
+    in property <image> glyph;
+    width: 42px; height: 42px;
+    icon-size: 18px;
+    icon: root.glyph;
+    colorize-icon: true;
+    accessible-label: root.hint;
+    Tooltip { text: @markdown("\{root.hint}"); }
+}
+
 export component DesktopWindow inherits Window {
-    title: "FoxyXplorer — Desktop / D6.3c";
+    title: "FoxyXplorer";
     preferred-width: 1200px;
     preferred-height: 800px;
     min-width: 860px;
@@ -759,10 +801,11 @@ export component DesktopWindow inherits Window {
     in-out property <bool> dark-mode: false;
     in-out property <bool> sidebar-visible: true;
     // Keep the preferred width when the window shrinks; only the effective
-    // width is constrained by the available space. 320px = outer padding 8,
-    // three gaps 12, tool strip 92, divider 8, minimum map width 200.
+    // width is constrained by the available space: outer padding 8,
+    // three gaps 12, tool strip 60 (including scrollbar), divider 8,
+    // minimum map width 200.
     in-out property <length> sidebar-width: 320px;
-    property <length> sidebar-max-width: max(180px, root.width - 320px);
+    property <length> sidebar-max-width: max(180px, root.width - 288px);
     property <length> actual-sidebar-width: min(root.sidebar-max-width, max(180px, root.sidebar-width));
     in property <[DesktopTile]> tiles;
     in property <[DesktopTile]> geometry-tiles;
@@ -1010,7 +1053,7 @@ export component DesktopWindow inherits Window {
     // Session-local tool, deliberately not serialized. 0 Pan, 1 SelectObjects, 2 source vertices, 3 AddWaypoint, 4 DrawTrack, 5 Freehand, 6 Circle, 7 Polygon, 8 edit saved Circle (D).
     in-out property <int> map-tool: 0;
     property <bool> space-pan: false;
-    property <bool> map-input-allowed: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active;
+    property <bool> map-input-allowed: root.toolbar-dialog == 0 && !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active;
     property <bool> map-tools-allowed: root.map-input-allowed && !root.wm-selected;
     out property <bool> map-panning: map-touch.gesture == 1;
     out property <bool> map-hover: root.map-input-allowed && !root.map-context-open && map-touch.has-hover && map-touch.gesture == 0;
@@ -1183,7 +1226,7 @@ export component DesktopWindow inherits Window {
     callback wm-close();
     callback pan-by(float, float);
     callback zoom-at(float, float, float);
-    property <bool> search-allowed: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
+    property <bool> search-allowed: root.toolbar-dialog == 0 && !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
     function open-search() {
         if (root.search-allowed && !root.search-open) {
             root.search-open = true;
@@ -1240,8 +1283,38 @@ export component DesktopWindow inherits Window {
         // A collection stays open; ordinary navigation closes the search.
         if (root.search-open) { search-input.focus(); }
     }
-    callback reset-view();
-    callback refresh-tiles();
+    callback fit-map();
+    callback cycle-track-display();
+    in property <int> track-display-mode;
+    in property <bool> visible-objects;
+    in property <bool> vertices-selected;
+    in property <string> desktop-version;
+    // 0 = closed, 1 = Settings, 2 = About. Drafts are local until Apply.
+    in-out property <int> toolbar-dialog: 0;
+    property <int> draft-grid-color;
+    property <bool> draft-english;
+    property <bool> draft-sidebar;
+    function open-toolbar-dialog(kind: int) {
+        if (!root.map-tools-allowed || root.confirmation-active || root.prop-saving) { return; }
+        if (root.search-open) { root.search-close(); }
+        root.close-map-context();
+        root.cancel-map-gesture();
+        root.space-pan = false;
+        root.draft-grid-color = root.grid-color-index;
+        root.draft-english = root.english;
+        root.draft-sidebar = root.sidebar-visible;
+        root.toolbar-dialog = kind;
+        toolbar-focus.focus();
+    }
+    function close-toolbar-dialog(apply: bool) {
+        if (apply && root.toolbar-dialog == 1) {
+            root.grid-color-index = root.draft-grid-color;
+            root.english = root.draft-english;
+            root.sidebar-visible = root.draft-sidebar;
+        }
+        root.toolbar-dialog = 0;
+        selection-keys.focus();
+    }
     callback open-session();
     callback save-session();
     callback clear-session();
@@ -1350,7 +1423,7 @@ export component DesktopWindow inherits Window {
     // the dialog remains open (invalid input, cancelled save, or save error).
     changed search-open => {
         if (root.search-open) { root.close-map-context(); root.cancel-map-gesture(); root.space-pan = false; }
-        if (!root.search-open && !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected) { selection-keys.focus(); }
+        if (!root.search-open && root.toolbar-dialog == 0 && !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected) { selection-keys.focus(); }
     }
     changed upload-modal-open => {
         if (root.upload-modal-open) {
@@ -1398,7 +1471,7 @@ export component DesktopWindow inherits Window {
     forward-focus: selection-keys;
     workspace-keys := FocusScope {
         x: 0px; y: 0px; width: root.width; height: root.height;
-        enabled: !root.upload-modal-open;
+        enabled: !root.upload-modal-open && root.toolbar-dialog == 0;
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(event) => {
@@ -1634,142 +1707,334 @@ export component DesktopWindow inherits Window {
         height: 100%;
         padding: 4px;
         spacing: 4px;
-        HorizontalLayout {
-            spacing: 5px;
-            Button { text: root.english ? "Map kit" : "Комплект"; enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.open-kit(); } }
-            Button { text: root.kit-download-simulated ? (root.english ? "Simulate kit" : "Имитация") : (root.english ? "Download kit" : "Скачать"); enabled: root.track-structure-allowed && !root.prop-saving; clicked => { root.kit-download-open(); } }
-            Button { text: root.english ? "Import" : "Импорт"; enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.import-files(); } }
-            Button { text: root.english ? "Export" : "Экспорт"; enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && (root.tracks-count > 0 || root.waypoints-count > 0); clicked => { root.export-files(); } }
-            Button { text: root.english ? "Open session" : "Открыть сессию"; enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.open-session(); } }
-            Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: root.english ? "Refresh map" : "Обновить карту"; clicked => { root.refresh-tiles(); } }
-            Button {
-                enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
-                text: root.sidebar-visible ? (root.english ? "Hide lists" : "Скрыть списки") : (root.english ? "Show lists" : "Показать списки");
-                clicked => { root.sidebar-visible = !root.sidebar-visible; }
+        // The extra scrollbar space is allocated only in a narrow window.
+        // Never allow the minimum width of the commands to force the map or
+        // sidebar past the window edge.
+        topbar := ScrollView {
+            min-width: 0px;
+            horizontal-stretch: 1;
+            vertical-stretch: 0;
+            height: self.content-width > self.width ? 50px : 34px;
+            horizontal-scrollbar-policy: as-needed;
+            vertical-scrollbar-policy: always-off;
+            // 26 square buttons, three dividers, spacers, search and gaps.
+            content-width: max(self.width, 1190px);
+            content-height: 34px;
+            top-commands := HorizontalLayout {
+                x: 0px; y: 0px;
+                width: topbar.content-width;
+                height: 34px;
+                spacing: 3px;
+                CommandButton {
+                    glyph: @image-url("icons/cloud-download.svg");
+                    hint: root.kit-download-simulated ? (root.english ? "Simulate kit download" : "Имитация загрузки комплекта") : (root.english ? "Download map kit" : "Скачать комплект карт");
+                    enabled: root.track-structure-allowed && !root.prop-saving;
+                    clicked => { root.kit-download-open(); }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/map.svg");
+                    hint: root.english ? "Open map kit" : "Открыть комплект карт";
+                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active;
+                    clicked => { root.open-kit(); }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/file-input.svg");
+                    hint: root.english ? "Import geodata (Ctrl+G)" : "Импорт геоданных (Ctrl+G)";
+                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active;
+                    clicked => { root.import-files(); }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/file-output.svg");
+                    hint: root.english ? "Export geodata" : "Экспорт геоданных";
+                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && (root.tracks-count > 0 || root.waypoints-count > 0);
+                    clicked => { root.export-files(); }
+                }
+                Rectangle { width: 1px; height: 24px; background: Palette.border; }
+                CommandButton {
+                    glyph: @image-url("icons/grid-3x3.svg");
+                    hint: root.english ? "Show/hide GPX grid" : "Показать/скрыть сетку GPX";
+                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (root.grid-available);
+                    layer-active: root.show-grid && root.grid-available;
+                    clicked => { root.show-grid = !root.show-grid; }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/grip.svg");
+                    hint: root.english ? "Show/hide GPX grid names" : "Показать/скрыть подписи сетки GPX";
+                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (root.grid-available && root.show-grid);
+                    layer-active: root.show-grid-labels;
+                    clicked => { root.show-grid-labels = !root.show-grid-labels; }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/grid-2x2.svg");
+                    hint: root.english ? "Show/hide UTM grid" : "Показать/скрыть сетку UTM";
+                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
+                    layer-active: root.show-utm-grid;
+                    clicked => { root.show-utm-grid = !root.show-utm-grid; }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/map-pin.svg");
+                    hint: root.english ? "Show/hide Wiki waypoints (WPT)" : "Показать/скрыть путевые точки Wiki (WPT)";
+                    enabled: root.map-tools-allowed && root.wiki-available;
+                    layer-active: root.show-wiki;
+                    clicked => { root.show-wiki = !root.show-wiki; }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/map-pinned.svg");
+                    hint: root.english ? "Show/hide Wikimapia" : "Показать/скрыть слой Wikimapia";
+                    enabled: root.map-tools-allowed;
+                    layer-active: root.show-wikimapia;
+                    clicked => { root.show-wikimapia = !root.show-wikimapia; }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/ruler.svg");
+                    hint: root.english ? "Show/hide saved area labels" : "Показать/скрыть плашки областей";
+                    enabled: root.map-tools-allowed;
+                    layer-active: root.show-area-labels;
+                    clicked => { root.show-area-labels = !root.show-area-labels; }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/mountain.svg");
+                    hint: root.english ? "Show/hide Copernicus DEM heatmap" : "Показать/скрыть тепловую карту Copernicus DEM";
+                    enabled: root.map-tools-allowed;
+                    layer-active: root.show-dem;
+                    clicked => { root.show-dem = !root.show-dem; }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/palette.svg");
+                    hint: root.track-display-mode == 0
+                        ? (root.english ? "Track colors: properties → rainbow" : "Цвета треков: по свойствам → радуга")
+                        : root.track-display-mode == 1
+                        ? (root.english ? "Track colors: rainbow → by date" : "Цвета треков: радуга → по датам")
+                        : (root.english ? "Track colors: by date → properties" : "Цвета треков: по датам → по свойствам");
+                    enabled: root.map-tools-allowed && !root.prop-saving;
+                    layer-active: root.track-display-mode != 0;
+                    clicked => { root.cycle-track-display(); }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/fullscreen.svg");
+                    hint: root.english ? "Fit map to screen" : "Вместить карту в экран";
+                    enabled: root.map-tools-allowed && (root.grid-available || root.local-active || (root.garmin-active && !root.garmin-opening));
+                    clicked => { selection-keys.focus(); root.fit-map(); }
+                }
+                Rectangle { width: 1px; height: 24px; background: Palette.border; }
+                CommandButton {
+                    glyph: @image-url("icons/undo-2.svg");
+                    hint: root.english ? "Undo (Ctrl+Z)" : "Отменить действие (Ctrl+Z)";
+                    enabled: root.can-undo && !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
+                    clicked => { selection-keys.focus(); root.history-action(false); }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/redo-2.svg");
+                    hint: root.english ? "Redo (Ctrl+Y / Ctrl+Shift+Z)" : "Повторить действие (Ctrl+Y / Ctrl+Shift+Z)";
+                    enabled: root.can-redo && !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
+                    clicked => { selection-keys.focus(); root.history-action(true); }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/square-dashed-plus.svg");
+                    hint: root.english ? "Select all visible objects (Ctrl+A)" : "Выделить все видимые объекты (Ctrl+A)";
+                    enabled: root.map-tools-allowed && root.visible-objects && root.map-tool != 2 && root.map-tool != 8;
+                    clicked => { selection-keys.focus(); root.select-all-or-clear(true); }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/square-dashed-x.svg");
+                    hint: root.english ? "Clear selection (Ctrl+D)" : "Снять выделение (Ctrl+D)";
+                    enabled: root.map-tools-allowed && (root.objects-selected || root.vertices-selected);
+                    clicked => { selection-keys.focus(); root.select-all-or-clear(false); }
+                }
+                Rectangle { width: 8px; }
+                CommandButton {
+                    glyph: @image-url("icons/trash-2.svg");
+                    hint: root.english ? "Delete selected objects (Ctrl+Delete)" : "Удалить выделенные объекты (Ctrl+Delete)";
+                    enabled: root.map-tool != 2 && root.map-tool != 8 && root.objects-selected && !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
+                    clicked => { selection-keys.focus(); root.delete-selected-objects(); }
+                }
+                Rectangle { width: 10px; }
+                search-bar := HorizontalLayout {
+                    width: 220px + min(160px, max(0px, topbar.width - 1190px));
+                    height: 34px;
+                    spacing: 2px;
+                    search-input := DesktopLineEdit {
+                        horizontal-stretch: 1;
+                        enabled: root.search-allowed;
+                        text <=> root.search-query;
+                        placeholder-text: root.english ? "Global search" : "Глобальный поиск";
+                        changed has-focus => { if (self.has-focus) { root.open-search(); } }
+                        edited(value) => { root.search-open = true; root.search-changed(value); }
+                        navigation-key(event) => {
+                            if (!root.search-allowed || event.modifiers.alt || event.modifiers.meta) { return false; }
+                            if (event.text == Key.Escape) {
+                                if (!event.repeat) { root.search-close(); }
+                                return true;
+                            }
+                            if (event.text == Key.DownArrow || event.text == Key.UpArrow) {
+                                if (event.modifiers.control || event.modifiers.shift) { return false; }
+                                if (!root.search-open) { root.open-search(); }
+                                else { root.search-step(event.text == Key.DownArrow ? 1 : -1); }
+                                return true;
+                            }
+                            if (event.text == Key.Return && !event.modifiers.control) {
+                                if (!event.repeat && root.search-active-row >= 0 && root.search-active-row < root.search-rows.length) {
+                                    let hit = root.search-rows[root.search-active-row];
+                                    root.activate-search-row(root.search-active-row, hit.revision, hit.row, hit.member, false, event.modifiers.shift);
+                                }
+                                return true;
+                            }
+                            return false;
+                        }
+                    }
+                    if root.search-open : Button {
+                        width: 32px;
+                        text: "⌃";
+                        enabled: root.search-allowed;
+                        clicked => { root.search-close(); }
+                        Tooltip { text: root.english ? @markdown("Close results") : @markdown("Закрыть результаты"); }
+                    }
+                }
+                Rectangle { min-width: 8px; horizontal-stretch: 1; }
+                CommandButton {
+                    glyph: @image-url("icons/folder-open.svg");
+                    hint: root.english ? "Open session (Ctrl+O)" : "Открыть сессию (Ctrl+O)";
+                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active;
+                    clicked => { root.open-session(); }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/save.svg");
+                    hint: root.english ? "Save session (Ctrl+S)" : "Сохранить сессию (Ctrl+S)";
+                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active;
+                    clicked => { root.save-session(); }
+                }
+                Rectangle { width: 8px; }
+                CommandButton {
+                    glyph: @image-url("icons/eraser.svg");
+                    hint: root.english ? "Clear session" : "Очистить сессию";
+                    enabled: root.map-input-allowed && !root.prop-saving && !root.wm-selected && map-touch.gesture == 0 && !root.space-pan;
+                    clicked => { root.clear-session(); }
+                }
+                Rectangle { width: 1px; height: 24px; background: Palette.border; }
+                CommandButton {
+                    glyph: root.dark-mode ? @image-url("icons/sun.svg") : @image-url("icons/moon.svg");
+                    hint: root.dark-mode ? (root.english ? "Light theme" : "Светлая тема") : (root.english ? "Dark theme" : "Тёмная тема");
+                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
+                    clicked => { root.dark-mode = !root.dark-mode; }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/folder-sync.svg");
+                    hint: root.english ? "FoxySync is not available in this Slint build" : "FoxySync пока недоступен в этой сборке Slint";
+                    enabled: false;
+                }
+                CommandButton {
+                    glyph: @image-url("icons/download.svg");
+                    hint: root.foxydrop-phase == 2 ? (root.english ? "FoxyDrop · running" : "FoxyDrop · работает")
+                        : root.foxydrop-phase == 1 ? (root.english ? "FoxyDrop · starting" : "FoxyDrop · запуск")
+                        : root.foxydrop-phase == 3 ? (root.english ? "FoxyDrop · stopping" : "FoxyDrop · остановка")
+                        : (root.english ? "FoxyDrop · receive files" : "FoxyDrop · приём файлов");
+                    enabled: root.track-structure-allowed && !root.prop-saving;
+                    running: root.foxydrop-phase == 2;
+                    clicked => { root.foxydrop-open(); }
+                }
+                CommandButton {
+                    glyph: @image-url("icons/settings.svg");
+                    hint: root.english ? "Settings" : "Настройки";
+                    enabled: root.map-tools-allowed && !root.prop-saving && !root.inspection-active && !root.draw-active && !root.circle-active && !root.polygon-active && root.map-tool != 8;
+                    clicked => { root.open-toolbar-dialog(1); }
+                }
+                CommandButton {
+                    glyph: @image-url("../../foxy/assets/icon.svg");
+                    hint: root.english ? "About FoxyXplorer" : "О программе FoxyXplorer";
+                    enabled: root.map-tools-allowed && !root.prop-saving && !root.inspection-active && !root.draw-active && !root.circle-active && !root.polygon-active && root.map-tool != 8;
+                    logo: true;
+                    clicked => { root.open-toolbar-dialog(2); }
+                }
             }
-            Rectangle { horizontal-stretch: 1; }
-            Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: root.dark-mode ? (root.english ? "Light" : "Светлая") : (root.english ? "Dark" : "Тёмная"); clicked => { root.dark-mode = !root.dark-mode; } }
-            Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: root.english ? "RU" : "EN"; clicked => { root.english = !root.english; } }
         }
         HorizontalLayout {
             spacing: 4px;
             vertical-stretch: 1;
-            // Same spatial arrangement as Iced: tools on the left, map, lists on the right.
+            // Keep the map input surface separate from the tool strip.
+            // At small heights, scroll tools rather than shrinking buttons
+            // or increasing the window's minimum height.
             Rectangle {
-                width: 92px;
+                width: 60px;
                 horizontal-stretch: 0;
                 background: Palette.alternate-background;
                 border-width: 1px;
                 border-color: Palette.border;
-                VerticalLayout {
-                    padding: 4px;
-                    spacing: 4px;
-                    Button {
-                        text: (root.map-tool == 0 || root.space-pan || root.map-panning ? "● " : "") + (root.english ? "Pan" : "Карта");
-                        enabled: root.map-tools-allowed;
-                        clicked => { root.choose-map-tool(0); }
-                        Tooltip { text: root.english ? @markdown("Pan (Q / Space)") : @markdown("Панорамирование (Q / Пробел)"); }
-                    }
-                    Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: "+"; clicked => { root.zoom-at(root.viewport-width / 2, root.viewport-height / 2, 40); } }
-                    Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: "−"; clicked => { root.zoom-at(root.viewport-width / 2, root.viewport-height / 2, -40); } }
-                    Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: root.english ? "Reset" : "Сброс"; clicked => { root.reset-view(); } }
-                    Button {
-                        text: root.english ? "Search" : "Поиск";
-                        enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
-                        clicked => {
-                            if (root.search-open) { root.search-close(); }
-                            else { root.open-search(); search-input.focus(); }
+                rail := ScrollView {
+                    x: 1px; y: 1px;
+                    width: parent.width - 2px;
+                    height: parent.height - 2px;
+                    horizontal-scrollbar-policy: always-off;
+                    vertical-scrollbar-policy: as-needed;
+                    content-width: self.width;
+                    content-height: max(self.height, left-commands.height + 4px);
+                    left-commands := VerticalLayout {
+                        x: rail.height < self.height + 4px ? 2px : 8px;
+                        y: 2px;
+                        width: 42px;
+                        // Eight square tools and seven gaps.
+                        height: 8 * 42px + 7 * 3px;
+                        spacing: 3px;
+                        ToolbarButton {
+                            glyph: @image-url("icons/hand.svg");
+                            hint: root.english ? ("Pan (Q / Space)") : ("Панорамирование (Q / Пробел)");
+                            enabled: root.map-tools-allowed;
+                            primary: root.map-tool == 0 || root.space-pan || root.map-panning;
+                            clicked => { root.choose-map-tool(0); }
+                        }
+                        ToolbarButton {
+                            glyph: @image-url("icons/mouse-pointer.svg");
+                            hint: root.english ? ("Select objects (S)") : ("Выбор объектов (S)");
+                            enabled: root.map-tools-allowed;
+                            primary: root.map-tool == 1 && !root.space-pan && !root.map-panning;
+                            clicked => { root.choose-map-tool(1); }
+                        }
+                        ToolbarButton {
+                            glyph: @image-url("icons/mouse-pointer-2.svg");
+                            hint: root.selected-area-edit-available ? (root.english ? ("Edit selected area (D). Drag center or handle; Enter: apply; Esc: cancel") : ("Редактировать выбранную область (D). Центр или ручка; Enter — принять, Esc — отменить")) : root.english ? ("Select vertices of selected tracks (D). Select tracks with S first. Delete: remove · Shift+Delete: leave gaps · Alt+Delete: break links · Alt+Backspace: join links") : ("Выбор вершин выделенных треков (D). Сначала выделите треки инструментом S. Delete: удалить · Shift+Delete: оставить разрывы · Alt+Delete: разорвать связи · Alt+Backspace: соединить связи");
+                            enabled: root.map-tools-allowed && (root.tracklist-vertex-token != "" || root.selected-area-edit-available);
+                            primary: (root.map-tool == 2 || root.map-tool == 8) && !root.space-pan && !root.map-panning;
+                            clicked => { root.choose-map-tool(2); }
+                        }
+                        ToolbarButton {
+                            glyph: @image-url("icons/pen-tool.svg");
+                            hint: root.english ? ("Draw track by points (T) · Shift: append · Enter: finish · Esc: cancel") : ("Рисование трека поточечно (T) · Shift: продолжить · Enter: завершить · Esc: отменить");
+                            enabled: root.map-tools-allowed;
+                            primary: root.map-tool == 4 && !root.space-pan && !root.map-panning;
+                            clicked => { root.choose-map-tool(4); }
+                        }
+                        ToolbarButton {
+                            glyph: @image-url("icons/pencil.svg");
+                            hint: root.english ? ("Freehand (F) · Shift: append · Release: finish · Esc: cancel") : ("Свободное рисование трека (F) · Shift: продолжить · Отпустить: завершить · Esc: отменить");
+                            enabled: root.map-tools-allowed;
+                            primary: root.map-tool == 5 && !root.space-pan && !root.map-panning;
+                            clicked => { root.choose-map-tool(5); }
+                        }
+                        ToolbarButton {
+                            glyph: @image-url("icons/circle-plus.svg");
+                            hint: root.english ? ("Create waypoint (W)") : ("Создать путевую точку (W)");
+                            enabled: root.map-tools-allowed;
+                            primary: root.map-tool == 3 && !root.space-pan && !root.map-panning;
+                            clicked => { root.choose-map-tool(3); }
+                        }
+                        ToolbarButton {
+                            glyph: @image-url("icons/radius.svg");
+                            hint: root.english ? ("Circle (C) · Click center, click radius, drag edge · Enter/Esc") : ("Окружность (C) · Центр, радиус, перетаскивание края · Enter/Esc");
+                            enabled: root.map-tools-allowed;
+                            primary: root.map-tool == 6 && !root.space-pan && !root.map-panning;
+                            clicked => { root.choose-map-tool(6); }
+                        }
+                        ToolbarButton {
+                            glyph: @image-url("icons/pentagon.svg");
+                            hint: root.english ? ("Polygon (R) · Click vertices · Enter: close · Esc: cancel") : ("Многоугольник (R) · Вершины щелчками · Enter: замкнуть · Esc: отменить");
+                            enabled: root.map-tools-allowed;
+                            primary: root.map-tool == 7 && !root.space-pan && !root.map-panning;
+                            clicked => {
+                                // Re-clicking the current toolbar tool clears the open ruler in Iced.
+                                if (root.map-tool == 7 && root.polygon-active) { root.polygon-cancel(); }
+                                root.choose-map-tool(7);
+                            }
                         }
                     }
-                    Button {
-                        text: (root.map-tool == 1 && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Select" : "Выбор");
-                        enabled: root.map-tools-allowed;
-                        clicked => { root.choose-map-tool(1); }
-                        Tooltip { text: root.english ? @markdown("Select objects (S)") : @markdown("Выбор объектов (S)"); }
-                    }
-                    Button {
-                        text: ((root.map-tool == 2 || root.map-tool == 8) && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Vertex" : "Вершина");
-                        enabled: root.map-tools-allowed && (root.tracklist-vertex-token != "" || root.selected-area-edit-available);
-                        clicked => { root.choose-map-tool(2); }
-                        Tooltip { text: root.selected-area-edit-available ? (root.english ? @markdown("Edit selected area (D). Drag center or handle; Enter: apply; Esc: cancel") : @markdown("Редактировать выбранную область (D). Центр или ручка; Enter — принять, Esc — отменить")) : root.english ? @markdown("Select vertices of selected tracks (D). Select tracks with S first. Delete: remove · Shift+Delete: leave gaps · Alt+Delete: break links · Alt+Backspace: join links") : @markdown("Выбор вершин выделенных треков (D). Сначала выделите треки инструментом S. Delete: удалить · Shift+Delete: оставить разрывы · Alt+Delete: разорвать связи · Alt+Backspace: соединить связи"); }
-                    }
-                    Button {
-                        text: (root.map-tool == 4 && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Track" : "Трек");
-                        enabled: root.map-tools-allowed;
-                        clicked => { root.choose-map-tool(4); }
-                        Tooltip { text: root.english ? @markdown("Draw track by points (T) · Shift: append · Enter: finish · Esc: cancel") : @markdown("Рисование трека поточечно (T) · Shift: продолжить · Enter: завершить · Esc: отменить"); }
-                    }
-                    Button {
-                        text: (root.map-tool == 5 && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Freehand" : "Карандаш");
-                        enabled: root.map-tools-allowed;
-                        clicked => { root.choose-map-tool(5); }
-                        Tooltip { text: root.english ? @markdown("Freehand (F) · Shift: append · Release: finish · Esc: cancel") : @markdown("Свободное рисование трека (F) · Shift: продолжить · Отпустить: завершить · Esc: отменить"); }
-                    }
-                    Button {
-                        text: (root.map-tool == 3 && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Point" : "Точка");
-                        enabled: root.map-tools-allowed;
-                        clicked => { root.choose-map-tool(3); }
-                        Tooltip { text: root.english ? @markdown("Create waypoint (W)") : @markdown("Создать путевую точку (W)"); }
-                    }
-                    Button {
-                        text: (root.map-tool == 6 && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Circle" : "Круг");
-                        enabled: root.map-tools-allowed;
-                        clicked => { root.choose-map-tool(6); }
-                        Tooltip { text: root.english ? @markdown("Circle (C) · Click center, click radius, drag edge · Enter/Esc") : @markdown("Окружность (C) · Центр, радиус, перетаскивание края · Enter/Esc"); }
-                    }
-                    Button {
-                        text: (root.map-tool == 7 && !root.space-pan && !root.map-panning ? "● " : "") + (root.english ? "Polygon" : "Область");
-                        enabled: root.map-tools-allowed;
-                        clicked => {
-                            // Re-clicking the current toolbar tool clears the open ruler in Iced.
-                            if (root.map-tool == 7 && root.polygon-active) { root.polygon-cancel(); }
-                            root.choose-map-tool(7);
-                        }
-                        Tooltip { text: root.english ? @markdown("Polygon (R) · Click vertices · Enter: close · Esc: cancel") : @markdown("Многоугольник (R) · Вершины щелчками · Enter: замкнуть · Esc: отменить"); }
-                    }
-                    Button {
-                        text: root.english ? "Remove" : "Удалить";
-                        enabled: root.map-tool != 2 && root.map-tool != 8 && root.objects-selected && !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
-                        clicked => { selection-keys.focus(); root.delete-selected-objects(); }
-                    }
-                    Button {
-                        text: root.english ? "Undo" : "Отмена";
-                        enabled: root.can-undo && !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
-                        clicked => { selection-keys.focus(); root.history-action(false); }
-                    }
-                    Button {
-                        text: root.english ? "Redo" : "Повтор";
-                        enabled: root.can-redo && !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
-                        clicked => { selection-keys.focus(); root.history-action(true); }
-                    }
-                    Rectangle { height: 1px; background: Palette.border; }
-                    Button {
-                        text: (root.show-grid && root.grid-available ? "● " : "○ ") + "GPX";
-                        enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (root.grid-available);
-                        clicked => { root.show-grid = !root.show-grid; }
-                    }
-                    Button {
-                        text: (root.show-grid-labels ? "● " : "○ ") + (root.english ? "Names" : "Подп.");
-                        enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (root.grid-available && root.show-grid);
-                        clicked => { root.show-grid-labels = !root.show-grid-labels; }
-                    }
-                    Button {
-                        enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
-                        text: (root.show-utm-grid ? "● " : "○ ") + "UTM";
-                        clicked => { root.show-utm-grid = !root.show-utm-grid; }
-                    }
-                    Button {
-                        enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
-                        text: (root.show-area-labels ? "● " : "○ ") + (root.english ? "Areas" : "Площади");
-                        clicked => { root.show-area-labels = !root.show-area-labels; }
-                        Tooltip { text: root.english ? @markdown("Show/hide saved area labels") : @markdown("Показать/скрыть плашки сохранённых областей"); }
-                    }
-                    ComboBox {
-                        enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
-                        model: root.english ? ["Auto", "Red", "White", "Yellow", "Cyan", "Black"] : ["Авто", "Красн.", "Белый", "Жёлт.", "Голуб.", "Чёрный"];
-                        current-index <=> root.grid-color-index;
-                    }
-                    Rectangle { vertical-stretch: 1; }
                 }
             }
             viewport := Rectangle {
@@ -1789,9 +2054,9 @@ export component DesktopWindow inherits Window {
                 if root.tile-ready == 0 && !(root.show-dem && root.dem-ready) : Text {
                     width: parent.width - 16px;
                     x: 8px;
-                    y: root.search-allowed ? 50px : 8px;
+                    y: 8px;
                     color: root.dark-mode ? #e4e9e4 : #35433d;
-                    text: root.garmin-active ? (root.garmin-opening ? (root.english ? "Opening Garmin IMG…" : "Открытие Garmin IMG…") : root.tile-pending > 0 ? (root.english ? "Rendering IMG…" : "Отрисовка IMG…") : root.garmin-error != "" ? (root.english ? "Cannot display IMG · see status" : "Не удалось отобразить IMG · см. статус") : (root.english ? "No IMG at this view · Fit IMG" : "Нет IMG в этой области · К IMG")) : root.local-active ? (root.local-limited ? (root.english ? "Too many local blocks · zoom in" : "Слишком много блоков · увеличьте масштаб") : root.tile-pending > 0 ? (root.english ? "Reading OZF2…" : "Чтение OZF2…") : root.tile-failed > 0 ? (root.english ? "Cannot decode OZF2 blocks" : "Не удалось прочитать блоки OZF2") : (root.english ? "No local raster at this view" : "Нет локального растра в этой области")) : root.provider-pause ? (root.english ? "OpenTopoMap: provider cooldown" : "OpenTopoMap: пауза сервера") : root.tile-pending > 0 ? (root.network-enabled ? (root.english ? "Loading map…" : "Загрузка карты…") : (root.english ? "Reading local tiles…" : "Чтение локальных тайлов…")) : (root.network-enabled ? (root.english ? "Tiles unavailable · retry or refresh" : "Тайлы недоступны · ожидание или обновление") : (root.english ? "No local tiles · enable network in Maps" : "Нет локальных тайлов · включите сеть в разделе Карты"));
+                    text: root.garmin-active ? (root.garmin-opening ? (root.english ? "Opening Garmin IMG…" : "Открытие Garmin IMG…") : root.tile-pending > 0 ? (root.english ? "Rendering IMG…" : "Отрисовка IMG…") : root.garmin-error != "" ? (root.english ? "Cannot display IMG · see status" : "Не удалось отобразить IMG · см. статус") : (root.english ? "No IMG at this view · Fit IMG" : "Нет IMG в этой области · К IMG")) : root.local-active ? (root.local-limited ? (root.english ? "Too many local blocks · zoom in" : "Слишком много блоков · увеличьте масштаб") : root.tile-pending > 0 ? (root.english ? "Reading OZF2…" : "Чтение OZF2…") : root.tile-failed > 0 ? (root.english ? "Cannot decode OZF2 blocks" : "Не удалось прочитать блоки OZF2") : (root.english ? "No local raster at this view" : "Нет локального растра в этой области")) : root.provider-pause ? (root.english ? "OpenTopoMap: provider cooldown" : "OpenTopoMap: пауза сервера") : root.tile-pending > 0 ? (root.network-enabled ? (root.english ? "Loading map…" : "Загрузка карты…") : (root.english ? "Reading local tiles…" : "Чтение локальных тайлов…")) : (root.network-enabled ? (root.english ? "Tiles unavailable" : "Тайлы недоступны") : (root.english ? "No local tiles · enable network in Maps" : "Нет локальных тайлов · включите сеть в разделе Карты"));
                     wrap: word-wrap;
                 }
                 // DEM colours are translucent, above the basemap but below
@@ -2326,72 +2591,13 @@ export component DesktopWindow inherits Window {
                     Rectangle { x: 23.25px; y: 0px; width: 1.5px; height: 48px; background: #ff3333; }
                     Rectangle { x: 0px; y: 23.25px; width: 48px; height: 1.5px; background: #ff3333; }
                 }
-                // Search is an overlay, not a row of the surrounding layout:
-                // opening it must never change map dimensions or ranking bounds.
-                search-bar := Rectangle {
-                    x: 8px; y: 8px;
-                    width: min(430px, parent.width - 16px);
-                    height: 36px;
-                    visible: root.search-allowed;
-                    background: Palette.background;
-                    border-width: 1px; border-color: Palette.border; border-radius: 4px;
-                    TouchArea { scroll-event(event) => { return accept; } }
-                    HorizontalLayout {
-                        padding: 3px; spacing: 3px;
-                        search-input := DesktopLineEdit {
-                            horizontal-stretch: 1;
-                            enabled: root.search-allowed;
-                            text <=> root.search-query;
-                            placeholder-text: root.english ? "Global search" : "Глобальный поиск";
-                            changed has-focus => { if (self.has-focus) { root.open-search(); } }
-                            edited(value) => { root.search-open = true; root.search-changed(value); }
-                            navigation-key(event) => {
-                                if (!root.search-allowed || event.modifiers.alt || event.modifiers.meta) { return false; }
-                                if (event.text == Key.Escape) {
-                                    if (!event.repeat) { root.search-close(); }
-                                    return true;
-                                }
-                                if (event.text == Key.DownArrow || event.text == Key.UpArrow) {
-                                    if (event.modifiers.control || event.modifiers.shift) { return false; }
-                                    if (!root.search-open) { root.open-search(); }
-                                    else { root.search-step(event.text == Key.DownArrow ? 1 : -1); }
-                                    return true;
-                                }
-                                if (event.text == Key.Return && !event.modifiers.control) {
-                                    if (!event.repeat && root.search-active-row >= 0 && root.search-active-row < root.search-rows.length) {
-                                        let hit = root.search-rows[root.search-active-row];
-                                        root.activate-search-row(root.search-active-row, hit.revision, hit.row, hit.member, false, event.modifiers.shift);
-                                    }
-                                    return true;
-                                }
-                                return false;
-                            }
-                        }
-                        Button {
-                            width: 28px;
-                            text: "×";
-                            enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (root.search-query != "");
-                            clicked => {
-                                root.search-query = "";
-                                root.search-open = true;
-                                root.search-changed("");
-                                search-input.focus();
-                            }
-                            Tooltip { text: root.english ? @markdown("Clear query") : @markdown("Очистить запрос"); }
-                        }
-                        Button {
-                            enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
-                            visible: root.search-open;
-                            width: root.search-open ? 28px : 0px;
-                            text: "⌃";
-                            clicked => { root.search-close(); }
-                            Tooltip { text: root.english ? @markdown("Close results") : @markdown("Закрыть результаты"); }
-                        }
-                    }
-                }
                 if root.search-open && root.search-allowed : Rectangle {
-                    x: search-bar.x; y: search-bar.y + search-bar.height + 2px;
-                    width: search-bar.width;
+                    // Clamp the results to the map even when the toolbar
+                    // is scrolled or the right sidebar is very wide.
+                    x: max(4px, min(search-bar.x + topbar.content-x - viewport.x,
+                        viewport.width - self.width - 4px));
+                    y: 4px;
+                    width: min(430px, viewport.width - 8px);
                     property <length> row-height: 60px;
                     property <length> header-height: root.search-img-status == "" ? 26px : 54px;
                     property <int> active-row: root.search-active-row;
@@ -2698,31 +2904,10 @@ export component DesktopWindow inherits Window {
                                 text: root.garmin-opening ? (root.english ? "Opening IMG…" : "Открытие IMG…") : root.garmin-name;
                                 color: Palette.alternate-foreground; font-size: 12px; overflow: elide;
                             }
-                            HorizontalLayout {
-                                spacing: 3px;
-                                Button {
-                                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
-                                    text: (root.show-dem ? "● " : "○ ") + "DEM";
-                                    clicked => { root.show-dem = !root.show-dem; }
-                                }
-                                Button {
-                                    text: (root.dem-online ? "● " : "○ ") + (root.english ? "DEM net" : "Сеть DEM");
-                                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (root.show-dem);
-                                    clicked => { root.dem-online = !root.dem-online; }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 3px;
-                                Button {
-                                    text: (root.show-wiki && root.wiki-available ? "● " : "○ ") + "Wiki";
-                                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (root.wiki-available);
-                                    clicked => { root.show-wiki = !root.show-wiki; }
-                                }
-                                Button {
-                                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
-                                    text: (root.show-wikimapia ? "● " : "○ ") + "Wikimapia";
-                                    clicked => { root.show-wikimapia = !root.show-wikimapia; }
-                                }
+                            Button {
+                                text: (root.dem-online ? "● " : "○ ") + (root.english ? "DEM network" : "Сеть DEM");
+                                enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.show-dem;
+                                clicked => { root.dem-online = !root.dem-online; }
                             }
                             if root.provider-pause : Text { text: root.english ? "Provider cooldown" : "Пауза сервера"; color: Palette.alternate-foreground; font-size: 12px; }
                         }
@@ -2824,25 +3009,11 @@ export component DesktopWindow inherits Window {
             spacing: 5px;
             Text {
                 color: Palette.foreground;
-                text: root.session-name == "" ? (root.english ? "D5.3b · Open a session or import geodata" : "D5.3b · Откройте сессию или импортируйте геоданные") : (root.english ? "Session: " : "Сессия: ") + root.session-name + (root.session-camera ? "" : (root.english ? " · default camera (outside XYZ range)" : " · исходная камера (вне диапазона XYZ)"));
+                text: root.session-name == "" ? (root.english ? "Open a session or import geodata" : "Откройте сессию или импортируйте геоданные") : (root.english ? "Session: " : "Сессия: ") + root.session-name + (root.session-camera ? "" : (root.english ? " · default camera (outside XYZ range)" : " · исходная камера (вне диапазона XYZ)"));
                 overflow: elide;
                 horizontal-stretch: 1;
                 vertical-alignment: center;
                 font-size: 12px;
-            }
-            Rectangle {
-                horizontal-stretch: 0;
-                background: root.foxydrop-phase == 2 ? #26965a : transparent;
-                border-radius: 4px;
-                HorizontalLayout {
-                    padding: 2px;
-                    Button {
-                        text: (root.foxydrop-phase == 2 ? "● " : root.foxydrop-phase != 0 ? "… " : "") + "FoxyDrop";
-                        enabled: root.track-structure-allowed && !root.prop-saving;
-                        clicked => { root.foxydrop-open(); }
-                        Tooltip { text: root.english ? @markdown("Receive files over the local network") : @markdown("Приём файлов по локальной сети"); }
-                    }
-                }
             }
             Button {
                 text: (root.ftp-enabled ? "● " : "") + "FoxyUpload…";
@@ -2850,12 +3021,6 @@ export component DesktopWindow inherits Window {
                 clicked => { root.ftp-settings-open(); }
                 Tooltip { text: root.english ? @markdown("FTP connection and upload settings") : @markdown("Подключение FTP и настройки отправки"); }
             }
-            Button {
-                text: root.english ? "Clear session" : "Очистить сессию";
-                enabled: root.map-input-allowed && !root.prop-saving && !root.wm-selected && map-touch.gesture == 0 && !root.space-pan;
-                clicked => { root.clear-session(); }
-            }
-            Button { text: root.english ? "Save session…" : "Сохранить сессию…"; enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.save-session(); } }
         }
         if root.import-dirty : Text {
             text: root.english ? "Changes not saved to a separate file" : "Изменения не сохранены в отдельный файл";
@@ -2917,7 +3082,7 @@ export component DesktopWindow inherits Window {
                 text: (root.geometry-raster ? (root.english ? "Raster · " : "Растр · ") : (root.english ? "Geometry · " : "Гео · ")) + root.geometry-info + (root.geometry-waiting ? " · …" : "");
                 color: Palette.foreground; font-size: 12px;
             }
-            Text { text: "FoxyXplorer · D6.3c"; color: Palette.foreground; font-size: 12px; }
+            Text { text: "FoxyXplorer · Slint " + root.desktop-version; color: Palette.foreground; font-size: 12px; }
         }
         Text { text: root.attribution; color: Palette.foreground; font-size: 11px; wrap: word-wrap; }
     }
@@ -3864,6 +4029,107 @@ export component DesktopWindow inherits Window {
                             enabled: root.export-stage != 7 || !root.upload-cancelling;
                             clicked => { root.upload-close(); }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep Settings and About in this window. Disable the workspace focus
+    // scope while a dialog owns keyboard input. Apply commits all drafts.
+    toolbar-focus := FocusScope {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        visible: root.toolbar-dialog != 0;
+        enabled: root.toolbar-dialog != 0;
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (!event.repeat) { root.close-toolbar-dialog(false); }
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            width: parent.width; height: parent.height;
+            background: #00000088;
+            TouchArea {
+                width: parent.width; height: parent.height;
+                scroll-event(event) => { return accept; }
+                clicked => { toolbar-focus.focus(); }
+            }
+            Rectangle {
+                width: min(420px, parent.width - 32px);
+                height: root.toolbar-dialog == 1 ? 264px : 232px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: Palette.background;
+                border-width: 1px; border-color: Palette.border; border-radius: 6px;
+                TouchArea { width: parent.width; height: parent.height; }
+                if root.toolbar-dialog == 1 : VerticalLayout {
+                    padding: 18px; spacing: 12px;
+                    Text {
+                        text: root.english ? "Settings" : "Настройки";
+                        color: Palette.foreground; font-size: 19px; font-weight: 600;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: root.english ? "Grid color" : "Цвет сетки";
+                            width: 140px; vertical-alignment: center; color: Palette.foreground;
+                        }
+                        ComboBox {
+                            model: root.english ? ["Auto", "Red", "White", "Yellow", "Cyan", "Black"]
+                                : ["Авто", "Красный", "Белый", "Жёлтый", "Голубой", "Чёрный"];
+                            current-index <=> root.draft-grid-color;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: root.english ? "Language" : "Язык";
+                            width: 140px; vertical-alignment: center; color: Palette.foreground;
+                        }
+                        ComboBox {
+                            model: ["Русский", "English"];
+                            current-index: root.draft-english ? 1 : 0;
+                            selected(value) => { root.draft-english = self.current-index == 1; }
+                        }
+                    }
+                    CheckBox {
+                        text: root.english ? "Show maps and object lists" : "Показывать карты и списки объектов";
+                        checked <=> root.draft-sidebar;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            text: root.english ? "Cancel" : "Отмена";
+                            clicked => { root.close-toolbar-dialog(false); }
+                        }
+                        Button {
+                            text: root.english ? "Apply" : "Применить";
+                            primary: true;
+                            clicked => { root.close-toolbar-dialog(true); }
+                        }
+                    }
+                }
+                if root.toolbar-dialog == 2 : VerticalLayout {
+                    padding: 18px; spacing: 8px;
+                    Image { source: @image-url("../../foxy/assets/icon.svg"); height: 64px; image-fit: contain; }
+                    Text {
+                        text: "FoxyXplorer"; font-weight: 600; font-size: 20px;
+                        color: Palette.foreground; horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "foxy-slint " + root.desktop-version + " · GPL-3.0-or-later";
+                        color: Palette.foreground; horizontal-alignment: center;
+                    }
+                    Text {
+                        text: root.english ? "Icons: Lucide and Feather" : "Пиктограммы Lucide и Feather";
+                        color: Palette.foreground; horizontal-alignment: center; font-size: 12px;
+                    }
+                    Button {
+                        text: root.english ? "Close" : "Закрыть";
+                        clicked => { root.close-toolbar-dialog(false); }
                     }
                 }
             }

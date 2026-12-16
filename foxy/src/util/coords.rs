@@ -5,7 +5,6 @@ use foxy_services::calendar::date_offset_from;
 
 
 // Compatibility facade for the shared domain naming/style rules.
-pub(crate) use foxy_core::track_style::parse_named_track;
 #[cfg(test)]
 pub(crate) use foxy_core::track_style::exclusive_track_color;
 

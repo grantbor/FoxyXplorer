@@ -4,7 +4,6 @@ use crate::domain::{Track, Waypoint};
 use foxy_services::geodata::{self, Error};
 
 pub use foxy_services::geodata::LoadedContent;
-pub(crate) use foxy_core::track_style::detect_callsign;
 
 pub(crate) fn localized(error: Error) -> String {
     match error {

@@ -252,3 +252,9 @@ and history still work with FoxySync absent. Do not disrupt production peers
 or overwrite real geodata to exercise failure cases. Tests and native builds
 are owner work. The Iced extraction is an intermediate milestone only;
 D7d.3, remaining Slint-specific D7d.4/5 and D7d.6/D7e await test packages.
+
+Owner acceptance: D7d.5 passed all 16 manual checks, including protected
+editing, copy/export, history with external updates, atomic import,
+session restoration and ordinary Slint editing. The Iced extraction is
+accepted. Live Slint FoxySync remains deferred until the interface migration
+and GitHub test-package milestone; D8a does not activate it.

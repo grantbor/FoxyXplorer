@@ -1,4 +1,4 @@
-//! Неинтерактивный слой точек Wiki из WPT, соседнего с GPX-сеткой комплекта.
+//! Неинтерактивный слой точек Wiki из WPT комплекта.
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -10,52 +10,38 @@ pub use foxy_core::session::WikiPoint;
 /// Сначала рассматриваем файлы с суффиксом `_4ozi`, затем обычные WPT.
 /// Satell и Topo равноценны: оформление точек задаётся самим Wiki-слоем.
 /// Имя файла и расширение сравниваются без учёта регистра.
-fn candidate_paths(grid_gpx: &Path) -> Result<Vec<PathBuf>, String> {
-    let Some(stem) = grid_gpx.file_stem().and_then(|s| s.to_str()) else {
-        return Ok(Vec::new());
-    };
-    let Some((kit_prefix, size)) = stem.rsplit_once('_') else {
-        return Ok(Vec::new());
-    };
+fn without_size(stem: &str) -> Option<&str> {
+    let (kit, size) = stem.rsplit_once('_')?;
     let distance = size.to_ascii_lowercase();
-    let distance = distance.strip_suffix("km").or_else(|| distance.strip_suffix('m'));
-    if !distance.is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())) {
-        return Ok(Vec::new());
-    }
+    let digits = distance.strip_suffix("km").or_else(|| distance.strip_suffix('m'))?;
+    (!digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())).then_some(kit)
+}
 
-    let parent = grid_gpx.parent().ok_or("msg_0248")?;
-    let entries = std::fs::read_dir(parent)
-        .map_err(|e| format!("{}: {e}", parent.display()))?;
-    let grid_prefix = format!("{}_wiki_", stem.to_lowercase());
-    let kit_prefix = format!("{}_wiki_", kit_prefix.to_lowercase());
-    let mut matches = Vec::new();
+type Rank = (u8, u8, String);
 
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
+fn rank(path: &Path, stem: &str, kit: Option<&str>) -> Option<Rank> {
+    if !path.extension()?.eq_ignore_ascii_case("wpt") { return None; }
+    let lower = path.file_stem()?.to_str()?.to_lowercase();
+    let (suffix, source) = if let Some(s) = lower.strip_prefix(&format!("{stem}_wiki_")) {
+        (s, 0)
+    } else if let Some(s) = kit.and_then(|k| lower.strip_prefix(&format!("{k}_wiki_"))) {
+        (s, 1)
+    } else {
+        (lower.strip_prefix("wiki_")?, 2)
+    };
+    if suffix.is_empty() { return None; }
+    Some((u8::from(!suffix.ends_with("_4ozi")), source, lower))
+}
+
+fn disk_candidates(dir: &Path, stem: &str, kit: Option<&str>, follow_links: bool)
+    -> Result<Vec<(Rank, PathBuf)>, String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(entries.flatten().filter_map(|entry| {
         let path = entry.path();
-        if !path.is_file() || !path.extension().and_then(|s| s.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("wpt")) {
-            continue;
-        }
-        let Some(filename_stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-        let lower = filename_stem.to_lowercase();
-        let (suffix, source_priority) = if let Some(s) = lower.strip_prefix(&grid_prefix) {
-            (s, 0u8) // имя именно этой GPX-сетки, включая 500m/1km
-        } else if let Some(s) = lower.strip_prefix(&kit_prefix) {
-            (s, 1u8) // старый вариант без размера сетки
-        } else if let Some(s) = lower.strip_prefix("wiki_") {
-            (s, 2u8) // общий файл Wiki_*.wpt
-        } else {
-            continue;
-        };
-        if suffix.is_empty() { continue; }
-
-        let file_priority = if suffix.ends_with("_4ozi") { 0u8 } else { 1u8 };
-        matches.push((file_priority, source_priority, lower, path));
-    }
-    // Нет предпочтения Satell/Topo: стабильный порядок по имени файла.
-    matches.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
-    Ok(matches.into_iter().map(|(_, _, _, path)| path).collect())
+        let priority = rank(&path, stem, kit)?;
+        let regular = if follow_links { path.is_file() } else { entry.file_type().ok()?.is_file() };
+        regular.then_some((priority, path))
+    }).collect())
 }
 
 /// Типичное имя узла: A3, H12, AA3, AE30 (регистр неважен).
@@ -93,7 +79,10 @@ pub fn strip_grid_nodes<T>(
 /// При отсутствии подходящего WPT (или при наличии одних узлов сетки) получаем
 /// пустой список, а не ошибку. Повреждённый файл не мешает загрузить запасной.
 pub fn load_for_grid(grid_gpx: &Path) -> Result<Vec<WikiPoint>, String> {
-    let candidates = candidate_paths(grid_gpx)?;
+    let Some(stem) = grid_gpx.file_stem().and_then(|s| s.to_str()) else { return Ok(Vec::new()); };
+    let stem = stem.to_lowercase();
+    let Some(kit) = without_size(&stem) else { return Ok(Vec::new()); };
+    let candidates = disk_candidates(grid_gpx.parent().ok_or("msg_0248")?, &stem, Some(kit), true)?;
     if candidates.is_empty() { return Ok(Vec::new()); }
 
     // GPX уже был проверен в load_kit(); повторное чтение позволяет сохранить
@@ -102,14 +91,25 @@ pub fn load_for_grid(grid_gpx: &Path) -> Result<Vec<WikiPoint>, String> {
         .map_err(|e| format!("{}: {e}", grid_gpx.display()))?;
     let grid = grid::Grid::from_gpx(&geoio::text::decode(&bytes))
         .map_err(|e| format!("{}: {e}", grid_gpx.display()))?;
-    let node_names = grid_node_names(&grid);
+    load_disk(candidates, &grid)
+}
 
+fn load_disk(mut candidates: Vec<(Rank, PathBuf)>, grid: &grid::Grid) -> Result<Vec<WikiPoint>, String> {
+    candidates.sort();
+    candidates.dedup();
+    first_wiki(candidates.into_iter().map(|(_, path)| {
+        let bytes = std::fs::read(&path).map_err(|e| e.to_string());
+        (path, bytes)
+    }), grid)
+}
+
+fn first_wiki(files: impl Iterator<Item = (PathBuf, Result<Vec<u8>, String>)>,
+    grid: &grid::Grid) -> Result<Vec<WikiPoint>, String> {
+    let node_names = grid_node_names(grid);
     let mut failures = Vec::new();
     let mut parsed_any = false;
-    for path in candidates {
-        let loaded = std::fs::read(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| geoio::wpt::read(&bytes).map_err(|e| e.to_string()));
+    for (path, bytes) in files {
+        let loaded = bytes.and_then(|bytes| geoio::wpt::read(&bytes).map_err(|e| e.to_string()));
         match loaded {
             Ok(data) => {
                 parsed_any = true;
@@ -127,7 +127,100 @@ pub fn load_for_grid(grid_gpx: &Path) -> Result<Vec<WikiPoint>, String> {
             Err(err) => failures.push(format!("{}: {err}", path.display())),
         }
     }
-    if parsed_any { Ok(Vec::new()) } else { Err(failures.join("; ")) }
+    if parsed_any || failures.is_empty() { Ok(Vec::new()) } else { Err(failures.join("; ")) }
+}
+
+/// A points archive can name its grid simply points.gpx while Ozi uses
+/// Kit_500m.gpx. Only accept that alias if its actual nodes agree.
+#[cfg(feature = "kit-download")]
+fn ozi_aliases(dir: &Path, grid: &grid::Grid) -> Vec<(Rank, PathBuf)> {
+    let mut files = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else { return files; };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gpx"))
+            || !entry.file_type().is_ok_and(|t| t.is_file()) { continue; }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_lowercase) else { continue; };
+        let Some(prefix) = without_size(&stem) else { continue; };
+        let Ok(mut matches) = disk_candidates(dir, &stem, Some(prefix), false) else { continue; };
+        matches.retain(|((_, kind, _), _)| *kind != 2);
+        if matches.is_empty() || !entry.metadata().is_ok_and(|m| m.len() <= 32 * 1024 * 1024) { continue; }
+        let Ok(bytes) = std::fs::read(path) else { continue; };
+        if grid::Grid::from_gpx(&geoio::text::decode(&bytes)).is_ok_and(|g| g.nodes == grid.nodes) {
+            files.extend(matches);
+        }
+    }
+    files
+}
+
+/// The selected GPX can exist only inside 3-Points.zip. Use its name for
+/// pairing, and its already parsed nodes for filtering, even if a different
+/// GPX has since been extracted under the same name.
+#[cfg(feature = "kit-download")]
+pub fn load_for_kit(root: &Path, kit: &crate::local_kit::LocalKit) -> Result<Vec<WikiPoint>, String> {
+    let Some((grid, _)) = &kit.grid else { return Ok(Vec::new()); };
+    let source = kit.grid_member.as_ref().map(|p| root.join(p)).or_else(|| kit.grid_source.clone());
+    let Some(source) = source else { return Ok(Vec::new()); };
+    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_lowercase();
+    let folder = root.file_name().and_then(|s| s.to_str()).map(str::to_lowercase);
+    let prefix = without_size(&stem).or(folder.as_deref());
+
+    // Legacy Ozi kits use Data or <Ozi directory>/Data. Do not recurse
+    // through user tracks or follow directory links into another kit.
+    let mut dirs = std::collections::BTreeSet::new();
+    dirs.insert(root.to_path_buf());
+    dirs.insert(root.join("Data"));
+    if let Some(parent) = source.parent() { dirs.insert(parent.to_path_buf()); }
+    for entry in std::fs::read_dir(root).map_err(|e| e.to_string())?.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir())
+            && !entry.file_name().eq_ignore_ascii_case("10-Tracks") {
+            dirs.insert(entry.path().join("Data"));
+        }
+    }
+    let mut candidates = Vec::new();
+    let mut failures = Vec::new();
+    for dir in dirs {
+        let Ok(parts) = dir.strip_prefix(root) else { continue; };
+        let mut current = root.to_path_buf();
+        if !parts.iter().all(|part| {
+            current.push(part);
+            !part.eq_ignore_ascii_case("10-Tracks")
+                && std::fs::symlink_metadata(&current).is_ok_and(|m| m.is_dir())
+        }) { continue; }
+        if kit.grid_member.is_some() && without_size(&stem).is_none() && dir.ends_with("Data") {
+            candidates.extend(ozi_aliases(&dir, grid));
+        }
+        match disk_candidates(&dir, &stem, prefix, false) {
+            Ok(paths) => candidates.extend(paths),
+            Err(error) => failures.push(error),
+        }
+    }
+    if !candidates.is_empty() {
+        match load_disk(candidates, grid) {
+            Ok(points) if !points.is_empty() => return Ok(points),
+            Ok(_) => {}
+            Err(error) => failures.push(error),
+        }
+    }
+
+    // Only read matching files, without extracting anything. An unprefixed
+    // Wiki_*.wpt in an unrelated archive folder is not this grid's layer.
+    if let Some(member) = &kit.grid_member {
+        let matches = |path: &Path| {
+            !path.iter().any(|part| part.eq_ignore_ascii_case("10-Tracks"))
+                && rank(path, &stem, prefix).is_some_and(|(_, kind, _)|
+                    kind != 2 || path.parent() == member.parent())
+        };
+        let files = crate::kit_download::points_entries(root, matches).map_err(|e| e.to_string())?;
+        let mut ranked: Vec<_> = files.into_iter().filter_map(|(path, _, bytes)| {
+            Some((rank(&path, &stem, prefix)?, path, bytes))
+        }).collect();
+        ranked.sort_by(|a, b| a.0.cmp(&b.0));
+        if !ranked.is_empty() {
+            return first_wiki(ranked.into_iter().map(|(_, path, bytes)| (path, Ok(bytes))), grid);
+        }
+    }
+    if failures.is_empty() { Ok(Vec::new()) } else { Err(failures.join("; ")) }
 }
 
 #[cfg(test)]
@@ -166,6 +259,105 @@ mod tests {
             s.push_str(&format!("{},{name},55.123,83.456,0,0,1,3,0,0,,,,,\r\n", i + 1));
         }
         s
+    }
+
+    #[cfg(feature = "kit-download")]
+    mod kit_wiki {
+        use super::*;
+        use crate::local_kit::{read_downloaded_kit, read_kit_prefer_points};
+        use std::{fs, io::Write};
+
+        const GPX: &str = r#"<gpx><wpt lat="55" lon="83"><name>A3</name></wpt></gpx>"#;
+
+        fn archive(root: &Path, entries: &[(&str, &str)]) {
+            fs::create_dir_all(root.join("10-Tracks")).unwrap();
+            let file = fs::File::create(root.join("3-Points.zip")).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            for &(name, content) in entries {
+                writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                writer.write_all(content.as_bytes()).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        #[test]
+        fn archive_only_pairs_with_selected_member_without_extracting() {
+            let dir = TempDir::new();
+            let root = dir.path();
+            archive(root, &[
+                ("Other/Other_1km.gpx", GPX),
+                ("Other/Wiki_Topo_4ozi.wpt", &wpt(&["Wrong"])),
+                ("Points/Kit_500m.gpx", r#"<gpx><wpt lat="55" lon="83"><name>A3</name></wpt>
+                    <wpt lat="56" lon="84"><name>B2</name></wpt></gpx>"#),
+                ("Points/Kit_1km_Wiki_Topo_4ozi.wpt", &wpt(&["Wrong size"])),
+                ("Points/Kit_500m_Wiki_Topo_4ozi.wpt", &wpt(&["A3", "b2"])),
+                ("Points/Kit_Wiki_Satell.WPT", &wpt(&["A3", "Bridge"])),
+            ]);
+            for kit in [read_downloaded_kit(root).unwrap(), read_kit_prefer_points(root).unwrap()] {
+                assert!(kit.grid_source.is_none());
+                assert_eq!(kit.grid_member.as_deref(), Some(Path::new("Points/Kit_500m.gpx")));
+                let points = load_for_kit(root, &kit).unwrap();
+                assert_eq!(points.len(), 1);
+                assert_eq!(points[0].name, "Bridge");
+            }
+            assert!(!root.join("Points").exists());
+        }
+
+        #[test]
+        fn separate_ozi_data_uses_archive_nodes_even_with_replaced_gpx() {
+            let dir = TempDir::new();
+            let root = dir.path();
+            archive(root, &[("Kit_500m.gpx", GPX)]);
+            fs::write(root.join("Kit_500m.gpx"), GPX.replace("A3", "A99")).unwrap();
+            let data = root.join("6-Ozi/Data");
+            fs::create_dir_all(&data).unwrap();
+            fs::write(data.join("Kit_500m_Wiki_Topo.WpT"), wpt(&["a3", "A99"])).unwrap();
+            let kit = read_kit_prefer_points(root).unwrap();
+            let points = load_for_kit(root, &kit).unwrap();
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].name, "A99");
+        }
+
+        #[test]
+        fn missing_extracted_gpx_and_no_distance_suffix_allow_adjacent_wiki() {
+            let dir = TempDir::new();
+            let root = dir.path();
+            archive(root, &[("Nested/points.gpx", GPX)]);
+            fs::create_dir(root.join("Nested")).unwrap();
+            fs::write(root.join("Nested/Wiki_Topo.wpt"), wpt(&["A3", "Lake"])).unwrap();
+            let kit = read_downloaded_kit(root).unwrap();
+            assert_eq!(load_for_kit(root, &kit).unwrap()[0].name, "Lake");
+            assert!(!root.join("Nested/points.gpx").exists());
+        }
+
+        #[test]
+        fn alternate_ozi_grid_name_requires_matching_nodes() {
+            let dir = TempDir::new();
+            let root = dir.path();
+            archive(root, &[("points.gpx", GPX)]);
+            let data = root.join("6-Ozi/Data");
+            fs::create_dir_all(&data).unwrap();
+            fs::write(data.join("Kit_500m_Wiki_Topo.wpt"), wpt(&["Bridge"])).unwrap();
+            let gpx = data.join("Kit_500m.gpx");
+            fs::write(&gpx, GPX.replace("A3", "A99")).unwrap();
+            let kit = read_kit_prefer_points(root).unwrap();
+            assert!(load_for_kit(root, &kit).unwrap().is_empty());
+            fs::write(gpx, GPX).unwrap();
+            assert_eq!(load_for_kit(root, &kit).unwrap()[0].name, "Bridge");
+        }
+
+        #[test]
+        fn no_layer_from_user_files_other_kits_or_grid_nodes() {
+            let dir = TempDir::new();
+            let root = dir.path();
+            archive(root, &[("Data/Kit_500m.gpx", GPX),
+                ("Data/Kit_Wiki_Topo.wpt", &wpt(&["A3"])),
+                ("Data/Other_Wiki_Topo.wpt", &wpt(&["Wrong"]))]);
+            fs::write(root.join("10-Tracks/Wiki_Topo_4ozi.wpt"), wpt(&["Tracks"])).unwrap();
+            fs::write(root.join("user.wpt"), wpt(&["User"])).unwrap();
+            let kit = read_kit_prefer_points(root).unwrap();
+            assert!(load_for_kit(root, &kit).unwrap().is_empty());
+        }
     }
 
     #[test]

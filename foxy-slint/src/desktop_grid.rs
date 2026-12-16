@@ -192,6 +192,17 @@ impl GridDisplay {
         self.embedded.as_ref().map_or(self.kit.as_ref(),Option::as_ref)
     }
 
+    /// Match Iced's Fit priority, including hidden grid lines. For a grid
+    /// with nodes only use the same fallback as opening a kit.
+    pub(crate) fn fit_camera(&self, v: Viewport) -> Option<Camera> {
+        let grid = self.current()?;
+        let points = grid.lines.iter().flat_map(|(_, line)| line.iter().copied());
+        foxy_core::map::fit_mercator_points(points, (v.w, v.h))
+            .and_then(|view| view.to_xyz())
+            .and_then(Camera::from_xyz_clamped_zoom)
+            .or_else(|| crate::desktop_maps::fit_reference_grid(grid.source.as_ref()?, v))
+    }
+
     // The FIT Locations importer must see the exact active reference nodes,
     // including a portable grid loaded from the session. Visibility is irrelevant.
     pub(crate) fn active_grid(&self) -> Option<&grid::Grid> {
@@ -338,6 +349,24 @@ impl GridDisplay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_uses_current_lines_then_nodes_and_retires_old_bounds() {
+        let v = Viewport::new(900.0, 600.0, 1.0).unwrap();
+        let mut display = GridDisplay::default();
+        assert!(display.fit_camera(v).is_none());
+        let grid = grid::Grid { nodes: vec![grid::Node {
+            name: "A1".into(), lat: 55.0, lon: 83.0,
+        }] };
+        display.set_kit(Some((grid.clone(), vec![vec![(-500.0, -100.0), (500.0, 100.0)]])), vec![]);
+        let (lat, lon) = display.fit_camera(v).unwrap().lat_lon();
+        assert!(lat.abs() < 1e-6 && lon.abs() < 1e-6);
+        display.set_kit(Some((grid, vec![])), vec![]);
+        let (lat, lon) = display.fit_camera(v).unwrap().lat_lon();
+        assert!((lat - 55.0).abs() < 1e-6 && (lon - 83.0).abs() < 1e-6);
+        display.restore_kit(None);
+        assert!(display.fit_camera(v).is_none());
+    }
 
     #[test]
     fn clipping_keeps_crossing_line_and_rejects_offscreen_line() {

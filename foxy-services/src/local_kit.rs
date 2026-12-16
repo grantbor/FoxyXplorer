@@ -34,6 +34,8 @@ pub struct LocalKit {
     pub layers: Vec<Layer>,
     pub grid: Option<GridData>,
     pub grid_source: Option<PathBuf>,
+    /// Relative GPX name inside 3-Points.zip, even without an extracted file.
+    pub grid_member: Option<PathBuf>,
     pub notes: Vec<KitNote>,
 }
 
@@ -95,7 +97,7 @@ fn read_points_kit(root: &Path, legacy_raster_fallback: bool) -> Result<LocalKit
     }
 }
 
-fn read_kit_impl(root: &Path, grid_members: Option<Vec<(Option<PathBuf>, Vec<u8>)>>,
+fn read_kit_impl(root: &Path, grid_members: Option<Vec<(PathBuf, Option<PathBuf>, Vec<u8>)>>,
     legacy_raster_fallback: bool) -> Result<LocalKit, KitLoadError> {
     let mut notes = Vec::new();
 
@@ -209,19 +211,23 @@ fn read_kit_impl(root: &Path, grid_members: Option<Vec<(Option<PathBuf>, Vec<u8>
             }
         }
         select_grid(paths.into_iter().filter_map(|path| {
-            std::fs::read(&path).ok().map(|bytes| (Some(path), bytes))
+            std::fs::read(&path).ok().map(|bytes| (path, bytes))
         }))
     };
+    let mut grid_member = None;
     let (best, best_source) = if let Some(members) = grid_members {
         let count = members.len();
-        let (grid, source) = select_grid(members.into_iter());
+        let (grid, source) = select_grid(members.into_iter()
+            .map(|(member, path, bytes)| ((member, path), bytes)));
         notes.push(KitNote::Detail(format!("3-Points.zip: {count} GPX member(s); {} usable grid nodes",
             grid.as_ref().map_or(0, |(g, _)| g.nodes.len()))));
         if grid.is_none() && legacy_raster_fallback && !layers.is_empty() {
             notes.push(KitNote::Detail("No usable reference grid in 3-Points.zip; trying legacy raster-kit data".into()));
             read_legacy()
         } else {
-            (grid, source)
+            let (member, extracted) = source.unzip();
+            grid_member = member;
+            (grid, extracted.flatten())
         }
     } else {
         let result = read_legacy();
@@ -229,12 +235,12 @@ fn read_kit_impl(root: &Path, grid_members: Option<Vec<(Option<PathBuf>, Vec<u8>
         result
     };
 
-    Ok(LocalKit { layers, grid: best, grid_source: best_source, notes })
+    Ok(LocalKit { layers, grid: best, grid_source: best_source, grid_member, notes })
 }
 
-fn select_grid(candidates: impl Iterator<Item = (Option<PathBuf>, Vec<u8>)>) -> (Option<GridData>, Option<PathBuf>) {
+fn select_grid<S>(candidates: impl Iterator<Item = (S, Vec<u8>)>) -> (Option<GridData>, Option<S>) {
     let mut best: Option<GridData> = None;
-    let mut best_source: Option<PathBuf> = None;
+    let mut best_source = None;
     for (source, bytes) in candidates {
         let Ok(g) = grid::Grid::from_gpx(&geoio::text::decode(&bytes)) else { continue; };
         if best.as_ref().map_or(true, |(b, _)| g.nodes.len() > b.nodes.len()) {
@@ -255,7 +261,7 @@ fn select_grid(candidates: impl Iterator<Item = (Option<PathBuf>, Vec<u8>)>) -> 
                 .collect();
             crate::grid_geometry::align_grid_lines_to_nodes(&mut lines, &grid_nodes);
             best = Some((g, lines));
-            best_source = source;
+            best_source = Some(source);
         }
     }
     (best, best_source)

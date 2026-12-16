@@ -325,8 +325,8 @@ fn archive_path(name: &str) -> Result<PathBuf, Error> {
 /// files can be absent, or replaced by a later ZIP with the same member name.
 /// Keep an optional, safe extracted path solely for the adjacent Wiki layer.
 /// Never re-extract or read GPX contents from the working directory here.
-pub(crate) fn points_grid_members(root: &Path) -> Result<Vec<(Option<PathBuf>, Vec<u8>)>, Error> {
-    Ok(points_grid_entries(root)?.into_iter().map(|(_, path, bytes)| (path, bytes)).collect())
+pub(crate) fn points_grid_members(root: &Path) -> Result<Vec<(PathBuf, Option<PathBuf>, Vec<u8>)>, Error> {
+    points_entries(root, |path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gpx")))
 }
 
 /// The exact original GPX bytes and basename, even if the extracted member
@@ -334,7 +334,7 @@ pub(crate) fn points_grid_members(root: &Path) -> Result<Vec<(Option<PathBuf>, V
 /// 10-Tracks or a grid embedded in the current portable session.
 #[cfg(feature = "ftp")]
 pub fn points_grid_for_upload(root: &Path, expected: &grid::Grid) -> Result<Option<(String, Vec<u8>)>, Error> {
-    for (relative, _, bytes) in points_grid_entries(root)? {
+    for (relative, _, bytes) in points_grid_members(root)? {
         if !grid::Grid::from_gpx(&geoio::text::decode(&bytes)).is_ok_and(|g| g.nodes == expected.nodes) { continue; }
         let name = relative.file_name().and_then(|n| n.to_str())
             .filter(|n| safe_name(n) && n.trim_start() == *n && n.len() <= 240)
@@ -344,11 +344,14 @@ pub fn points_grid_for_upload(root: &Path, expected: &grid::Grid) -> Result<Opti
     Ok(None)
 }
 
-fn points_grid_entries(root: &Path) -> Result<Vec<(PathBuf, Option<PathBuf>, Vec<u8>)>, Error> {
+/// Optional Wiki files use an independent budget. A bad WPT must never
+/// disqualify the reference grid or affect FTP uploads.
+pub(crate) fn points_entries(root: &Path, accept: impl Fn(&Path) -> bool)
+    -> Result<Vec<(PathBuf, Option<PathBuf>, Vec<u8>)>, Error> {
     use std::io::Read;
-    const MAX_GRID: u64 = 32 * 1024 * 1024;
-    const MAX_GRIDS: u64 = 64 * 1024 * 1024;
-    const MAX_GPX_ENTRIES: usize = 1024;
+    const MAX_MEMBER: u64 = 32 * 1024 * 1024;
+    const MAX_TOTAL: u64 = 64 * 1024 * 1024;
+    const MAX_MEMBERS: usize = 1024;
     let archive = root.join("3-Points.zip");
     let meta = std::fs::symlink_metadata(&archive).map_err(fail)?;
     if !meta.is_file() || meta.file_type().is_symlink() { return Err(fail("Unsafe points archive")); }
@@ -362,19 +365,19 @@ fn points_grid_entries(root: &Path) -> Result<Vec<(PathBuf, Option<PathBuf>, Vec
         let name = item.name().map_err(fail)?;
         if item.is_dir() || name.ends_with('\\') { continue; }
         let relative = archive_path(name.as_ref())?;
-        if !relative.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gpx")) { continue; }
+        if !accept(&relative) { continue; }
         if item.unix_mode().is_some_and(|m| !matches!(m & 0o170000, 0 | 0o100000)) {
             return Err(fail("Unsupported points ZIP entry type"));
         }
-        if members.contains_key(&relative) { return Err(fail("Duplicate points GPX entry")); }
+        if members.contains_key(&relative) { return Err(fail("Duplicate points ZIP entry")); }
         let size = item.size();
         total = total.saturating_add(size);
-        if size > MAX_GRID || total > MAX_GRIDS || members.len() >= MAX_GPX_ENTRIES {
-            return Err(fail("Points GPX size or count limit exceeded"));
+        if size > MAX_MEMBER || total > MAX_TOTAL || members.len() >= MAX_MEMBERS {
+            return Err(fail("Points ZIP size or count limit exceeded"));
         }
         let mut bytes = Vec::new();
         (&mut item).take(size + 1).read_to_end(&mut bytes).map_err(fail)?;
-        if bytes.len() as u64 != size { return Err(fail("Incomplete points GPX entry")); }
+        if bytes.len() as u64 != size { return Err(fail("Incomplete points ZIP entry")); }
         // Missing extracted files do not prevent reading the archive. Reject
         // unsafe existing paths and never search Wiki through symlinked parents.
         let mut path = root.to_path_buf();

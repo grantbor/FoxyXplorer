@@ -440,6 +440,18 @@ mod tests {
         w.set_session(None);w.set_kit(None,vec![p]);assert_eq!(w.prepared.len(),1);
     }
     #[test]
+    fn wiki_explicit_kit_open_replaces_empty_session_and_resets_availability() {
+        let grid = grid::Grid { nodes: vec![grid::Node { name: "A3".into(), lat: 55., lon: 83. }] };
+        let incoming = (grid.clone(), Vec::new());
+        let mut w = WikiDisplay::default();
+        w.set_session(Some((Some((grid, Vec::new())), Vec::new())));
+        w.set_kit(Some(&incoming), vec![WikiPoint { name: "Bridge".into(), lat: 55., lon: 83. }]);
+        assert_eq!(w.prepared.len(), 1);
+        assert_eq!(w.session_points()[0].name, "Bridge");
+        w.set_kit(Some(&incoming), Vec::new());
+        assert!(w.prepared.is_empty());
+    }
+    #[test]
     fn dataset_stamp_changes_with_geometry_and_names() {
         let mut p=place(1,10.);let a=stamp(std::slice::from_ref(&p));
         p.name.push('x');let b=stamp(std::slice::from_ref(&p));assert_ne!(a,b);

@@ -101,12 +101,14 @@ impl PreparedKit {
             .map_err(|error| io::Error::other(format!("{error:?}")))?;
         for note in &kit.notes { eprintln!("[desktop-ozf] {note:?}"); }
         let grid_warning = kit.grid.is_none() && (downloaded || std::fs::symlink_metadata(path.join("3-Points.zip")).is_ok());
+        let wiki = foxy_services::wiki::load_for_kit(path, &kit)
+            .unwrap_or_else(|error| { eprintln!("[desktop-wiki] {error}"); Vec::new() });
+        eprintln!("[desktop-wiki] grid={:?}, wiki points={}",
+            kit.grid_member.as_deref().or_else(|| kit.grid_source.as_deref()?.strip_prefix(path).ok()), wiki.len());
         let (cache, names) = if kit.layers.is_empty() { (None, Vec::new()) } else {
             let (cache, names) = LocalCache::new(kit.layers)?;
             (Some(cache), names)
         };
-        let wiki = kit.grid_source.as_deref().map(|source| foxy_services::wiki::load_for_grid(source)
-            .unwrap_or_else(|error| { eprintln!("[desktop-wiki] {error}"); Vec::new() })).unwrap_or_default();
         Ok(Self { cache, names, grid: kit.grid, wiki, grid_warning })
     }
 
@@ -148,7 +150,7 @@ impl PreparedKit {
 
 /// Fit reference nodes in logical pixels, leaving context around a single
 /// node or tiny grid. No raster, tile request or previous-session data.
-fn fit_reference_grid(grid: &grid::Grid, v: Viewport) -> Option<Camera> {
+pub(crate) fn fit_reference_grid(grid: &grid::Grid, v: Viewport) -> Option<Camera> {
     let points = grid.nodes.iter()
         .filter(|node| Camera::from_lat_lon(node.lat, node.lon, 0.0).is_some())
         .map(|node| map::merc_of(node.lon, node.lat));
@@ -240,6 +242,21 @@ mod tests {
         let one = grid::Grid { nodes: vec![grid.nodes[0].clone()] };
         assert!(fit_reference_grid(&one, v).unwrap().zoom <= 16.0);
         assert!(fit_reference_grid(&grid::Grid { nodes: Vec::new() }, v).is_none());
+    }
+
+    #[test]
+    fn wiki_is_prepared_on_manual_open_without_a_raster_or_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("Data");
+        std::fs::create_dir(dir.path().join("10-Tracks")).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("points.gpx"),
+            r#"<gpx><wpt lat="55" lon="83"><name>A3</name></wpt></gpx>"#).unwrap();
+        std::fs::write(data.join("Wiki_Topo.wpt"),
+            "OziExplorer Waypoint File Version 1.1\nWGS 84\nReserved 2\ngarmin\n1,Bridge,55,83,0,0,1,3,0,0,,,,,\n").unwrap();
+        let kit = PreparedKit::read(dir.path()).unwrap();
+        assert_eq!(kit.wiki.len(), 1);
+        assert_eq!(kit.wiki[0].name, "Bridge");
     }
 
     #[test]
