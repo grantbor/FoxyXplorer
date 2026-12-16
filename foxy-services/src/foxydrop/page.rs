@@ -27,17 +27,38 @@ file.onchange=async()=>{
 </script></body></html>"#;
 
 
-/// FoxyDrop's standalone web page uses the same translations.json as the desktop UI.
-pub fn render() -> String {
+/// FoxyDrop uses translations supplied by the owning desktop application.
+pub fn render(locale: super::Locale) -> String {
     INDEX_TEMPLATE
-        .replace("{{lang}}", crate::i18n::current_lang())
-        .replace("{{pick}}", crate::t!("msg_0418"))
-        .replace("{{loading}}", crate::t!("msg_0419"))
-        .replace("{{failed}}", crate::t!("msg_0415"))
+        .replace("{{lang}}", (locale.language)())
+        .replace("{{pick}}", locale.text("msg_0418"))
+        .replace("{{loading}}", locale.text("msg_0419"))
+        .replace("{{failed}}", locale.text("msg_0415"))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn page_uses_the_caller_locale() {
+        let en = super::render(super::super::test_locale());
+        let other = super::render(super::super::Locale {
+            language: || "ru",
+            translate: |key| match key {
+                "msg_0418" => "Pick-localized",
+                "msg_0419" => "Loading-localized",
+                "msg_0415" => "Failure-localized",
+                _ => key,
+            },
+        });
+        assert!(en.contains("lang=\"en\""));
+        assert!(en.contains("Upload file"));
+        assert!(other.contains("lang=\"ru\""));
+        assert!(other.contains("Pick-localized"));
+        assert!(other.contains("Loading-localized"));
+        assert!(other.contains("Failure-localized"));
+        assert!(!other.contains("{{"));
+    }
+
     #[test]
     fn picker_accepts_and_displays_fit_and_trk() {
         assert!(super::INDEX_TEMPLATE.contains("accept=\".gpx,.ms,.plt,.kml,.wpt,.fit,.trk\""));

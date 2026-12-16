@@ -56,3 +56,11 @@ pub mod kit_download;
 // Optional shared plain FTP transport for kit retrieval and FoxyUpload.
 #[cfg(feature = "ftp")]
 pub mod ftp;
+
+// Optional explicit LAN file receiver; independent of either desktop GUI.
+#[cfg(feature = "foxydrop")]
+pub mod foxydrop;
+
+// FoxySync transport and file policy; optional until Slint GUI integration.
+#[cfg(feature = "foxysync")]
+pub mod foxysync;

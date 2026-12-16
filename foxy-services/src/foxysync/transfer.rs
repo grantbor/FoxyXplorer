@@ -523,4 +523,23 @@ mod tests {
         assert_ne!(classify(Path::new("2OK/a.jpg")), Some(Channel::Tracks));
         assert_ne!(classify(Path::new("payload.exe")), Some(Channel::Tracks));
     }
+
+    #[tokio::test]
+    async fn dropping_partial_receipt_preserves_local_file_and_leaves_no_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("2OK")).unwrap();
+        fs::write(root.path().join("route.plt"), b"local").unwrap();
+        let store = Store::load(root.path().to_path_buf()).unwrap();
+        let offer = FileStamp { channel: Channel::Tracks, path: PathBuf::from("route.plt"), size: 12, modified_ns: 7 };
+        let mut incoming = store.start(&offer).await.unwrap();
+        incoming.chunk(b"remote").await.unwrap();
+        // Settle any pending file I/O before simulating a dropped connection.
+        incoming.file.as_mut().unwrap().flush().await.unwrap();
+        assert!(incoming.temp.exists());
+        drop(incoming);
+        assert_eq!(fs::read(root.path().join("route.plt")).unwrap(), b"local");
+        assert_eq!(fs::read_dir(root.path().join(INCOMING)).unwrap().count(), 0);
+        assert!(!root.path().join(LEDGER).exists());
+        assert!(!store.already_current(&offer));
+    }
 }

@@ -21,6 +21,7 @@ pub(crate) fn localized(error: Error) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn load_user_file(path: &Path, next_id: &mut u64) -> Result<LoadedContent, String> {
     geodata::load_user_file(path, next_id).map_err(localized)
 }

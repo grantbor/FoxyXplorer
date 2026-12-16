@@ -516,83 +516,23 @@ impl App {
     /// of its live map objects. Re-imports reuse IDs and preserve visibility.
     fn install_foxysync_content(
         &mut self, stamp: &crate::foxysync::FileStamp, remote: Option<&std::path::Path>,
-        mut content: crate::io::LoadedContent,
+        content: crate::io::LoadedContent,
     ) {
         let Some(kit) = self.sync_kit.as_deref() else { return; };
-        let path = crate::foxysync::tracks_dir(kit).join(&stamp.path);
-        content.strip_locations_grid_nodes(self.grid.as_ref());
-
-        let previous_tracks: Vec<_> = self.tracks.iter().filter(|t| match &t.source {
-            domain::FileSource::Synced { path: p } | domain::FileSource::File { path: p, .. } => p == &path,
-            domain::FileSource::New => false,
-        }).cloned().collect();
-        let previous_wps: Vec<_> = self.waypoints.iter().filter(|w| match &w.source {
-            domain::FileSource::Synced { path: p } | domain::FileSource::File { path: p, .. } => p == &path,
-            domain::FileSource::New => false,
-        }).cloned().collect();
-        // If a file was synced before, it remains protected even if its
-        // receipt ledger is accidentally altered while FoxyXplorer runs.
-        let protected = remote.is_some() || previous_tracks.iter().any(|t|
-            matches!(&t.source, domain::FileSource::Synced { .. }))
-            || previous_wps.iter().any(|w|
-            matches!(&w.source, domain::FileSource::Synced { .. }));
-
-        // Keep the original file ordinal even when some objects were dismissed.
-        // Matching by list position would shift IDs after deleting item zero.
-        let old_track_slots: std::collections::HashMap<usize, Arc<domain::Track>> =
-            previous_tracks.iter().enumerate().map(|(fallback, t)|
-                (self.sync_track_slots.get(&t.id).copied().unwrap_or(fallback), t.clone())).collect();
-        let old_waypoint_slots: std::collections::HashMap<usize, Arc<domain::Waypoint>> =
-            previous_wps.iter().enumerate().map(|(fallback, w)|
-                (self.sync_waypoint_slots.get(&w.id).copied().unwrap_or(fallback), w.clone())).collect();
-        let mut tracks = Vec::new();
-        let mut track_slots = Vec::new();
-        for (index, mut track) in content.tracks.into_iter().enumerate() {
-            if self.sync_dismissed.track_hidden(&path, index) { continue; }
-            if let Some(old) = old_track_slots.get(&index) {
-                track.id = old.id;
-                track.visible = old.visible;
-            } else {
-                track.id = self.next_id;
-                self.next_id += 1;
-            }
-            if protected {
-                track.source = domain::FileSource::Synced { path: path.clone() };
-            }
-            if let Some(remote_path) = remote {
-                track.name = crate::foxysync::alias_track_description(&track.name, remote_path, &stamp.path);
-                track.props.description = crate::foxysync::alias_track_description(
-                    &track.props.description, remote_path, &stamp.path);
-            }
-            track_slots.push((track.id, index));
-            tracks.push(Arc::new(track));
+        let directory = crate::foxysync::tracks_dir(kit);
+        let path = directory.join(&stamp.path);
+        let mut model = crate::foxysync::auto_import::ImportState {
+            tracks: &mut self.tracks,
+            waypoints: &mut self.waypoints,
+            next_id: &mut self.next_id,
+            sync_track_slots: &mut self.sync_track_slots,
+            sync_waypoint_slots: &mut self.sync_waypoint_slots,
+            sync_dismissed: &self.sync_dismissed,
+        };
+        if let Err(error) = model.install(&directory, stamp, remote, self.grid.as_ref(), content) {
+            self.status = format!("FoxySync: {}: {error}", stamp.path.display());
+            return;
         }
-        let mut waypoints = Vec::new();
-        let mut waypoint_slots = Vec::new();
-        for (index, mut wp) in content.waypoints.into_iter().enumerate() {
-            if self.sync_dismissed.waypoint_hidden(&path, index) { continue; }
-            if let Some(old) = old_waypoint_slots.get(&index) {
-                wp.id = old.id;
-                wp.visible = old.visible;
-            } else {
-                wp.id = self.next_id;
-                self.next_id += 1;
-            }
-            if protected { wp.source = domain::FileSource::Synced { path: path.clone() }; }
-            waypoint_slots.push((wp.id, index));
-            waypoints.push(Arc::new(wp));
-        }
-        for old in &previous_tracks { self.sync_track_slots.remove(&old.id); }
-        for old in &previous_wps { self.sync_waypoint_slots.remove(&old.id); }
-        self.sync_track_slots.extend(track_slots);
-        self.sync_waypoint_slots.extend(waypoint_slots);
-        // Do not touch unrelated local or manually loaded objects.
-        self.tracks.retain(|t| !matches!(&t.source,
-            domain::FileSource::Synced { path: p } | domain::FileSource::File { path: p, .. } if p == &path));
-        self.waypoints.retain(|w| !matches!(&w.source,
-            domain::FileSource::Synced { path: p } | domain::FileSource::File { path: p, .. } if p == &path));
-        self.tracks.extend(tracks);
-        self.waypoints.extend(waypoints);
         if self.track_inspection.as_ref().is_some_and(|inspection|
             self.tracks.iter().any(|t| t.id == inspection.track_id
                 && matches!(&t.source, domain::FileSource::Synced { path: p } if p == &path))) {
@@ -3774,7 +3714,7 @@ impl App {
                         if let Err(e) = crate::config::save(&cfg) {
                             self.sync_error = Some(format!("Не удалось запомнить настройки: {e}"));
                         }
-                        let service = crate::foxysync::network::Service::new();
+                        let service = crate::foxysync::network::new_service();
                         self.sync_service = Some(service.clone());
                         let role = self.sync_role;
                         let ip = self.sync_peer_ip.clone();
@@ -3891,7 +3831,7 @@ impl App {
                                 let stamp_for_worker = stamp.clone();
                                 let result = tokio::task::spawn_blocking(move || {
                                     crate::foxysync::auto_import::load_stable(&local, &stamp_for_worker, grid.as_ref())
-                                }).await.unwrap_or_else(|e| Err(format!("Ошибка фонового импорта: {e}")));
+                                }).await.unwrap_or_else(|e| Err(crate::foxysync::auto_import::LoadError::Worker(e.to_string())));
                                 (stamp, source, result)
                             }, move |(stamp, source, result)| Message::FoxySyncFileParsed(generation, stamp, source, result)));
                         }
@@ -3917,9 +3857,11 @@ impl App {
                         self.sync_imported.insert(stamp.path.clone(), stamp);
                     },
                     Err(error) => {
+                        let stale = error.is_stale();
+                        let error = crate::foxysync::auto_import::localized(error);
                         self.status = format!("FoxySync: {}: {error}", stamp.path.display());
                         // Stale inputs will be retried on the next scan.
-                        if !error.contains("изменился") {
+                        if !stale {
                             self.sync_owners.insert(stamp.path.clone(), source);
                             self.sync_imported.insert(stamp.path.clone(), stamp);
                         }

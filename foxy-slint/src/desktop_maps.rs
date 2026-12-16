@@ -179,12 +179,14 @@ pub(crate) fn restore_session_kit(ui: &DesktopWindow, state: &PreviewState, loca
     grids: &mut GridDisplay, export_kit: &mut Option<PathBuf>) {
     ui.set_network_enabled(false);
     *export_kit = None;
+    ui.set_upload_kit_open(false);
     if let Some((path, slot)) = state.session_metadata.as_ref()
         .and_then(|session| session.last_kit.as_deref().map(|path| (path, session.view.active))) {
         match PreparedKit::read(path) {
             Ok(kit) => {
                 kit.install(ui, path, local, grids, Some(slot));
                 *export_kit = Some(path.to_path_buf());
+                ui.set_upload_kit_open(true);
                 println!("[desktop-ozf] session kit restored: {}", path.display());
                 return;
             }

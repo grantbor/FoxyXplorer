@@ -1,6 +1,6 @@
 //! Shared session snapshot for portable saves and profile-local autosave.
 //! Portable files never contain the local last-session pointer.
-use crate::{DesktopWindow, PreviewState};
+use crate::{ConfirmationPrompt, DestinationChoice, DesktopWindow, PreviewState};
 use foxy_core::{map::xyz::Camera, session::{self, KitOverlays, Session, SessionView, SESSION_VERSION}};
 use slint::ComponentHandle;
 use std::{io, path::{Path, PathBuf}};
@@ -53,6 +53,7 @@ pub(crate) fn snapshot(state: &PreviewState, camera: Camera, flags: ViewFlags,
     result.tracks = state.tracks.clone();
     result.waypoints = state.waypoints.clone();
     result.next_id = state.local_id_floor();
+    result.ftp_remote_folder = state.upload_remote_folder().to_owned();
     result.view.cx = view.cx;
     result.view.cy = view.cy;
     result.view.scale = view.scale;
@@ -106,7 +107,7 @@ fn checked_destination(selected: PathBuf) -> io::Result<(PathBuf, bool)> {
     Ok((path, confirm))
 }
 
-pub(crate) fn choose_destination(ui: &DesktopWindow, previous: Option<&Path>, kit: Option<&Path>) -> io::Result<Option<PathBuf>> {
+pub(crate) fn choose_destination(ui: &DesktopWindow, previous: Option<&Path>, kit: Option<&Path>) -> io::Result<Option<DestinationChoice>> {
     let english = ui.get_english();
     let parent = ui.window().window_handle();
     let (name, dir) = session::suggested_save_file(kit, previous);
@@ -116,15 +117,10 @@ pub(crate) fn choose_destination(ui: &DesktopWindow, previous: Option<&Path>, ki
     if let Some(dir) = dir { dialog = dialog.set_directory(dir); }
     let Some(path) = dialog.save_file() else { return Ok(None); };
     let (path, confirm) = checked_destination(path)?;
-    if confirm {
-        let response = rfd::MessageDialog::new().set_parent(&parent)
-            .set_title(if english { "Replace session?" } else { "Перезаписать сессию?" })
-            .set_level(rfd::MessageLevel::Warning)
-            .set_description(&format!("{}\n{}", if english { "Replace this existing file?" } else { "Перезаписать существующий файл?" }, path.display()))
-            .set_buttons(rfd::MessageButtons::OkCancel).show();
-        if response != rfd::MessageDialogResult::Ok { return Ok(None); }
-    }
-    Ok(Some(path))
+    let prompt = confirm.then(|| ConfirmationPrompt::new(
+        if english { "Replace session?" } else { "Перезаписать сессию?" },
+        format!("{}\n{}", if english { "Replace this existing file?" } else { "Перезаписать существующий файл?" }, path.display())));
+    Ok(Some((path, prompt)))
 }
 
 #[cfg(test)]
@@ -188,6 +184,23 @@ mod tests {
         assert_eq!(result.last_kit.as_deref(), Some(Path::new("new-kit")));
         assert_eq!(result.view.active, 2);
         assert_eq!(result.kit_overlays, Some(overlays));
+    }
+
+    #[test]
+    fn upload_folder_override_round_trips_and_can_explicitly_reset_metadata() {
+        let mut original = empty_session();
+        original.ftp_remote_folder = "old-remote".into();
+        let mut state = PreviewState { session_metadata: Some(original), ..Default::default() };
+        let camera = crate::default_camera();
+        assert_eq!(snapshot(&state, camera, flags(), None, None).unwrap().ftp_remote_folder, "old-remote");
+        state.ftp_remote_folder_override = Some("new-remote".into());
+        let session = snapshot(&state, camera, flags(), None, None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.foxy");
+        session::write_session_to(&session, &path).unwrap();
+        assert_eq!(session::load_session_from(&path).unwrap().ftp_remote_folder, "new-remote");
+        state.ftp_remote_folder_override = Some(String::new());
+        assert!(local_snapshot(&state, camera, flags(), None, None).unwrap().ftp_remote_folder.is_empty());
     }
 
     #[test]

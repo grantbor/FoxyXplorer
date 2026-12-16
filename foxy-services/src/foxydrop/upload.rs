@@ -9,6 +9,8 @@ const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct UploadState {
     pub directory: Arc<RwLock<PathBuf>>,
     pub permits: Arc<Semaphore>,
+    pub locale: super::Locale,
+    pub stopping: tokio::sync::watch::Receiver<bool>,
 }
 
 #[derive(Serialize)]
@@ -51,7 +53,7 @@ fn safe_name(raw: &str) -> Option<(String, String)> {
     Some((clean, ext))
 }
 
-async fn persist_file(tmp: &Path, dir: &Path, stem: &str, ext: &str) -> std::io::Result<()> {
+async fn persist_file(tmp: &Path, dir: &Path, stem: &str, ext: &str, locale: super::Locale) -> std::io::Result<()> {
     for i in 0..10_000u32 {
         let name = if i == 0 { format!("{stem}.{ext}") } else { format!("{stem} ({i}).{ext}") };
         let target = dir.join(name);
@@ -63,62 +65,81 @@ async fn persist_file(tmp: &Path, dir: &Path, stem: &str, ext: &str) -> std::io:
             Err(e) => return Err(e),
         }
     }
-    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, crate::t!("msg_0414")))
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, locale.text("msg_0414")))
 }
 
 pub async fn handle(State(state): State<Arc<UploadState>>, mut multipart: Multipart) -> Reply {
     let _permit = match Arc::clone(&state.permits).try_acquire_owned() {
         Ok(p) => p,
-        Err(_) => return reply(StatusCode::TOO_MANY_REQUESTS, crate::t!("msg_0415")),
+        Err(_) => return reply(StatusCode::TOO_MANY_REQUESTS, state.locale.text("msg_0415")),
     };
-    let mut field = match timeout(UPLOAD_IDLE_TIMEOUT, multipart.next_field()).await {
+    let mut stopping = state.stopping.clone();
+    let first = tokio::select! {
+        biased;
+        _ = super::server::stopped(&mut stopping) => return reply(StatusCode::SERVICE_UNAVAILABLE, state.locale.text("msg_0415")),
+        result = timeout(UPLOAD_IDLE_TIMEOUT, multipart.next_field()) => result,
+    };
+    let mut field = match first {
         Ok(Ok(Some(f))) => f,
-        Ok(_) => return reply(StatusCode::BAD_REQUEST, crate::t!("msg_0415")),
-        Err(_) => return reply(StatusCode::REQUEST_TIMEOUT, crate::t!("msg_0415")),
+        Ok(_) => return reply(StatusCode::BAD_REQUEST, state.locale.text("msg_0415")),
+        Err(_) => return reply(StatusCode::REQUEST_TIMEOUT, state.locale.text("msg_0415")),
     };
     let (stem, ext) = match field.file_name().and_then(safe_name) {
         Some(parts) => parts,
-        None => return reply(StatusCode::UNSUPPORTED_MEDIA_TYPE, crate::t!("msg_0416")),
+        None => return reply(StatusCode::UNSUPPORTED_MEDIA_TYPE, state.locale.text("msg_0416")),
     };
     let dir = match state.directory.read() {
         Ok(g) => g.clone(),
-        Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, crate::t!("msg_0415")),
+        Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, state.locale.text("msg_0415")),
     };
-    if !dir.is_dir() { return reply(StatusCode::INTERNAL_SERVER_ERROR, crate::t!("msg_0415")); }
+    if !dir.is_dir() { return reply(StatusCode::INTERNAL_SERVER_ERROR, state.locale.text("msg_0415")); }
 
     let (file, tempfile) = match create_upload_temp(&dir) {
         Ok(parts) => parts,
-        Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, crate::t!("msg_0415")),
+        Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, state.locale.text("msg_0415")),
     };
     let mut out = tokio::fs::File::from_std(file);
     let mut received: u64 = 0;
     loop {
-        match timeout(UPLOAD_IDLE_TIMEOUT, field.chunk()).await {
+        let chunk = tokio::select! {
+            biased;
+            _ = super::server::stopped(&mut stopping) => return reply(StatusCode::SERVICE_UNAVAILABLE, state.locale.text("msg_0415")),
+            result = timeout(UPLOAD_IDLE_TIMEOUT, field.chunk()) => result,
+        };
+        match chunk {
             Ok(Ok(Some(data))) => {
                 received = received.saturating_add(data.len() as u64);
                 if received > MAX_SIZE {
-                    return reply(StatusCode::PAYLOAD_TOO_LARGE, crate::t!("msg_0415"));
+                    return reply(StatusCode::PAYLOAD_TOO_LARGE, state.locale.text("msg_0415"));
                 }
                 if out.write_all(&data).await.is_err() {
-                    return reply(StatusCode::INTERNAL_SERVER_ERROR, crate::t!("msg_0415"));
+                    return reply(StatusCode::INTERNAL_SERVER_ERROR, state.locale.text("msg_0415"));
                 }
             }
             Ok(Ok(None)) => break,
-            Ok(Err(_)) => return reply(StatusCode::BAD_REQUEST, crate::t!("msg_0415")),
-            Err(_) => return reply(StatusCode::REQUEST_TIMEOUT, crate::t!("msg_0415")),
+            Ok(Err(_)) => return reply(StatusCode::BAD_REQUEST, state.locale.text("msg_0415")),
+            Err(_) => return reply(StatusCode::REQUEST_TIMEOUT, state.locale.text("msg_0415")),
         }
     }
-    if out.flush().await.is_err() || out.sync_all().await.is_err() { return reply(StatusCode::INTERNAL_SERVER_ERROR, crate::t!("msg_0415")); }
+    if out.flush().await.is_err() || out.sync_all().await.is_err() { return reply(StatusCode::INTERNAL_SERVER_ERROR, state.locale.text("msg_0415")); }
     drop(out);
-    if persist_file(&tempfile, &dir, &stem, &ext).await.is_err() {
-        return reply(StatusCode::INTERNAL_SERVER_ERROR, crate::t!("msg_0415"));
+    // A fully written file may finish publishing if Stop races with the final
+    // link operation, but an interrupted upload must never publish a partial.
+    if *stopping.borrow() { return reply(StatusCode::SERVICE_UNAVAILABLE, state.locale.text("msg_0415")); }
+    if persist_file(&tempfile, &dir, &stem, &ext, state.locale).await.is_err() {
+        return reply(StatusCode::INTERNAL_SERVER_ERROR, state.locale.text("msg_0415"));
     }
-    reply(StatusCode::OK, crate::t!("msg_0417"))
+    reply(StatusCode::OK, state.locale.text("msg_0417"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{safe_name, persist_file};
+    #[test]
+    fn upload_limit_is_100_mib() {
+        assert_eq!(super::MAX_SIZE, 100 * 1024 * 1024);
+    }
+
     #[test]
     fn extensions_and_path_traversal() {
         assert_eq!(safe_name("../photo.jpg"), None);
@@ -155,7 +176,7 @@ mod tests {
         let source = dir.join(".part");
         tokio::fs::write(&source, b"new data").await.unwrap();
         tokio::fs::write(dir.join("track.gpx"), b"existing").await.unwrap();
-        persist_file(&source, dir, "track", "gpx").await.unwrap();
+        persist_file(&source, dir, "track", "gpx", super::super::test_locale()).await.unwrap();
         assert_eq!(tokio::fs::read(dir.join("track.gpx")).await.unwrap(), b"existing");
         assert_eq!(tokio::fs::read(dir.join("track (1).gpx")).await.unwrap(), b"new data");
     }

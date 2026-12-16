@@ -35,6 +35,8 @@ mod desktop_wiki;
 mod desktop_import;
 #[path = "../desktop_export.rs"]
 mod desktop_export;
+#[path = "../desktop_upload.rs"]
+mod desktop_upload;
 #[path = "../desktop_session.rs"]
 mod desktop_session;
 #[path = "../desktop_autosave.rs"]
@@ -45,6 +47,8 @@ mod desktop_maps;
 mod desktop_kit_download;
 #[path = "../desktop_ftp.rs"]
 mod desktop_ftp;
+#[path = "../desktop_foxydrop.rs"]
+mod desktop_foxydrop;
 #[path = "../desktop_properties.rs"]
 mod desktop_properties;
 #[path = "../desktop_drawing.rs"]
@@ -114,13 +118,16 @@ struct Preferences {
     maximized: bool,
     simplify_tolerance_m: f64,
     kit_download_scope: KitDownloadScope,
+    drop_port: u16,
+    ftp_enabled: bool,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self { english: false, dark: false, sidebar_visible: true, sidebar_width: 320.0,
             window_width: 1200.0, window_height: 800.0, maximized: false,
-            simplify_tolerance_m: DEFAULT_TOLERANCE_M, kit_download_scope: KitDownloadScope::Full }
+            simplify_tolerance_m: DEFAULT_TOLERANCE_M, kit_download_scope: KitDownloadScope::Full,
+            drop_port: desktop_foxydrop::PREFERRED_PORT, ftp_enabled: false }
     }
 }
 
@@ -152,6 +159,11 @@ impl Preferences {
                         prefs.simplify_tolerance_m = value;
                     }
                 }
+                ("ftp_enabled", "true") => prefs.ftp_enabled = true,
+                ("ftp_enabled", "false") => prefs.ftp_enabled = false,
+                ("drop_port", value) => {
+                    if let Ok(port) = value.parse::<u16>() { prefs.drop_port = port; }
+                }
                 ("kit_download_scope", value) => {
                     if let Some(scope) = value.parse::<i32>().ok().and_then(KitDownloadScope::from_index) {
                         prefs.kit_download_scope = scope;
@@ -174,11 +186,11 @@ impl Preferences {
     fn save(self, profile: &Path) -> io::Result<()> {
         std::fs::create_dir_all(profile)?;
         let mut tmp = tempfile::NamedTempFile::new_in(profile)?;
-        writeln!(tmp, "language={}\ntheme={}\nsidebar={}\nsidebar_width={}\nwindow_width={}\nwindow_height={}\nmaximized={}\nsimplify_tolerance_m={:.1}\nkit_download_scope={}",
+        writeln!(tmp, "language={}\ntheme={}\nsidebar={}\nsidebar_width={}\nwindow_width={}\nwindow_height={}\nmaximized={}\nsimplify_tolerance_m={:.1}\nkit_download_scope={}\ndrop_port={}\nftp_enabled={}",
             if self.english { "en" } else { "ru" },
             if self.dark { "dark" } else { "light" },
             if self.sidebar_visible { "shown" } else { "hidden" }, self.sidebar_width,
-            self.window_width, self.window_height, self.maximized, self.simplify_tolerance_m, self.kit_download_scope.index())?;
+            self.window_width, self.window_height, self.maximized, self.simplify_tolerance_m, self.kit_download_scope.index(), self.drop_port, self.ftp_enabled)?;
         tmp.as_file().sync_all()?;
         tmp.persist(profile.join("desktop-prefs.txt")).map_err(|e| e.error)?;
         Ok(())
@@ -215,13 +227,14 @@ fn remember_normal_size(ui: &DesktopWindow, last: &Cell<(f32, f32)>) {
     }
 }
 
-fn capture_preferences(ui: &DesktopWindow, normal: (f32, f32), maximized: bool) -> Preferences {
+fn capture_preferences(ui: &DesktopWindow, normal: (f32, f32), maximized: bool, drop_port: u16) -> Preferences {
     Preferences {
         english: ui.get_english(), dark: ui.get_dark_mode(),
         sidebar_visible: ui.get_sidebar_visible(), sidebar_width: ui.get_sidebar_width().clamp(180.0, 8192.0),
         window_width: normal.0, window_height: normal.1, maximized,
         simplify_tolerance_m: slider_simplify_tolerance(ui.get_simplify_tenths()),
         kit_download_scope: KitDownloadScope::from_index(ui.get_kit_download_scope()).unwrap_or_default(),
+        drop_port, ftp_enabled: ui.get_ftp_enabled(),
     }
 }
 
@@ -509,6 +522,8 @@ struct PreviewState {
     // Keep metadata for fields not yet exposed by Slint, without retaining
     // stale copies of the live object vectors or embedded overlays.
     session_metadata: Option<Session>,
+    // None retains the portable metadata; Some(empty) explicitly resets it.
+    ftp_remote_folder_override: Option<String>,
     cleanup_diagnostics: bool,
     session_path: Option<PathBuf>,
     next_id: u64,
@@ -555,6 +570,10 @@ struct PreviewState {
 }
 
 impl PreviewState {
+    fn upload_remote_folder(&self) -> &str {
+        self.ftp_remote_folder_override.as_deref().or_else(|| self.session_metadata.as_ref().map(|s| s.ftp_remote_folder.as_str())).unwrap_or("")
+    }
+
     fn history_snapshot(&self, label: &str) -> UndoState {
         UndoState { tracks: self.tracks.clone(), waypoints: self.waypoints.clone(),
             next_id: self.next_id, label: label.to_owned() }
@@ -1208,6 +1227,8 @@ impl PreviewState {
 
     fn publish_list_controls(&self, ui: &DesktopWindow, track: bool) {
         ui.set_objects_selected(!self.selection.tracks.is_empty() || !self.selection.waypoints.is_empty());
+        ui.set_upload_tracks_selected(!self.selection.tracks.is_empty());
+        ui.set_upload_points_selected(!self.selection.waypoints.is_empty());
         ui.set_selected_area_edit_available(!tracklist_busy(ui) && self.selected_area_edit_id().is_some());
         let index = self.single_selected_index(track);
         if track {
@@ -1947,7 +1968,7 @@ impl PreviewState {
     fn update_geometry(&mut self, ui: &DesktopWindow, v: Viewport, c: Camera) {
         // Selection changes, replacement geometry or a blocking operation
         // retire the edit instead of silently retargeting the draft.
-        if self.area_edit.is_some() && (ui.get_map_tool()!=8 || tracklist_busy(ui)
+        if self.area_edit.is_some() && (ui.get_map_tool()!=8 || other_operation_busy(ui)
             || ui.get_inspection_active() || !self.area_edit_current()) {
             self.discard_area_edit(ui);
             if ui.get_map_tool()==8 {ui.set_map_tool(1);}
@@ -1968,18 +1989,18 @@ impl PreviewState {
         // Never carry an append draft into a replaced/edited source track.
         let stale=self.drawing.as_ref().and_then(|d|d.target.as_ref()).is_some_and(|t|!self.drawing_target_current(t));
         let wrong_tool=self.drawing.as_ref().is_some_and(|d| if d.freehand {
-            ui.get_map_tool()!=5 || !ui.get_freehand_pressed() || tracklist_busy(ui)
+            ui.get_map_tool()!=5 || !ui.get_freehand_pressed() || other_operation_busy(ui)
         } else {ui.get_map_tool()!=4});
         if stale || wrong_tool {
             self.drawing=None;
             if stale {ui.set_object_action_status(DrawError::Stale.text(ui.get_english()).into());}
         }
         if let Some(draft)=&self.drawing {
-            let cursor=(!tracklist_busy(ui) && ui.get_draw_cursor_visible()).then(||(f64::from(ui.get_map_mouse_x()),f64::from(ui.get_map_mouse_y())));
+            let cursor=(!other_operation_busy(ui) && ui.get_draw_cursor_visible()).then(||(f64::from(ui.get_map_mouse_x()),f64::from(ui.get_map_mouse_y())));
             self.drawing_layer.update(ui,draft,v,c,cursor);
         } else if ui.get_draw_active() {self.drawing_layer.clear(ui);}
         // The live outline and analytic measurement never enter the tile cache.
-        if (ui.get_map_tool()!=6 && ui.get_map_tool()!=8) || tracklist_busy(ui) || ui.get_inspection_active() {
+        if (ui.get_map_tool()!=6 && ui.get_map_tool()!=8) || other_operation_busy(ui) || ui.get_inspection_active() {
             self.circle_draft=None;
         }
         let cursor=ui.get_circle_cursor_visible().then(||(f64::from(ui.get_map_mouse_x()),f64::from(ui.get_map_mouse_y())));
@@ -1995,7 +2016,7 @@ impl PreviewState {
             draft.cancel_if_view_changed(v,c);
             self.area_layer.update_polygon_edit(ui,draft,source,v,c);
         } else if ui.get_circle_active() {self.area_layer.clear_circle(ui);}
-        if ui.get_map_tool()!=7 || tracklist_busy(ui) || ui.get_inspection_active() {
+        if ui.get_map_tool()!=7 || other_operation_busy(ui) || ui.get_inspection_active() {
             self.polygon_draft.clear();
         }
         if !self.polygon_draft.is_empty() {
@@ -2048,10 +2069,55 @@ thread_local! {
     static NATIVE_DIALOG_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
 
+pub(crate) struct ConfirmationPrompt {
+    title: &'static str,
+    description: String,
+}
+
+impl ConfirmationPrompt {
+    pub(crate) fn new(title: &'static str, description: impl Into<String>) -> Self {
+        Self { title, description: description.into() }
+    }
+}
+
+pub(crate) type DestinationChoice = (PathBuf, Option<ConfirmationPrompt>);
+type ConfirmationAction = Box<dyn FnOnce(&DesktopWindow, bool)>;
+
+thread_local! {
+    static PENDING_CONFIRMATION: RefCell<Option<ConfirmationAction>> = const { RefCell::new(None) };
+}
+
+fn confirmation_pending() -> bool {
+    PENDING_CONFIRMATION.with(|slot| slot.borrow().is_some())
+}
+
+// A continuation owns its prepared input (IDs, preview or destination),
+// not a live RefCell borrow. Cancel never invokes the destructive branch.
+fn confirm_or_continue(ui: &DesktopWindow, prompt: Option<ConfirmationPrompt>, action: impl FnOnce(&DesktopWindow, bool) + 'static) {
+    if confirmation_pending() { return; }
+    let Some(prompt) = prompt else { action(ui, true); return; };
+    PENDING_CONFIRMATION.with(|slot| *slot.borrow_mut() = Some(Box::new(action)));
+    ui.set_confirmation_title(prompt.title.into());
+    ui.set_confirmation_description(prompt.description.into());
+    ui.set_confirmation_active(true);
+}
+
+fn resolve_confirmation(ui: &DesktopWindow, accepted: bool) {
+    if NativeDialogGuard::active() { return; }
+    let action = PENDING_CONFIRMATION.with(|slot| slot.borrow_mut().take());
+    if let Some(action) = action {
+        // Keep the existing reentrancy guard during the continuation itself.
+        let _guard = NativeDialogGuard::enter();
+        ui.set_confirmation_active(false);
+        action(ui, accepted);
+    }
+}
+
 struct NativeDialogGuard(std::marker::PhantomData<Rc<()>>);
 
 impl NativeDialogGuard {
     fn enter() -> Option<Self> {
+        if confirmation_pending() { return None; }
         NATIVE_DIALOG_ACTIVE.with(|active| {
             if active.get() { return None; }
             active.set(true);
@@ -2067,7 +2133,11 @@ impl Drop for NativeDialogGuard {
 }
 
 fn tracklist_busy(ui: &DesktopWindow) -> bool {
-    NativeDialogGuard::active() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
+    confirmation_pending() || other_operation_busy(ui)
+}
+
+fn other_operation_busy(ui: &DesktopWindow) -> bool {
+    NativeDialogGuard::active() || ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
         || ui.get_prop_active() || ui.get_prop_saving() || ui.get_wm_selected()
 }
 
@@ -2235,7 +2305,7 @@ fn preview_from_session(path: &Path, mut session: Session) -> SessionPreview {
     }
 }
 
-fn delete_objects(ui: &DesktopWindow, state: &RefCell<PreviewState>, tracks: HashSet<u64>, waypoints: HashSet<u64>) {
+fn delete_objects(ui: &DesktopWindow, state: &Rc<RefCell<PreviewState>>, tracks: HashSet<u64>, waypoints: HashSet<u64>) {
     let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
     let english = ui.get_english();
     let (local_tracks, local_waypoints, blocked) = state.borrow().deletion_targets(&tracks, &waypoints);
@@ -2244,29 +2314,32 @@ fn delete_objects(ui: &DesktopWindow, state: &RefCell<PreviewState>, tracks: Has
         if blocked > 0 { ui.set_object_action_status(if english { "FoxySync objects cannot be removed before sync support" } else { "Удаление объектов FoxySync недоступно до подключения синхронизации" }.into()); }
         return;
     }
-    // Keep explicit confirmation for destructive commands; do not hold
-    // a mutable borrow across the platform dialog.
-    let parent = ui.window().window_handle();
+    // Capture the exact IDs before asking; no live borrow across the prompt.
     let description = if english {
         format!("Remove {count} object(s) from the session? Source files will not be deleted. FoxySync objects skipped: {blocked}.")
     } else {
         format!("Удалить из сессии объектов: {count}? Исходные файлы останутся на диске. Пропущено объектов FoxySync: {blocked}.")
     };
-    let answer = rfd::MessageDialog::new().set_parent(&parent)
-        .set_title(if english { "Remove objects?" } else { "Удалить объекты?" })
-        .set_description(&description).set_level(rfd::MessageLevel::Warning)
-        .set_buttons(rfd::MessageButtons::OkCancel).show();
-    if answer != rfd::MessageDialogResult::Ok { return; }
-    let mut state = state.borrow_mut();
-    let (nt, nw, _) = state.remove_local_objects(&local_tracks, &local_waypoints);
-    if nt + nw == 0 { return; }
-    state.publish_list(ui, true);
-    state.publish_list(ui, false);
-    state.publish_selection();
-    if nt > 0 { state.invalidate_geometry(ui); }
-    ui.set_import_dirty(true);
-    ui.set_object_action_status(if english { format!("Removed: {}. FoxySync skipped: {blocked}", nt+nw) }
-        else { format!("Удалено: {}. Пропущено FoxySync: {blocked}", nt+nw) }.into());
+    let state = state.clone();
+    confirm_or_continue(ui, Some(ConfirmationPrompt::new(
+        if english { "Remove objects?" } else { "Удалить объекты?" }, description)), move |ui, accepted| {
+        if !accepted { return; }
+        let mut state = state.borrow_mut();
+        let (nt, nw, _) = state.remove_local_objects(&local_tracks, &local_waypoints);
+        if nt + nw == 0 { return; }
+        state.publish_list(ui, true);
+        state.publish_list(ui, false);
+        state.publish_selection();
+        if nt > 0 { state.invalidate_geometry(ui); }
+        ui.set_import_dirty(true);
+        ui.set_object_action_status(if english { format!("Removed: {}. FoxySync skipped: {blocked}", nt+nw) }
+            else { format!("Удалено: {}. Пропущено FoxySync: {blocked}", nt+nw) }.into());
+    });
+}
+
+fn session_save_error(ui: &DesktopWindow, error: &io::Error) {
+    eprintln!("[desktop] session save failed: {error}");
+    ui.set_session_save_status(format!("{}: {error}", if ui.get_english() { "Session not saved" } else { "Сессия не сохранена" }).into());
 }
 
 fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut PreviewState, grids: &mut GridDisplay) -> Camera {
@@ -2307,6 +2380,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
         match theme { "light" => ui.set_dark_mode(false), "dark" => ui.set_dark_mode(true), _ => {} }
     }
     state.session_metadata = Some(preview.metadata);
+    state.ftp_remote_folder_override = None;
     state.session_path = Some(preview.source_path);
     ui.set_session_save_status("".into());
     state.clear_history();
@@ -2341,7 +2415,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     if opts.help {
-        println!("FoxyXplorer Desktop D7a.3.2b\n--simulate-kit DIR    local download simulation; no HTTPS; FTP remains explicit\n--cleanup    read-only expert inspection (experimental)\n--tracklist-bench N    headless TrackList benchmark (3..1000000 points)\n--tracklist-fixture DIR    optionally write a synthetic tracklist.foxy into a NEW directory; requires --tracklist-bench\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Interactive map editing, track/waypoint/Area creation and editing, TrackList, and global Undo/Redo are available. HTTPS map kit download and opt-in FTP preflight are available; confirmed FTP kit retrieval, live FoxySync, FoxyDrop and FoxyUpload are not yet migrated.");
+        println!("FoxyXplorer Desktop D7b.2\n--simulate-kit DIR    local download simulation; no HTTPS; FTP remains explicit\n--cleanup    read-only expert inspection (experimental)\n--tracklist-bench N    headless TrackList benchmark (3..1000000 points)\n--tracklist-fixture DIR    optionally write a synthetic tracklist.foxy into a NEW directory; requires --tracklist-bench\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ, DEM and Wikimapia network access are separately opt-in and off at startup. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Interactive map editing, track/waypoint/Area creation and editing, TrackList, and global Undo/Redo are available. HTTPS map kit download, explicit FTP kit retrieval/import and manual FoxyDrop start/stop are available. FoxyDrop folder persistence, live FoxySync and FoxyUpload are not yet migrated.");
         return Ok(());
     }
     if let Some(count) = opts.tracklist_bench {
@@ -2364,6 +2438,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         slint::set_xdg_app_id("foxy-desktop")?;
     }
     let ui = DesktopWindow::new()?;
+    {
+        let weak = ui.as_weak();
+        ui.on_confirmation_answer(move |accepted| {
+            if let Some(ui) = weak.upgrade() { resolve_confirmation(&ui, accepted); }
+        });
+    }
     let img_perf = opts.img_perf.then(|| Rc::new(RefCell::new(desktop_img_perf::ImgPerf::default())));
     if let Some(perf) = &img_perf {
         println!("[desktop-img-perf] camera_mode={}", if opts.img_timer_camera { "timer" } else { "events" });
@@ -2380,6 +2460,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_sidebar_width(prefs.sidebar_width);
     ui.set_simplify_tenths((prefs.simplify_tolerance_m * 10.0).round() as f32);
     ui.set_kit_download_scope(prefs.kit_download_scope.index());
+    ui.set_ftp_enabled(prefs.ftp_enabled);
     ui.window().set_size(LogicalSize::new(prefs.window_width, prefs.window_height));
     ui.window().set_maximized(prefs.maximized);
 
@@ -2391,11 +2472,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let search_display = Rc::new(RefCell::new(desktop_search::SearchDisplay::default()));
     let importer = Rc::new(RefCell::new(ImportDisplay::default()));
     let exporter = Rc::new(RefCell::new(ExportDisplay::default()));
+    let uploader = Rc::new(RefCell::new(desktop_upload::UploadDisplay::default()));
     let simulated_kit = opts.simulated_kit.map(|path| std::path::absolute(path)).transpose()?;
     ui.set_kit_download_simulated(simulated_kit.is_some());
     if simulated_kit.is_some() { println!("[desktop-kit] simulation enabled (HTTPS disabled for kit downloads)"); }
     let kit_download = Rc::new(RefCell::new(desktop_kit_download::DownloadDisplay::new(simulated_kit)));
     let export_kit = Rc::new(RefCell::new(None::<PathBuf>));
+    let foxydrop = Rc::new(RefCell::new(desktop_foxydrop::DropDisplay::new(prefs.drop_port)));
     grids.borrow().attach(&ui);
     {
         let state = preview_state.borrow();
@@ -2423,7 +2506,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         install_preview(&ui, preview, &mut preview_state.borrow_mut(), &mut grids.borrow_mut())
     } else if let Some(saved) = recovered {
         let previous = saved.last_session_file.clone().filter(|path| !desktop_autosave::is_internal_session(&profile, path));
-        let dirty = previous.is_some() || saved.last_kit.is_some() || !saved.tracks.is_empty() || !saved.waypoints.is_empty();
+        let dirty = previous.is_some() || saved.last_kit.is_some() || !saved.tracks.is_empty() || !saved.waypoints.is_empty()
+            || !saved.foxydrop_folder.is_empty();
         let fallback = profile.join("session.foxy");
         let preview = preview_from_session(previous.as_deref().unwrap_or(&fallback), saved);
         let next = install_preview(&ui, preview, &mut preview_state.borrow_mut(), &mut grids.borrow_mut());
@@ -2438,6 +2522,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("[desktop-autosave] workspace restored: {}", fallback.display());
         next
     } else { default_camera() };
+    foxydrop.borrow_mut().restore_folder(&ui, preview_state.borrow().session_metadata.as_ref());
     let autosave = Rc::new(RefCell::new(autosave));
     let initial = Rc::new(Cell::new(initial));
     println!("[desktop] D5.4b.1 profile={} cache={} (offline at startup; online mode writes this cache)", profile.display(), root.display());
@@ -2466,6 +2551,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let grids = grids.clone();
         let local_cache = local_cache.clone();
         let export_kit = export_kit.clone();
+        let drop_display = foxydrop.clone();
         Rc::new(move |ui: &DesktopWindow, local: bool| -> io::Result<Session> {
             let active = local_cache.borrow().as_ref().map_or(0, |cache| {
                 cache.session_layer(if ui.get_local_active() && !ui.get_garmin_active() { ui.get_local_index() } else { -1 })
@@ -2475,11 +2561,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let flags = desktop_session::ViewFlags::from_ui(ui);
             let overlays = grids.borrow().session_overlays();
             let kit = kit_path.as_deref().map(|path| (path, active));
-            if local {
+            let mut session = if local {
                 desktop_session::local_snapshot(&state, camera.get(), flags, overlays, kit)
             } else {
                 desktop_session::snapshot(&state, camera.get(), flags, overlays, kit)
-            }
+            }?;
+            drop_display.borrow().capture_folder(&mut session);
+            Ok(session)
         })
     };
     // Present existing IMG frames directly on camera input by default.
@@ -2529,7 +2617,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let apply = apply_camera_input.clone();
         ui.on_pan_by(move |dx, dy| {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_kit_download_stage() != 0 { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 { return; }
             let mut c = camera.get();
             c.pan_by(f64::from(dx), f64::from(dy));
             apply(&ui,c,true);
@@ -2541,7 +2629,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let apply = apply_camera_input;
         ui.on_zoom_at(move |x, y, delta| {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_kit_download_stage() != 0 { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 { return; }
             let Some(v) = viewport(&ui) else { return };
             let mut c = camera.get();
             c.zoom_at(v, f64::from(x), f64::from(y), f64::from(delta));
@@ -2553,7 +2641,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let initial = initial.clone();
         let weak = ui.as_weak();
         ui.on_reset_view(move || {
-            if weak.upgrade().is_some_and(|ui| ui.get_kit_download_stage() == 0) { camera.set(initial.get()); }
+            if weak.upgrade().is_some_and(|ui| !ui.get_foxydrop_dialog_open() && ui.get_kit_download_stage() == 0) { camera.set(initial.get()); }
         });
     }
     {
@@ -2564,15 +2652,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // production preferences.
         let preview_state = preview_state.clone();
         let grids = grids.clone();
-        let last_dir = RefCell::new(preview_state.borrow().session_path.as_deref().and_then(Path::parent).map(Path::to_path_buf));
+        let last_dir = Rc::new(RefCell::new(preview_state.borrow().session_path.as_deref().and_then(Path::parent).map(Path::to_path_buf)));
         let local_cache = local_cache.clone();
         let export_kit = export_kit.clone();
         let autosave = autosave.clone();
         let profile = profile.clone();
         let search = search_display.clone();
+        let drop_display = foxydrop.clone();
         ui.on_open_session(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new()
@@ -2587,18 +2676,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             match read_preview(&path) {
                 Ok(preview) => {
-                    if !desktop_import::confirm_discard(&ui) { return; }
-                    search.borrow_mut().reset_source(&ui);
-                    let next = install_preview(&ui, preview, &mut preview_state.borrow_mut(), &mut grids.borrow_mut());
-                    restore_session_kit(&ui, &preview_state.borrow(), &mut local_cache.borrow_mut(),
-                        &mut grids.borrow_mut(), &mut export_kit.borrow_mut());
-                    ui.set_basemap_index(BasemapSource::Osm.index() as i32);
-                    initial.set(next);
-                    camera.set(next);
-                    *last_dir.borrow_mut() = path.parent().map(Path::to_path_buf);
-                    autosave.borrow_mut().request_soon();
-                    ui.set_autosave_status("".into());
-                    println!("[desktop] session opened: {}", path.display());
+                    let drop_display = drop_display.clone();
+                    let search = search.clone();
+                    let preview_state = preview_state.clone();
+                    let grids = grids.clone();
+                    let local_cache = local_cache.clone();
+                    let export_kit = export_kit.clone();
+                    let initial = initial.clone();
+                    let camera = camera.clone();
+                    let last_dir = last_dir.clone();
+                    let autosave = autosave.clone();
+                    let prompt = desktop_import::discard_prompt(&ui);
+                    // The prepared preview is consumed only after acceptance.
+                    confirm_or_continue(&ui, prompt, move |ui, accepted| {
+                        if !accepted { return; }
+                        drop_display.borrow_mut().restore_folder(&ui, Some(&preview.metadata));
+                        search.borrow_mut().reset_source(&ui);
+                        let next = install_preview(&ui, preview, &mut preview_state.borrow_mut(), &mut grids.borrow_mut());
+                        restore_session_kit(&ui, &preview_state.borrow(), &mut local_cache.borrow_mut(),
+                            &mut grids.borrow_mut(), &mut export_kit.borrow_mut());
+                        ui.set_basemap_index(BasemapSource::Osm.index() as i32);
+                        initial.set(next);
+                        camera.set(next);
+                        *last_dir.borrow_mut() = path.parent().map(Path::to_path_buf);
+                        autosave.borrow_mut().request_soon();
+                        ui.set_autosave_status("".into());
+                        println!("[desktop] session opened: {}", path.display());
+                    });
                 }
                 Err(e) => {
                     eprintln!("[desktop] cannot open {}: {e}", path.display());
@@ -2620,14 +2724,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let export_kit = export_kit.clone();
         let search = search_display.clone();
         let autosave = autosave.clone();
+        let drop_display = foxydrop.clone();
+        let state = preview_state.clone();
         Rc::new(move |ui: &DesktopWindow, path: &Path, downloaded: bool| -> io::Result<()> {
             let path = std::path::absolute(path)?;
             let kit = if downloaded { PreparedKit::read_downloaded(&path)? } else { PreparedKit::read(&path)? };
+            // Only a prepared, actually opened kit retires the previous server.
+            drop_display.borrow_mut().kit_changed(ui, export_kit.borrow().as_deref(), &path);
             search.borrow_mut().reset_source(ui);
             let fit = kit.install(ui, &path, &mut local_cache.borrow_mut(), &mut grids.borrow_mut(), None);
             if let Some(next) = fit { initial.set(next); camera.set(next); }
             *last_dir.borrow_mut() = path.parent().map(Path::to_path_buf);
+            let same_kit = export_kit.borrow().as_deref().and_then(|p| std::path::absolute(p).ok())
+                .is_some_and(|p| p == path);
+            if !same_kit { state.borrow_mut().ftp_remote_folder_override = Some(String::new()); }
             *export_kit.borrow_mut() = Some(path.clone());
+            ui.set_upload_kit_open(true);
             ui.set_import_dirty(true);
             ui.set_session_save_status("".into());
             autosave.borrow_mut().request_soon();
@@ -2641,7 +2753,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_open_kit(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new().set_parent(&parent)
@@ -2652,6 +2764,99 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("[desktop-ozf] cannot open {}: {error}", path.display());
                 ui.set_kit_error(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().as_ref().into());
             }
+        });
+    }
+    // FoxyDrop is application-owned; closing the dialog does not stop it.
+    {
+        let drop_display = foxydrop.clone();
+        let weak = ui.as_weak();
+        ui.on_foxydrop_open(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if tracklist_busy(&ui) || !ui.get_track_structure_allowed() { return; }
+            drop_display.borrow_mut().open(&ui);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_foxydrop_close(move || {
+            if let Some(ui) = weak.upgrade() {
+                if !NativeDialogGuard::active() { ui.set_foxydrop_dialog_open(false); }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let drop_display = foxydrop.clone();
+        ui.on_foxydrop_select_ip(move |index| {
+            if let Some(ui) = weak.upgrade().filter(|ui| ui.get_foxydrop_dialog_open()) {
+                drop_display.borrow_mut().select_ip(&ui, index);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let drop_display = foxydrop.clone();
+        ui.on_foxydrop_refresh(move || {
+            if let Some(ui) = weak.upgrade().filter(|ui| ui.get_foxydrop_dialog_open()) {
+                drop_display.borrow_mut().refresh(&ui);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let drop_display = foxydrop.clone();
+        let current_kit = export_kit.clone();
+        let autosave = autosave.clone();
+        ui.on_foxydrop_choose_folder(move || {
+            let Some(ui) = weak.upgrade().filter(|ui| ui.get_foxydrop_dialog_open()) else { return; };
+            if !drop_display.borrow().can_choose_folder() { return; }
+            let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
+            let parent = ui.window().window_handle();
+            let mut dialog = rfd::FileDialog::new().set_parent(&parent)
+                .set_title(if ui.get_english() { "Choose FoxyDrop upload folder" } else { "Выберите папку приёма FoxyDrop" });
+            if let Some(path) = drop_display.borrow().folder_picker_start(current_kit.borrow().as_deref()) {
+                dialog = dialog.set_directory(path);
+            }
+            // No borrow of the controller or kit during the native dialog.
+            if let Some(path) = dialog.pick_folder() {
+                match std::path::absolute(path) {
+                    Ok(path) => {
+                        if drop_display.borrow_mut().set_folder(&ui, path) {
+                            ui.set_import_dirty(true);
+                            ui.set_session_save_status("".into());
+                            autosave.borrow_mut().request_soon();
+                        }
+                    }
+                    Err(error) => ui.set_foxydrop_error(error.to_string().into()),
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let drop_display = foxydrop.clone();
+        ui.on_foxydrop_start(move || {
+            if let Some(ui) = weak.upgrade().filter(|ui| ui.get_foxydrop_dialog_open()) {
+                if !NativeDialogGuard::active() { drop_display.borrow_mut().start(&ui); }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let drop_display = foxydrop.clone();
+        ui.on_foxydrop_stop(move || {
+            if let Some(ui) = weak.upgrade().filter(|ui| ui.get_foxydrop_dialog_open()) {
+                if !NativeDialogGuard::active() { drop_display.borrow_mut().stop(&ui); }
+            }
+        });
+    }
+    {
+        let download = kit_download.clone();
+        let weak = ui.as_weak();
+        ui.on_ftp_settings_open(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if tracklist_busy(&ui) || !ui.get_track_structure_allowed() { return; }
+            download.borrow_mut().open_settings(&ui);
         });
     }
     {
@@ -2788,37 +2993,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_save_session(move || {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let previous = state.borrow().session_path.clone();
             let kit_path = export_kit.borrow().clone();
-            let result = (|| -> io::Result<Option<PathBuf>> {
-                let Some(path) = desktop_session::choose_destination(&ui, previous.as_deref(), kit_path.as_deref())? else { return Ok(None); };
-                if desktop_autosave::is_internal_session(&profile, &path) {
-                    return Err(io::Error::other(if ui.get_english() { "Choose a portable file, not the internal autosave" } else { "Выберите отдельный файл, а не служебную копию" }));
-                }
-                let snapshot = capture_session(&ui, false)?;
-                let path = std::path::absolute(path)?;
-                write_session_to(&snapshot, &path)?;
-                Ok(Some(path))
-            })();
-            match result {
-                Ok(Some(path)) => {
-                    state.borrow_mut().session_path = Some(path.clone());
-                    ui.set_session_name(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().as_ref().into());
-                    ui.set_session_camera(true);
-                    ui.set_import_dirty(false);
-                    autosave.borrow_mut().request_soon();
-                    ui.set_session_error("".into());
-                    ui.set_session_save_status((if ui.get_english() { "Session saved" } else { "Сессия сохранена" }).into());
-                    println!("[desktop] session saved: {}", path.display());
-                }
-                Ok(None) => {},
+            let (path, prompt) = match desktop_session::choose_destination(&ui, previous.as_deref(), kit_path.as_deref()) {
+                Ok(Some(choice)) => choice,
+                Ok(None) => return,
                 Err(error) => {
-                    eprintln!("[desktop] session save failed: {error}");
-                    ui.set_session_save_status(format!("{}: {error}", if ui.get_english() { "Session not saved" } else { "Сессия не сохранена" }).into());
+                    session_save_error(&ui, &error);
+                    return;
                 }
-            }
+            };
+            let state = state.clone();
+            let capture_session = capture_session.clone();
+            let autosave = autosave.clone();
+            let profile = profile.clone();
+            confirm_or_continue(&ui, prompt, move |ui, accepted| {
+                if !accepted { return; }
+                let result = (|| -> io::Result<PathBuf> {
+                    if desktop_autosave::is_internal_session(&profile, &path) {
+                        return Err(io::Error::other(if ui.get_english() { "Choose a portable file, not the internal autosave" } else { "Выберите отдельный файл, а не служебную копию" }));
+                    }
+                    let snapshot = capture_session(ui, false)?;
+                    let path = std::path::absolute(path)?;
+                    write_session_to(&snapshot, &path)?;
+                    Ok(path)
+                })();
+                match result {
+                    Ok(path) => {
+                        state.borrow_mut().session_path = Some(path.clone());
+                        ui.set_session_name(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().as_ref().into());
+                        ui.set_session_camera(true);
+                        ui.set_import_dirty(false);
+                        autosave.borrow_mut().request_soon();
+                        ui.set_session_error("".into());
+                        ui.set_session_save_status((if ui.get_english() { "Session saved" } else { "Сессия сохранена" }).into());
+                        println!("[desktop] session saved: {}", path.display());
+                    }
+                    Err(error) => session_save_error(ui, &error),
+                }
+            });
         });
     }
     {
@@ -2828,7 +3043,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_fit_local_map(move || {
             let Some(ui)=weak.upgrade() else { return };
-            if ui.get_kit_download_stage() != 0 { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 { return; }
             let Some(v)=viewport(&ui) else { return };
             let cache=local_cache.borrow();
             let Some(cache)=cache.as_ref() else { return };
@@ -2866,7 +3081,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak=ui.as_weak();
         ui.on_fit_garmin_map(move || {
             let Some(ui)=weak.upgrade() else { return };
-            if ui.get_kit_download_stage() != 0 { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 { return; }
             let Some(v)=viewport(&ui) else { return };
             if let Some(next)=garmin_cache.borrow().fit_camera(v) { initial.set(next); camera.set(next); }
         });
@@ -2876,7 +3091,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let preview_state = preview_state.clone();
         let weak = ui.as_weak();
         ui.on_center_object(move |track,index| {
-            if !weak.upgrade().is_some_and(|ui| ui.get_kit_download_stage() == 0) { return; }
+            if !weak.upgrade().is_some_and(|ui| !ui.get_foxydrop_dialog_open() && ui.get_kit_download_stage() == 0) { return; }
             if let Some(next) = preview_state.borrow().center(track,index,camera.get()) { camera.set(next); }
         });
     }
@@ -2886,7 +3101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_map_select_at(move |x, y, ctrl, shift| {
             let Some(ui) = weak.upgrade() else { return -1; };
-            if ui.get_map_tool() != 1 || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
+            if ui.get_map_tool() != 1 || ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
                 || ui.get_prop_active() || ui.get_wm_selected() { return -1; }
             let Some(v) = viewport(&ui) else { return -1; };
             let (x,y) = (f64::from(x),f64::from(y));
@@ -3505,7 +3720,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_map_select_rect(move |x0,y0,x1,y1,append,subtract| {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_map_tool() != 1 || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
+            if ui.get_map_tool() != 1 || ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0
                 || ui.get_prop_active() || ui.get_wm_selected() { return; }
             let Some(v) = viewport(&ui) else { return; };
             let mut state = state.borrow_mut();
@@ -3592,7 +3807,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_select_object(move |track, object_id, ctrl, shift| {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let Ok(id) = object_id.as_str().parse::<u64>() else { return; };
             let mut state = state.borrow_mut();
             let Some(index) = state.object_index(track, id) else { state.sidebar_double_click.reset(); return; };
@@ -3731,7 +3946,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_object_menu_action(move |track, object_id, action| {
             let Some(ui) = weak.upgrade() else { return; };
             if track && action == 3 { eprintln!("Track copy: menu command received"); }
-            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() {
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() {
                 if track && action == 3 {
                     eprintln!("Track copy blocked: another operation is active");
                     ui.set_object_action_status(if ui.get_english() { "Finish the current operation before copying" }
@@ -3899,7 +4114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 4 => {
                     let (tracks, waypoints) = if track { (HashSet::from([id]), HashSet::new()) }
                         else { (HashSet::new(), HashSet::from([id])) };
-                    delete_objects(&ui, state.as_ref(), tracks, waypoints);
+                    delete_objects(&ui, &state, tracks, waypoints);
                 }
                 _ => {}
             }
@@ -3968,9 +4183,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_delete_selected_objects(move || {
             let Some(ui) = weak.upgrade() else { return; };
             if ui.get_map_tool()==8 {return;}
-            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() || ui.get_wm_selected() { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() || ui.get_wm_selected() { return; }
             let (tracks, waypoints) = { let s = state.borrow(); (s.selection.tracks.clone(), s.selection.waypoints.clone()) };
-            delete_objects(&ui, state.as_ref(), tracks, waypoints);
+            delete_objects(&ui, &state, tracks, waypoints);
         });
     }
     {
@@ -3978,7 +4193,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_waypoint_coordinate_text(move |object_id, action| {
             let Some(ui) = weak.upgrade() else { return Default::default(); };
-            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return Default::default(); }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return Default::default(); }
             let Ok(id) = object_id.as_str().parse::<u64>() else { return Default::default(); };
             state.borrow().waypoints.iter().find(|w| w.id == id)
                 .and_then(|w| match action {
@@ -3993,7 +4208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_select_all_or_clear(move |all| {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let mut state = state.borrow_mut();
             if !state.select_all_or_clear(all, ui.get_map_tool() == 2 || ui.get_map_tool()==8) { return; }
             state.publish_list_controls(&ui, true);
@@ -4057,7 +4272,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_toggle_object(move |track,object_id,solo| {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let mut state = state.borrow_mut();
             let id = if object_id.is_empty() { None }
                 else { let Ok(id) = object_id.as_str().parse::<u64>() else { return; }; Some(id) };
@@ -4073,7 +4288,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_move_selected_object(move |track,up| {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let mut state = state.borrow_mut();
             if state.move_selected(track, up) {
                 state.publish_list(&ui, track);
@@ -4087,7 +4302,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_move_dragged_object(move |track,object_id,gap| {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let (Ok(id), Ok(gap)) = (object_id.as_str().parse::<u64>(), usize::try_from(gap)) else { return; };
             let mut state = state.borrow_mut();
             if state.move_dragged(track, id, gap) {
@@ -4102,7 +4317,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_open_track_properties(move |index| {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let mut state = state.borrow_mut();
             let Some(track) = usize::try_from(index).ok().and_then(|i| state.tracks.get(i)).cloned() else { return; };
             let managed_slot=state.tracklist_slot_protected(track.id);
@@ -4189,10 +4404,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // No RefCell borrow may survive a native modal dialog.
             let destination = desktop_export::choose_track_destination(&ui, &snapshot.props.description, directory.as_deref());
             match destination {
-                Ok(Some(path)) => match desktop_export::start_track_save(snapshot, path) {
-                    Ok(worker) => { state.borrow_mut().track_save = Some(worker); return; }
-                    Err(error) => ui.set_prop_save_error(format!("{}: {error}",
-                        if ui.get_english() { "Cannot start save" } else { "Не удалось запустить сохранение" }).into()),
+                Ok(Some((path, prompt))) => {
+                    let state = state.clone();
+                    confirm_or_continue(&ui, prompt, move |ui, accepted| {
+                        if accepted {
+                            match desktop_export::start_track_save(snapshot, path) {
+                                Ok(worker) => { state.borrow_mut().track_save = Some(worker); return; }
+                                Err(error) => ui.set_prop_save_error(format!("{}: {error}",
+                                    if ui.get_english() { "Cannot start save" } else { "Не удалось запустить сохранение" }).into()),
+                            }
+                        }
+                        ui.set_prop_saving(false);
+                    });
+                    return;
                 },
                 Ok(None) => {},
                 Err(error) => ui.set_prop_save_error(error.into()),
@@ -4206,7 +4430,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let camera = camera.clone();
         ui.on_open_waypoint_properties(move |index| {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let mut state = state.borrow_mut();
             let Some(waypoint) = usize::try_from(index).ok().and_then(|i| state.waypoints.get(i)).cloned() else { return; };
             // The desktop Iced editor uses the magnetic declination at the
@@ -4328,7 +4552,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_finish_waypoint_projection(move |apply, azimuth, distance| {
             let Some(ui) = weak.upgrade() else { return; };
             if !ui.get_prop_active() || !ui.get_prop_projection() || NativeDialogGuard::active()
-                || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
+                || ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 { return; }
             let mut state = state.borrow_mut();
             if apply {
                 let Some(projection) = state.waypoint_projection.as_ref() else { return; };
@@ -4398,7 +4622,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let last_dir = RefCell::new(None::<PathBuf>);
         ui.on_import_files(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new().set_parent(&parent)
@@ -4431,7 +4655,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_export_files(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
             exporter.borrow_mut().open(&ui, &state.borrow());
         });
     }
@@ -4478,10 +4702,67 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Do not hold an exporter borrow across a native modal dialog.
             let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             match desktop_export::choose_destination(&ui, &plan, directory.as_deref()) {
-                Ok(Some(path)) => exporter.borrow_mut().start(&ui, plan, path),
+                Ok(Some((path, prompt))) => {
+                    let exporter = exporter.clone();
+                    confirm_or_continue(&ui, prompt, move |ui, accepted| {
+                        if accepted { exporter.borrow_mut().start(ui, plan, path); }
+                    });
+                },
                 Ok(None) => {},
                 Err(error) => ui.set_export_error(error.into()),
             }
+        });
+    }
+    {
+        let uploader = uploader.clone();
+        let state = preview_state.clone();
+        let export_kit = export_kit.clone();
+        let weak = ui.as_weak();
+        ui.on_upload_open(move |mode| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if tracklist_busy(&ui) || !ui.get_track_structure_allowed() || !ui.get_ftp_enabled() { return; }
+            let Some(kit) = export_kit.borrow().clone() else { return; };
+            let (tracks, points, saved) = {
+                let state = state.borrow();
+                (state.tracks.iter().filter(|t| state.selection.tracks.contains(&t.id)).cloned().collect(),
+                 state.waypoints.iter().filter(|w| state.selection.waypoints.contains(&w.id)).cloned().collect(),
+                 state.upload_remote_folder().to_owned())
+            };
+            let Some(_guard) = NativeDialogGuard::enter() else { return; };
+            match desktop_upload::choose_draft(&ui, &kit, mode, tracks, points) {
+                Ok(Some(draft)) => uploader.borrow_mut().open(&ui, draft, &saved),
+                Ok(None) => {},
+                Err(error) => ui.set_object_action_status(format!("FoxyUpload: {error}").into()),
+            }
+        });
+    }
+    {
+        let uploader = uploader.clone();
+        let export_kit = export_kit.clone();
+        let weak = ui.as_weak();
+        ui.on_upload_prepare(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if NativeDialogGuard::active() || confirmation_pending() { return; }
+            uploader.borrow_mut().start(&ui, export_kit.borrow().as_deref());
+        });
+    }
+    {
+        let uploader = uploader.clone();
+        let export_kit = export_kit.clone();
+        let grids = grids.clone();
+        let weak = ui.as_weak();
+        ui.on_upload_send(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if NativeDialogGuard::active() || confirmation_pending() { return; }
+            uploader.borrow_mut().send(&ui, export_kit.borrow().as_deref(), grids.borrow().kit_grid().cloned());
+        });
+    }
+    {
+        let uploader = uploader.clone();
+        let weak = ui.as_weak();
+        ui.on_upload_close(move || {
+            if NativeDialogGuard::active() || confirmation_pending() { return; }
+            if let Some(ui) = weak.upgrade() { uploader.borrow_mut().close(&ui); }
         });
     }
     {
@@ -4489,7 +4770,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let camera=camera.clone(); let weak=ui.as_weak();
         ui.on_map_context_at(move |x,y| {
             let Some(ui)=weak.upgrade() else { return false; };
-            if ui.get_kit_download_stage()!=0 || ui.get_import_stage()!=0 || ui.get_export_stage()!=0 || ui.get_prop_active() { return false; }
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage()!=0 || ui.get_import_stage()!=0 || ui.get_export_stage()!=0 || ui.get_prop_active() { return false; }
             let Some(v)=viewport(&ui) else { return false; };
             let c=camera.get(); let pointer=(f64::from(x),f64::from(y));
             // Right click does not select or deselect session objects. Close
@@ -4533,7 +4814,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_map_context_action(move |action| {
             use desktop_context::{Command,Target};
             let Some(ui)=weak.upgrade() else {return Default::default();};
-            if ui.get_kit_download_stage()!=0 || ui.get_import_stage()!=0 || ui.get_export_stage()!=0 || ui.get_prop_active() {
+            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage()!=0 || ui.get_import_stage()!=0 || ui.get_export_stage()!=0 || ui.get_prop_active() {
                 state.borrow_mut().map_context=None; return Default::default();
             }
             // Consume the menu exactly once, and release the state borrow
@@ -4654,80 +4935,96 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let autosave = autosave.clone();
         let vertex_gesture = vertex_gesture.clone();
         let vertex_drag = vertex_drag.clone();
+        let drop_display = foxydrop.clone();
         ui.on_clear_session(move || {
             let Some(ui) = weak.upgrade() else { return; };
             if tracklist_busy(&ui) || state.borrow().track_save.is_some() { return; }
             let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let english = ui.get_english();
-            let parent = ui.window().window_handle();
-            let answer = rfd::MessageDialog::new().set_parent(&parent)
-                .set_title(if english { "Clear session?" } else { "Очистить сессию?" })
-                .set_description(if english {
-                    "Clear all objects, kit maps, reference grid and Undo/Redo history? Unsaved session changes will be lost. Source files and separately saved sessions will not be deleted. This cannot be undone."
-                } else {
-                    "Очистить все объекты, карты комплекта, сетку привязки и историю Undo/Redo? Несохранённые изменения сессии будут потеряны. Исходные файлы и отдельно сохранённые сессии останутся на диске. Отменить очистку нельзя."
-                })
-                .set_level(rfd::MessageLevel::Warning)
-                .set_buttons(rfd::MessageButtons::OkCancel).show();
-            if answer != rfd::MessageDialogResult::Ok { return; }
+            let prompt = ConfirmationPrompt::new(if english { "Clear session?" } else { "Очистить сессию?" }, if english {
+                "Clear all objects, kit maps, reference grid and Undo/Redo history? Unsaved session changes will be lost. FoxyUpload will be disabled. Source files and separately saved sessions will not be deleted. This cannot be undone."
+            } else {
+                "Очистить все объекты, карты комплекта, сетку привязки и историю Undo/Redo? Несохранённые изменения сессии будут потеряны. FoxyUpload будет выключен. Исходные файлы и отдельно сохранённые сессии останутся на диске. Отменить очистку нельзя."
+            });
+            let state = state.clone();
+            let grids = grids.clone();
+            let local_cache = local_cache.clone();
+            let export_kit = export_kit.clone();
+            let garmin_cache = garmin_cache.clone();
+            let camera = camera.clone();
+            let initial = initial.clone();
+            let search = search.clone();
+            let inspection = inspection.clone();
+            let capture_session = capture_session.clone();
+            let autosave = autosave.clone();
+            let vertex_gesture = vertex_gesture.clone();
+            let vertex_drag = vertex_drag.clone();
+            let drop_display = drop_display.clone();
+            confirm_or_continue(&ui, Some(prompt), move |ui, accepted| {
+                if !accepted { return; }
+                // Clearing also retires the remote destination. Require a
+                // fresh explicit upload opt-in; keep the saved FTP profile.
+                ui.set_ftp_enabled(false);
+                drop_display.borrow_mut().restore_folder(&ui, None);
 
-            vertex_gesture.set(None);
-            vertex_drag.borrow_mut().take();
-            desktop_drawing::clear_vertex_move(&ui);
-            inspection.borrow_mut().close(&ui);
-            search.borrow_mut().reset_source(&ui);
-            ui.set_search_query("".into());
-            {
-                let mut state = state.borrow_mut();
-                state.drawing_layer.clear(&ui);
-                state.area_layer.clear(&ui);
-                state.clear_session_data();
-                state.replace_overlay(&ui, geometry::Geometry::from_session_objects(&[], &[]));
-            }
-            ui.set_map_context_open(false);
-            ui.set_map_tool(0);
-            ui.set_tracks_query("".into());
-            ui.set_waypoints_query("".into());
-            {
-                let state = state.borrow();
-                state.publish_list(&ui, true);
-                state.publish_list(&ui, false);
-                state.publish_tracklist_edit_controls(&ui);
-            }
-            // Forget both embedded and kit overlays. The shared kit restore
-            // also drops the old map cache and export/import destination.
-            grids.borrow_mut().set_session(None);
-            restore_session_kit(&ui, &state.borrow(), &mut local_cache.borrow_mut(),
-                &mut grids.borrow_mut(), &mut export_kit.borrow_mut());
-            // Preserve the configured regional map and chosen XYZ provider.
-            // Do not turn on network access just because a session was cleared.
-            let use_img = {
-                let cache = garmin_cache.borrow();
-                cache.preferred_path().is_some() && !cache.unavailable()
-            };
-            ui.set_garmin_active(use_img);
-            let next = default_camera();
-            initial.set(next);
-            camera.set(next);
-            ui.set_session_name("".into());
-            ui.set_session_camera(false);
-            ui.set_session_error("".into());
-            ui.set_import_status("".into());
-            ui.set_export_status("".into());
-            ui.set_object_action_status("".into());
-            ui.set_import_dirty(false);
-            // Replace only the internal recovery checkpoint. Serialize after
-            // clearing metadata and the kit, and join any older writer first.
-            // Portable files, recovery backups and disk caches are untouched.
-            let maps = MapPreferences::capture(&ui, &garmin_cache.borrow());
-            let result = autosave.borrow_mut().flush(&ui, capture_session(&ui, true), maps);
-            if result.is_err() { autosave.borrow_mut().request_soon(); }
-            ui.set_session_save_status(match (result.is_ok(), english) {
-                (true, true) => "Session cleared",
-                (true, false) => "Сессия очищена",
-                (false, true) => "Session cleared in memory; autosave failed",
-                (false, false) => "Сессия очищена в памяти; ошибка автосохранения",
-            }.into());
+                vertex_gesture.set(None);
+                vertex_drag.borrow_mut().take();
+                desktop_drawing::clear_vertex_move(&ui);
+                inspection.borrow_mut().close(&ui);
+                search.borrow_mut().reset_source(&ui);
+                ui.set_search_query("".into());
+                {
+                    let mut state = state.borrow_mut();
+                    state.drawing_layer.clear(&ui);
+                    state.area_layer.clear(&ui);
+                    state.clear_session_data();
+                    state.replace_overlay(&ui, geometry::Geometry::from_session_objects(&[], &[]));
+                }
+                ui.set_map_context_open(false);
+                ui.set_map_tool(0);
+                ui.set_tracks_query("".into());
+                ui.set_waypoints_query("".into());
+                {
+                    let state = state.borrow();
+                    state.publish_list(&ui, true);
+                    state.publish_list(&ui, false);
+                    state.publish_tracklist_edit_controls(&ui);
+                }
+                // Forget both embedded and kit overlays. The shared kit restore
+                // also drops the old map cache and export/import destination.
+                grids.borrow_mut().set_session(None);
+                restore_session_kit(&ui, &state.borrow(), &mut local_cache.borrow_mut(),
+                    &mut grids.borrow_mut(), &mut export_kit.borrow_mut());
+                // Preserve the configured regional map and chosen XYZ provider.
+                // Do not turn on network access just because a session was cleared.
+                let use_img = {
+                    let cache = garmin_cache.borrow();
+                    cache.preferred_path().is_some() && !cache.unavailable()
+                };
+                ui.set_garmin_active(use_img);
+                let next = default_camera();
+                initial.set(next);
+                camera.set(next);
+                ui.set_session_name("".into());
+                ui.set_session_camera(false);
+                ui.set_session_error("".into());
+                ui.set_import_status("".into());
+                ui.set_export_status("".into());
+                ui.set_object_action_status("".into());
+                ui.set_import_dirty(false);
+                // Replace only the internal recovery checkpoint. Serialize after
+                // clearing metadata and the kit, and join any older writer first.
+                // Portable files, recovery backups and disk caches are untouched.
+                let maps = MapPreferences::capture(&ui, &garmin_cache.borrow());
+                let result = autosave.borrow_mut().flush(&ui, capture_session(&ui, true), maps);
+                if result.is_err() { autosave.borrow_mut().request_soon(); }
+                ui.set_session_save_status(match (result.is_ok(), english) {
+                    (true, true) => "Session cleared",
+                    (true, false) => "Сессия очищена",
+                    (false, true) => "Session cleared in memory; autosave failed",
+                    (false, false) => "Сессия очищена в памяти; ошибка автосохранения",
+                }.into());
+            });
         });
     }
 
@@ -4740,33 +5037,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let closing = closing.clone();
         let importer = importer.clone();
         let download = kit_download.clone();
+        let uploader = uploader.clone();
+        let drop_display = foxydrop.clone();
         let capture_session = capture_session.clone();
         let autosave = autosave.clone();
         let garmin_cache = garmin_cache.clone();
         let state = preview_state.clone();
         ui.window().on_close_requested(move || {
             if let Some(ui) = weak.upgrade() {
+                if confirmation_pending() { return CloseRequestResponse::KeepWindowShown; }
                 if ui.get_kit_download_stage() != 0 {
                     if !NativeDialogGuard::active() { download.borrow_mut().cancel(&ui); }
                     return CloseRequestResponse::KeepWindowShown;
                 }
+                if ui.get_export_stage() >= 3 {
+                    if !NativeDialogGuard::active() { uploader.borrow_mut().close(&ui); }
+                    return CloseRequestResponse::KeepWindowShown;
+                }
                 if ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() || ui.get_prop_saving() { return CloseRequestResponse::KeepWindowShown; }
+                if NativeDialogGuard::active() { return CloseRequestResponse::KeepWindowShown; }
                 let Some(_dialog_guard) = NativeDialogGuard::enter() else { return CloseRequestResponse::KeepWindowShown; };
                 let maps = MapPreferences::capture(&ui, &garmin_cache.borrow());
                 let result = autosave.borrow_mut().flush(&ui, capture_session(&ui, true), maps);
+                let finish_close = {
+                    let drop_display = drop_display.clone();
+                    let importer = importer.clone();
+                    let state = state.clone();
+                    let normal_size = normal_size.clone();
+                    let closing = closing.clone();
+                    move |ui: &DesktopWindow| {
+                        // No FoxyDrop prompt or second close. Stop is signalled
+                        // now; shutdown() joins work after ui.run() returns.
+                        drop_display.borrow_mut().stop(ui);
+                        importer.borrow_mut().cancel();
+                        state.borrow_mut().tracklist.close();
+                        remember_normal_size(ui, &normal_size);
+                        closing.set(Some(capture_preferences(ui, normal_size.get(), ui.window().is_maximized(), prefs.drop_port)));
+                    }
+                };
                 if let Err(error) = result {
-                    let parent = ui.window().window_handle();
                     let english = ui.get_english();
-                    let response = rfd::MessageDialog::new().set_parent(&parent)
-                        .set_title(if english { "Autosave failed" } else { "Ошибка автосохранения" })
-                        .set_description(&format!("{error}\n\n{}", if english { "Exit without saving the latest local changes? Cancel to keep working and save a separate file." } else { "Выйти без сохранения последних изменений в локальной копии? Отмена — остаться и сохранить отдельный файл." }))
-                        .set_level(rfd::MessageLevel::Warning).set_buttons(rfd::MessageButtons::OkCancel).show();
-                    if response != rfd::MessageDialogResult::Ok { return CloseRequestResponse::KeepWindowShown; }
+                    let prompt = ConfirmationPrompt::new(
+                        if english { "Autosave failed" } else { "Ошибка автосохранения" },
+                        format!("{error}\n\n{}", if english { "Exit without saving the latest local changes? Cancel to keep working and save a separate file." } else { "Выйти без сохранения последних изменений в локальной копии? Отмена — остаться и сохранить отдельный файл." }));
+                    confirm_or_continue(&ui, Some(prompt), move |ui, accepted| {
+                        if accepted {
+                            finish_close(ui);
+                            if let Err(error) = ui.hide() { eprintln!("[desktop] hide failed: {error}"); }
+                        }
+                    });
+                    return CloseRequestResponse::KeepWindowShown;
                 }
-                importer.borrow_mut().cancel();
-                state.borrow_mut().tracklist.close();
-                remember_normal_size(&ui, &normal_size);
-                closing.set(Some(capture_preferences(&ui, normal_size.get(), ui.window().is_maximized())));
+                finish_close(&ui);
             }
             CloseRequestResponse::HideWindow
         });
@@ -4812,6 +5134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Also retire the auxiliary window if the platform event loop exits
     // without going through the normal main-window close callback.
     let shutdown_state = preview_state.clone();
+    let shutdown_upload = uploader.clone();
     let timer = Timer::default();
     let weak = ui.as_weak();
     let sampled_size = normal_size.clone();
@@ -4825,6 +5148,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // viewport has not yet been laid out. Only this GUI thread installs data.
         importer.borrow_mut().poll(&ui, &mut preview_state.borrow_mut());
         exporter.borrow_mut().poll(&ui);
+        if let Some(folder) = uploader.borrow_mut().poll(&ui) {
+            preview_state.borrow_mut().ftp_remote_folder_override = Some(folder);
+            ui.set_import_dirty(true);
+            ui.set_session_save_status("".into());
+            autosave.borrow_mut().request_soon();
+        }
         {
             use std::sync::mpsc::TryRecvError;
             let mut state = preview_state.borrow_mut();
@@ -4993,16 +5322,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() { download.borrow_mut().poll(&ui); }
         });
     }
+    let foxydrop_timer = Timer::default();
+    {
+        let drop_display = foxydrop.clone();
+        let weak = ui.as_weak();
+        foxydrop_timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+            if let Some(ui) = weak.upgrade() { drop_display.borrow_mut().poll(&ui); }
+        });
+    }
     let run_result = ui.run();
+    PENDING_CONFIRMATION.with(|slot| { slot.borrow_mut().take(); });
+    foxydrop_timer.stop();
+    drop(foxydrop_timer);
+    foxydrop.borrow_mut().shutdown();
     download_timer.stop();
     drop(download_timer);
     // The adapter joins a still-running job on exceptional event-loop exit.
     kit_download.borrow_mut().shutdown();
     timer.stop();
+    shutdown_upload.borrow_mut().shutdown();
     shutdown_state.borrow_mut().tracklist.close();
     drop(timer);
     run_result?;
-    let next = closing.get().unwrap_or_else(|| capture_preferences(&ui, normal_size.get(), prefs.maximized));
+    let next = closing.get().unwrap_or_else(|| capture_preferences(&ui, normal_size.get(), prefs.maximized, prefs.drop_port));
     if next != prefs { next.save(&profile)?; }
     Ok(())
 }
@@ -5027,6 +5369,19 @@ mod tests {
         };
         assert!(early_return().is_none());
         assert!(!NativeDialogGuard::active());
+    }
+
+    #[test]
+    fn pending_confirmation_blocks_new_native_dialog_until_taken() {
+        assert!(!confirmation_pending());
+        PENDING_CONFIRMATION.with(|slot| *slot.borrow_mut() = Some(Box::new(|_, _| panic!("discarded continuation ran"))));
+        assert!(confirmation_pending());
+        assert!(NativeDialogGuard::enter().is_none());
+        let pending = PENDING_CONFIRMATION.with(|slot| slot.borrow_mut().take());
+        assert!(pending.is_some());
+        assert!(!confirmation_pending());
+        assert!(PENDING_CONFIRMATION.with(|slot| slot.borrow_mut().take()).is_none());
+        assert!(NativeDialogGuard::enter().is_some());
     }
 
     fn history_fixture() -> PreviewState {
@@ -7581,7 +7936,7 @@ mod tests {
     #[test]
     fn prefs_clamp_and_ignore_invalid_values() {
         let prefs = Preferences::parse("language=en\ntheme=dark\nsidebar=hidden\nsidebar_width=999\nsidebar_width=NaN\nwindow_width=100\nwindow_height=99999\nmaximized=true\nunknown=x");
-        assert_eq!(prefs, Preferences { english: true, dark: true, sidebar_visible: false, sidebar_width: 999.0, window_width: 860.0, window_height: 8192.0, maximized: true, simplify_tolerance_m: DEFAULT_TOLERANCE_M, kit_download_scope: KitDownloadScope::Full });
+        assert_eq!(prefs, Preferences { english: true, dark: true, sidebar_visible: false, sidebar_width: 999.0, window_width: 860.0, window_height: 8192.0, maximized: true, simplify_tolerance_m: DEFAULT_TOLERANCE_M, kit_download_scope: KitDownloadScope::Full, drop_port: desktop_foxydrop::PREFERRED_PORT, ftp_enabled: false });
         assert_eq!(Preferences::parse("theme=invalid\nsidebar_width=inf\nwindow_width=NaN\nwindow_height=inf"), Preferences::default());
     }
 
@@ -7616,6 +7971,26 @@ mod tests {
     }
 
     #[test]
+    fn foxydrop_port_preference_is_profile_local_and_validated() {
+        assert_eq!(Preferences::parse("drop_port=18070").drop_port, 18070);
+        assert_eq!(Preferences::parse("drop_port=0").drop_port, 0);
+        for invalid in ["-1", "65536", "bad"] {
+            assert_eq!(Preferences::parse(&format!("drop_port={invalid}")).drop_port,
+                desktop_foxydrop::PREFERRED_PORT);
+        }
+    }
+
+    #[test]
+    fn ftp_upload_preference_defaults_off_and_ignores_invalid_values() {
+        assert!(!Preferences::default().ftp_enabled);
+        assert!(!Preferences::parse("language=en").ftp_enabled);
+        assert!(Preferences::parse("ftp_enabled=true").ftp_enabled);
+        assert!(!Preferences::parse("ftp_enabled=true\nftp_enabled=false").ftp_enabled);
+        assert!(!Preferences::parse("ftp_enabled=1").ftp_enabled);
+        assert!(Preferences::parse("ftp_enabled=true\nftp_enabled=invalid").ftp_enabled);
+    }
+
+    #[test]
     fn prefs_round_trip_in_an_explicit_profile() {
         let temp = tempfile::tempdir().unwrap();
         let other = temp.path().join("iced");
@@ -7623,9 +7998,14 @@ mod tests {
         let sentinel = other.join("session.foxy");
         std::fs::write(&sentinel, b"untouched").unwrap();
         let profile = temp.path().join("foxy-slint-dev");
-        let prefs = Preferences { english: true, dark: true, sidebar_visible: false, sidebar_width: 950.0, window_width: 1536.0, window_height: 920.0, maximized: true, simplify_tolerance_m: 6.7, kit_download_scope: KitDownloadScope::WithoutPrint };
+        let prefs = Preferences { english: true, dark: true, sidebar_visible: false, sidebar_width: 950.0, window_width: 1536.0, window_height: 920.0, maximized: true, simplify_tolerance_m: 6.7, kit_download_scope: KitDownloadScope::WithoutPrint, drop_port: 18070, ftp_enabled: true };
         prefs.save(&profile).unwrap();
         assert_eq!(Preferences::load(&profile), prefs);
+        let text = std::fs::read_to_string(profile.join("desktop-prefs.txt")).unwrap();
+        assert!(text.lines().any(|line| line == "ftp_enabled=true"));
+        for field in ["host=", "username=", "password="] {
+            assert!(!text.lines().any(|line| line.starts_with(field)));
+        }
         assert_eq!(std::fs::read(sentinel).unwrap(), b"untouched");
         assert!(!profile.join("session.foxy").exists());
     }

@@ -9,7 +9,7 @@ license = "GPL-3.0-or-later"
 winresource = "0.1"
 [dependencies]
 foxy-core = { version = "0.1.0", path = "../foxy-core" }
-foxy-services = { version = "0.1.0", path = "../foxy-services", features = ["garmin-img", "dem", "wikimapia", "geodata", "kit-download", "ftp"] }
+foxy-services = { version = "0.1.0", path = "../foxy-services", features = ["garmin-img", "dem", "wikimapia", "geodata", "kit-download", "ftp", "foxydrop", "foxysync"] }
 coord = { version = "0.1.0", path = "../coord" }
 declination = { version = "0.1.0", path = "../declination" }
 garminimg = { version = "0.1.0", path = "../garminimg" }
@@ -31,10 +31,7 @@ tokio = { version = "1", features = ["time", "fs", "net", "sync", "macros", "rt"
 resvg = "0.48"
 tiny-skia = "0.11"
 open = "5"
-axum = { version = "0.8", features = ["multipart"] }
 ring = "0.17.14"
-qrcode = { version = "0.14", default-features = false }
-if-addrs = "0.13"
 chrono = "0.4.45"
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 

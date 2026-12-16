@@ -282,6 +282,9 @@ component ObjectList inherits Rectangle {
     in-out property <string> query;
     in property <bool> editable: false;
     in property <bool> track-list;
+    in property <bool> upload-visible;
+    in property <bool> upload-available;
+    callback upload-request(int);
     in property <bool> selected-tracklist-available;
     in property <bool> measure-available;
     callback measure-waypoints();
@@ -559,6 +562,25 @@ component ObjectList inherits Rectangle {
                 clicked => { root.reset-click(); root.measure-waypoints(); }
             }
         }
+        if root.upload-visible : HorizontalLayout {
+            spacing: 4px;
+            if root.track-list : Button {
+                text: "Cloud Upload";
+                enabled: root.upload-available;
+                clicked => { root.reset-click(); root.upload-request(0); }
+                Tooltip { text: root.english ? @markdown("Prepare selected PLT files for FTP") : @markdown("Подготовить выбранные треки PLT для FTP"); }
+            }
+            if !root.track-list : Button {
+                text: "Cloud WPT";
+                enabled: root.upload-available;
+                clicked => { root.reset-click(); root.upload-request(1); }
+            }
+            if !root.track-list : Button {
+                text: "Cloud WPT+";
+                enabled: root.upload-available;
+                clicked => { root.reset-click(); root.upload-request(2); }
+            }
+        }
         if root.items.length == 0 : Text {
             text: root.query == "" ? root.empty-text : (root.english ? "No matches" : "Нет совпадений");
             color: Palette.alternate-foreground;
@@ -727,6 +749,12 @@ export component DesktopWindow inherits Window {
     min-height: 560px;
     background: Palette.background;
 
+    in property <bool> confirmation-active;
+    in property <string> confirmation-title;
+    in property <string> confirmation-description;
+    property <bool> confirmation-accept-selected: false;
+    callback confirmation-answer(bool);
+
     in-out property <bool> english: false;
     in-out property <bool> dark-mode: false;
     in-out property <bool> sidebar-visible: true;
@@ -858,6 +886,29 @@ export component DesktopWindow inherits Window {
     // 8 FTP preflight, 9 FTP offer, 10 FTP retrieval, 11 retrieval result.
     // Workers never own the UI.
     in property <int> kit-download-stage;
+    // FoxyDrop dialog visibility is independent of the service phase.
+    // 0 stopped, 1 starting, 2 running, 3 stopping.
+    in property <bool> foxydrop-dialog-open;
+    in property <int> foxydrop-phase;
+    in property <bool> foxydrop-waiting-to-stop;
+    in property <[string]> foxydrop-ips;
+    in-out property <int> foxydrop-ip-index: -1;
+    in property <string> foxydrop-folder;
+    in property <string> foxydrop-url;
+    in property <image> foxydrop-qr;
+    in property <string> foxydrop-error;
+    callback foxydrop-open();
+    callback foxydrop-close();
+    callback foxydrop-select-ip(int);
+    callback foxydrop-refresh();
+    callback foxydrop-choose-folder();
+    callback foxydrop-start();
+    callback foxydrop-stop();
+    // Global upload permission, persisted in the development preferences.
+    // Explicit read-only FTP checks in the downloader remain independent.
+    in-out property <bool> ftp-enabled: false;
+    in property <bool> ftp-settings-only;
+    callback ftp-settings-open();
     in property <bool> kit-download-simulated;
     in-out property <string> kit-download-input;
     in-out property <int> kit-download-scope: 2;
@@ -896,7 +947,26 @@ export component DesktopWindow inherits Window {
     in property <string> import-conflict-files;
     in property <string> import-status;
     in property <bool> import-dirty;
-    // 0 = idle, 1 = export selection, 2 = writing (cannot cancel a commit).
+    // 0 = idle, 1 = export selection, 2 = ordinary export writing,
+    // 3 = upload preparation confirmation, 4 = writing, 5 = prepared,
+    // 6 = credentials/staging, 7 = FTP transfer, 8 = transfer report.
+    property <bool> upload-modal-open: root.export-stage >= 3;
+    in property <bool> upload-kit-open;
+    in property <bool> upload-tracks-selected;
+    in property <bool> upload-points-selected;
+    in-out property <string> upload-folder;
+    in property <string> upload-summary;
+    in property <string> upload-error;
+    callback upload-open(int);
+    in property <bool> upload-can-send;
+    in property <bool> upload-can-retry;
+    in property <bool> upload-cancelling;
+    in property <string> upload-progress;
+    in property <float> upload-percent;
+    in property <string> upload-log;
+    callback upload-prepare();
+    callback upload-send();
+    callback upload-close();
     in property <int> export-stage;
     in-out property <int> export-format: 0;
     in property <[DesktopExportRow]> export-tracks;
@@ -940,7 +1010,7 @@ export component DesktopWindow inherits Window {
     // Session-local tool, deliberately not serialized. 0 Pan, 1 SelectObjects, 2 source vertices, 3 AddWaypoint, 4 DrawTrack, 5 Freehand, 6 Circle, 7 Polygon, 8 edit saved Circle (D).
     in-out property <int> map-tool: 0;
     property <bool> space-pan: false;
-    property <bool> map-input-allowed: root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active;
+    property <bool> map-input-allowed: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active;
     property <bool> map-tools-allowed: root.map-input-allowed && !root.wm-selected;
     out property <bool> map-panning: map-touch.gesture == 1;
     out property <bool> map-hover: root.map-input-allowed && !root.map-context-open && map-touch.has-hover && map-touch.gesture == 0;
@@ -1113,7 +1183,7 @@ export component DesktopWindow inherits Window {
     callback wm-close();
     callback pan-by(float, float);
     callback zoom-at(float, float, float);
-    property <bool> search-allowed: root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
+    property <bool> search-allowed: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
     function open-search() {
         if (root.search-allowed && !root.search-open) {
             root.search-open = true;
@@ -1280,7 +1350,16 @@ export component DesktopWindow inherits Window {
     // the dialog remains open (invalid input, cancelled save, or save error).
     changed search-open => {
         if (root.search-open) { root.close-map-context(); root.cancel-map-gesture(); root.space-pan = false; }
-        if (!root.search-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected) { selection-keys.focus(); }
+        if (!root.search-open && !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected) { selection-keys.focus(); }
+    }
+    changed upload-modal-open => {
+        if (root.upload-modal-open) {
+            root.close-map-context(); root.cancel-map-gesture(); root.space-pan = false;
+            upload-focus.focus();
+        } else { selection-keys.focus(); }
+    }
+    changed foxydrop-dialog-open => {
+        selection-keys.focus();
     }
     changed kit-download-stage => {
         // Retire map/list shortcuts while the dialog owns the operation.
@@ -1292,15 +1371,47 @@ export component DesktopWindow inherits Window {
         }
     }
 
+    // A confirmation is part of this Window, not a second native window.
+    // Keep Cancel selected by default; Tab/arrows choose, Enter/Space act.
+    // A key that initiated the prompt must not confirm it via auto-repeat.
+    function handle-confirmation-key(event: KeyEvent) {
+        if (!root.confirmation-active || event.repeat || event.modifiers.control || event.modifiers.meta || event.modifiers.alt) { return; }
+        if (event.text == Key.Escape) { root.confirmation-answer(false); }
+        else if (event.text == Key.Tab) { root.confirmation-accept-selected = !root.confirmation-accept-selected; }
+        else if (event.text == Key.LeftArrow) { root.confirmation-accept-selected = false; }
+        else if (event.text == Key.RightArrow) { root.confirmation-accept-selected = true; }
+        else if (event.text == Key.Return || event.text == " ") { root.confirmation-answer(root.confirmation-accept-selected); }
+    }
+    changed confirmation-active => {
+        if (root.confirmation-active) {
+            root.confirmation-accept-selected = false;
+            root.close-map-context(); root.cancel-map-gesture(); root.space-pan = false;
+            confirmation-focus.focus();
+        } else {
+            selection-keys.focus();
+        }
+    }
+
     // Explicit map/list keyboard focus keeps Ctrl+A in text editors local.
     // Clipboard adapter: use Slint's own TextInput clipboard support rather
     // than a second clipboard backend (particularly important on Wayland).
+    forward-focus: selection-keys;
+    workspace-keys := FocusScope {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        enabled: !root.upload-modal-open;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if (root.confirmation-active) { root.handle-confirmation-key(event); return accept; }
+            if (root.upload-modal-open) { upload-focus.focus(); return accept; }
+            return reject;
+        }
+        capture-key-released(event) => { return root.confirmation-active ? accept : reject; }
     clipboard-helper := TextInput { visible: false; width: 0px; height: 0px; }
     Rectangle {
         x: -10000px; y: -10000px; width: 0px; height: 0px; clip: true;
         wiki-measure := Text { x: 0px; y: 0px; height: 24px; font-size: 14px; }
     }
-    forward-focus: selection-keys;
     selection-keys := FocusScope {
         width: 0px; height: 0px;
         changed has-focus => {
@@ -1316,11 +1427,15 @@ export component DesktopWindow inherits Window {
             return reject;
         }
         key-pressed(event) => {
+            if (root.foxydrop-dialog-open) {
+                if (!event.repeat && event.text == Key.Escape) { root.foxydrop-close(); }
+                return accept;
+            }
             if (root.kit-download-stage != 0) {
                 if (!event.repeat) {
                     if (event.text == Key.Escape) { root.kit-download-cancel(); }
                     else if (event.text == Key.Return) {
-                        if (root.kit-download-stage == 1) { root.kit-download-check(); }
+                        if (root.kit-download-stage == 1 && !root.ftp-settings-only) { root.kit-download-check(); }
                         else if (root.kit-download-stage == 3) { root.kit-download-choose(); }
                         else if (root.kit-download-stage == 5 && root.kit-download-can-open) { root.kit-download-install(); }
                     }
@@ -1350,6 +1465,10 @@ export component DesktopWindow inherits Window {
                 if (event.text == Key.Escape || event.text == Key.Return) {
                     if (!event.repeat) { root.close-waypoint-measure(); }
                 }
+                return accept;
+            }
+            if (root.export-stage >= 3) {
+                if (!event.repeat && event.text == Key.Escape && root.export-stage != 4) { root.upload-close(); }
                 return accept;
             }
             if (root.import-stage != 0 || root.export-stage != 0 || root.prop-active || root.wm-selected) {
@@ -1517,20 +1636,20 @@ export component DesktopWindow inherits Window {
         spacing: 4px;
         HorizontalLayout {
             spacing: 5px;
-            Button { text: root.english ? "Map kit" : "Комплект"; enabled: root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.open-kit(); } }
+            Button { text: root.english ? "Map kit" : "Комплект"; enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.open-kit(); } }
             Button { text: root.kit-download-simulated ? (root.english ? "Simulate kit" : "Имитация") : (root.english ? "Download kit" : "Скачать"); enabled: root.track-structure-allowed && !root.prop-saving; clicked => { root.kit-download-open(); } }
-            Button { text: root.english ? "Import" : "Импорт"; enabled: root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.import-files(); } }
-            Button { text: root.english ? "Export" : "Экспорт"; enabled: root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && (root.tracks-count > 0 || root.waypoints-count > 0); clicked => { root.export-files(); } }
-            Button { text: root.english ? "Open session" : "Открыть сессию"; enabled: root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.open-session(); } }
-            Button { enabled: root.kit-download-stage == 0; text: root.english ? "Refresh map" : "Обновить карту"; clicked => { root.refresh-tiles(); } }
+            Button { text: root.english ? "Import" : "Импорт"; enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.import-files(); } }
+            Button { text: root.english ? "Export" : "Экспорт"; enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && (root.tracks-count > 0 || root.waypoints-count > 0); clicked => { root.export-files(); } }
+            Button { text: root.english ? "Open session" : "Открыть сессию"; enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.open-session(); } }
+            Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: root.english ? "Refresh map" : "Обновить карту"; clicked => { root.refresh-tiles(); } }
             Button {
-                enabled: root.kit-download-stage == 0;
+                enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
                 text: root.sidebar-visible ? (root.english ? "Hide lists" : "Скрыть списки") : (root.english ? "Show lists" : "Показать списки");
                 clicked => { root.sidebar-visible = !root.sidebar-visible; }
             }
             Rectangle { horizontal-stretch: 1; }
-            Button { enabled: root.kit-download-stage == 0; text: root.dark-mode ? (root.english ? "Light" : "Светлая") : (root.english ? "Dark" : "Тёмная"); clicked => { root.dark-mode = !root.dark-mode; } }
-            Button { enabled: root.kit-download-stage == 0; text: root.english ? "RU" : "EN"; clicked => { root.english = !root.english; } }
+            Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: root.dark-mode ? (root.english ? "Light" : "Светлая") : (root.english ? "Dark" : "Тёмная"); clicked => { root.dark-mode = !root.dark-mode; } }
+            Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: root.english ? "RU" : "EN"; clicked => { root.english = !root.english; } }
         }
         HorizontalLayout {
             spacing: 4px;
@@ -1551,12 +1670,12 @@ export component DesktopWindow inherits Window {
                         clicked => { root.choose-map-tool(0); }
                         Tooltip { text: root.english ? @markdown("Pan (Q / Space)") : @markdown("Панорамирование (Q / Пробел)"); }
                     }
-                    Button { enabled: root.kit-download-stage == 0; text: "+"; clicked => { root.zoom-at(root.viewport-width / 2, root.viewport-height / 2, 40); } }
-                    Button { enabled: root.kit-download-stage == 0; text: "−"; clicked => { root.zoom-at(root.viewport-width / 2, root.viewport-height / 2, -40); } }
-                    Button { enabled: root.kit-download-stage == 0; text: root.english ? "Reset" : "Сброс"; clicked => { root.reset-view(); } }
+                    Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: "+"; clicked => { root.zoom-at(root.viewport-width / 2, root.viewport-height / 2, 40); } }
+                    Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: "−"; clicked => { root.zoom-at(root.viewport-width / 2, root.viewport-height / 2, -40); } }
+                    Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: root.english ? "Reset" : "Сброс"; clicked => { root.reset-view(); } }
                     Button {
                         text: root.english ? "Search" : "Поиск";
-                        enabled: root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
+                        enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
                         clicked => {
                             if (root.search-open) { root.search-close(); }
                             else { root.open-search(); search-input.focus(); }
@@ -1610,43 +1729,43 @@ export component DesktopWindow inherits Window {
                     }
                     Button {
                         text: root.english ? "Remove" : "Удалить";
-                        enabled: root.map-tool != 2 && root.map-tool != 8 && root.objects-selected && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
+                        enabled: root.map-tool != 2 && root.map-tool != 8 && root.objects-selected && !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
                         clicked => { selection-keys.focus(); root.delete-selected-objects(); }
                     }
                     Button {
                         text: root.english ? "Undo" : "Отмена";
-                        enabled: root.can-undo && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
+                        enabled: root.can-undo && !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
                         clicked => { selection-keys.focus(); root.history-action(false); }
                     }
                     Button {
                         text: root.english ? "Redo" : "Повтор";
-                        enabled: root.can-redo && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
+                        enabled: root.can-redo && !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.wm-selected;
                         clicked => { selection-keys.focus(); root.history-action(true); }
                     }
                     Rectangle { height: 1px; background: Palette.border; }
                     Button {
                         text: (root.show-grid && root.grid-available ? "● " : "○ ") + "GPX";
-                        enabled: root.kit-download-stage == 0 && (root.grid-available);
+                        enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (root.grid-available);
                         clicked => { root.show-grid = !root.show-grid; }
                     }
                     Button {
                         text: (root.show-grid-labels ? "● " : "○ ") + (root.english ? "Names" : "Подп.");
-                        enabled: root.kit-download-stage == 0 && (root.grid-available && root.show-grid);
+                        enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (root.grid-available && root.show-grid);
                         clicked => { root.show-grid-labels = !root.show-grid-labels; }
                     }
                     Button {
-                        enabled: root.kit-download-stage == 0;
+                        enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
                         text: (root.show-utm-grid ? "● " : "○ ") + "UTM";
                         clicked => { root.show-utm-grid = !root.show-utm-grid; }
                     }
                     Button {
-                        enabled: root.kit-download-stage == 0;
+                        enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
                         text: (root.show-area-labels ? "● " : "○ ") + (root.english ? "Areas" : "Площади");
                         clicked => { root.show-area-labels = !root.show-area-labels; }
                         Tooltip { text: root.english ? @markdown("Show/hide saved area labels") : @markdown("Показать/скрыть плашки сохранённых областей"); }
                     }
                     ComboBox {
-                        enabled: root.kit-download-stage == 0;
+                        enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
                         model: root.english ? ["Auto", "Red", "White", "Yellow", "Cyan", "Black"] : ["Авто", "Красн.", "Белый", "Жёлт.", "Голуб.", "Чёрный"];
                         current-index <=> root.grid-color-index;
                     }
@@ -2251,7 +2370,7 @@ export component DesktopWindow inherits Window {
                         Button {
                             width: 28px;
                             text: "×";
-                            enabled: root.kit-download-stage == 0 && (root.search-query != "");
+                            enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (root.search-query != "");
                             clicked => {
                                 root.search-query = "";
                                 root.search-open = true;
@@ -2261,7 +2380,7 @@ export component DesktopWindow inherits Window {
                             Tooltip { text: root.english ? @markdown("Clear query") : @markdown("Очистить запрос"); }
                         }
                         Button {
-                            enabled: root.kit-download-stage == 0;
+                            enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
                             visible: root.search-open;
                             width: root.search-open ? 28px : 0px;
                             text: "⌃";
@@ -2381,7 +2500,7 @@ export component DesktopWindow inherits Window {
                                     width: 38px; height: 28px;
                                     Button {
                                         width: parent.width; height: parent.height;
-                                        enabled: root.kit-download-stage == 0 && (hit.navigable && parent.visible);
+                                        enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (hit.navigable && parent.visible);
                                         text: hit.expandable ? (hit.expanded ? "−" : "+") : "⛶";
                                         clicked => { root.activate-search-row(index, hit.revision, hit.row, hit.member, !hit.expandable, false); }
                                     }
@@ -2428,7 +2547,7 @@ export component DesktopWindow inherits Window {
                         padding: 6px; spacing: 4px;
                         Text { text: root.wm-title == "" ? "Wikimapia" : root.wm-title; color: Palette.alternate-foreground; font-weight: 600; overflow: elide; }
                         if root.wm-detail-active : DesktopTextEdit {
-                            enabled: root.kit-download-stage == 0;
+                            enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
                             vertical-stretch: 1;
                             text: root.wm-detail-text;
                             read-only: true;
@@ -2436,9 +2555,9 @@ export component DesktopWindow inherits Window {
                         }
                         HorizontalLayout {
                             spacing: 3px;
-                            if !root.wm-detail-active : Button { enabled: root.kit-download-stage == 0; text: root.english ? "Info" : "Инфо"; clicked => { root.wm-info(); } }
-                            Button { enabled: root.kit-download-stage == 0; text: root.english ? "Open on web" : "На сайте"; clicked => { root.wm-open(); } }
-                            Button { enabled: root.kit-download-stage == 0; text: root.english ? "Close" : "Закрыть"; clicked => { root.wm-close(); } }
+                            if !root.wm-detail-active : Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: root.english ? "Info" : "Инфо"; clicked => { root.wm-info(); } }
+                            Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: root.english ? "Open on web" : "На сайте"; clicked => { root.wm-open(); } }
+                            Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: root.english ? "Close" : "Закрыть"; clicked => { root.wm-close(); } }
                         }
                     }
                 }
@@ -2482,14 +2601,14 @@ export component DesktopWindow inherits Window {
                     padding: 5px; spacing: 6px;
                     HorizontalLayout {
                         Text { text: root.english ? "Track inspection" : "Инспекция трека"; font-weight: 600; color: Palette.foreground; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
-                        Button { enabled: root.kit-download-stage == 0; text: "×"; clicked => { root.inspection-close(); } }
+                        Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: "×"; clicked => { root.inspection-close(); } }
                     }
                     Text { text: root.inspection-title; color: Palette.foreground; overflow: elide; }
                     Text { text: root.english ? "Movement mode for anomaly screening" : "Режим движения для оценки аномалий"; color: Palette.foreground; font-size: 12px; wrap: word-wrap; }
                     ComboBox {
                         model: root.english ? ["Unknown", "On foot", "Vehicle"] : ["Неизвестно", "Пешком", "Автомобиль"];
                         current-index <=> root.inspection-mode;
-                        enabled: root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.prop-saving && !root.wm-selected;
+                        enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active && !root.prop-saving && !root.wm-selected;
                         selected(value) => { root.inspection-mode-changed(self.current-index); }
                     }
                     Text {
@@ -2498,11 +2617,11 @@ export component DesktopWindow inherits Window {
                     }
                     TextEdit { text: root.inspection-text; read-only: true; wrap: word-wrap; min-height: 80px; horizontal-stretch: 1; vertical-stretch: 1; }
                     HorizontalLayout {
-                        Button { text: "‹"; enabled: root.kit-download-stage == 0 && (root.inspection-previous); clicked => { root.inspection-page-step(-1); } }
+                        Button { text: "‹"; enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (root.inspection-previous); clicked => { root.inspection-page-step(-1); } }
                         Text { text: root.inspection-page-label; color: Palette.foreground; horizontal-stretch: 1; horizontal-alignment: center; vertical-alignment: center; }
-                        Button { text: "›"; enabled: root.kit-download-stage == 0 && (root.inspection-next); clicked => { root.inspection-page-step(1); } }
+                        Button { text: "›"; enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (root.inspection-next); clicked => { root.inspection-page-step(1); } }
                     }
-                    Button { enabled: root.kit-download-stage == 0; text: root.english ? "Close inspection" : "Закрыть инспекцию"; clicked => { root.inspection-close(); } }
+                    Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: root.english ? "Close inspection" : "Закрыть инспекцию"; clicked => { root.inspection-close(); } }
                 }
             }
             if root.sidebar-visible && !root.inspection-active : Rectangle {
@@ -2521,17 +2640,17 @@ export component DesktopWindow inherits Window {
                             Text { text: root.english ? "Maps" : "Карты"; font-weight: 600; color: Palette.alternate-foreground; }
                             HorizontalLayout {
                                 spacing: 3px;
-                                Button { enabled: root.kit-download-stage == 0; text: (!root.garmin-active && !root.local-active && root.basemap-index == 0 ? "● " : "") + "OSM HOT"; clicked => { root.garmin-active = false; root.local-active = false; root.basemap-index = 0; } }
-                                Button { enabled: root.kit-download-stage == 0; text: (!root.garmin-active && !root.local-active && root.basemap-index == 3 ? "● " : "") + "OTM.cz"; clicked => { root.garmin-active = false; root.local-active = false; root.basemap-index = 3; } }
+                                Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: (!root.garmin-active && !root.local-active && root.basemap-index == 0 ? "● " : "") + "OSM HOT"; clicked => { root.garmin-active = false; root.local-active = false; root.basemap-index = 0; } }
+                                Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: (!root.garmin-active && !root.local-active && root.basemap-index == 3 ? "● " : "") + "OTM.cz"; clicked => { root.garmin-active = false; root.local-active = false; root.basemap-index = 3; } }
                             }
                             HorizontalLayout {
                                 spacing: 3px;
-                                Button { enabled: root.kit-download-stage == 0; text: (!root.garmin-active && !root.local-active && root.basemap-index == 1 ? "● " : "") + "Sentinel-2"; clicked => { root.garmin-active = false; root.local-active = false; root.basemap-index = 1; } }
-                                Button { enabled: root.kit-download-stage == 0; text: (!root.garmin-active && !root.local-active && root.basemap-index == 2 ? "● " : "") + "ESRI"; clicked => { root.garmin-active = false; root.local-active = false; root.basemap-index = 2; } }
+                                Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: (!root.garmin-active && !root.local-active && root.basemap-index == 1 ? "● " : "") + "Sentinel-2"; clicked => { root.garmin-active = false; root.local-active = false; root.basemap-index = 1; } }
+                                Button { enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0; text: (!root.garmin-active && !root.local-active && root.basemap-index == 2 ? "● " : "") + "ESRI"; clicked => { root.garmin-active = false; root.local-active = false; root.basemap-index = 2; } }
                             }
                             Button {
                                 text: root.network-enabled ? (root.english ? "Network: on" : "Сеть: вкл") : (root.english ? "Network: off" : "Сеть: выкл");
-                                enabled: root.kit-download-stage == 0 && (!root.garmin-active && !root.local-active);
+                                enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (!root.garmin-active && !root.local-active);
                                 clicked => { root.network-enabled = !root.network-enabled; }
                             }
                             if root.kit-name != "" : Text {
@@ -2539,7 +2658,7 @@ export component DesktopWindow inherits Window {
                                 color: Palette.alternate-foreground; font-size: 12px; overflow: elide;
                             }
                             if root.local-maps.length > 0 : ComboBox {
-                                enabled: root.kit-download-stage == 0;
+                                enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
                                 model: root.local-maps;
                                 current-index <=> root.local-index;
                                 selected(value) => { root.garmin-active = false; root.local-active = true; root.network-enabled = false; }
@@ -2547,12 +2666,12 @@ export component DesktopWindow inherits Window {
                             if root.local-maps.length > 0 : HorizontalLayout {
                                 spacing: 3px;
                                 Button {
-                                    enabled: root.kit-download-stage == 0;
+                                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
                                     text: root.local-active ? "● OZF2" : "OZF2";
                                     clicked => { root.garmin-active = false; root.local-active = true; root.network-enabled = false; }
                                 }
                                 Button {
-                                    enabled: root.kit-download-stage == 0;
+                                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
                                     text: root.english ? "Fit map" : "К карте";
                                     clicked => { root.garmin-active = false; root.local-active = true; root.network-enabled = false; root.fit-local-map(); }
                                 }
@@ -2560,18 +2679,18 @@ export component DesktopWindow inherits Window {
                             HorizontalLayout {
                                 spacing: 3px;
                                 Button {
-                                    enabled: root.kit-download-stage == 0;
+                                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
                                     text: "IMG…";
                                     clicked => { root.open-garmin(); }
                                 }
                                 if root.garmin-name != "" : Button {
-                                    enabled: root.kit-download-stage == 0;
+                                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
                                     text: root.garmin-active ? "● IMG" : "IMG";
                                     clicked => { root.garmin-active = true; root.local-active = false; root.network-enabled = false; }
                                 }
                                 if root.garmin-name != "" : Button {
                                     text: root.english ? "Fit IMG" : "К IMG";
-                                    enabled: root.kit-download-stage == 0 && (!root.garmin-opening);
+                                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (!root.garmin-opening);
                                     clicked => { root.garmin-active = true; root.local-active = false; root.network-enabled = false; root.fit-garmin-map(); }
                                 }
                             }
@@ -2582,13 +2701,13 @@ export component DesktopWindow inherits Window {
                             HorizontalLayout {
                                 spacing: 3px;
                                 Button {
-                                    enabled: root.kit-download-stage == 0;
+                                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
                                     text: (root.show-dem ? "● " : "○ ") + "DEM";
                                     clicked => { root.show-dem = !root.show-dem; }
                                 }
                                 Button {
                                     text: (root.dem-online ? "● " : "○ ") + (root.english ? "DEM net" : "Сеть DEM");
-                                    enabled: root.kit-download-stage == 0 && (root.show-dem);
+                                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (root.show-dem);
                                     clicked => { root.dem-online = !root.dem-online; }
                                 }
                             }
@@ -2596,11 +2715,11 @@ export component DesktopWindow inherits Window {
                                 spacing: 3px;
                                 Button {
                                     text: (root.show-wiki && root.wiki-available ? "● " : "○ ") + "Wiki";
-                                    enabled: root.kit-download-stage == 0 && (root.wiki-available);
+                                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (root.wiki-available);
                                     clicked => { root.show-wiki = !root.show-wiki; }
                                 }
                                 Button {
-                                    enabled: root.kit-download-stage == 0;
+                                    enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0;
                                     text: (root.show-wikimapia ? "● " : "○ ") + "Wikimapia";
                                     clicked => { root.show-wikimapia = !root.show-wikimapia; }
                                 }
@@ -2629,6 +2748,9 @@ export component DesktopWindow inherits Window {
                         items: root.tracks;
                         editable: true;
                         track-list: true;
+                        upload-visible: root.ftp-enabled;
+                        upload-available: root.upload-kit-open && root.upload-tracks-selected && root.track-structure-allowed && !root.prop-saving;
+                        upload-request(mode) => { selection-keys.focus(); root.upload-open(mode); }
                         selected-tracklist-available: root.tracks-selected-tracklist-available;
                         selected-cleanup-available: root.tracks-selected-cleanup-available;
                         selected-simplify-available: root.tracks-selected-simplify-available;
@@ -2672,6 +2794,9 @@ export component DesktopWindow inherits Window {
                         items: root.waypoints;
                         editable: true;
                         track-list: false;
+                        upload-visible: root.ftp-enabled;
+                        upload-available: root.upload-kit-open && root.upload-points-selected && root.track-structure-allowed && !root.prop-saving;
+                        upload-request(mode) => { selection-keys.focus(); root.upload-open(mode); }
                         reset-click => { root.reset-sidebar-click(); }
                         context-action(id, action) => {
                             selection-keys.focus();
@@ -2705,12 +2830,32 @@ export component DesktopWindow inherits Window {
                 vertical-alignment: center;
                 font-size: 12px;
             }
+            Rectangle {
+                horizontal-stretch: 0;
+                background: root.foxydrop-phase == 2 ? #26965a : transparent;
+                border-radius: 4px;
+                HorizontalLayout {
+                    padding: 2px;
+                    Button {
+                        text: (root.foxydrop-phase == 2 ? "● " : root.foxydrop-phase != 0 ? "… " : "") + "FoxyDrop";
+                        enabled: root.track-structure-allowed && !root.prop-saving;
+                        clicked => { root.foxydrop-open(); }
+                        Tooltip { text: root.english ? @markdown("Receive files over the local network") : @markdown("Приём файлов по локальной сети"); }
+                    }
+                }
+            }
+            Button {
+                text: (root.ftp-enabled ? "● " : "") + "FoxyUpload…";
+                enabled: root.track-structure-allowed && !root.prop-saving;
+                clicked => { root.ftp-settings-open(); }
+                Tooltip { text: root.english ? @markdown("FTP connection and upload settings") : @markdown("Подключение FTP и настройки отправки"); }
+            }
             Button {
                 text: root.english ? "Clear session" : "Очистить сессию";
                 enabled: root.map-input-allowed && !root.prop-saving && !root.wm-selected && map-touch.gesture == 0 && !root.space-pan;
                 clicked => { root.clear-session(); }
             }
-            Button { text: root.english ? "Save session…" : "Сохранить сессию…"; enabled: root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.save-session(); } }
+            Button { text: root.english ? "Save session…" : "Сохранить сессию…"; enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active; clicked => { root.save-session(); } }
         }
         if root.import-dirty : Text {
             text: root.english ? "Changes not saved to a separate file" : "Изменения не сохранены в отдельный файл";
@@ -2859,20 +3004,33 @@ export component DesktopWindow inherits Window {
             TouchArea { width: parent.width; height: parent.height; }
             VerticalLayout {
                 padding: 12px; spacing: 8px;
-                Text { text: root.kit-download-simulated ? (root.english ? "Simulated download (no HTTPS)" : "Имитация загрузки (без HTTPS)") : (root.english ? "Download map kit" : "Загрузка комплекта карт"); color: Palette.foreground; font-weight: 600; }
-                if root.kit-download-stage == 1 && root.kit-download-simulated : Text {
+                Text { text: root.ftp-settings-only ? "FoxyUpload · FTP" : root.kit-download-simulated ? (root.english ? "Simulated download (no HTTPS)" : "Имитация загрузки (без HTTPS)") : (root.english ? "Download map kit" : "Загрузка комплекта карт"); color: Palette.foreground; font-weight: 600; }
+                if root.kit-download-stage == 1 && root.ftp-settings-only : CheckBox {
+                    text: root.english ? "Enable FTP uploads (FoxyUpload)" : "Разрешить отправку на FTP (FoxyUpload)";
+                    checked <=> root.ftp-enabled;
+                }
+                if root.kit-download-stage == 1 && root.ftp-settings-only : Text {
+                    text: root.english ? "Use the same development FTP profile as the kit downloader. The upload permission does not start a transfer. Kit FTP checks are still explicitly requested in the download dialog." : "Используется тот же FTP-профиль разработки, что и при загрузке комплекта. Разрешение отправки не запускает передачу. Проверка FTP при скачивании комплекта по-прежнему включается явно в диалоге скачивания.";
+                    color: Palette.foreground; wrap: word-wrap;
+                }
+                if root.kit-download-stage == 1 && root.ftp-settings-only : HorizontalLayout {
+                    spacing: 8px;
+                    Button { text: root.english ? "Edit FTP profile…" : "Редактировать FTP-профиль…"; clicked => { root.kit-download-ftp-settings(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.kit-download-stage == 1 && !root.ftp-settings-only && root.kit-download-simulated : Text {
                     text: (root.english ? "Existing local kit: " : "Локальный комплект: ") + root.kit-download-input;
                     color: Palette.foreground; wrap: word-wrap;
                 }
-                if root.kit-download-stage == 1 && root.kit-download-simulated : Text {
+                if root.kit-download-stage == 1 && !root.ftp-settings-only && root.kit-download-simulated : Text {
                     text: root.english ? "No HTTPS check, download, or extraction. If selected, FTP checks the real folder named after this kit. Use a test kit." : "Без проверки HTTPS, скачивания и распаковки. При включённой проверке FTP используется настоящая папка с именем этого комплекта. Используйте тестовый комплект.";
                     color: Palette.foreground; wrap: word-wrap;
                 }
-                if root.kit-download-stage == 1 && !root.kit-download-simulated : Text {
+                if root.kit-download-stage == 1 && !root.ftp-settings-only && !root.kit-download-simulated : Text {
                     text: root.english ? "Map kit link or short name (maps.lizaalert.ru):" : "Ссылка или короткое имя комплекта (maps.lizaalert.ru):";
                     color: Palette.foreground; wrap: word-wrap;
                 }
-                if root.kit-download-stage == 1 && !root.kit-download-simulated : DesktopLineEdit {
+                if root.kit-download-stage == 1 && !root.ftp-settings-only && !root.kit-download-simulated : DesktopLineEdit {
                     text <=> root.kit-download-input;
                     placeholder-text: "https://maps.lizaalert.ru/maps/…";
                     navigation-key(event) => {
@@ -2881,18 +3039,18 @@ export component DesktopWindow inherits Window {
                         return false;
                     }
                 }
-                if root.kit-download-stage == 1 && !root.kit-download-simulated : Text {
+                if root.kit-download-stage == 1 && !root.ftp-settings-only && !root.kit-download-simulated : Text {
                     text: root.english ? "Download contents:" : "Состав комплекта:"; color: Palette.foreground;
                 }
-                if root.kit-download-stage == 1 && !root.kit-download-simulated : ComboBox {
+                if root.kit-download-stage == 1 && !root.ftp-settings-only && !root.kit-download-simulated : ComboBox {
                     model: root.english ? ["Minimal (1–4, 10-Tracks)", "Without print (1–8, 10-Tracks)", "Full (all available files)"] : ["Минимальный (1–4, 10-Tracks)", "Без печати (1–8, 10-Tracks)", "Полный (всё содержимое)"];
                     current-index <=> root.kit-download-scope;
                 }
-                if root.kit-download-stage == 1 && !root.kit-download-simulated : Text {
+                if root.kit-download-stage == 1 && !root.ftp-settings-only && !root.kit-download-simulated : Text {
                     text: root.english ? "Optional files are downloaded if present. 10-Tracks is created locally without scanning the server." : "Необязательные файлы загружаются при наличии. 10-Tracks создаётся локально без обхода на сервере.";
                     color: Palette.foreground; wrap: word-wrap;
                 }
-                if root.kit-download-stage == 1 : HorizontalLayout {
+                if root.kit-download-stage == 1 && !root.ftp-settings-only : HorizontalLayout {
                     spacing: 8px;
                     CheckBox {
                         text: root.english ? "Check FTP for tracks and waypoints" : "Проверить треки и точки на FTP";
@@ -2971,7 +3129,7 @@ export component DesktopWindow inherits Window {
                         text: root.english ? "Save FTP profile" : "Сохранить FTP-профиль";
                         clicked => { root.kit-download-ftp-save(); }
                     }
-                    if root.kit-download-stage == 1 : Button {
+                    if root.kit-download-stage == 1 && !root.ftp-settings-only : Button {
                         text: root.kit-download-simulated ? (root.english ? "Simulate download" : "Имитировать загрузку") : (root.english ? "Check" : "Проверить");
                         enabled: root.kit-download-simulated || root.kit-download-input != "";
                         clicked => { root.kit-download-check(); }
@@ -3059,7 +3217,7 @@ export component DesktopWindow inherits Window {
     }
     // A separate modal export selection; no changes to the map's visibility
     // or to session data. While writing, block interaction and window close.
-    if root.export-stage != 0 : Rectangle {
+    if root.export-stage == 1 || root.export-stage == 2 : Rectangle {
         x: 0px; y: 0px; width: root.width; height: root.height;
         background: #00000066;
         TouchArea {
@@ -3523,6 +3681,240 @@ export component DesktopWindow inherits Window {
                     Rectangle { horizontal-stretch: 1; }
                     if !root.prop-readonly : Button { text: root.english ? "Apply" : "Применить"; enabled: root.prop-error == ""; clicked => { root.finish-waypoint-properties(true); } }
                     Button { text: root.prop-readonly ? (root.english ? "Close" : "Закрыть") : (root.english ? "Cancel" : "Отмена"); clicked => { root.finish-waypoint-properties(false); } }
+                }
+            }
+        }
+    }
+    // The dialog can be closed while the server keeps running. Only Start
+    // and Stop alter the service. No upload is ever imported automatically.
+    if root.foxydrop-dialog-open : Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        background: #00000066;
+        TouchArea { width: parent.width; height: parent.height; scroll-event(event) => { return accept; } }
+        Rectangle {
+            width: min(590px, parent.width - 32px);
+            height: min(root.foxydrop-phase == 2 ? 480px : 400px, parent.height - 32px);
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            background: Palette.background;
+            border-width: 1px; border-color: Palette.border; border-radius: 6px;
+            TouchArea { width: parent.width; height: parent.height; }
+            VerticalLayout {
+                padding: 12px; spacing: 8px;
+                Text { text: "FoxyDrop"; color: Palette.foreground; font-size: 19px; font-weight: 600; }
+                Text {
+                    text: root.foxydrop-phase == 0 ? (root.english ? "Server stopped" : "Сервер остановлен") : root.foxydrop-phase == 1 ? (root.foxydrop-waiting-to-stop ? (root.english ? "Waiting for start before stopping…" : "Ожидание запуска перед остановкой…") : (root.english ? "Starting…" : "Запуск…")) : root.foxydrop-phase == 2 ? (root.english ? "Server running" : "Сервер работает") : (root.english ? "Stopping…" : "Остановка…");
+                    color: root.foxydrop-phase == 2 ? #26965a : Palette.foreground;
+                    font-weight: 600; wrap: word-wrap;
+                }
+                if root.foxydrop-phase == 0 : HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: "IP:"; color: Palette.foreground; vertical-alignment: center; }
+                    ComboBox {
+                        model: root.foxydrop-ips;
+                        current-index <=> root.foxydrop-ip-index;
+                        horizontal-stretch: 1;
+                        enabled: root.foxydrop-ips.length > 0;
+                        selected(value) => { root.foxydrop-select-ip(self.current-index); }
+                    }
+                    Button { text: root.english ? "Refresh" : "Обновить"; clicked => { root.foxydrop-refresh(); } }
+                }
+                if root.foxydrop-phase == 0 && root.foxydrop-ips.length == 0 : Text {
+                    text: root.english ? "No local IPv4 address found" : "Не найден IPv4-адрес локальной сети";
+                    color: Palette.foreground; wrap: word-wrap;
+                }
+                if root.foxydrop-phase == 2 : HorizontalLayout {
+                    Rectangle { horizontal-stretch: 1; }
+                    Image {
+                        width: 220px; height: 220px;
+                        horizontal-stretch: 0; vertical-stretch: 0;
+                        source: root.foxydrop-qr; image-fit: contain;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.foxydrop-phase == 2 : HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: root.foxydrop-url; color: Palette.foreground; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                    Button {
+                        text: root.english ? "Copy URL" : "Копировать URL";
+                        enabled: root.foxydrop-url != "";
+                        clicked => {
+                            clipboard-helper.text = root.foxydrop-url;
+                            clipboard-helper.select-all(); clipboard-helper.copy(); clipboard-helper.clear-selection();
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: root.english ? "Receive folder:" : "Папка приёма:"; color: Palette.foreground; vertical-alignment: center; }
+                    DesktopLineEdit {
+                        text: root.foxydrop-folder; read-only: true; horizontal-stretch: 1;
+                        placeholder-text: root.english ? "Not selected" : "Не выбрана";
+                        navigation-key(event) => {
+                            if (event.text == Key.Escape) { root.foxydrop-close(); return true; }
+                            return false;
+                        }
+                    }
+                    if root.foxydrop-phase == 0 : Button { text: root.english ? "Choose…" : "Выбрать…"; clicked => { root.foxydrop-choose-folder(); } }
+                }
+                Text {
+                    text: root.english ? "Use a trusted LAN only. HTTP has no password or encryption. Files are saved, not imported automatically. Stop cancels unfinished uploads." : "Только доверенная локальная сеть. HTTP без пароля и шифрования. Файлы не импортируются автоматически. Stop отменяет незавершённые загрузки.";
+                    color: Palette.foreground; wrap: word-wrap; font-size: 12px;
+                }
+                if root.foxydrop-error != "" : DesktopTextEdit {
+                    text: root.foxydrop-error; read-only: true; wrap: word-wrap; vertical-stretch: 1;
+                }
+                if root.foxydrop-error == "" : Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.foxydrop-phase == 0 : Button {
+                        text: root.english ? "Start" : "Запустить";
+                        enabled: root.foxydrop-ip-index >= 0 && root.foxydrop-folder != "";
+                        clicked => { root.foxydrop-start(); }
+                    }
+                    if root.foxydrop-phase == 2 || root.foxydrop-phase == 1 : Button {
+                        text: root.english ? "Stop" : "Остановить";
+                        enabled: !root.foxydrop-waiting-to-stop;
+                        clicked => { root.foxydrop-stop(); }
+                    }
+                    Button { text: root.english ? "Close" : "Закрыть"; clicked => { root.foxydrop-close(); } }
+                }
+            }
+        }
+    }
+    } // workspace-keys
+
+    // Local preparation and FTP transfer share a separate focus scope.
+    // The disabled workspace cannot receive shortcuts behind the dialog.
+    upload-focus := FocusScope {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        visible: root.upload-modal-open;
+        enabled: root.upload-modal-open;
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (!event.repeat && root.export-stage != 4) { root.upload-close(); }
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            x: 0px; y: 0px; width: root.width; height: root.height;
+            background: #00000066;
+            TouchArea { width: parent.width; height: parent.height; scroll-event(event) => { return accept; } }
+            Rectangle {
+                width: min(720px, parent.width - 32px);
+                height: min(root.export-stage >= 7 ? 600px : 430px, parent.height - 32px);
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                background: Palette.background; border-width: 1px; border-color: Palette.border; border-radius: 6px;
+                TouchArea { width: parent.width; height: parent.height; }
+                VerticalLayout {
+                    padding: 12px; spacing: 8px;
+                    Text {
+                        text: root.export-stage == 3 ? (root.english ? "FoxyUpload: confirm local preparation" : "FoxyUpload: подтверждение подготовки") :
+                            root.export-stage == 4 ? (root.english ? "FoxyUpload: writing files…" : "FoxyUpload: запись файлов…") :
+                            root.export-stage == 5 ? (root.english ? "FoxyUpload: preparation result" : "FoxyUpload: результат подготовки") :
+                            root.export-stage == 8 ? (root.english ? "FoxyUpload: transfer result" : "FoxyUpload: результат передачи") :
+                            (root.english ? "FoxyUpload: FTP transfer" : "FoxyUpload: FTP-передача");
+                        color: Palette.foreground; font-weight: 600;
+                    }
+                    if root.export-stage == 3 : Text { text: root.english ? "Remote FTP folder" : "Папка на FTP-сервере"; color: Palette.foreground; }
+                    if root.export-stage == 3 : DesktopLineEdit { text <=> root.upload-folder; }
+                    if root.export-stage <= 5 : Text {
+                        text: root.export-stage == 5 ? (root.english ? "Upload sends these local files and the kit GPX (only if absent on the server). Remote files with the same names may be replaced. Ordinary FTP is not encrypted." : "Отправка передаёт эти файлы и GPX комплекта (только если сетки нет на сервере). Одноимённые файлы на сервере могут быть заменены. Обычный FTP не шифруется.") :
+                            (root.english ? "Local preparation only. FTP transfer requires a separate explicit action." : "Только локальная подготовка. FTP-передача требует отдельного явного действия.");
+                        wrap: word-wrap; color: Palette.foreground;
+                    }
+                    if root.export-stage <= 6 : DesktopTextEdit { text: root.upload-summary; read-only: true; wrap: word-wrap; vertical-stretch: 1; }
+                    if root.export-stage >= 7 : DesktopTextEdit { text: root.upload-summary; read-only: true; wrap: word-wrap; height: 110px; }
+                    if root.export-stage >= 6 : Text {
+                        text: root.export-stage == 7 && root.upload-cancelling ? (root.english ? "Cancelling FTP transfer…" : "Отмена FTP-передачи…") : root.upload-progress;
+                        wrap: word-wrap; color: Palette.foreground;
+                    }
+                    if root.export-stage >= 7 : Rectangle {
+                        height: 12px; background: Palette.alternate-background; border-radius: 3px;
+                        Rectangle { x: 0px; y: 0px; width: parent.width * root.upload-percent / 100; height: parent.height; background: #3685d4; border-radius: 3px; }
+                    }
+                    if root.upload-error != "" : DesktopTextEdit { text: root.upload-error; read-only: true; wrap: word-wrap; height: 84px; }
+                    if root.export-stage >= 7 : DesktopTextEdit { text: root.upload-log; read-only: true; wrap: word-wrap; vertical-stretch: 1; }
+                    HorizontalLayout {
+                        spacing: 6px; Rectangle { horizontal-stretch: 1; }
+                        if root.export-stage == 3 : Button {
+                            text: root.english ? "Confirm and prepare" : "Подтвердить и подготовить";
+                            enabled: root.upload-folder != "";
+                            clicked => { root.upload-prepare(); }
+                        }
+                        if root.export-stage >= 7 : Button {
+                            text: root.english ? "Copy log" : "Копировать журнал";
+                            enabled: root.upload-log != "";
+                            clicked => {
+                                clipboard-helper.text = root.upload-log;
+                                clipboard-helper.select-all(); clipboard-helper.copy(); clipboard-helper.clear-selection();
+                            }
+                        }
+                        if root.export-stage == 5 && root.upload-can-send : Button {
+                            text: root.english ? "Upload to FTP" : "Отправить на FTP";
+                            clicked => { root.upload-send(); }
+                        }
+                        if root.export-stage == 8 && root.upload-can-retry : Button {
+                            text: root.english ? "Retry remaining" : "Повторить оставшиеся";
+                            clicked => { root.upload-send(); }
+                        }
+                        if root.export-stage != 4 : Button {
+                            text: root.export-stage == 3 || root.export-stage == 6 || root.export-stage == 7 ? (root.english ? "Cancel" : "Отмена") : (root.english ? "Close" : "Закрыть");
+                            enabled: root.export-stage != 7 || !root.upload-cancelling;
+                            clicked => { root.upload-close(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Last sibling is always drawn above every workspace panel/dialog.
+    // Persistent item allows focus before/after any conditional panels close.
+    confirmation-focus := FocusScope {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        visible: root.confirmation-active;
+        enabled: root.confirmation-active;
+        capture-key-pressed(event) => { root.handle-confirmation-key(event); return accept; }
+        capture-key-released(event) => { return accept; }
+        key-pressed(event) => { root.handle-confirmation-key(event); return accept; }
+        key-released(event) => { return accept; }
+        Rectangle {
+            width: parent.width; height: parent.height;
+            background: #00000088;
+            TouchArea {
+                width: parent.width; height: parent.height;
+                scroll-event(event) => { return accept; }
+                clicked => { confirmation-focus.focus(); }
+            }
+            Rectangle {
+                width: min(660px, parent.width - 32px);
+                height: min(300px, parent.height - 32px);
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: Palette.background;
+                border-width: 1px; border-color: Palette.border; border-radius: 6px;
+                TouchArea { width: parent.width; height: parent.height; }
+                VerticalLayout {
+                    padding: 14px; spacing: 10px;
+                    Text { text: root.confirmation-title; color: Palette.foreground; font-size: 19px; font-weight: 600; wrap: word-wrap; }
+                    DesktopTextEdit {
+                        text: root.confirmation-description; read-only: true;
+                        wrap: word-wrap; vertical-stretch: 1;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            text: (root.confirmation-accept-selected ? "" : "● ") + (root.english ? "Cancel" : "Отмена");
+                            clicked => { root.confirmation-answer(false); }
+                        }
+                        Button {
+                            text: (root.confirmation-accept-selected ? "● " : "") + (root.english ? "Confirm" : "Подтвердить");
+                            clicked => { root.confirmation-answer(true); }
+                        }
+                    }
                 }
             }
         }

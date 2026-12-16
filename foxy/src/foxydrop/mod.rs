@@ -1,23 +1,9 @@
-//! FoxyDrop: локальный сервер приёма файлов (без авторизации и без облачных сервисов).
-mod network;
-mod page;
+//! Iced adapter for the shared FoxyDrop service.
 pub mod qr;
-mod server;
-mod upload;
 
-pub use network::local_ipv4_addresses;
-pub use server::DropService;
+pub use foxy_services::foxydrop::{DropService, Phase, local_ipv4_addresses, url};
 
-use std::net::SocketAddr;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
-    Stopped,
-    Starting,
-    Running,
-    Stopping,
-}
-
-pub fn url(addr: SocketAddr) -> String {
-    format!("http://{}", addr)
-}
+pub const LOCALE: foxy_services::foxydrop::Locale = foxy_services::foxydrop::Locale {
+    language: crate::i18n::current_lang,
+    translate: crate::i18n::translate,
+};

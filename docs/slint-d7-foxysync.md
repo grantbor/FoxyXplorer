@@ -1,0 +1,202 @@
+# FoxySync — staged shared-service migration (D7d)
+
+## Revised sequence agreed with the owner
+
+D7c.4: Linux owner acceptance 8/8 manual checks. D7a, D7b and D7c
+remain accepted with their recorded deferred tests (full/without-print HTTPS,
+optional multi-file FoxyDrop selection, and platform-specific acceptance).
+
+The original D7-D9 plan requires two independent peers and real LAN checks.
+The owner currently cannot conveniently test the new GUI across machines.
+Separate the extraction from the GUI cutover, keeping Iced the working
+reference rather than prematurely exposing FoxySync in Slint:
+
+1. D7d.1: extract shared file policy, inventories and receipt stores; retain
+   Iced integration and test the shared code on synthetic files.
+2. D7d.2: extract existing authenticated networking, discovery, pairing and
+   identity storage. Preserve protocol, cryptography, and Iced's actual
+   identity/pin directory. Use an explicit storage location for future clients.
+3. Extract the independent stable parsing/identity/editor policy portions of
+   D7d.4/D7d.5 as appropriate; retain Iced's existing integration and test it.
+   Do not claim a new Slint editor guard is implemented until it actually is.
+4. Continue D8 for the other desktop functionality and prepare downloadable,
+   non-stable, isolated-profile test packages via GitHub Actions. This moves
+   packaging preparation earlier than the original release sequence, not the
+   stable-release switch. Keep existing Iced stable releases unchanged.
+5. Once distributable test builds and independent peers are available, complete
+   D7d.3 (Slint UI/lifecycle), remaining D7d.4/D7d.5 integration, and D7d.6/D7e
+   on the actual clients. Mixed Iced/Slint peers and both Slint roles are still
+   required. The actual platform acceptance and release gates are not waived.
+
+The revised intermediate milestone is extracted and Iced-tested FoxySync,
+not full P21/D7 acceptance. Keep the missing Slint integration and multi-node
+acceptance explicit when proceeding to D8. No production profile or key
+migration, automatic FoxySync start, or stable release while these gates
+remain open. Existing integrity/security defects, if found, remain blockers.
+
+## D7d.1 — file policy and receipt stores
+
+- Enable optional `foxy-services/foxysync` for Iced only. Move `Role`, `Phase`,
+  `Channel`, `FileStamp`, directory preparation, scanning, filename policy,
+  receipt stores, inventory, stamp comparison and actual-kit-grid recognition
+  into `foxy-services/src/foxysync/`. Iced re-exports the existing API; the
+  network worker, identity paths, GUI, `ImportJobs`, actual geodata parsing,
+  editor protection, stable slots and history remain unchanged.
+- `transfer.rs` and `exchange.rs` preserve their implementations, filenames,
+  receipt JSON fields, size/hash checks, no-clobber publication, replacement
+  policy, no-echo behavior and limits. Regular geodata is flat, one-way from
+  OK to Coordinator; 2OK is bidirectional and recursive. GPX can still cross
+  the wire as before; only the actual loaded kit grid is excluded from automatic
+  map import by Iced, not all GPX. Preserve TRK as in the actual extension
+  classifier. No wire protocol, identity/pin format or cryptography changes.
+- Move 24 existing filesystem/receipt/inventory tests, retaining original
+  Iced parsing and networking tests. Add a serialized Role/Channel/FileStamp
+  compatibility check and one interrupted-receipt cleanup test per channel.
+  The latter drops a partial receipt after pending file writes settle, checks
+  that the local file is unchanged, and checks no temporary file or receipt
+  remains. This is not a real LAN-disconnect test.
+- Add the existing locked `ring` package as an optional service dependency
+  and enable the required Tokio file I/O features. No package version change,
+  and Slint does not enable the new feature.
+
+### Owner acceptance
+
+```
+cargo test -p foxy-services --features foxysync --locked
+cargo test -p foxyXplorer --locked
+cargo test -p foxy-slint --locked
+cargo build -p foxyXplorer --release --locked
+cargo build -p foxy-slint --bin foxy-desktop --release --locked
+```
+
+Single-machine checks: Iced opens a disposable local kit; FoxySync does not
+start on its own; Coordinator can enter Waiting, Stop, and restart without
+an available peer; OK can start with an unavailable peer and stop; existing
+2OK files and local geodata are unchanged; service shutdown still works.
+Use a trusted LAN and test kit with no real operational data. Coordinator
+still has the original FoxyDrop/FoxyUpload lockout until process exit.
+Existing peer credentials must not be reset just for these checks.
+Slint has no new FoxySync UI or automatic network activity. If an independent
+peer is available, a small Iced-Iced transfer in both directions is useful;
+otherwise defer explicitly. Record that real peer compatibility and pairing
+are untested here, not passed. Author checks are source comparison and patch
+application; native Rust tests and execution are owner work.
+
+### D7d.1 — owner result
+
+Owner reported 10/10 manual checks passed, and additionally confirmed that
+transfer worked in both directions. This is Iced acceptance for the extracted
+filesystem service, not acceptance of the still-unconnected Slint client.
+
+## D7d.2 — shared transport and explicit identity location
+
+- Move the existing `network.rs` into `foxy-services/src/foxysync/` under the
+  optional `foxysync` feature. Keep the existing v4 hello/discovery messages,
+  wire encoding, signature and key-agreement algorithms, authenticated cipher,
+  timeouts, retry policy, roles, port 40721 TCP and port 40722 UDP, and listener
+  binding policy. The chosen Iced interface/address UI is unchanged. Use only a
+  trusted LAN; do not expose these ports to the Internet.
+- `Service::new(profile_directory)` receives an explicit path, creates no keys
+  or sockets until the service runs, and has no GUI or global config dependency.
+  The Iced adapter still resolves the path from `config::path().parent()`;
+  legacy `foxysync_identity_v2.key` and `foxysync_peer_v2.json` remain exactly
+  there, with the original PKCS#8 key encoding and peer-pin JSON fields. Neither
+  is migrated or reset. A future Slint adapter must pass its isolated dev
+  profile path; production profile policy remains part of final integration.
+  Never use a kit/session directory as a profile, or run two workers against
+  the same profile concurrently. No Slint integration on this step.
+- Keep the existing private file creation semantics (exclusive creation, Unix
+  mode 0600), no automatic peer replacement, and explicit unpair removing only
+  the pin. Test new-file permissions on Unix, malformed/unavailable storage,
+  independent profiles and pre-existing legacy files. Existing file permissions
+  and Windows ACL behavior are not changed or claimed verified by extraction.
+- Move all 14 original network tests and add four regression tests: isolated
+  identity persistence and legacy compatibility, invalid credentials/storage,
+  first pairing saves pins only after both confirmations, and stopping an
+  unconfirmed pairing saves neither pin. The two pairing persistence tests use
+  actual encrypted TCP sessions on loopback with fresh temporary profiles and
+  ephemeral ports; they never read or reset real peer credentials. Tests for
+  wrong peer, one-sided reset, reconnection, 2OK transfer/limits and shutdown
+  are retained. The dependency `if-addrs` is enabled by the shared feature and
+  removed from Iced's direct dependencies; the existing `ring` dependency also
+  serves the Iced palette and stays. No package versions change.
+
+### D7d.2 — owner acceptance (pending)
+
+Run the same five locked test/build commands as D7d.1. On Iced, confirm no
+implicit start, unchanged Coordinator/OK states, existing pair reconnects
+without prompting, normal geodata and two-way 2OK transfer, manual IP and
+LAN discovery, Stop on either side, reconnect, exit, and Coordinator lockout.
+If a spare peer and isolated test profiles are available, also check first
+pairing, refusal/stop and a changed peer key; otherwise rely on the automatic
+regression tests for the extraction and defer real fresh-pairing acceptance.
+Do not reset an operational peer or disclose key material or verification codes.
+Slint has no FoxySync UI or startup behavior changes. The two-client mixed-GUI
+and platform matrix remains deferred until the planned packages and integration.
+Author checks are source comparison and patch application only; native builds
+and test execution are owner work.
+
+
+### D7d.2 — owner result
+
+Owner reported 14/14 manual checks passed, including automatic discovery,
+manual IP, reconnect using existing pairing, one-way geographic and two-way
+2OK exchange, no echo, Stop on either side, and Coordinator lockout. Slint
+remains unconnected to the service. This does not close the final mixed-GUI
+or platform matrix.
+
+## D7d.4 — shared stable automatic import and source-slot identity (extraction)
+
+- Move `ImportJobs`, stable parsing and source-slot replacement into
+  `foxy-services/src/foxysync/auto_import.rs`. `foxysync` enables the already
+  locked `geodata` feature and its existing production codecs. No new package
+  versions or lockfile changes. Keep Slint's features, wire protocol,
+  receipt stores, session schema and disk contents unchanged.
+- Keep the original one scan and four pending parses per generation, and
+  the generation/path checks at delivery. An invalidated worker may finish
+  in the background but cannot install its result in the new session.
+  The existing Iced UI still rechecks the stamp immediately before applying
+  a result. The shared parser checks size/mtime before and after the read,
+  including failed parses. Use typed stale errors instead of guessing from
+  Russian error text; localize the codec errors through Iced's existing
+  adapter. This is the existing metadata-stamp policy, not content hashing.
+- Retain the actual-kit-grid test (do not skip all GPX), FIT Locations grid
+  node filtering, flat 10-Tracks input policy, and 2OK exclusion. Use the
+  existing receipt-derived remote path and `_fromOK` track-name alias.
+  Prior Synced objects keep protection even if the receipt ledger changes.
+- Reuse live track/waypoint IDs and visibility by original file ordinal,
+  with the existing fallback for legacy objects without slot entries.
+  `Dismissed` remains keyed by source path and ordinal and survives changes
+  to a file, as before. No disk delete or ordinary Undo entry. Only the
+  objects of this source path are replaced; unrelated objects stay intact.
+- During automatic import, allocate new IDs above all live IDs and both
+  reserved slot maps, including absent slots; stage IDs and replacement
+  objects before committing, so exhaustion leaves the model unchanged.
+  This narrow guard does not change all other editor/Undo allocation paths.
+  The actual editor history/protection extraction remains D7d.5.
+- Keep Iced's generation checks, task scheduling, map/selection/inspection
+  refresh, cache invalidation, status, ownership bookkeeping and autosave
+  integration in the adapter. The later Slint integration must handle those
+  same effects; no new Slint behavior is claimed.
+- Move five existing tests, extend the real grid/ordinary GPX test and add
+  six tests: stale successful/failed reads, forbidden and oversize inputs,
+  slot identity/dismissal/visibility across replacement, remote protection
+  with missing receipt vs local sources, absent reserved IDs and atomic
+  exhaustion, and FIT Locations grid filtering. All fixtures are synthetic
+  or temporary files; no real kit or peer credentials are used.
+
+### D7d.4 — owner acceptance (pending)
+
+Run the five locked commands from D7d.1. In Iced use a disposable test kit
+and, where available, a known independent peer. Check incoming tracks/WPT,
+update an existing received source without duplicating it, keep a hidden
+object hidden on update, dismiss one source object without deleting its
+file or reappearing after the next update, retain unrelated local objects,
+keep local vs received source rules, exclude the actual kit grid and 2OK
+from map import, and restore the saved session with no automatic start.
+Check switching/stopping FoxySync during pending import. Do not edit the
+live Coordinator receipt ledger or reset an operational peer for testing.
+Slint has no FoxySync UI. If the second peer is unavailable, exercise the
+Coordinator's local 10-Tracks scan with test files and defer real transfer
+cases explicitly. Tests and native builds remain owner work; full editor
+protection/Undo and stale GUI callbacks are still D7d.5/Slint acceptance.

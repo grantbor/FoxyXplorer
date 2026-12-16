@@ -1,6 +1,6 @@
 //! Export-only selection and background file writing. Selection is local to
 //! this dialog; visibility, live object IDs and the session are never changed.
-use crate::{DesktopExportRow, DesktopWindow, PreviewState};
+use crate::{ConfirmationPrompt, DestinationChoice, DesktopExportRow, DesktopWindow, PreviewState};
 use foxy_core::domain::{Track, Waypoint};
 use foxy_services::{geodata, wpt_import::{self, AppendStats}};
 use slint::{ComponentHandle, Model, VecModel};
@@ -141,7 +141,7 @@ impl Plan {
 
 // Native dialogs run on the GUI thread, outside any RefCell borrow of the
 // importer/exporter. The actual encoding and disk writes run in a worker.
-pub(crate) fn choose_destination(ui: &DesktopWindow, plan: &Plan, directory: Option<&Path>) -> Result<Option<PathBuf>, String> {
+pub(crate) fn choose_destination(ui: &DesktopWindow, plan: &Plan, directory: Option<&Path>) -> Result<Option<DestinationChoice>, String> {
     let english = ui.get_english();
     let parent = ui.window().window_handle();
     let append = plan.format == Format::Append;
@@ -167,22 +167,17 @@ pub(crate) fn choose_destination(ui: &DesktopWindow, plan: &Plan, directory: Opt
     // The native Save dialog already confirms its returned path. An extra
     // confirmation is needed only for a changed destination or WPT+, which
     // uses an Open dialog and modifies an existing file.
-    if existing && (append || path != selected) {
+    let prompt = (existing && (append || path != selected)).then(|| {
         let message = if append { choose(english, "Update this WPT file using WPT+ rules?", "Обновить этот WPT-файл по правилам WPT+?") }
             else { choose(english, "Replace this existing file?", "Перезаписать существующий файл?") };
-        let result = rfd::MessageDialog::new().set_parent(&parent)
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title(choose(english, "Confirm export", "Подтверждение экспорта"))
-            .set_description(&format!("{message}\n{}", path.display()))
-            .set_buttons(rfd::MessageButtons::OkCancel).show();
-        if result != rfd::MessageDialogResult::Ok { return Ok(None); }
-    }
-    Ok(Some(path))
+        ConfirmationPrompt::new(choose(english, "Confirm export", "Подтверждение экспорта"), format!("{message}\n{}", path.display()))
+    });
+    Ok(Some((path, prompt)))
 }
 
 /// Properties Save is a single-track write, not the export-selection dialog.
 /// The file extension selects the encoder, as in Iced.
-pub(crate) fn choose_track_destination(ui: &DesktopWindow, name: &str, directory: Option<&Path>) -> Result<Option<PathBuf>, String> {
+pub(crate) fn choose_track_destination(ui: &DesktopWindow, name: &str, directory: Option<&Path>) -> Result<Option<DestinationChoice>, String> {
     let english = ui.get_english();
     let parent = ui.window().window_handle();
     let mut dialog = rfd::FileDialog::new().set_parent(&parent)
@@ -199,21 +194,18 @@ pub(crate) fn choose_track_destination(ui: &DesktopWindow, name: &str, directory
         choose(english, "Expected .plt, .gpx, .ms, .kml or .fit", "Ожидается .plt, .gpx, .ms, .kml или .fit").to_owned())?;
     // Native dialogs confirm replacement of the selected path. If we added
     // an extension, the final path may be different and needs confirmation.
+    let mut prompt = None;
     if path != selected {
         match std::fs::symlink_metadata(&path) {
             Ok(_) => {
-                let result = rfd::MessageDialog::new().set_parent(&parent)
-                    .set_level(rfd::MessageLevel::Warning)
-                    .set_title(choose(english, "Confirm save", "Подтверждение сохранения"))
-                    .set_description(&format!("{}\n{}", choose(english, "Replace this existing file?", "Перезаписать существующий файл?"), path.display()))
-                    .set_buttons(rfd::MessageButtons::OkCancel).show();
-                if result != rfd::MessageDialogResult::Ok { return Ok(None); }
+                prompt = Some(ConfirmationPrompt::new(choose(english, "Confirm save", "Подтверждение сохранения"),
+                    format!("{}\n{}", choose(english, "Replace this existing file?", "Перезаписать существующий файл?"), path.display())));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {},
             Err(error) => return Err(format!("{}: {error}", path.display())),
         }
     }
-    Ok(Some(path))
+    Ok(Some((path, prompt)))
 }
 
 fn track_destination(mut path: PathBuf) -> Option<PathBuf> {

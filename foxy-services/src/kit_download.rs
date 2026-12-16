@@ -326,6 +326,25 @@ fn archive_path(name: &str) -> Result<PathBuf, Error> {
 /// Keep an optional, safe extracted path solely for the adjacent Wiki layer.
 /// Never re-extract or read GPX contents from the working directory here.
 pub(crate) fn points_grid_members(root: &Path) -> Result<Vec<(Option<PathBuf>, Vec<u8>)>, Error> {
+    Ok(points_grid_entries(root)?.into_iter().map(|(_, path, bytes)| (path, bytes)).collect())
+}
+
+/// The exact original GPX bytes and basename, even if the extracted member
+/// no longer exists. Match the opened kit's reference grid, not a GPX from
+/// 10-Tracks or a grid embedded in the current portable session.
+#[cfg(feature = "ftp")]
+pub fn points_grid_for_upload(root: &Path, expected: &grid::Grid) -> Result<Option<(String, Vec<u8>)>, Error> {
+    for (relative, _, bytes) in points_grid_entries(root)? {
+        if !grid::Grid::from_gpx(&geoio::text::decode(&bytes)).is_ok_and(|g| g.nodes == expected.nodes) { continue; }
+        let name = relative.file_name().and_then(|n| n.to_str())
+            .filter(|n| safe_name(n) && n.trim_start() == *n && n.len() <= 240)
+            .ok_or_else(|| fail("Unsafe points GPX basename"))?;
+        return Ok(Some((name.to_owned(), bytes)));
+    }
+    Ok(None)
+}
+
+fn points_grid_entries(root: &Path) -> Result<Vec<(PathBuf, Option<PathBuf>, Vec<u8>)>, Error> {
     use std::io::Read;
     const MAX_GRID: u64 = 32 * 1024 * 1024;
     const MAX_GRIDS: u64 = 64 * 1024 * 1024;
@@ -376,7 +395,7 @@ pub(crate) fn points_grid_members(root: &Path) -> Result<Vec<(Option<PathBuf>, V
         }
         members.insert(relative, (present.then_some(path), bytes));
     }
-    Ok(members.into_values().collect())
+    Ok(members.into_iter().map(|(relative, (path, bytes))| (relative, path, bytes)).collect())
 }
 
 #[derive(Default)]
@@ -758,6 +777,23 @@ mod tests {
         assert!(kit.grid.is_none());
         assert!(kit.notes.iter().any(|note| matches!(note,
             crate::local_kit::KitNote::Detail(text) if text.contains("0 GPX member(s)"))));
+    }
+
+    #[cfg(feature = "ftp")]
+    #[test]
+    fn upload_grid_uses_original_archive_bytes_and_name_without_extracted_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bytes = br#"<gpx><wpt lat="55" lon="83"><name>A1</name></wpt></gpx>"#;
+        std::fs::write(root.join("3-Points.zip"), zip_bytes("Data/reference.gpx", bytes)).unwrap();
+        let expected = grid::Grid::from_gpx(&geoio::text::decode(bytes)).unwrap();
+        let (name, original) = points_grid_for_upload(root, &expected).unwrap().unwrap();
+        assert_eq!(name, "reference.gpx");
+        assert_eq!(original.as_slice(), bytes);
+        assert!(!root.join("Data").exists());
+        let mut shifted = expected;
+        shifted.nodes[0].lat += 0.1;
+        assert!(points_grid_for_upload(root, &shifted).unwrap().is_none());
     }
 
     #[test]

@@ -1,8 +1,7 @@
 //! Desktop adapter for the production batch importer. Workers return domain
 //! objects only. No file writes or session changes before the user's decision.
-use crate::{DesktopWindow, PreviewState};
+use crate::{ConfirmationPrompt, DesktopWindow, PreviewState};
 use foxy_services::{geodata_import::{self, Job, Notice, Parsed}, wpt_import::{Resolution, Stats}};
-use slint::ComponentHandle;
 use std::{path::{Path, PathBuf}, sync::mpsc::{self, Receiver, TryRecvError}, thread, time::{Duration, Instant}};
 
 pub(crate) const PROTECTED_REPLACE_ERROR: &str = "Cannot replace a protected waypoint; import again and choose Skip or Load all";
@@ -38,18 +37,14 @@ fn choose<'a>(english: bool, en: &'a str, ru: &'a str) -> &'a str {
 
 // Opening a different session replaces the local recovery checkpoint.
 // Explicit portable saves still clear the dirty flag after successful writing.
-pub(crate) fn confirm_discard(ui: &DesktopWindow) -> bool {
-    if !ui.get_import_dirty() { return true; }
+pub(crate) fn discard_prompt(ui: &DesktopWindow) -> Option<ConfirmationPrompt> {
+    if !ui.get_import_dirty() { return None; }
     let english = ui.get_english();
-    let parent = ui.window().window_handle();
-    rfd::MessageDialog::new().set_parent(&parent)
-        .set_level(rfd::MessageLevel::Warning)
-        .set_title(choose(english, "Discard session changes?", "Отбросить изменения сессии?"))
-        .set_description(choose(english,
+    Some(ConfirmationPrompt::new(
+        choose(english, "Discard session changes?", "Отбросить изменения сессии?"),
+        choose(english,
             "Opening another session will replace this local workspace. Save a separate session file first if you need to keep these changes. Continue?",
-            "При открытии другой сессии текущая локальная копия будет заменена. Если нужно сохранить изменения, сначала сохраните отдельный файл сессии. Продолжить?"))
-        .set_buttons(rfd::MessageButtons::OkCancel)
-        .show() == rfd::MessageDialogResult::Ok
+            "При открытии другой сессии текущая локальная копия будет заменена. Если нужно сохранить изменения, сначала сохраните отдельный файл сессии. Продолжить?")))
 }
 
 fn set_status(ui: &DesktopWindow, status: String) {
