@@ -56,6 +56,10 @@ struct Item { path: PathBuf, expected: Destination, content: Content }
 pub(crate) struct Draft { kit: PathBuf, directory: PathBuf, items: Vec<Item>, english: bool }
 
 impl Draft {
+    pub(crate) fn protected(&self, state: &crate::PreviewState) -> bool {
+        self.items.iter().any(|item| crate::desktop_export::protected_destination(state, &item.path))
+    }
+
     fn tracks(kit: &Path, directory: PathBuf, tracks: Vec<Arc<Track>>, english: bool) -> io::Result<Self> {
         let mut used = HashSet::new();
         let mut items = Vec::new();
@@ -325,7 +329,7 @@ pub(crate) fn choose_draft(ui: &DesktopWindow, kit: &Path, mode: i32,
 
 impl UploadDisplay {
     pub(crate) fn open(&mut self, ui: &DesktopWindow, draft: Draft, saved: &str) {
-        if ui.get_export_stage() != 0 || !ui.get_ftp_enabled() || self.worker.is_some() { return; }
+        if ui.get_export_stage() != 0 || ui.get_sync_blocked() || !ui.get_ftp_enabled() || self.worker.is_some() { return; }
         ui.set_upload_folder(default_folder(&draft.kit, saved, ui.get_english()).into());
         ui.set_upload_summary(draft.summary().into());
         ui.set_upload_error("".into());
@@ -342,7 +346,7 @@ impl UploadDisplay {
     }
 
     pub(crate) fn start(&mut self, ui: &DesktopWindow, kit: Option<&Path>) {
-        if ui.get_export_stage() != 3 || !ui.get_ftp_enabled() || self.worker.is_some() { return; }
+        if ui.get_export_stage() != 3 || ui.get_sync_blocked() || !ui.get_ftp_enabled() || self.worker.is_some() { return; }
         let english = ui.get_english();
         let input = ui.get_upload_folder();
         let folder = match ftp::validate_folder(input.as_str(), desktop_ftp::translator(english)) {
@@ -377,7 +381,7 @@ impl UploadDisplay {
 
     pub(crate) fn send(&mut self, ui: &DesktopWindow, kit: Option<&Path>, grid: Option<grid::Grid>) {
         let english = ui.get_english();
-        if !matches!(ui.get_export_stage(), 5 | 8) || !ui.get_ftp_enabled() || self.worker.is_some() || self.job.is_some() || self.setup.is_some() { return; }
+        if !matches!(ui.get_export_stage(), 5 | 8) || ui.get_sync_blocked() || !ui.get_ftp_enabled() || self.worker.is_some() || self.job.is_some() || self.setup.is_some() { return; }
         let Some(prepared) = self.prepared.as_ref().filter(|p| p.complete()) else { return; };
         if kit != Some(prepared.kit.as_path()) {
             ui.set_upload_error(tr(english, "Active kit changed", "Комплект изменился").into()); return;
@@ -426,7 +430,7 @@ impl UploadDisplay {
         if let Some(result) = self.setup.as_mut().and_then(|task| task.poll()) {
             self.setup = None;
             match result {
-                Ok(Ok(batch)) if ui.get_export_stage() == 6 && ui.get_ftp_enabled() => {
+                Ok(Ok(batch)) if ui.get_export_stage() == 6 && !ui.get_sync_blocked() && ui.get_ftp_enabled() => {
                     self.batch = Some(batch); self.launch(ui);
                 }
                 result => {

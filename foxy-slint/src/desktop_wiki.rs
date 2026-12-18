@@ -1,5 +1,5 @@
-//! Read-only desktop adapters for local Wiki-WPT and the shared Wikimapia
-//! scheduler. No change to credentials, cache formats or API quota policy.
+//! Desktop adapters for local Wiki-WPT and the shared Wikimapia scheduler.
+//! The trial profile can override the existing key without changing Iced.
 use crate::{DesktopWaypointLabel, DesktopWindow, desktop_ozf::LocalCache};
 use foxy_core::{map::{MercatorView, merc_of, xyz::{Camera, Viewport}},
     session::{GridData, WikiPoint, replace_kit_overlays}, waypoint_label};
@@ -106,16 +106,39 @@ fn wiki_context_hit(anchor:(f64,f64), pointer:(f64,f64), name:&str,
         && pointer.1>=f64::from(y) && pointer.1<=f64::from(y+h)
 }
 
-// Exactly the existing Iced credential identity and selection rule. Only
-// read the old preference and keyring; never write, print or export a key.
-fn personal_key() -> Result<Option<String>, &'static str> {
-    let entry=keyring::Entry::new("FoxyXplorer.Wikimapia","api-key").map_err(|_|"wm_key_error")?;
-    match entry.get_password() {
-        Ok(key) if !key.trim().is_empty()=>Ok(Some(key)),
-        Ok(_) | Err(keyring::Error::NoEntry)=>Ok(None),
-        Err(_)=>Err("wm_key_error"),
+const DEV_SERVICE: &str = "FoxyXplorer.SlintDev.Wikimapia";
+
+fn entry(service: &str) -> Result<keyring::Entry, &'static str> {
+    keyring::Entry::new(service, "api-key").map_err(|_| "wm_key_error")
+}
+
+fn read_key(service: &str) -> Result<Option<String>, &'static str> {
+    match entry(service)?.get_password() {
+        Ok(key) if !key.trim().is_empty() => Ok(Some(key)),
+        Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
+        Err(_) => Err("wm_key_error"),
     }
 }
+
+fn personal_key() -> Result<Option<String>, &'static str> {
+    match read_key(DEV_SERVICE)? {
+        Some(key) => Ok(Some(key)),
+        None => read_key("FoxyXplorer.Wikimapia"),
+    }
+}
+
+pub(crate) fn application_key() -> Option<&'static str> {
+    option_env!("FOXY_WIKIMAPIA_API_KEY").map(str::trim).filter(|key| !key.is_empty())
+}
+
+pub(crate) fn prefer_application() -> bool {
+    application_key().is_some() && !matches!(personal_key(), Ok(Some(_)))
+}
+
+pub(crate) fn save_personal(key: &str) -> Result<(), &'static str> {
+    entry(DEV_SERVICE)?.set_password(key).map_err(|_| "wm_key_error")
+}
+
 fn select_key(app:Option<&str>, preference:Option<bool>, personal:impl FnOnce()->Result<Option<String>, &'static str>) -> Result<String,&'static str> {
     if let Some(key)=app {
         match preference {
@@ -126,18 +149,25 @@ fn select_key(app:Option<&str>, preference:Option<bool>, personal:impl FnOnce()-
     }
     personal()?.ok_or("wm_key_missing")
 }
-fn load_key() -> Result<String,&'static str> {
-    let app=option_env!("FOXY_WIKIMAPIA_API_KEY").map(str::trim).filter(|key|!key.is_empty());
-    let preference=dirs::config_dir().or_else(dirs::home_dir).and_then(|p|std::fs::read_to_string(p.join("foxy/config.json")).ok())
-        .and_then(|s|serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v|v.get("wikimapia_use_app_key").and_then(serde_json::Value::as_bool));
-    select_key(app,preference,personal_key)
+pub(crate) fn preference(mode: i32) -> Option<bool> {
+    match mode {
+        0 => Some(false),
+        1 => Some(true),
+        _ => dirs::config_dir().or_else(dirs::home_dir)
+            .and_then(|p| std::fs::read_to_string(p.join("foxy/config.json")).ok())
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("wikimapia_use_app_key").and_then(serde_json::Value::as_bool)),
+    }
+}
+
+pub(crate) fn load_key(mode: i32) -> Result<String, &'static str> {
+    select_key(application_key(), preference(mode), personal_key)
 }
 
 fn tr(english:bool, id:&'static str)->&'static str {
     let (ru,en)=match id {
         "wm_key_error"=>("Wikimapia: ошибка хранилища ключей","Wikimapia: credential store error"),
-        "wm_key_missing"=>("Wikimapia: задайте ключ в настройках Iced","Wikimapia: set key in Iced Settings"),
+        "wm_key_missing"=>("Wikimapia: задайте ключ в настройках карт","Wikimapia: set a key in Maps settings"),
         "wm_zoom"=>("Wikimapia: увеличьте масштаб","Wikimapia: zoom in"),
         "wm_loading"=>("Wikimapia: загрузка","Wikimapia: loading"),
         "wm_objects"=>("Wikimapia: объекты","Wikimapia: objects"),
@@ -321,6 +351,16 @@ impl WikimapiaDisplay {
             if ui.get_wm_hover_text().as_str()!=name { ui.set_wm_hover_text(name.into()); }
         }
     }
+    pub(crate) fn settings_key(&mut self, ui: &DesktopWindow, key: String) {
+        if !self.state.enabled { return; }
+        self.close(ui);
+        self.key_error = None;
+        self.state.change_key(key);
+        self.last_tick = None;
+        self.render_key = None;
+        self.hover_key = None;
+    }
+
     pub(crate) fn update(&mut self,ui:&DesktopWindow,v:Viewport,c:Camera,local:Option<&LocalCache>) {
         let enabled=ui.get_show_wikimapia();
         if enabled!=self.state.enabled {
@@ -328,7 +368,7 @@ impl WikimapiaDisplay {
             self.render_key=None; self.hover_key=None; self.last_tick=None;
             self.key_error=None;
             if enabled {
-                let key=load_key().unwrap_or_else(|e|{self.key_error=Some(e);String::new()});
+                let key=load_key(ui.get_key_mode()).unwrap_or_else(|e|{self.key_error=Some(e);String::new()});
                 self.state.enable(key);
             } else {
                 self.state.disable();

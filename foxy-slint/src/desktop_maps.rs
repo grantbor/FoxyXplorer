@@ -14,6 +14,8 @@ const FILE: &str = "desktop-maps.json";
 pub(crate) struct MapPreferences {
     pub(crate) xyz_index: i32,
     pub(crate) garmin_path: Option<PathBuf>,
+    // Keep the v1 profile layout. Last selection no longer overrides the
+    // default when a regional map is opened.
     pub(crate) garmin_selected: bool,
 }
 
@@ -66,14 +68,31 @@ impl MapPreferences {
         Ok(true)
     }
 
-    pub(crate) fn reopen_garmin(&self, ui: &DesktopWindow, cache: &mut GarminCache, restore_selection: bool) {
+    pub(crate) fn reopen_garmin(&self, ui: &DesktopWindow, cache: &mut GarminCache) {
         if let Some(path) = self.garmin_path.clone() {
             cache.request_open(path);
             ui.set_garmin_opening(true);
             ui.set_garmin_error("".into());
-            ui.set_garmin_active(restore_selection && self.garmin_selected && !ui.get_local_active());
+            select_default(ui, ui.get_local_active());
         }
     }
+}
+
+// Only choose a default when changing the map set. A user switching to
+// Ozi or XYZ while an IMG is opening must retain that choice on completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefaultMap { Img, Ozi, Xyz }
+
+fn default_map(img_name: &str, opening: bool, has_local_selection: bool) -> DefaultMap {
+    if has_local_selection { DefaultMap::Ozi }
+    else if opening || !img_name.is_empty() { DefaultMap::Img }
+    else { DefaultMap::Xyz }
+}
+
+fn select_default(ui: &DesktopWindow, has_local_selection: bool) {
+    let source = default_map(ui.get_garmin_name().as_str(), ui.get_garmin_opening(), has_local_selection);
+    ui.set_local_active(source == DefaultMap::Ozi);
+    ui.set_garmin_active(source == DefaultMap::Img);
 }
 
 /// Shared preparation path for manual opening and session restoration. Never
@@ -137,13 +156,13 @@ impl PreparedKit {
         rows.set_vec(self.names.iter().map(|name| name.as_str().into()).collect::<Vec<slint::SharedString>>());
         ui.set_local_maps(rows.into());
         ui.set_local_index(index);
-        ui.set_local_active(selected.is_some());
-        ui.set_garmin_active(false);
+        // The extra IMG row never changes the Ozi indices used by sessions.
+        select_default(ui, selected.is_some());
+        ui.invoke_reveal_kit_map();
         ui.set_local_limited(false);
         ui.set_kit_name(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().as_ref().into());
         ui.set_kit_error("".into());
         ui.set_kit_grid_warning(self.grid_warning);
-        if selected.is_some() { ui.set_network_enabled(false); }
         fit
     }
 }
@@ -166,9 +185,8 @@ fn clear_kit(ui: &DesktopWindow, local: &mut Option<LocalCache>, grids: &mut Gri
     grids.restore_kit(None);
     ui.set_local_maps(Rc::new(VecModel::<slint::SharedString>::default()).into());
     ui.set_local_index(-1);
-    ui.set_local_active(false);
+    select_default(ui, false);
     ui.set_local_limited(false);
-    ui.set_garmin_active(false);
     ui.set_kit_name("".into());
     ui.set_kit_error("".into());
     ui.set_kit_grid_warning(false);
@@ -179,7 +197,6 @@ fn clear_kit(ui: &DesktopWindow, local: &mut Option<LocalCache>, grids: &mut Gri
 /// advertise an unavailable directory as an export destination.
 pub(crate) fn restore_session_kit(ui: &DesktopWindow, state: &PreviewState, local: &mut Option<LocalCache>,
     grids: &mut GridDisplay, export_kit: &mut Option<PathBuf>) {
-    ui.set_network_enabled(false);
     *export_kit = None;
     ui.set_upload_kit_open(false);
     if let Some((path, slot)) = state.session_metadata.as_ref()
@@ -206,6 +223,23 @@ pub(crate) fn restore_session_kit(ui: &DesktopWindow, state: &PreviewState, loca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_or_restored_kit_layer_wins_even_while_img_is_opening() {
+        for name in ["", "Region.img"] {
+            for opening in [false, true] {
+                assert_eq!(default_map(name, opening, true), DefaultMap::Ozi);
+            }
+        }
+    }
+
+    #[test]
+    fn without_selected_kit_layer_prefer_img_then_xyz() {
+        assert_eq!(default_map("Region.img", false, false), DefaultMap::Img);
+        assert_eq!(default_map("", true, false), DefaultMap::Img);
+        assert_eq!(default_map("Region.img", true, false), DefaultMap::Img);
+        assert_eq!(default_map("", false, false), DefaultMap::Xyz);
+    }
 
     #[test]
     fn map_preferences_round_trip_and_skip_unchanged() {

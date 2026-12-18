@@ -258,3 +258,67 @@ editing, copy/export, history with external updates, atomic import,
 session restoration and ordinary Slint editing. The Iced extraction is
 accepted. Live Slint FoxySync remains deferred until the interface migration
 and GitHub test-package milestone; D8a does not activate it.
+
+## D8a.16 — Slint desktop integration after D8a.15
+
+This supersedes the earlier UI deferral. No Iced crate or Iced application
+state is needed for the Slint client. The desktop enables the existing
+`foxy-services/foxysync` feature. The GUI-free client drives the v4 service
+and coordinator scan/parse jobs. The Slint adapter owns window state, profile
+choice, editor refresh and lifecycle. Iced keeps its own UI and task adapter.
+No protocol, package version, session format or production profile migration.
+
+Open FoxySync in the toolbar. Start is explicit and requires an open kit
+with 10-Tracks. Closing the dialog leaves the peer running. The Coordinator
+address selector is for display and copying. The production listeners still
+bind all IPv4 interfaces. Use only a trusted LAN. OK accepts an empty address
+for discovery or an explicit IP. Confirm matching codes on both machines.
+Reset requires two actions while stopped and removes only the partner pin.
+The separate foxy-slint-dev profile holds the role, IP, identity and pin.
+Do not reset a production pin merely to test another profile.
+
+A pending Coordinator start temporarily prevents new competing operations.
+Only successful binding latches the FoxyDrop and FoxyUpload restrictions
+until application exit. The saved upload preference survives this lock.
+An explicit session clear still resets upload permission. FTP checking on kit
+download is independent. A committed session replacement, kit open, clear
+or application close retires the client and invalidates outstanding imports.
+Neither recovery nor opening the dialog starts networking.
+
+### Checks
+
+From the workspace root run
+
+```sh
+cargo check -p foxy-slint --bins --locked
+cargo test -p foxy-services --features foxysync --locked foxysync::
+cargo test -p foxy-slint --bin foxy-desktop --locked
+cargo test -p foxyXplorer --locked
+```
+
+With TCP 40721 and UDP 40722 free, the opt-in test starts two peers on
+loopback with different temporary profiles and kits. It checks matching
+codes, both 2OK directions, a GPX update with preserved ID and visibility,
+stopping, reconnecting from pins, and the other peer staying alive.
+
+```sh
+cargo test -p foxy-services --features foxysync --locked desktop_pair_transfer_import_and_reconnect -- --ignored --test-threads=1
+```
+
+For manual acceptance use disposable kits in a trusted network.
+
+1. With no kit, opening and closing the window must not create keys or
+   listeners. With a kit, verify manual start, status, IP selection and copy.
+2. Check OK discovery and manual IP with two Slint peers and with Iced in
+   each role. Verify code comparison, reconnect, explicit reset, partner
+   departure and recovery. Closing the dialog should not stop exchange.
+3. Check both 2OK directions and one-way geodata. An actual kit grid and
+   2OK files stay off the map. A regular waypoint GPX appears.
+4. Update a source while its properties or TrackList are open. Check
+   visibility, protected edits, independent copy, export to a new file,
+   refusal to overwrite the source, local Undo/Redo and grouping.
+5. Remove a managed item and reload a saved session. The source survives
+   and the dismissed item stays absent after an update. Legacy objects
+   without a usable path and file ordinal are skipped rather than guessed.
+6. Verify Coordinator lockout, cancelled and confirmed workspace changes,
+   no late map imports, clean shutdown and no automatic restart.

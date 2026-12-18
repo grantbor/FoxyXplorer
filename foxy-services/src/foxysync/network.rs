@@ -116,9 +116,18 @@ impl Service {
     }
 
     pub fn confirm_pairing(&self) {
-        if self.snapshot().phase == Phase::Pairing {
-            self.approve.send_replace(true);
+        if let Some(code) = self.snapshot().code {
+            self.confirm_displayed_code(&code);
         }
+    }
+
+    /// A delayed UI action must not approve a subsequent handshake.
+    pub(super) fn confirm_displayed_code(&self, displayed: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.phase != Phase::Pairing || state.code.as_deref() != Some(displayed)
+            || *self.shutdown.borrow() { return false; }
+        self.approve.send_replace(true);
+        true
     }
 
     pub fn stop(&self) {
@@ -602,11 +611,16 @@ fn remember_exchange_rejection(svc: &Service,
 async fn await_pair_confirmation(svc: &Service, send: &mut SecureSender,
     wire_rx: &mut mpsc::Receiver<Result<Wire, String>>, stop: &mut watch::Receiver<bool>,
     code: String, confirm_both: bool) -> Result<(), Outcome> {
-    svc.approve.send_replace(!confirm_both);
-    svc.status(if confirm_both { Phase::Pairing } else { Phase::Waiting },
-        if confirm_both { Some("Сверьте код на обеих машинах и подтвердите совпадение".into()) }
-        else { Some("Проверка партнёра…".into()) },
-        confirm_both.then_some(code));
+    {
+        // Reset approval and publish the next code under the same lock.
+        let mut state = svc.state.lock().unwrap_or_else(|e| e.into_inner());
+        svc.approve.send_replace(!confirm_both);
+        state.phase = if confirm_both { Phase::Pairing } else { Phase::Waiting };
+        state.message = if confirm_both { Some("Сверьте код на обеих машинах и подтвердите совпадение".into()) }
+            else { Some("Проверка партнёра…".into()) };
+        state.code = confirm_both.then_some(code);
+        if confirm_both { state.peer_left = false; }
+    }
     let mut local_ok_sent = false;
     let mut remote_ok = false;
     let mut approve = svc.approve.subscribe();
@@ -982,11 +996,13 @@ async fn run_coordinator(svc: &Arc<Service>, tracks: PathBuf) -> Result<(), Stri
     // Validate the identity before starting the listener; reload it before
     // each new connection so a freshly approved pin is used for retries.
     load_identity(&svc.identity_dir)?;
-    let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, TCP_PORT)).await
+    // The opt-in two-client test must never expose its fixture to the LAN.
+    let bind = if cfg!(test) { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
+    let tcp = TcpListener::bind((bind, TCP_PORT)).await
         .map_err(|e| format!("Не удалось открыть TCP-порт {TCP_PORT}: {e}"))?;
-    let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT)).await
+    let udp = UdpSocket::bind((bind, DISCOVERY_PORT)).await
         .map_err(|e| format!("Не удалось открыть UDP-порт {DISCOVERY_PORT}: {e}"))?;
-    trace(&format!("coordinator: UDP listening on 0.0.0.0:{DISCOVERY_PORT}"));
+    trace(&format!("coordinator: UDP listening on {bind}:{DISCOVERY_PORT}"));
     {
         let mut state = svc.state.lock().unwrap_or_else(|e| e.into_inner());
         if *svc.shutdown.borrow() { return Ok(()); }
@@ -1209,6 +1225,20 @@ mod tests {
         assert_eq!(service.snapshot().phase, Phase::Waiting);
         assert!(!directory.path().join("profile").exists());
         assert_eq!(MAX_FRAME, 96 * 1024);
+    }
+
+    #[test]
+    fn only_the_current_displayed_pairing_code_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::new(dir.path().to_owned());
+        assert!(!service.confirm_displayed_code(""));
+        service.status(Phase::Pairing, None, Some("current".into()));
+        assert!(!service.confirm_displayed_code("previous"));
+        assert!(!*service.approve.borrow());
+        assert!(service.confirm_displayed_code("current"));
+        service.stop();
+        assert!(!service.confirm_displayed_code("current"));
+        assert!(!has_peer(dir.path()));
     }
 
     #[tokio::test]

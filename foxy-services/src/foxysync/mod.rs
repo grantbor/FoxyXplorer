@@ -11,6 +11,7 @@ pub mod transfer;
 pub mod exchange;
 pub mod network;
 pub mod auto_import;
+pub mod client;
 
 pub const FOLDER: &str = "10-Tracks";
 pub const EXCHANGE: &str = "2OK";

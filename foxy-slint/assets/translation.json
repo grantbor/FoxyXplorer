@@ -1,0 +1,182 @@
+{
+  "about.available": {
+    "ru": "Доступна новая версия: {version}",
+    "en": "New version available: {version}"
+  },
+  "about.back": {
+    "ru": "Назад к программе",
+    "en": "Back to About"
+  },
+  "about.check": {
+    "ru": "Проверить обновление",
+    "en": "Check for updates"
+  },
+  "about.checking": {
+    "ru": "Проверка обновлений…",
+    "en": "Checking for updates…"
+  },
+  "about.close": {
+    "ru": "Закрыть",
+    "en": "Close"
+  },
+  "about.current": {
+    "ru": "Обновлений нет",
+    "en": "No updates available"
+  },
+  "about.description": {
+    "ru": "Картографическое приложение\nдля локальных задач",
+    "en": "A mapping application\nfor local tasks"
+  },
+  "about.empty": {
+    "ru": "Опубликованных релизов пока нет",
+    "en": "No published releases yet"
+  },
+  "about.failed": {
+    "ru": "Не удалось проверить обновления. Проверьте соединение с GitHub.",
+    "en": "Could not check for updates. Check your connection to GitHub."
+  },
+  "about.github": {
+    "ru": "GitHub",
+    "en": "GitHub"
+  },
+  "about.gpl_title": {
+    "ru": "Лицензия FoxyXplorer",
+    "en": "FoxyXplorer license"
+  },
+  "about.license": {
+    "ru": "GPL-3.0",
+    "en": "GPL-3.0"
+  },
+  "about.manual": {
+    "ru": "Мануал",
+    "en": "Manual"
+  },
+  "about.open_error": {
+    "ru": "Не удалось открыть ссылку в браузере.",
+    "en": "Could not open the link in your browser."
+  },
+  "about.product": {
+    "ru": "FoxyXplorer v{version}",
+    "en": "FoxyXplorer v{version}"
+  },
+  "about.release": {
+    "ru": "Открыть страницу релиза",
+    "en": "Open release page"
+  },
+  "about.sources": {
+    "ru": "Источники данных и лицензии",
+    "en": "Data sources and licenses"
+  },
+  "about.title": {
+    "ru": "О программе",
+    "en": "About"
+  },
+  "licenses.dem": {
+    "ru": "Copernicus DEM GLO-30 (слой высот)\n\n• Источник: Copernicus Digital Elevation Model (DEM), GLO-30 Public\n• Данные: цифровая модель поверхности (DSM), около 30 м; возможны пропуски, а высоты могут включать деревья и здания\n• Хранение: исходные числовые данные загружаются выборочно из Cloud Optimized GeoTIFF и кэшируются отдельно в ~/.cache/foxy/dem/glo30/…\n• Атрибуция на карте: «Copernicus DEM GLO-30 © DLR / Airbus - EU / ESA»; при включении поверх онлайн-подложки выводится отдельной строкой над атрибуцией выбранного источника\n• Лицензия и правовые условия: https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM\n\nОбязательное уведомление для адаптированных данных Copernicus WorldDEM-30:\n\nproduced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved\n\nОбязательное уведомление об ограничении ответственности:\n\nThe organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30\n\nCopernicus не является общественным достоянием. Использование данных не подразумевает официального одобрения FoxyXplorer организациями Copernicus, ЕС, ESA, DLR или Airbus. При распространении приложения эти правовые сведения должны оставаться доступны пользователям.",
+    "en": "Copernicus DEM GLO-30 (elevation layer)\n\n• Copernicus Digital Elevation Model (DEM), GLO-30 Public\n• Digital surface model (DSM) at approximately 30 m resolution. Data may have gaps and include the height of buildings and trees.\n• Numeric data is read selectively from Cloud Optimized GeoTIFF files and cached separately under ~/.cache/foxy/dem/glo30/…\n• Copernicus DEM GLO-30 © DLR / Airbus - EU / ESA. A separate credit appears above the online basemap attribution.\n• License and legal terms\nhttps://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM\n\nRequired notice for adapted Copernicus WorldDEM-30 data\n\nproduced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved\n\nRequired liability notice\n\nThe organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30\n\nCopernicus data is not in the public domain. Its use does not imply endorsement of FoxyXplorer by Copernicus, the EU, ESA, DLR or Airbus. Keep these notices available to users when distributing the application."
+  },
+  "licenses.esri": {
+    "ru": "ESRI World Imagery\n\n• URL: server.arcgisonline.com\n• Условия использования: доступ через публичный REST-сервис ESRI без API-ключа. Автор проекта имеет бесплатный аккаунт ArcGIS Online.\n• Атрибуция в приложении: «Sources: Esri, DigitalGlobe, GeoEye, i-cubed, USDA FSA, USGS, AEX, Getmapping, Aerogrid, IGN, IGP, swisstopo, and the GIS User Community»\n• Зум: до z19; при большем приближении - overzoom тайлов z19\n• Некоммерческий характер: FoxyXplorer не приносит дохода и создан для содействия поисковым работам. Использование не направлено на извлечение прибыли.\n\nДисклеймер по ESRI\n\nТайлы предоставляются «как есть». Автор приложения не гарантирует их доступность, точность или актуальность и не несёт ответственности за возможные перебои в работе сервиса ESRI. Доступность тайлов может различаться по регионам и не гарантируется.",
+    "en": "ESRI World Imagery\n\n• server.arcgisonline.com\n• Public ESRI REST service without an API key. The project author has a free ArcGIS Online account.\n• Sources: Esri, DigitalGlobe, GeoEye, i-cubed, USDA FSA, USGS, AEX, Getmapping, Aerogrid, IGN, IGP, swisstopo, and the GIS User Community\n• Native zoom up to z19. Higher zoom levels enlarge z19 tiles.\n• FoxyXplorer is a noncommercial application that supports search operations and generates no profit.\n\nESRI disclaimer\n\nTiles are provided as is. The author cannot guarantee their accuracy, currency or availability and is not responsible for interruptions to the ESRI service. Availability may vary by region."
+  },
+  "licenses.feather": {
+    "ru": "Feather\n\nThe MIT License (MIT)\n\nCopyright (c) 2013-2023 Cole Bemis\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.",
+    "en": "Feather\n\nThe MIT License (MIT)\n\nCopyright (c) 2013-2023 Cole Bemis\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE."
+  },
+  "licenses.garmin": {
+    "ru": "Garmin IMG (локальная векторная карта)\n\n• Подключение: в настройках на вкладке «Карты» укажите путь к региональному файлу .img в поле «Карта Garmin IMG» и нажмите «Применить». Карта загружается в фоне, появляется в списке карт и используется как локальная подложка по умолчанию. Пустое поле отключает IMG.\n• Формат: классический IMG с отдельными незаблокированными секциями TRE/RGN и поддерживаемыми таблицами подписей LBL/NET; допускается один встроенный TYP или его отсутствие. NT/GMP, заблокированные карты и некоторые варианты классического IMG не поддерживаются. Поддерживаемые кодировки подписей: ASCII, Windows-1251, Windows-1252 и UTF-8 в реализованных вариантах LBL. Шестибитный формат LBL и другие кодировки пока не поддерживаются.\n• Оформление: Foxy Search — светлая малоконтрастная подложка для поисковых работ. На распознанных картах ЛизаАлерт используется специальная палитра и сохраняются характерные условные обозначения; для IMG без TYP предусмотрен встроенный стиль. Для неизвестных типов объектов возможно резервное оформление. Полнота обозначений зависит от исходной карты и поддержки её типов.\n• Работа без интернета: геометрия и подписи IMG читаются непосредственно из локального файла. Для отрисовки этой подложки интернет не нужен; включённые онлайн-слои и другие сетевые функции приложения работают отдельно. Файл IMG не изменяется. Маршрутизация по IMG не реализована.\n• Данные и авторство: файл карты предоставляет пользователь, карты не входят в дистрибутив FoxyXplorer. При использовании и распространении следует соблюдать условия лицензии конкретной карты и её оформления. Для распознанных карт на основе OSM выводится атрибуция OpenStreetMap, для распознанного TYP ЛизаАлерт — «Style: © Sergey Lvov — LizaAlert / Foxy Search».\n• Ограничения: путь к IMG сохраняется в настройках приложения, а не в файле сессии. При недоступности или ошибке чтения карты можно выбрать другую подложку. Как и для других карт, полнота, точность и актуальность сведений не гарантируются; важные ориентиры следует проверять по независимым источникам и на местности.\n\nРуководство по Garmin IMG и диагностика производительности\nhttps://github.com/grantbor/FoxyXplorer/blob/main/docs/user-guide.md\nhttps://github.com/grantbor/FoxyXplorer/blob/main/docs/performance.md#garmin-img",
+    "en": "Garmin IMG (local vector map)\n\n• In Settings → Maps, choose a regional .img file and click Apply. The application opens it in the background and selects it as the default basemap. Clear the path to disable IMG.\n• FoxyXplorer reads classic IMG files with separate unlocked TRE/RGN sections, supported LBL/NET label tables and at most one embedded TYP. NT/GMP, locked maps and some classic IMG variants are unsupported. Supported labels include ASCII, Windows-1251, Windows-1252 and UTF-8 in the implemented LBL variants. Six-bit LBL and other encodings are unsupported.\n• Foxy Search uses light, low-contrast styling for search work. Recognized LizaAlert maps retain distinctive symbols and a dedicated palette. A built-in style covers maps without TYP. Unknown object types may use fallback styling. Coverage depends on the map and its supported types.\n• Geometry and labels are read offline from the original, unmodified file. Other online layers and services work independently. IMG routing is unavailable.\n• Users supply their own maps and must observe the terms of each map and its style. FoxyXplorer credits OpenStreetMap for recognized OSM-based maps. Recognized LizaAlert TYP attribution is “Style: © Sergey Lvov — LizaAlert / Foxy Search”.\n• The application stores the IMG path in its settings. If a map is unavailable or unreadable, choose another basemap. Completeness, accuracy and currency are not guaranteed. Verify important landmarks independently and on the ground.\n\nGarmin IMG guide and performance diagnostics\nhttps://github.com/grantbor/FoxyXplorer/blob/main/docs/user-guide.md\nhttps://github.com/grantbor/FoxyXplorer/blob/main/docs/performance.md#garmin-img"
+  },
+  "licenses.gpl": {
+    "ru": "This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 3.\n\nThis program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more details.\n\nYou should have received a copy of the GNU General Public License along with this program.  If not, see <https://www.gnu.org/licenses/>.",
+    "en": "This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 3.\n\nThis program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more details.\n\nYou should have received a copy of the GNU General Public License along with this program.  If not, see <https://www.gnu.org/licenses/>."
+  },
+  "licenses.hot": {
+    "ru": "OpenStreetMap (HOT)\n\n• URL: tile-a.openstreetmap.fr\n• Лицензия: данные — ODbL 1.0; тайлы — CC BY-SA 2.0\n• Атрибуция в приложении: «© OpenStreetMap contributors, Tiles courtesy of Humanitarian OpenStreetMap Team»\n• Зум: до z19",
+    "en": "OpenStreetMap (HOT)\n\n• tile-a.openstreetmap.fr\n• ODbL 1.0 map data and CC BY-SA 2.0 tiles\n• © OpenStreetMap contributors, Tiles courtesy of Humanitarian OpenStreetMap Team\n• Zoom up to z19"
+  },
+  "licenses.intro": {
+    "ru": "FoxyXplorer поддерживает локальные карты OZF2 из комплекта, одну региональную векторную карту Garmin IMG и четыре онлайн-источника подложки, переключаемые в правой панели → «Карты».",
+    "en": "FoxyXplorer supports local OZF2 kit maps, one regional Garmin IMG vector map and four online basemaps. Switch maps in the Maps section of the right sidebar."
+  },
+  "licenses.lucide": {
+    "ru": "Lucide\n\nISC License\n\nCopyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.\n\nPermission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.",
+    "en": "Lucide\n\nISC License\n\nCopyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.\n\nPermission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE."
+  },
+  "licenses.otm": {
+    "ru": "OpenTopoMap.cz\n\n• Источник: https://opentopomap.cz/ — региональная топографическая карта, адаптация стиля OpenTopoMap с обозначениями, близкими к картам Генштаба. Отображает, в частности, просеки, лесные кварталы, типы дорог и рельеф.\n• Данные и лицензия: OpenStreetMap (ODbL 1.0), SRTM; картографическое оформление -  OpenTopoMap и OpenTopoMap.cz (CC BY-SA согласно атрибуции на сайте OpenTopoMap.cz; номер версии CC BY-SA там не указан). Условия использования данных OSM: https://www.openstreetmap.org/copyright\n• Атрибуция в приложении: «Map data: © OpenStreetMap contributors, SRTM | Map style: © OpenTopoMap, OpenTopoMap.cz (CC-BY-SA)».\n• Условия распространения карты: необходимо сохранять указание авторства и источника, сведения о лицензии и изменениях; при распространении адаптаций применяется ShareAlike (на условиях той же или допустимой совместимой лицензии). Лицензия картографических материалов не заменяет GPLv3 на код FoxyXplorer. Описание исходного стиля и его лицензии: https://opentopomap.org/about\n• Правила доступа к серверу: автор OpenTopoMap.cz запрещает пакетную автоматическую загрузку тайлов и чрезмерную нагрузку; нарушение может привести к блокировке доступа. Описание и правила от автора проекта: https://community.openstreetmap.org/t/opentopomap-cz-opentopomap/88880\n• Технические параметры: HTTPS, без API-ключа; https://tile-{s}.opentopomap.cz/{z}/{x}/{y}.png (поддомены a, b, c), адресация XYZ, Web Mercator (EPSG:3857), PNG 256 × 256 px. Нативный диапазон z1–z18, выше z18 — программное увеличение (overzoom) без запросов тайлов более высокого уровня.\n• Ограничение нагрузки в FoxyXplorer: запрашиваются только тайлы текущей области просмотра, без массового скачивания и подготовки офлайн-пакетов; не более двух одновременных запросов суммарно по всем трём поддоменам. При HTTP 429 запросы приостанавливаются минимум на 5 минут, при HTTP 403 - минимум на 15 минут; более длительная пауза из Retry-After учитывается. Это ограничения клиента, а не гарантированная сервером квота.\n• Кэширование: локально в памяти и на диске (~/.cache/foxy/otm/ в Linux; системный каталог кэша на других платформах). При чтении с диска срок актуальности определяется по Cache-Control/Expires с учётом Age; устаревшие тайлы проверяются через If-None-Match при наличии ETag и If-Modified-Since при наличии Last-Modified. HTTP 304 позволяет использовать сохранённое изображение без повторной передачи. Указание no-store исключает сохранение на диск и повторное использование после ухода тайла из области просмотра. При сетевой ошибке доступные устаревшие копии используются, если это не запрещено no-cache или must-revalidate. Очистка общего кэша онлайн-карт по умолчанию выполняется для файлов старше 90 дней или при превышении 2 ГиБ суммарно.\n• Конфиденциальность: при сетевом запросе сервер получает IP-адрес, идентификатор приложения (User-Agent) и координаты тайла (z/x/y), по которым можно определить просматриваемую область. Треки, путевые точки и файлы сессии этому серверу не передаются. Можно выбрать другую подложку.\n\nДисклеймер по OpenTopoMap.cz\n\nКарта предоставляется как внешний справочный источник. Покрытие регионов, актуальность, точность и доступность тайлов не гарантируются FoxyXplorer. При поисково-спасательных работах сведения карты необходимо проверять по независимым источникам и на местности. FoxyXplorer не является официальным приложением OpenTopoMap или OpenTopoMap.cz; интеграция не означает одобрения или поддержки со стороны этих проектов.",
+    "en": "OpenTopoMap.cz\n\n• https://opentopomap.cz/ is a regional adaptation of OpenTopoMap with topographic symbols for clearings, forest compartments, road types and terrain.\n• Data from OpenStreetMap (ODbL 1.0) and SRTM. Cartography by OpenTopoMap and OpenTopoMap.cz (CC BY-SA, version unspecified on the site). OSM terms at https://www.openstreetmap.org/copyright\n• Map data: © OpenStreetMap contributors, SRTM | Map style: © OpenTopoMap, OpenTopoMap.cz (CC-BY-SA)\n• Redistribution requires attribution, source, license and change notices. Adaptations must follow ShareAlike under the same or a permitted compatible license. The code of FoxyXplorer remains under GPLv3. Original style and license at https://opentopomap.org/about\n• The operator prohibits bulk automated downloads and excessive server load. Violations may result in blocked access. Project rules at https://community.openstreetmap.org/t/opentopomap-cz-opentopomap/88880\n• HTTPS, no API key. https://tile-{s}.opentopomap.cz/{z}/{x}/{y}.png uses subdomains a, b and c, XYZ addressing, Web Mercator (EPSG:3857) and 256 × 256 PNG tiles. Native z1–z18. Higher zoom levels enlarge existing tiles.\n• Only visible tiles are requested, with at most two simultaneous requests across all three subdomains. No bulk download or offline packages. The client pauses for at least 5 minutes after HTTP 429 or 15 minutes after HTTP 403, respecting longer Retry-After intervals. These limits do not guarantee a server quota.\n• Memory and disk caching use ~/.cache/foxy/otm/ on Linux or the system cache elsewhere. Disk freshness follows Cache-Control, Expires and Age. Stale tiles use If-None-Match with ETag or If-Modified-Since with Last-Modified. HTTP 304 reuses existing data. The no-store directive prevents saving to disk and reuse after the tile leaves the view. On network errors, cached data may be shown unless no-cache or must-revalidate forbids it. The shared online map cache normally evicts entries older than 90 days or excess data above 2 GiB.\n• Requests reveal the IP address, User-Agent and tile coordinates (z/x/y), which disclose the viewed area. Tracks, waypoints and session files are not sent to this server. Users can choose another basemap.\n\nOpenTopoMap.cz disclaimer\n\nCoverage, accuracy, freshness and availability are not guaranteed. For search and rescue, verify the information independently and in the field. FoxyXplorer is independent of OpenTopoMap and OpenTopoMap.cz. Integration implies no endorsement or support from either project."
+  },
+  "licenses.sentinel": {
+    "ru": "Sentinel-2 cloudless\n\n• URL: tiles.maps.eox.at\n• Источник данных: мозаика Sentinel-2 L2A, подготовленная EOX IT Services GmbH\n• Лицензия: CC BY 4.0\n• Атрибуция в приложении: «Sentinel-2 cloudless by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2024) - CC BY 4.0»\n• Зум: нативный максимум z14; при большем приближении используется программное увеличение (overzoom) тайлов z14\n• Ссылка: https://cloudless.eox.at",
+    "en": "Sentinel-2 cloudless\n\n• tiles.maps.eox.at\n• Sentinel-2 L2A mosaic prepared by EOX IT Services GmbH\n• Sentinel-2 cloudless by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2024) - CC BY 4.0\n• Native zoom up to z14. Higher zoom levels enlarge z14 tiles.\n• https://cloudless.eox.at"
+  },
+  "licenses.wikimapia": {
+    "ru": "Wikimapia (векторный онлайн-слой)\n\n• Источник: Wikimapia.org и участники проекта - https://wikimapia.org/\n• Доступ к данным: официальный Wikimapia API (beta), api.wikimapia.org, по HTTPS; контуры, названия, адреса, описания и категории объектов.\n• Лицензия данных: Creative Commons Attribution-ShareAlike 3.0 Unported (CC BY-SA 3.0) - https://creativecommons.org/licenses/by-sa/3.0/\n• Условия использования и политика конфиденциальности: https://wikimapia.org/terms_reference.html\n• Документация API: https://wikimapia.org/api/\n• Атрибуция в приложении: «Wikimapia.org» и «CC BY-SA 3.0» при включённом онлайн-слое; ссылки на оригинальные страницы объектов доступны в контекстном меню и информационном окне. Геометрия проецируется в систему координат карты и отображается собственными средствами FoxyXplorer.\n• Условия доступа: лицензия данных допускает коммерческое и некоммерческое использование при соблюдении её требований. Документация API предусматривает бесплатный некоммерческий доступ. В FoxyXplorer этот слой предназначен для некоммерческого использования; доступ регулируется условиями и лимитами API. Используется ключ приложения (если включён в сборку) либо личный ключ пользователя.\n• Хранение: данные онлайн-слоя загружаются по мере просмотра карты и сохраняются локально в памяти и в JSON-кэше (~/.cache/foxy/wikimapia/v1/ в Linux; системный каталог кэша на других платформах). Полные наборы полигонов и запрошенные описания считаются актуальными 14 дней; максимальный срок хранения 90 дней, общий объём до 500 МиБ. При отсутствии сети или исчерпании лимита API ранее сохранённые данные доступны с указанием давности устаревших данных. Кэш очищается автоматически, не содержит API-ключей и не включается в сессии. Массовой выгрузки базы и экспорта объектов онлайн-слоя нет. Фотографии и комментарии не сохраняются и не отображаются.\n\nЧастично загруженные наборы полигонов сохраняются отдельно и не заменяют полные. При отсутствии полного покрытия экрана отображаются доступные полигоны из пересекающихся кэшированных областей без дубликатов, с отметкой о неполноте данных.\n• Конфиденциальность: при работе слоя сервер Wikimapia получает границы запрашиваемой области карты, ключ API и язык интерфейса; при запросе подробностей - идентификатор объекта. Поисковые треки, путевые точки и сведения о поиске через этот модуль не передаются. Слой можно отключить. Личный API-ключ хранится в системном хранилище паролей.\n\nПри дальнейшем распространении данных Wikimapia необходимо сохранять указание источника, ссылку на лицензию и предусмотренные ею сведения об изменениях. При распространении производных данных применяется условие ShareAlike (та же или допустимая совместимая лицензия). Лицензия данных Wikimapia не заменяет лицензию GPLv3 на исходный код FoxyXplorer.\n\nДисклеймер по Wikimapia\n\nДанные создаются участниками Wikimapia и предоставляются без гарантий полноты, точности, актуальности или доступности сервиса. В поисково-спасательных работах они служат дополнительным справочным источником и требуют независимой проверки. FoxyXplorer не является официальным приложением Wikimapia; использование данных не означает одобрения или поддержки приложения со стороны Wikimapia.",
+    "en": "Wikimapia (online vector layer)\n\n• Wikimapia.org and contributors — https://wikimapia.org/\n• The official Wikimapia API (beta) at api.wikimapia.org provides outlines, names, addresses, descriptions and categories over HTTPS.\n• Creative Commons Attribution-ShareAlike 3.0 Unported (CC BY-SA 3.0) — https://creativecommons.org/licenses/by-sa/3.0/\n• Terms and privacy policy at https://wikimapia.org/terms_reference.html\n• API documentation at https://wikimapia.org/api/\n• The active layer credits Wikimapia.org and CC BY-SA 3.0. Original object links are available from the context menu and details window. FoxyXplorer projects and draws the geometry.\n• The data license permits commercial and noncommercial use subject to its terms. The API documentation provides for free noncommercial access. FoxyXplorer uses this layer for noncommercial purposes subject to API terms and limits. It uses an application key when included in the build or the user's personal key.\n• Data is fetched as you browse and cached in memory and JSON files under ~/.cache/foxy/wikimapia/v1/ on Linux or the system cache on other platforms. Complete polygons and requested descriptions stay fresh for 14 days. Storage is limited to 90 days and 500 MiB. Offline or rate-limited use of stale data displays its age. Automatic cleanup excludes API keys and session files. No bulk download, layer export, photos or comments.\n• Partial downloads never replace complete data. When full coverage is unavailable, overlapping areas supply deduplicated polygons with a warning about incomplete coverage.\n• Requests include the map bounds, API key and interface language. Detail requests include the object ID. Search tracks, waypoints and operational details are not sent. Users can turn the layer off. The system keyring stores the personal API key.\n\nRedistribution requires the source credit, license link and applicable change notices. ShareAlike requires the same or a permitted compatible license for derivatives. FoxyXplorer source code remains under GPLv3.\n\nWikimapia disclaimer\n\nContributors provide the data without guarantees of completeness, accuracy, freshness or availability. Verify information independently for search and rescue. FoxyXplorer is an independent application. Use of these data does not imply Wikimapia endorsement or support."
+  },
+  "status.cursor": {
+    "ru": "Курсор:",
+    "en": "Cursor position:"
+  },
+  "status.node": {
+    "ru": "ближайший узел:",
+    "en": "nearest grid node:"
+  },
+  "status.bearing": {
+    "ru": "магнитный азимут:",
+    "en": "mag. azimuth:"
+  },
+  "status.declination": {
+    "ru": "Склонение:",
+    "en": "Declination:"
+  },
+  "status.scale": {
+    "ru": "масштаб:",
+    "en": "scale:"
+  },
+  "status.mpp": {
+    "ru": "м/пикс",
+    "en": "m/px"
+  },
+  "status.layer": {
+    "ru": "слой:",
+    "en": "layer:"
+  },
+  "status.cache": {
+    "ru": "кэш",
+    "en": "cache"
+  },
+  "status.pending": {
+    "ru": "в очереди",
+    "en": "queued"
+  },
+  "status.tracks": {
+    "ru": "треков:",
+    "en": "tracks:"
+  },
+  "status.waypoints": {
+    "ru": "точек:",
+    "en": "waypoints:"
+  },
+  "status.selected": {
+    "ru": "выделено",
+    "en": "selected"
+  },
+  "status.m": {
+    "ru": "м",
+    "en": "m"
+  },
+  "status.km": {
+    "ru": "км",
+    "en": "km"
+  },
+  "status.elevation": {
+    "ru": "Высота: {height} м",
+    "en": "Elevation: {height} m"
+  },
+  "status.unavailable": {
+    "ru": "Высота: —",
+    "en": "Elevation: —"
+  }
+}

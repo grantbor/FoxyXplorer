@@ -2,9 +2,42 @@
 //! the committed session, exports and recovery snapshots keep the original.
 use std::sync::Arc;
 use foxy_core::{domain::{AreaKind, FileSource, FillType, LineStyle, PolyType, Track, TrackProps}, properties::{self, TrackPropertyEdit}};
-use crate::DesktopWindow;
+use crate::{DesktopWaypointSwatch, TrackPropertiesWindow};
 
 pub(crate) const CALLSIGNS: [&str; 8] = ["Lisa", "Veter", "Kinolog", "BPLA", "Bort", "Zadacha", "Avtonom", "Pegas"];
+
+const BASIC_COLORS: [[u8; 3]; 9] = [
+    [255, 0, 0], [0, 0, 255], [0, 128, 0], [255, 255, 255], [0, 255, 255],
+    [255, 255, 0], [255, 0, 255], [0, 255, 0], [0, 0, 0],
+];
+
+// Reuse the two-field Slint swatch model and the existing HEX edit path.
+// Model construction happens once, not on each edit or palette expansion.
+pub(crate) fn property_swatches(colors: &[[u8; 3]]) -> Vec<DesktopWaypointSwatch> {
+    colors.iter().map(|&[r, g, b]| DesktopWaypointSwatch {
+        shade: slint::Color::from_rgb_u8(r, g, b),
+        code: format!("#{r:02X}{g:02X}{b:02X}").into(),
+    }).collect()
+}
+
+fn basic_colors(bytes: &[u8]) -> [[u8; 3]; 9] {
+    serde_json::from_slice(bytes).unwrap_or(BASIC_COLORS)
+}
+
+pub(crate) fn install_track_palettes(ui: &TrackPropertiesWindow) {
+    use foxy_core::track_style::EXTENDED_TRACK_PALETTE;
+    use slint::VecModel;
+    use std::rc::Rc;
+    let colors = track_colors();
+    ui.set_track_basic_colors(Rc::new(VecModel::from(property_swatches(&colors))).into());
+    ui.set_track_more_colors(Rc::new(VecModel::from(property_swatches(&EXTENDED_TRACK_PALETTE))).into());
+}
+
+pub(crate) fn track_colors() -> [[u8; 3]; 9] {
+    dirs::config_dir()
+        .and_then(|dir| std::fs::read(dir.join("foxy").join("palette.json")).ok())
+        .map_or(BASIC_COLORS, |bytes| basic_colors(&bytes))
+}
 
 pub(crate) struct TrackEdit {
     original: Arc<Track>,
@@ -89,7 +122,7 @@ impl TrackEdit {
         true
     }
 
-    pub(crate) fn publish(&self, ui: &DesktopWindow, edited_width: Option<&str>) {
+    pub(crate) fn publish(&self, ui: &TrackPropertiesWindow, edited_width: Option<&str>) {
         let p = &self.draft;
         ui.set_prop_name(p.description.as_str().into());
         ui.set_prop_date(p.date_str.as_str().into());
@@ -123,12 +156,14 @@ impl TrackEdit {
         ui.set_prop_color(slint::Color::from_rgb_u8(r,g,b));
         ui.set_prop_hex(format!("#{r:02X}{g:02X}{b:02X}").into());
         ui.set_prop_readonly(self.readonly());
-        publish_source(ui, &self.original.source);
+        let (name, path) = source_display(&self.original.source);
+        ui.set_prop_source_name(name.into());
+        ui.set_prop_source(path.into());
     }
 }
 
 /// The field shows only the filename; the tooltip shows the stored path.
-fn source_display(source: &FileSource) -> (String, String) {
+pub(crate) fn source_display(source: &FileSource) -> (String, String) {
     match source {
         FileSource::File { path, .. } | FileSource::Synced { path } => (
             path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
@@ -136,12 +171,6 @@ fn source_display(source: &FileSource) -> (String, String) {
         ),
         FileSource::New => (String::new(), String::new()),
     }
-}
-
-pub(crate) fn publish_source(ui: &DesktopWindow, source: &FileSource) {
-    let (name, path) = source_display(source);
-    ui.set_prop_source_name(name.into());
-    ui.set_prop_source(path.into());
 }
 
 pub(crate) fn parse_rgb(text: &str) -> Option<[u8; 3]> {
@@ -202,6 +231,52 @@ mod tests {
             props: TrackProps { description: "ordinary".into(), ..Default::default() }, area: None,
             needs_simplification: false, cached_points: 0, cached_distance_m: 0.0 })
     }
+    #[test]
+    fn track_palette_preserves_order_hex_and_custom_defaults() {
+        use foxy_core::track_style::EXTENDED_TRACK_PALETTE;
+        let mut custom = BASIC_COLORS;
+        custom[0] = [1, 2, 15];
+        assert_eq!(basic_colors(&serde_json::to_vec(&custom).unwrap()), custom);
+        assert_eq!(basic_colors(b"[]"), BASIC_COLORS);
+        assert_eq!(basic_colors(b"malformed"), BASIC_COLORS);
+        assert_eq!(property_swatches(&custom)[0].code.as_str(), "#01020F");
+        let extended = property_swatches(&EXTENDED_TRACK_PALETTE);
+        assert_eq!(extended.len(), 6 * 10);
+        for (swatch, rgb) in extended.iter().zip(EXTENDED_TRACK_PALETTE) {
+            assert_eq!(parse_rgb(swatch.code.as_str()), Some(rgb));
+        }
+    }
+
+    #[test]
+    fn track_palette_separates_line_and_fill_and_cancel_discards_preview() {
+        use foxy_core::track_style::EXTENDED_TRACK_PALETTE;
+        let source = track();
+        let original = source.props.clone();
+        let mut edit = TrackEdit::new(source.clone());
+        let colors = property_swatches(&EXTENDED_TRACK_PALETTE);
+        for (field, index) in [(7, 0usize), (12, 59)] {
+            assert!(edit.edit(input(field, colors[index].code.as_str()).unwrap()));
+        }
+        assert!(edit.edit(input(11, "1").unwrap()));
+        assert_eq!(edit.render_track().props.line_color, EXTENDED_TRACK_PALETTE[0]);
+        assert_eq!(edit.render_track().props.fill_color, EXTENDED_TRACK_PALETTE[59]);
+        assert!(edit.edit(input(11, "0").unwrap()));
+        assert!(edit.render_style().4.is_none());
+        drop(edit);
+        assert_eq!(source.props, original);
+    }
+
+    #[test]
+    fn track_palette_respects_named_line_color_without_locking_fill() {
+        let mut edit = TrackEdit::new(track());
+        assert!(edit.edit(input(0, "20261204_Veter2").unwrap()));
+        assert!(edit.edit(input(11, "1").unwrap()));
+        assert!(edit.edit(input(7, "#0000FF").unwrap()));
+        assert!(edit.edit(input(12, "#0000FF").unwrap()));
+        assert_eq!(edit.render_track().props.line_color, [255, 0, 255]);
+        assert_eq!(edit.render_track().props.fill_color, [0, 0, 255]);
+    }
+
     #[test]
     fn properties_save_commits_name_but_keeps_original_source() {
         for read_only in [false, true] {

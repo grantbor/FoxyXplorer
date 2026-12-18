@@ -3355,17 +3355,7 @@ impl App {
                 );
             }
             Message::UpdateCheckFinished(result) => {
-                self.update_check = match result {
-                    Ok(Some(tag)) => {
-                        match crate::update_check::is_newer(&tag, env!("CARGO_PKG_VERSION")) {
-                            Some(true) => crate::update_check::Status::Available(tag),
-                            Some(false) => crate::update_check::Status::UpToDate,
-                            None => crate::update_check::Status::Failed,
-                        }
-                    }
-                    Ok(None) => crate::update_check::Status::NoReleases,
-                    Err(()) => crate::update_check::Status::Failed,
-                };
+                self.update_check = crate::update_check::Status::from_result(result, env!("CARGO_PKG_VERSION"));
             }
             Message::OpenWikimapiaInfo(id, name) => {
                 if self.wikimapia.enabled && self.modal.is_none() {

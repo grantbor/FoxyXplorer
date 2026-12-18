@@ -199,8 +199,6 @@ enum Stage {
 pub(crate) struct DownloadDisplay {
     stage: Stage,
     check_ftp: bool,
-    // Both entry points reuse the same editor and credential worker.
-    settings_only: bool,
     // Process-local developer option. Never persisted, never a fallback to
     // real HTTPS, and never enables FTP without the normal checkbox.
     simulated_kit: Option<PathBuf>,
@@ -215,22 +213,7 @@ impl DownloadDisplay {
 
     pub(crate) fn open(&mut self, ui: &DesktopWindow) {
         if !matches!(self.stage, Stage::Closed) { return; }
-        self.settings_only = false;
-        ui.set_ftp_settings_only(false);
         ui.set_kit_download_input(self.simulated_kit.as_deref().map_or_else(String::new, |path| path.to_string_lossy().into_owned()).into());
-        ui.set_kit_download_check_ftp(false);
-        self.check_ftp = false;
-        self.input(ui, String::new());
-    }
-
-    /// Open the common FTP settings without starting a download, reading the
-    /// keyring, or requiring an active kit. The user explicitly opens the
-    /// profile editor if they want to inspect or edit credentials.
-    pub(crate) fn open_settings(&mut self, ui: &DesktopWindow) {
-        if !matches!(self.stage, Stage::Closed) { return; }
-        self.settings_only = true;
-        ui.set_ftp_settings_only(true);
-        ui.set_kit_download_input("".into());
         ui.set_kit_download_check_ftp(false);
         self.check_ftp = false;
         self.input(ui, String::new());
@@ -246,7 +229,7 @@ impl DownloadDisplay {
     }
 
     fn can_check(&self) -> bool {
-        !self.settings_only && matches!(self.stage, Stage::Input)
+        matches!(self.stage, Stage::Input)
     }
 
     pub(crate) fn check(&mut self, ui: &DesktopWindow) {
@@ -323,8 +306,6 @@ impl DownloadDisplay {
     pub(crate) fn close(&mut self, ui: &DesktopWindow) {
         if matches!(self.stage, Stage::Checking(..) | Stage::Downloading(_) | Stage::ProfileSaving(..) | Stage::FtpChecking(..) | Stage::FtpFetching(..)) { return; }
         self.stage = Stage::Closed;
-        self.settings_only = false;
-        ui.set_ftp_settings_only(false);
         clear_profile_fields(ui);
         clear_ftp_actions(ui);
         self.check_ftp = false;
@@ -754,15 +735,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_entry_cannot_start_a_kit_check() {
+    fn kit_check_requires_input_stage() {
         let mut display = DownloadDisplay::default();
         assert!(!display.can_check());
         display.stage = Stage::Input;
         assert!(display.can_check());
-        display.settings_only = true;
-        assert!(!display.can_check());
-        display.simulated_kit = Some(PathBuf::from("simulated-kit"));
-        assert!(!display.can_check());
         display.stage = Stage::ProfileEditing(None);
         assert!(!display.can_check());
     }

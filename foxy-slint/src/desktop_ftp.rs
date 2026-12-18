@@ -47,6 +47,17 @@ pub(crate) fn save_profile(profile: &Profile) -> Result<(), StoreError> {
     entry()?.set_password(&json).map_err(|_| StoreError::Unavailable)
 }
 
+/// Roll back the FTP edit if a second credential could not be saved.
+pub(crate) fn restore_profile(previous: Option<&Profile>) -> Result<(), StoreError> {
+    match previous {
+        Some(profile) => save_profile(profile),
+        None => match entry()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err(StoreError::Unavailable),
+        },
+    }
+}
+
 /// The stored password is never returned to a text field. A blank password
 /// keeps it only for exactly the same host, port and username.
 pub(crate) fn edited_profile(host: &str, port: &str, username: &str, password: String,

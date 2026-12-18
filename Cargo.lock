@@ -1997,6 +1997,7 @@ dependencies = [
  "tempfile",
  "tiny-skia 0.11.4",
  "tokio",
+ "toml",
  "wayland-sys",
  "x11-dl",
 ]

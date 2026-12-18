@@ -150,7 +150,7 @@ fn utm_paths(v: Viewport, view: MercatorView, english: bool) -> (String,String,V
     (normal,boundary,labels)
 }
 
-fn manual_color(index:i32) -> Option<[u8;3]> {
+pub(crate) fn manual_color(index:i32) -> Option<[u8;3]> {
     match index {
         1=>Some([255,0,0]), 2=>Some([255,255,255]), 3=>Some([255,255,0]),
         4=>Some([0,255,255]), 5=>Some([0,0,0]), _=>None,
@@ -159,6 +159,7 @@ fn manual_color(index:i32) -> Option<[u8;3]> {
 
 #[derive(Default)]
 pub(crate) struct GridDisplay {
+    pub(crate) revision: u64,
     kit: Option<PreparedGrid>,
     // Preserve original lines, including any not used by the renderer.
     kit_overlays: Option<KitOverlays>,
@@ -237,6 +238,7 @@ impl GridDisplay {
     }
 
     pub(crate) fn set_session(&mut self, embedded:Option<KitOverlays>) {
+        self.revision = self.revision.wrapping_add(1);
         self.embedded_overlays=embedded.clone();
         self.embedded=if let Some(overlays)=embedded {
             let (mut grid,mut lines,mut wiki)=(None,Vec::new(),Vec::new());
@@ -251,6 +253,7 @@ impl GridDisplay {
     }
 
     pub(crate) fn set_kit(&mut self, incoming:Option<GridData>, wiki:Vec<WikiPoint>) {
+        self.revision = self.revision.wrapping_add(1);
         self.wiki.set_kit(incoming.as_ref(),wiki);
         // If a new grid replaces the embedded one, the Wiki adapter has
         // already resolved retention against the new grid identity.
@@ -301,7 +304,10 @@ impl GridDisplay {
         let (online,name)=if ui.get_garmin_active() { (None,None) }
             else if ui.get_local_active() { (None,local.and_then(|cache| cache.grid_name(ui.get_local_index()))) }
             else { (Some(source),None) };
-        let manual=manual_color(ui.get_grid_color_index());
+        let manual = match ui.get_grid_color_index() {
+            6 => Some(crate::desktop_settings::unpack(ui.get_custom_grid())),
+            index => manual_color(index),
+        };
         let color=effective_grid_color(manual.is_some(),manual.unwrap_or([255,0,0]),online,name);
         if self.color!=Some(color) {
             self.color=Some(color);

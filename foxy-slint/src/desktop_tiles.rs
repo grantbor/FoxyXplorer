@@ -98,6 +98,10 @@ impl DesktopCache {
         self.entries.get(&id).and_then(|e| e.image.clone())
     }
 
+    pub(crate) fn cached_images(&self) -> usize {
+        self.entries.values().filter(|entry| entry.image.is_some()).count()
+    }
+
     pub fn pending(&self) -> usize { self.jobs.iter().filter(|j| !j.cancelled).count() }
 
     pub fn failed(&self) -> usize {
@@ -108,9 +112,19 @@ impl DesktopCache {
         self.online && self.source == BasemapSource::OpenTopoMap && self.pause.deadline(Instant::now()).is_some()
     }
 
+    /// Online scheduling follows the active basemap, including restoration
+    /// and transitions back from an Ozi layer or a Garmin image.
+    pub fn update_basemap(&mut self, source: BasemapSource, ids: &[TileId]) -> bool {
+        self.update(source, true, ids, false)
+    }
+
+    pub fn suspend(&mut self, source: BasemapSource) {
+        self.update(source, false, &[], false);
+    }
+
     /// Run on every timer tick, not only when the camera changes: finished
     /// tasks release slots and retry deadlines can expire at a stationary view.
-    pub fn update(&mut self, source: BasemapSource, online: bool, ids: &[TileId], refresh: bool) -> bool {
+    fn update(&mut self, source: BasemapSource, online: bool, ids: &[TileId], refresh: bool) -> bool {
         let mut changed = false;
         if source != self.source || online != self.online || refresh {
             for job in &mut self.jobs { job.cancel(); }
@@ -198,6 +212,23 @@ impl Drop for DesktopCache {
 mod tests {
     use super::*;
     use image::ImageEncoder;
+
+    #[test]
+    fn xyz_automatically_resumes_for_each_provider_after_local_maps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = DesktopCache::new(dir.path().join("primary"), dir.path().join("extra")).unwrap();
+        // Empty viewport exercises the scheduling policy without any HTTP.
+        for source in BasemapSource::MENU {
+            cache.update_basemap(source, &[]);
+            assert!(cache.online);
+            assert_eq!(cache.source, source);
+            cache.suspend(source);
+            assert!(!cache.online);
+            cache.update_basemap(source, &[]);
+            assert!(cache.online);
+            assert_eq!(cache.pending(), 0);
+        }
+    }
 
     #[test]
     fn offline_read_preserves_bytes_and_does_not_create_cache_files() {

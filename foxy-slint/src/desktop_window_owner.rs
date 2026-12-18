@@ -3,7 +3,7 @@
 //!
 //! Do not use Winit's raw parent-window attribute: it is not an XDG toplevel
 //! parent and on X11 would create an embedded child, not a resizable window.
-use crate::{DesktopWindow, TrackListWindow};
+use crate::{DesktopWindow, TrackListWindow, TrackPropertiesWindow, WaypointPropertiesWindow};
 use slint::{ComponentHandle, PlatformError, Window};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use winit::platform::wayland::WindowExtWayland;
@@ -16,7 +16,7 @@ const XDG_TOPLEVEL_SET_PARENT: u32 = 1;
 
 /// No ownership of the native objects is transferred. Both Winit windows
 /// stay borrowed throughout the call, on Slint's GUI thread.
-fn attach_native(parent: &NativeWindow, child: &NativeWindow) -> Result<&'static str, String> {
+fn attach_native(parent: &NativeWindow, child: &NativeWindow, tag: &str) -> Result<&'static str, String> {
     if parent.id() == child.id() {
         return Err("refusing to make a window its own parent".into());
     }
@@ -56,7 +56,7 @@ fn attach_native(parent: &NativeWindow, child: &NativeWindow) -> Result<&'static
                     XDG_TOPLEVEL_SET_PARENT, &mut arg);
                 let child_id = ffi_dispatch!(lib, wl_proxy_get_id, c_proxy);
                 let parent_id = ffi_dispatch!(lib, wl_proxy_get_id, p_proxy);
-                eprintln!("[tracklist-window] backend=wayland child={child_id} parent={parent_id} request=xdg_toplevel.set_parent");
+                eprintln!("[{tag}] backend=wayland child={child_id} parent={parent_id} request=xdg_toplevel.set_parent");
             }
             // The normal Winit event loop flushes the request. Request a
             // redraw as well, without running a nested Wayland roundtrip.
@@ -87,7 +87,7 @@ fn attach_native(parent: &NativeWindow, child: &NativeWindow) -> Result<&'static
                 (xlib.XFlush)(dpy);
                 if status == 0 { return Err("XSetTransientForHint failed".into()); }
             }
-            eprintln!("[tracklist-window] backend=x11 child={} parent={} request=WM_TRANSIENT_FOR", c.window, p.window);
+            eprintln!("[{tag}] backend=x11 child={} parent={} request=WM_TRANSIENT_FOR", c.window, p.window);
             Ok("x11")
         }
         _ => Err("unsupported or mixed Linux native window handles".into()),
@@ -96,33 +96,49 @@ fn attach_native(parent: &NativeWindow, child: &NativeWindow) -> Result<&'static
 
 /// None means the Winit window has not been created yet. Do not retain native
 /// pointers beyond a callback or attempt to change the backend in response.
-fn attach(parent: &Window, child: &Window) -> Option<Result<&'static str, String>> {
-    parent.with_winit_window(|p| child.with_winit_window(|c| attach_native(p, c))).flatten()
+fn attach(parent: &Window, child: &Window, tag: &str) -> Option<Result<&'static str, String>> {
+    parent.with_winit_window(|p| child.with_winit_window(|c| attach_native(p, c, tag))).flatten()
 }
 
-fn report(result: Result<&'static str, String>) {
+fn report(tag: &str, result: Result<&'static str, String>) {
     match result {
-        Ok(backend) => eprintln!("[tracklist-window] backend={backend} owner_request=sent"),
-        Err(error) => eprintln!("[tracklist-window] owner_request=failed: {error}"),
+        Ok(backend) => eprintln!("[{tag}] backend={backend} owner_request=sent"),
+        Err(error) => eprintln!("[{tag}] owner_request=failed: {error}"),
     }
 }
 
 pub(crate) fn attach_tracklist(parent: &DesktopWindow, child: &TrackListWindow) {
-    if let Some(result) = attach(parent.window(), child.window()) {
-        report(result);
+    attach_auxiliary(parent, child, "tracklist-window");
+}
+
+pub(crate) fn attach_track_properties(parent: &DesktopWindow, child: &TrackPropertiesWindow) {
+    attach_auxiliary(parent, child, "track-properties");
+}
+
+pub(crate) fn attach_waypoint_properties(parent: &DesktopWindow, child: &WaypointPropertiesWindow) {
+    attach_auxiliary(parent, child, "waypoint-properties");
+}
+
+pub(crate) fn attach_settings(parent: &DesktopWindow, child: &crate::SettingsWindow) {
+    attach_auxiliary(parent, child, "settings");
+}
+
+pub(crate) fn attach_auxiliary<C: ComponentHandle + 'static>(parent: &DesktopWindow, child: &C, tag: &'static str) {
+    if let Some(result) = attach(parent.window(), child.window(), tag) {
+        report(tag, result);
         return;
     }
     // Slint may defer native window creation until the event loop activates
     // it. Retry once on that loop with weak component handles; never keep a
-    // closed table alive and never invoke native APIs on a hidden window.
+    // closed component alive and never invoke native APIs on a hidden window.
     let parent = parent.as_weak();
     let child = child.as_weak();
     slint::Timer::single_shot(std::time::Duration::from_millis(0), move || {
         let (Some(parent), Some(child)) = (parent.upgrade(), child.upgrade()) else { return; };
         if !parent.window().is_visible() || !child.window().is_visible() { return; }
-        match attach(parent.window(), child.window()) {
-            Some(result) => report(result),
-            None => eprintln!("[tracklist-window] owner_request=failed: native windows not ready"),
+        match attach(parent.window(), child.window(), tag) {
+            Some(result) => report(tag, result),
+            None => eprintln!("[{tag}] owner_request=failed: native windows not ready"),
         }
     });
 }

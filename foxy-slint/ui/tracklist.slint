@@ -1,6 +1,7 @@
 // D6.3e.3: source selection, structural commands and shared history shortcuts.
 // ListView virtualizes rows; the Rust Model formats source data on demand.
 import { Button, ListView, Palette } from "std-widgets.slint";
+import { ListScrollBar } from "list-scrollbar.slint";
 
 export struct TrackListRow {
     number: string,
@@ -80,10 +81,13 @@ component TrackListCells inherits Rectangle {
 }
 
 export component TrackListWindow inherits Window {
+    icon: @image-url("../../foxy/assets/icon.png");
     title: "TrackList — " + root.track-name;
-    preferred-width: 1120px;
+    // Reserve room for the localized buttons, including the gap before Close.
+    property <length> content-padding: 8px;
+    min-width: max(520px, actions.preferred-width + 2 * root.content-padding);
+    preferred-width: max(1120px, self.min-width);
     preferred-height: 600px;
-    min-width: 520px;
     min-height: 320px;
     background: Palette.background;
     in property <bool> english;
@@ -193,14 +197,26 @@ export component TrackListWindow inherits Window {
         }
         VerticalLayout {
             width: parent.width; height: parent.height;
-            padding: 8px;
+            padding: root.content-padding;
             spacing: 5px;
             Text {
                 text: root.track-name;
                 font-weight: 600; font-size: 16px; color: Palette.foreground;
                 overflow: elide;
             }
-            Text { text: root.statistics; color: Palette.foreground; overflow: elide; }
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.statistics; color: Palette.foreground; overflow: elide;
+                }
+                Text {
+                    horizontal-stretch: 0;
+                    text: root.english ? "Selected: " + root.selected-count + " / " + root.rows.length
+                        : "Выбрано: " + root.selected-count + " / " + root.rows.length;
+                    color: Palette.foreground; font-size: 12px; overflow: elide; vertical-alignment: center;
+                }
+            }
             // Avoid an ordinary repeater over all source points. ListView is
             // the sole repeater of rows and uses the lazy Rust Model.
             Rectangle {
@@ -233,90 +249,88 @@ export component TrackListWindow inherits Window {
                     background: Palette.alternate-background;
                 }
             }
-            body := ListView {
+            HorizontalLayout {
                 vertical-stretch: 1;
-                horizontal-stretch: 1;
-                min-height: 60px;
-                min-width: 0px;
-                content-width: max(1024px, self.visible-width);
-                mouse-drag-pan-enabled: false;
-                for item[index] in root.rows : Rectangle {
-                    width: body.content-width; height: 24px;
-                    TrackListCells {
-                        x: 0px; y: 0px; width: parent.width; height: parent.height;
-                        data: item;
-                        dark-mode: root.dark-mode;
-                        selected: root.row-is-selected(index, root.selection-revision);
-                        active: index == root.anchor-row;
-                    }
-                    TouchArea {
-                        x: 0px; y: 0px; width: parent.width; height: parent.height;
-                        enabled: !root.interaction-blocked;
-                        property <string> pressed-revision;
-                        property <int> pressed-row: -1;
-                        property <bool> click-ctrl;
-                        property <bool> click-shift;
-                        pointer-event(event) => {
-                            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                                table-keys.focus();
-                                self.pressed-row = index;
-                                self.pressed-revision = root.model-revision;
-                                self.click-ctrl = event.modifiers.control || event.modifiers.meta;
-                                self.click-shift = event.modifiers.shift;
-                            } else if (event.kind == PointerEventKind.cancel) {
+                body := ListView {
+                    vertical-scrollbar-policy: always-off;
+                    horizontal-stretch: 1;
+                    min-height: 60px;
+                    min-width: 0px;
+                    content-width: max(1024px, self.visible-width);
+                    mouse-drag-pan-enabled: false;
+                    for item[index] in root.rows : Rectangle {
+                        width: body.content-width; height: 24px;
+                        TrackListCells {
+                            x: 0px; y: 0px; width: parent.width; height: parent.height;
+                            data: item;
+                            dark-mode: root.dark-mode;
+                            selected: root.row-is-selected(index, root.selection-revision);
+                            active: index == root.anchor-row;
+                        }
+                        TouchArea {
+                            x: 0px; y: 0px; width: parent.width; height: parent.height;
+                            enabled: !root.interaction-blocked;
+                            property <string> pressed-revision;
+                            property <int> pressed-row: -1;
+                            property <bool> click-ctrl;
+                            property <bool> click-shift;
+                            pointer-event(event) => {
+                                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                    table-keys.focus();
+                                    self.pressed-row = index;
+                                    self.pressed-revision = root.model-revision;
+                                    self.click-ctrl = event.modifiers.control || event.modifiers.meta;
+                                    self.click-shift = event.modifiers.shift;
+                                } else if (event.kind == PointerEventKind.cancel) {
+                                    self.pressed-row = -1;
+                                }
+                            }
+                            scroll-event(event) => { return reject; }
+                            clicked => {
+                                if (!root.interaction-blocked && self.pressed-row == index && self.pressed-revision == root.model-revision) {
+                                    root.row-action(self.pressed-revision, 0, index, self.click-ctrl, self.click-shift);
+                                }
                                 self.pressed-row = -1;
                             }
                         }
-                        scroll-event(event) => { return reject; }
-                        clicked => {
-                            if (!root.interaction-blocked && self.pressed-row == index && self.pressed-revision == root.model-revision) {
-                                root.row-action(self.pressed-revision, 0, index, self.click-ctrl, self.click-shift);
-                            }
-                            self.pressed-row = -1;
-                        }
                     }
+                }
+                ListScrollBar {
+                    page-size: body.visible-height;
+                    content-size: body.content-height;
+                    scroll-y <=> body.content-y;
                 }
             }
             if root.rows.length == 0 : Text {
                 text: root.english ? "No points" : "Нет точек";
                 color: Palette.foreground;
             }
-            HorizontalLayout {
-                spacing: 5px;
-                Button { text: root.english ? "Split" : "Разделить"; enabled: root.can-split;
-                    clicked => { root.edit-action(root.model-revision, 0); root.focus-table(); } }
-                Button { text: root.english ? "Stitch" : "Сшить"; enabled: root.can-stitch;
-                    clicked => { root.edit-action(root.model-revision, 1); root.focus-table(); } }
-                Button { text: root.english ? "Break" : "Разорвать"; enabled: root.can-break-links;
-                    clicked => { root.edit-action(root.model-revision, 2); root.focus-table(); } }
-                Button { text: root.english ? "Join" : "Соединить"; enabled: root.can-join-links;
-                    clicked => { root.edit-action(root.model-revision, 3); root.focus-table(); } }
+            if root.protected-track || root.edit-status != "" : Text {
+                text: root.protected-track ? (root.english ? "FoxySync: read only" : "FoxySync: только просмотр") : root.edit-status;
+                color: Palette.foreground; font-size: 12px; overflow: elide;
             }
-            HorizontalLayout {
-                spacing: 5px;
-                Button { text: root.english ? "Delete" : "Удалить"; enabled: root.can-delete-points;
-                    clicked => { root.edit-action(root.model-revision, 4); root.focus-table(); } }
-                Button { text: root.english ? "Delete and split" : "Удалить с разрывом"; enabled: root.can-delete-points;
-                    clicked => { root.edit-action(root.model-revision, 5); root.focus-table(); } }
-                Button { text: root.english ? "Outside grid" : "Вне сетки"; enabled: root.can-select-outside-grid;
-                    clicked => { root.row-action(root.model-revision, 5, -1, false, false); root.focus-table(); } }
-                Text {
-                    horizontal-stretch: 1; min-width: 0px;
-                    text: root.protected-track ? (root.english ? "FoxySync: read only" : "FoxySync: только просмотр") : root.edit-status;
-                    color: Palette.foreground; font-size: 12px; overflow: elide; vertical-alignment: center;
-                }
-            }
-            HorizontalLayout {
-                Text {
-                    horizontal-stretch: 1; min-width: 0px;
-                    text: root.english ? "Selected: " + root.selected-count + " / " + root.rows.length
-                        : "Выбрано: " + root.selected-count + " / " + root.rows.length;
-                    color: Palette.foreground; font-size: 12px; overflow: elide; vertical-alignment: center;
-                }
-                Button { text: root.english ? "Center" : "В центр";
+            actions := HorizontalLayout {
+                spacing: 8px;
+                vertical-stretch: 0;
+                Button { horizontal-stretch: 0; text: root.english ? "Center" : "В центр";
                     enabled: !root.interaction-blocked && root.selected-count > 0;
                     clicked => { root.row-action(root.model-revision, 6, -1, false, false); root.focus-table(); } }
-                Button { text: root.english ? "Close" : "Закрыть"; clicked => { root.close-table(); } }
+                Button { horizontal-stretch: 0; text: root.english ? "Split" : "Разделить"; enabled: root.can-split;
+                    clicked => { root.edit-action(root.model-revision, 0); root.focus-table(); } }
+                Button { horizontal-stretch: 0; text: root.english ? "Stitch" : "Сшить"; enabled: root.can-stitch;
+                    clicked => { root.edit-action(root.model-revision, 1); root.focus-table(); } }
+                Button { horizontal-stretch: 0; text: root.english ? "Outside grid" : "Вне сетки"; enabled: root.can-select-outside-grid;
+                    clicked => { root.row-action(root.model-revision, 5, -1, false, false); root.focus-table(); } }
+                Button { horizontal-stretch: 0; text: root.english ? "Delete" : "Удалить"; enabled: root.can-delete-points;
+                    clicked => { root.edit-action(root.model-revision, 4); root.focus-table(); } }
+                Button { horizontal-stretch: 0; text: root.english ? "Delete and split" : "Удалить с разрывом"; enabled: root.can-delete-points;
+                    clicked => { root.edit-action(root.model-revision, 5); root.focus-table(); } }
+                Button { horizontal-stretch: 0; text: root.english ? "Break" : "Разорвать"; enabled: root.can-break-links;
+                    clicked => { root.edit-action(root.model-revision, 2); root.focus-table(); } }
+                Button { horizontal-stretch: 0; text: root.english ? "Join" : "Соединить"; enabled: root.can-join-links;
+                    clicked => { root.edit-action(root.model-revision, 3); root.focus-table(); } }
+                Rectangle { min-width: 8px; preferred-width: 8px; horizontal-stretch: 1; }
+                Button { horizontal-stretch: 0; text: root.english ? "Close" : "Закрыть"; clicked => { root.close-table(); } }
             }
         }
     }

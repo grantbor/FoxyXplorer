@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use crate::track_groups::date;
 use foxy_core::domain::Track;
 use foxy_core::track_style::parse_named_track;
 
@@ -109,33 +109,9 @@ fn special(track: &Track) -> Special {
     classify(&track.props.callsign)
 }
 
-fn date(track: &Track) -> Option<NaiveDate> {
-    for name in [&track.props.description, &track.name] {
-        if let Some(day) = parse_named_track(name)
-            .and_then(|n| NaiveDate::parse_from_str(&n.date_str, "%Y-%m-%d").ok()) {
-            return Some(day);
-        }
-        // A date prefix also occurs in names outside the full callsign template.
-        if let Some(prefix) = name.trim().get(..8) {
-            if prefix.bytes().all(|b| b.is_ascii_digit()) {
-                if let Ok(day) = NaiveDate::parse_from_str(prefix, "%Y%m%d") { return Some(day); }
-            }
-        }
-    }
-    if let Ok(day) = NaiveDate::parse_from_str(&track.props.date_str, "%Y-%m-%d") {
-        return Some(day);
-    }
-    // Use the first valid recorded timestamp (UTC), not the file modification
-    // date or current date. Undated tracks retain their stored color.
-    track.segments.iter().flat_map(|s| &s.points).filter_map(|p| {
-        let time = p.time?;
-        if !time.is_finite() || time < i64::MIN as f64 || time >= i64::MAX as f64 { return None; }
-        DateTime::<Utc>::from_timestamp(time.floor() as i64, 0).map(|t| t.date_naive())
-    }).next()
-}
-
 #[cfg(test)]
 mod tests {
+    use chrono::NaiveDate;
     use super::*;
     use foxy_core::domain::{AreaKind, FileSource, TrackPoint, TrackProps, TrackSegment};
 

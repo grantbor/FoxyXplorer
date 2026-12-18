@@ -1,7 +1,11 @@
 //! Shared FoxyXplorer I/O and network services. No GUI dependency.
 
 pub mod online_tiles;
+pub mod update_check;
 pub mod calendar;
+mod grouped_list;
+pub mod track_groups;
+pub mod waypoint_groups;
 
 mod grid_geometry;
 pub mod grid_style;
@@ -63,6 +67,6 @@ pub mod ftp;
 #[cfg(feature = "foxydrop")]
 pub mod foxydrop;
 
-// FoxySync transport and file policy; optional until Slint GUI integration.
+// FoxySync transport, file policy and desktop client, shared without a GUI dependency.
 #[cfg(feature = "foxysync")]
 pub mod foxysync;

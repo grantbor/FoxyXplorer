@@ -54,9 +54,16 @@ fn select_sidebar_range<'a>(
         .filter(|(_, name)| query.matches(name))
         .map(|(id, _)| id)
         .collect();
-    let Some(end) = rows.iter().position(|&id| id == target) else { return; };
+    extend_sidebar_range(&rows, anchor, target, selected);
+}
+
+/// Range selection follows the visible order, excluding folder headers.
+pub fn extend_sidebar_range(rows: &[u64], anchor: Option<u64>, target: u64,
+    selected: &mut HashSet<u64>) -> bool {
+    let Some(end) = rows.iter().position(|&id| id == target) else { return false; };
     let start = anchor.and_then(|a| rows.iter().position(|&id| id == a)).unwrap_or(end);
     selected.extend(rows[start.min(end)..=start.max(end)].iter().copied());
+    true
 }
 
 /// Interpret a sidebar click identically in all GUI adapters. Shift takes

@@ -74,8 +74,8 @@ impl Menu {
     fn properties(&mut self, en: bool) { self.add(Command::Properties,en,"Properties","Свойства",true); }
     fn delete(&mut self, en: bool, allowed: bool) {
         self.add(Command::Delete,en,
-            if allowed { "Remove from session" } else { "Remove: FoxySync (D7)" },
-            if allowed { "Удалить из сессии" } else { "Удалить: FoxySync (D7)" },allowed);
+            if allowed { "Remove from session" } else { "FoxySync: missing source slot" },
+            if allowed { "Удалить из сессии" } else { "FoxySync: неизвестна позиция в файле" },allowed);
     }
 
     pub fn waypoint(w: &Waypoint, en: bool, removable: bool) -> Self {

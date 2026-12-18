@@ -352,11 +352,13 @@ impl SearchDisplay {
                 if !NameQuery::new(&live.waypoints_query).matches(&point.name) {
                     live.waypoints_query.clear(); ui.set_waypoints_query("".into());
                 }
+                live.unfold_waypoint(id);
             } else {
                 let track = live.tracks.iter().find(|t| t.id == id)?;
                 if !NameQuery::new(&live.tracks_query).matches(&track.name) {
                     live.tracks_query.clear(); ui.set_tracks_query("".into());
                 }
+                live.reveal_track_folder(id);
             }
             live.publish_list(ui,true); live.publish_list(ui,false); live.publish_selection();
             let model = if waypoint { ui.get_waypoints() } else { ui.get_tracks() };

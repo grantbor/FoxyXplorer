@@ -39,7 +39,6 @@ pub(crate) struct DemDisplay {
     client: reqwest::Client,
     jobs: Vec<(u64, JoinHandle<LoadResult>)>,
     view: Option<View>,
-    online: bool,
     error: Option<String>,
     ticks: Rc<VecModel<DesktopDemTick>>,
 }
@@ -57,7 +56,7 @@ impl DemDisplay {
         Ok(Self {
             state: State::default(), runtime,
             client: foxy_services::online_tiles::client(concat!(env!("CARGO_PKG_VERSION"), "-slint-dev")),
-            jobs: Vec::new(), view: None, online: false, error: None, ticks,
+            jobs: Vec::new(), view: None, error: None, ticks,
         })
     }
 
@@ -73,16 +72,14 @@ impl DemDisplay {
     /// construction or task polling in the input callback.
     pub(crate) fn observe(&mut self, ui: &DesktopWindow, v: Viewport, c: Camera, refresh: bool) {
         let enabled = ui.get_show_dem();
-        let online = ui.get_dem_online();
-        // Disabling permission must cancel any already-started HTTP work.
-        // Enabling permission preserves the original one-second deadline.
-        if self.state.enabled != enabled || (self.online && !online) || (refresh && enabled) {
+        // Match Iced: enabling the layer starts the shared cache-first
+        // scheduler. Its stationary-view delay still applies to HTTP.
+        if self.state.enabled != enabled || (refresh && enabled) {
             self.state.set_enabled(enabled);
             self.view = None;
             self.error = None;
             Self::clear(ui);
         }
-        self.online = online;
         if !enabled {
             if !ui.get_dem_status().as_str().is_empty() { ui.set_dem_status("".into()); }
             return;
@@ -121,7 +118,7 @@ impl DemDisplay {
             }
         }
         let Some(view) = self.view else { return; };
-        if let Some((generation, view, mode)) = self.state.begin_if_ready_with_network(Instant::now(), self.online) {
+        if let Some((generation, view, mode)) = self.state.begin_if_ready(Instant::now()) {
             let cancel = self.state.cancellation(generation).expect("new DEM load has cancellation");
             let client = self.client.clone();
             let task = self.runtime.spawn(async move {
@@ -151,19 +148,16 @@ impl DemDisplay {
             // Map the actual logical cursor into those rounded dimensions.
             let x = ui.get_map_mouse_x() * view.width as f32 / v.w as f32;
             let y = ui.get_map_mouse_y() * view.height as f32 / v.h as f32;
+            let en = ui.get_english();
             self.state.elevation_at(view,(x,y)).map(|h| {
-                if ui.get_english() { format!("Elevation: {h:.1} m") }
-                else { format!("Высота: {h:.1} м") }
-            }).unwrap_or_default()
+                crate::desktop_i18n::text("status.elevation", en).replace("{height}", &format!("{h:.0}"))
+            }).unwrap_or_else(|| crate::desktop_i18n::text("status.unavailable", en).to_owned())
         } else { String::new() };
         if ui.get_dem_elevation().as_str() != elevation.as_str() { ui.set_dem_elevation(elevation.into()); }
         let en = ui.get_english();
         let status = if self.state.visible(view).is_some() { String::new() }
             else if let Some(error) = self.error.as_ref() { format!("DEM: {error}") }
-            else if !self.online && self.state.awaiting_network() {
-                if en { "DEM: no cached view · enable DEM network".into() }
-                else { "DEM: нет данных в кеше · включите сеть DEM".into() }
-            } else if self.state.is_loading() {
+            else if self.state.is_loading() {
                 if en { "DEM: loading elevation…".into() } else { "DEM: загрузка высот…".into() }
             } else {
                 if en { "DEM: waiting for stationary view…".into() } else { "DEM: ожидание остановки карты…".into() }

@@ -25,7 +25,7 @@ impl ViewFlags {
     }
 }
 
-fn empty_session() -> Session {
+pub(crate) fn empty_session() -> Session {
     Session {
         version: SESSION_VERSION, last_kit: None, last_session_file: None,
         view: SessionView { cx: 0.0, cy: 0.0, scale: 1.0, active: 0,

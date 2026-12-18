@@ -79,11 +79,14 @@ Five new adapter/controller tests cover original formatting, empty sections and 
 
 ## D6.3c.1 - Linux application identity
 
-D6.3c: all 37 checklist items passed on the user's system; additional regression reported: the Wayland Alt+Tab switcher treats TrackList as a separate application. Both windows already belong to the same process and event loop, but no explicit XDG application ID was configured. On Linux the desktop entrypoint now initializes Slint's backend without overriding the renderer environment and sets the common `foxy-desktop` app ID before creating either window. `--help` remains headless. Keep the experimental ID distinct from the Iced `foxyxplorer.desktop` during coexistence; align the ID with the final Slint desktop entry at D8. No new dependencies, features, or lockfile changes. Windows/macOS initialization is unchanged.
+D8a.11 aligns the Slint desktop app ID with Iced and the packaged
+`foxyxplorer.desktop` entry. The Linux backend is selected before setting
+`foxyxplorer` and creating the first window. The binary remains
+`foxy-desktop` and the Slint development profile remains separate.
 
 This is application grouping, not a native transient/owner relationship. Wayland compositors may still enumerate individual top-level windows in a window-based switcher. Winit 0.30's raw parent window attribute does not support Wayland and would create a confined child on Windows/X11, so do not use it as an interchangeable native owner API. Keep TrackList non-modal and independently resizable. Do not mark it always-on-top, hide it, force XWayland, or require compositor-specific rules. Verify shared app ID and actual switcher grouping locally; if the symptom persists, distinguish app grouping from window-based switching and track native transient/owner integration as a separate lifecycle issue before closing D6.3f.
 
-References: Slint 1.19.1 `set_xdg_app_id` (https://docs.rs/slint/1.19.1/slint/fn.set_xdg_app_id.html); Wayland xdg-shell `set_app_id` (https://wayland.app/protocols/xdg-shell#xdg_toplevel:request:set_app_id). Diagnostic: `WAYLAND_DEBUG=client ./target/release/foxy-desktop 2>&1 | grep --line-buffered -E 'xdg_toplevel@[0-9]+\.set_(app_id|title|parent)'` while opening and reopening TrackList. Expect the same `foxy-desktop` app ID for the two top-level surfaces (different titles). The protocol trace checks identity, not compositor switcher behavior. Local Rust compilation and live Wayland verification are still required.
+References: Slint 1.19.1 `set_xdg_app_id` (https://docs.rs/slint/1.19.1/slint/fn.set_xdg_app_id.html); Wayland xdg-shell `set_app_id` (https://wayland.app/protocols/xdg-shell#xdg_toplevel:request:set_app_id). Diagnostic: `WAYLAND_DEBUG=client ./target/release/foxy-desktop 2>&1 | grep --line-buffered -E 'xdg_toplevel@[0-9]+\.set_(app_id|title|parent)'` while opening and reopening TrackList. Expect the same `foxyxplorer` app ID for the two top-level surfaces (different titles). The protocol trace checks identity, not compositor switcher behavior. Local Rust compilation and live Wayland verification are still required.
 
 ## D6.3c.2 - Linux native transient relationship
 

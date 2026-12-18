@@ -108,6 +108,19 @@ impl Drop for GarminCache {
 }
 
 impl GarminCache {
+    pub(crate) fn clear(&mut self) {
+        // Keep the worker slot until cancellation is acknowledged. Its reply
+        // must never reinstall the old reader after clearing the path.
+        if let Some(job) = &self.job { job.cancel(); }
+        self.search.clear();
+        self.pending_open = None;
+        self.requested_path = None;
+        self.map = None;
+        self.open_error.clear();
+        self.render_error.clear();
+        self.clear_frames();
+    }
+
     pub(crate) fn request_open(&mut self, path: PathBuf) {
         if let Some(job) = &self.job { job.cancel(); }
         self.search.clear();
@@ -460,6 +473,15 @@ mod tests {
         assert!(cache.index_worker.is_none());
         assert!(cache.search.ready.is_none() && !cache.search.failed());
         assert!(cache.search.begin().is_none());
+    }
+
+    #[test]
+    fn clearing_img_forgets_the_pending_path_and_search() {
+        let mut cache = GarminCache::default();
+        cache.request_open("regional.img".into());
+        cache.clear();
+        assert!(!cache.opening());
+        assert!(cache.preferred_path().is_none() && cache.search.ready.is_none());
     }
 
     #[test]

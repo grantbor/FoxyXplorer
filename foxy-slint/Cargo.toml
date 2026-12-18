@@ -26,7 +26,7 @@ foxy-core = { path = "../foxy-core" }
 foxy-render = { path = "../foxy-render" }
 grid = { path = "../grid" }
 declination = { path = "../declination" }
-foxy-services = { path = "../foxy-services", features = ["garmin-img", "dem", "wikimapia", "geodata", "kit-download", "ftp", "foxydrop"] }
+foxy-services = { path = "../foxy-services", features = ["garmin-img", "dem", "wikimapia", "geodata", "kit-download", "ftp", "foxydrop", "foxysync"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
 # Same native credential store and browser opener as the Iced client.
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
@@ -42,4 +42,5 @@ wayland-sys = { version = "=0.31.11", features = ["client", "dlopen"] }
 x11-dl = "=2.21.0"
 
 [build-dependencies]
+toml = "1"
 slint-build = "=1.19.1"

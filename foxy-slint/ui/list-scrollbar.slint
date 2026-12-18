@@ -1,0 +1,70 @@
+import { Palette } from "std-widgets.slint";
+
+// The list owns the scroll position, virtualization and wheel/touch handling.
+// Keep this lane outside the viewport even when the entire model fits.
+export component ListScrollBar inherits Rectangle {
+    in property <length> page-size;
+    in property <length> content-size;
+    in-out property <length> scroll-y;
+    callback scrolled();
+    width: 16px;
+    vertical-stretch: 1;
+    property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    property <length> limit: max(0px, root.content-size - root.page-size);
+    property <length> rail: min(root.height, root.page-size);
+    // Short lists in a small panel still need room to move the handle.
+    property <length> thumb-size: max(min(24px, root.rail / 2),
+        root.rail * min(1, root.page-size / max(1px, root.content-size)));
+    property <length> travel: max(0px, root.rail - root.thumb-size);
+    property <length> thumb-top: root.limit > 0px
+        ? root.travel * (max(0px, min(-root.scroll-y, root.limit)) / root.limit) : 0px;
+
+    function seek(position: length) {
+        root.scroll-y = max(-root.limit, min(position, 0px));
+        root.scrolled();
+    }
+
+    Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.rail;
+        visible: root.limit > 0px && root.rail > 0px;
+        Rectangle {
+            x: 3px; y: 0px; width: root.width - 6px; height: root.rail;
+            border-radius: 5px;
+            background: root.dark ? #36383c : #e1e4e9;
+        }
+        Rectangle {
+            x: 3px; y: root.thumb-top; width: root.width - 6px; height: root.thumb-size;
+            border-radius: 5px;
+            background: bar-touch.dragging ? (root.dark ? #aed6ff : #175495)
+                : bar-touch.has-hover ? (root.dark ? #d1d8e2 : #454f60)
+                : (root.dark ? #9ea9b7 : #687487);
+        }
+        bar-touch := TouchArea {
+            property <bool> dragging;
+            property <length> grab;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                    if (self.mouse-y < root.thumb-top) {
+                        root.seek(root.scroll-y + root.page-size);
+                    } else if (self.mouse-y >= root.thumb-top + root.thumb-size) {
+                        root.seek(root.scroll-y - root.page-size);
+                    } else {
+                        self.grab = self.mouse-y - root.thumb-top;
+                        self.dragging = true;
+                    }
+                } else if (event.kind == PointerEventKind.cancel || event.kind == PointerEventKind.up) {
+                    self.dragging = false;
+                }
+            }
+            moved => {
+                if (self.dragging && self.pressed && root.travel > 0px) {
+                    root.seek(-root.limit * ((self.mouse-y - self.grab) / root.travel));
+                }
+            }
+            scroll-event(event) => {
+                root.seek(root.scroll-y + event.delta-y);
+                return accept;
+            }
+        }
+    }
+}

@@ -2,7 +2,7 @@
 use std::{rc::Rc, sync::Arc};
 use foxy_core::{coordinates::{format_decimal_pair, parse_search_coords}, domain::{FileSource, Waypoint}, properties::{self, WaypointPropertyEdit as Edit}, waypoint_categories};
 use slint::{SharedString, VecModel};
-use crate::{DesktopWindow, DesktopWaypointSwatch, desktop_properties::{parse_rgb, publish_source}};
+use crate::{WaypointPropertiesWindow, desktop_properties::{parse_rgb, property_swatches, source_display}};
 
 pub(crate) struct WaypointEdit {
     original: Arc<Waypoint>,
@@ -15,6 +15,20 @@ pub(crate) struct WaypointEdit {
 
 fn color(rgb: [u8; 3]) -> slint::Color { slint::Color::from_rgb_u8(rgb[0], rgb[1], rgb[2]) }
 fn hex([r,g,b]: [u8; 3]) -> SharedString { format!("#{r:02X}{g:02X}{b:02X}").into() }
+
+fn basic_colors() -> Vec<[u8; 3]> {
+    let mut colors = waypoint_categories::background_colors();
+    if !colors.contains(&[0, 0, 0]) { colors.push([0, 0, 0]); }
+    colors
+}
+
+pub(crate) fn install_palettes(ui: &WaypointPropertiesWindow) {
+    use foxy_core::track_style::EXTENDED_TRACK_PALETTE;
+    let text_colors = [[0, 0, 0], [255, 255, 255]];
+    ui.set_wprop_text_palette(Rc::new(VecModel::from(property_swatches(&text_colors))).into());
+    ui.set_wprop_palette(Rc::new(VecModel::from(property_swatches(&basic_colors()))).into());
+    ui.set_wprop_more_colors(Rc::new(VecModel::from(property_swatches(&EXTENDED_TRACK_PALETTE))).into());
+}
 
 impl WaypointEdit {
     pub(crate) fn new(original: Arc<Waypoint>, declination: f64) -> Self {
@@ -116,11 +130,13 @@ impl WaypointEdit {
         *current = self.preview;
         true
     }
-    pub(crate) fn publish(&self, ui: &DesktopWindow) {
+    pub(crate) fn publish(&self, ui: &WaypointPropertiesWindow) {
         let w = &self.preview;
         ui.set_prop_readonly(self.readonly());
         ui.set_wprop_new(self.is_new);
-        publish_source(ui, &w.source);
+        let (name, path) = source_display(&w.source);
+        ui.set_prop_source_name(name.into());
+        ui.set_prop_source(path.into());
         ui.set_wprop_name(w.name.as_str().into());
         ui.set_wprop_description(w.description.as_deref().unwrap_or("").into());
         ui.set_wprop_coordinates(format_decimal_pair(w.lat, w.lon).into());
@@ -133,21 +149,18 @@ impl WaypointEdit {
         let index = w.category_code.as_ref().map_or(0, |code| categories.iter().position(|c| &c.code == code).map_or(-1, |i| i as i32 + 1));
         ui.set_wprop_category_index(index);
         ui.set_wprop_unknown_category(if index == -1 { w.category_code.as_deref().unwrap_or("").into() } else { "".into() });
-        let mut colors = waypoint_categories::background_colors();
-        if !colors.contains(&[0,0,0]) { colors.push([0,0,0]); }
-        ui.set_wprop_palette(Rc::new(VecModel::from(colors.into_iter().map(|rgb| DesktopWaypointSwatch { shade: color(rgb), code: hex(rgb) }).collect::<Vec<_>>())).into());
         ui.set_wprop_bg_hex(hex(w.bg_color));
         self.publish_colors(ui);
         self.publish_error(ui);
     }
-    pub(crate) fn publish_elevation(&self, ui: &DesktopWindow) {
+    pub(crate) fn publish_elevation(&self, ui: &WaypointPropertiesWindow) {
         ui.set_wprop_elevation(self.preview.ele.map(|v| v.to_string()).unwrap_or_default().into());
     }
-    pub(crate) fn publish_colors(&self, ui: &DesktopWindow) {
+    pub(crate) fn publish_colors(&self, ui: &WaypointPropertiesWindow) {
         ui.set_wprop_bg(color(self.preview.bg_color));
         ui.set_wprop_text_color(color(self.preview.text_color));
     }
-    pub(crate) fn publish_category(&self, ui: &DesktopWindow) {
+    pub(crate) fn publish_category(&self, ui: &WaypointPropertiesWindow) {
         ui.set_wprop_unknown_category("".into());
         if self.preview.category_code.as_ref().and_then(|code| waypoint_categories::all().iter().find(|c| &c.code == code)).is_some_and(|c| c.color.is_some()) {
             ui.set_wprop_bg_hex(hex(self.preview.bg_color));
@@ -155,7 +168,7 @@ impl WaypointEdit {
         self.publish_colors(ui);
         self.publish_error(ui);
     }
-    pub(crate) fn publish_error(&self, ui: &DesktopWindow) {
+    pub(crate) fn publish_error(&self, ui: &WaypointPropertiesWindow) {
         ui.set_prop_error(if self.valid() { "" } else if ui.get_english() { "Invalid value; correct it or cancel." } else { "Недопустимое значение; исправьте его или отмените изменения." }.into());
     }
 }
@@ -169,6 +182,43 @@ mod tests {
             visible: true, source: FileSource::New, text_color: [0,0,0], bg_color: [0,255,255],
             category_code: Some("unknown".into()), azimuth: Some(45), timezone_id: Some("Europe/Moscow".into()), utc_offset_minutes: Some(180) })
     }
+    #[test]
+    fn waypoint_palette_uses_categories_and_shared_extended_colors() {
+        use foxy_core::track_style::EXTENDED_TRACK_PALETTE;
+        let basic = basic_colors();
+        assert_eq!(basic.len(), 9);
+        assert!(basic.starts_with(&waypoint_categories::background_colors()));
+        assert_eq!(basic.last(), Some(&[0, 0, 0]));
+        let original = waypoint();
+        let mut edit = WaypointEdit::new(original.clone(), 0.0);
+        assert!(edit.edit(7, "#FFFFFF"));
+        assert!(!edit.edit(6, "#FF"));
+        assert!(!edit.valid());
+        for swatch in property_swatches(&EXTENDED_TRACK_PALETTE) {
+            assert!(edit.edit(6, swatch.code.as_str()));
+            assert!(edit.valid());
+            assert_eq!(edit.render_waypoint().bg_color, parse_rgb(swatch.code.as_str()).unwrap());
+            assert_eq!(edit.render_waypoint().text_color, [255, 255, 255]);
+            assert_eq!(edit.render_waypoint().category_code, original.category_code);
+        }
+        drop(edit);
+        assert_eq!(original.bg_color, [0, 255, 255]);
+        assert_eq!(original.text_color, [0, 0, 0]);
+    }
+
+    #[test]
+    fn new_point_keeps_invalid_coordinates_until_corrected_even_after_color_change() {
+        let mut edit = WaypointEdit::new_draft(waypoint(), 0.0);
+        assert!(!edit.edit_coordinates("A1 120", None));
+        assert!(edit.edit(6, "#FEA305"));
+        assert!(!edit.valid());
+        assert!(edit.edit_coordinates("55.003099 82.948240", None));
+        assert!(edit.valid());
+        let created = edit.into_new().unwrap();
+        assert_eq!(created.bg_color, [254, 163, 5]);
+        assert_eq!(created.ele, None);
+    }
+
     #[test]
     fn isolated_preview_and_commit_preserve_other_metadata() {
         let mut points = vec![waypoint()];
