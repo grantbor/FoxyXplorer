@@ -2826,8 +2826,18 @@ export component DesktopWindow inherits Window {
                     property <float> dx: self.mouse-x / 1px - self.start-x;
                     property <float> dy: self.mouse-y / 1px - self.start-y;
                     property <bool> beyond-threshold: self.dx * self.dx + self.dy * self.dy > 9;
-                    mouse-cursor: (self.gesture == 1 || self.gesture == 10 || self.gesture == 11) ? MouseCursor.grabbing : MouseCursor.default;
+                    property <bool> grabbing: self.gesture == 1 || self.gesture == 10 || self.gesture == 11;
+                    property <bool> cursor-allowed: root.map-tools-allowed && !root.map-context-open
+                        && !root.search-open && self.has-hover && self.inside-map;
+                    property <int> cursor-tool: self.cursor-allowed && root.map-tool >= 1 && root.map-tool <= 8
+                        && !root.space-pan && !self.grabbing ? root.map-tool : 0;
+                    mouse-cursor: self.grabbing ? MouseCursor.grabbing
+                        : self.cursor-tool != 0 ? MouseCursor.none : MouseCursor.default;
+                    // Slint samples the system cursor before dispatching each pointer event.
+                    // Keep the overlay in step with it across Space and drag transitions.
+                    property <int> pointer-tool;
                     pointer-event(event) => {
+                        self.pointer-tool = self.cursor-tool;
                         if (event.kind == PointerEventKind.cancel) {
                             root.cancel-map-gesture(); root.space-pan = false;
                         } else if (event.kind == PointerEventKind.down) {
@@ -2971,6 +2981,7 @@ export component DesktopWindow inherits Window {
                         }
                     }
                     scroll-event(event) => {
+                        self.pointer-tool = self.cursor-tool;
                         if (root.map-input-allowed) {
                             if (self.gesture != 1 && self.gesture != 9) { root.cancel-map-gesture(); }
                             root.zoom-at(self.mouse-x / 1px, self.mouse-y / 1px, event.delta-y / 1px);
@@ -2987,6 +2998,28 @@ export component DesktopWindow inherits Window {
                     Rectangle { x: 0px; y: 22.5px; width: 48px; height: 3px; background: white; }
                     Rectangle { x: 23.25px; y: 0px; width: 1.5px; height: 48px; background: #ff3333; }
                     Rectangle { x: 0px; y: 23.25px; width: 48px; height: 1.5px; background: #ff3333; }
+                }
+                // Pointer and hotspot share map-local logical pixels, including at fractional DPI.
+                // This image accepts no input. Only its origin moves, never the map coordinates.
+                map-cursor := Image {
+                    visible: map-touch.cursor-allowed && map-touch.pointer-tool != 0;
+                    property <int> tool: map-touch.cursor-tool != 0 ? map-touch.cursor-tool : map-touch.pointer-tool;
+                    width: 28px; height: 28px;
+                    property <bool> edit: self.tool == 2 || self.tool == 8;
+                    property <bool> centered: self.tool == 3 || self.tool == 6 || self.tool == 7;
+                    property <length> hotspot-x: self.centered ? 14px : self.edit ? 5px : 4px;
+                    property <length> hotspot-y: self.tool == 5 ? 24px : self.hotspot-x;
+                    x: map-touch.mouse-x - self.hotspot-x;
+                    y: map-touch.mouse-y - self.hotspot-y;
+                    source: {
+                        if (self.tool == 1) { return @image-url("icons/cursors/mouse-pointer.svg"); }
+                        if (self.edit) { return @image-url("icons/cursors/mouse-pointer-2.svg"); }
+                        if (self.tool == 3) { return @image-url("icons/cursors/circle-plus.svg"); }
+                        if (self.tool == 4) { return @image-url("icons/cursors/pen-tool.svg"); }
+                        if (self.tool == 5) { return @image-url("icons/cursors/pencil.svg"); }
+                        if (self.tool == 6) { return @image-url("icons/cursors/radius.svg"); }
+                        return @image-url("icons/cursors/pentagon.svg");
+                    }
                 }
                 // Paint the tool buttons after map input and markers, below
                 // search results and place details. No full-height input shield.

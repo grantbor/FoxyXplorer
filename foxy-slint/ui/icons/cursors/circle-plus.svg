@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="28" height="28" viewBox="-2 -2 28 28"
+     fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <defs>
+    <g id="glyph">
+      <circle cx="12" cy="12" r="10" />
+      <path d="M8 12h8" />
+      <path d="M12 8v8" />
+    </g>
+  </defs>
+  <use xlink:href="#glyph" stroke="#fff" stroke-width="6"/>
+  <use xlink:href="#glyph" stroke="#000" stroke-width="2"/>
+</svg>
