@@ -3,10 +3,21 @@
 set -euo pipefail
 version=${1:?version}
 work=$(mktemp -d)
+# macOS may resolve /var to /private/var when attaching an image.
+work=$(cd "$work" && pwd -P)
 mount="$work/mounted"
+attached=false
 cleanup() {
-    if mount | grep -Fq " on $mount "; then hdiutil detach "$mount" || return; fi
-    rm -rf "$work"
+    local status=$?
+    if [[ $attached == true ]] && ! hdiutil detach "$mount"; then
+        echo "DMG detach failed. Temporary directory retained: $work" >&2
+        exit 1
+    fi
+    # Never recursively remove the mount point, even after a partial attach.
+    rm -rf "$work/volume" "$work/icon.iconset"
+    if [[ -d "$mount" ]]; then rmdir "$mount"; fi
+    rmdir "$work"
+    exit "$status"
 }
 trap cleanup EXIT
 app="$work/volume/FoxyXplorer.app"
@@ -45,11 +56,11 @@ dmg="$PWD/dist/FoxyXplorer-$version-universal.dmg"
 hdiutil create -quiet -volname FoxyXplorer -srcfolder "$work/volume" -format UDZO "$dmg"
 hdiutil verify "$dmg"
 hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+attached=true
 installed="$mount/FoxyXplorer.app"
 codesign --verify --strict --verbose "$installed"
-lipo -verify_arch arm64 x86_64 "$installed/Contents/MacOS/foxyxplorer"
+lipo "$installed/Contents/MacOS/foxyxplorer" -verify_arch arm64 x86_64
 test "$(plutil -extract CFBundleIdentifier raw "$installed/Contents/Info.plist")" = org.grantbor.foxyxplorer
 test "$(plutil -extract CFBundleShortVersionString raw "$installed/Contents/Info.plist")" = "$version"
 test -s "$installed/Contents/Resources/foxyxplorer.icns"
 python3 packaging/desktop/candidate.py smoke "$installed/Contents/MacOS/foxyxplorer"
-hdiutil detach "$mount"
