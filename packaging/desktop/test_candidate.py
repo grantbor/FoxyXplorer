@@ -27,6 +27,41 @@ class Packages(unittest.TestCase):
         self.assertEqual(len(self.verify()), 4)
         self.assertEqual(c.selection("linux,arch"), ["linux", "arch"])
 
+    def test_single_flat_package(self):
+        for p in c.PLATFORMS:
+            with self.subTest(platform=p):
+                folder = self.folder / ("desktop-" + p)
+                records = c.verify(folder, [p], self.source)
+                self.assertEqual([r["platform"] for r in records], [p])
+
+    def test_single_nested_and_multiple_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            selected = []
+            for p in ("macos", "linux"):
+                name = "desktop-" + p
+                (self.folder / name).rename(folder / name)
+                selected.append(p)
+                records = c.verify(folder, selected, self.source)
+                self.assertEqual([r["platform"] for r in records], selected)
+
+    def test_flat_package_must_match_selection(self):
+        folder = self.folder / "desktop-macos"
+        for platforms in (["linux"], ["macos", "linux"], c.selection("all")):
+            with self.subTest(platforms=platforms), self.assertRaises(ValueError):
+                c.verify(folder, platforms, self.source)
+
+    def test_flat_package_still_checks_contents(self):
+        folder = self.folder / "desktop-macos"
+        extra = folder / "desktop-arch"
+        extra.mkdir()
+        with self.assertRaises(ValueError):
+            c.verify(folder, ["macos"], self.source)
+        extra.rmdir()
+        (folder / c.PLATFORMS["macos"][2]).write_bytes(b"corrupted")
+        with self.assertRaises(ValueError):
+            c.verify(folder, ["macos"], self.source)
+
     def test_wrong_identity(self):
         for key in self.source:
             with self.subTest(key=key), self.assertRaises(ValueError):

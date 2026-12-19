@@ -107,15 +107,24 @@ def record(platform):
 
 
 def verify(folder, platforms, common):
-    require({d.name for d in folder.iterdir()} == {"desktop-" + p for p in platforms},
-            "Unexpected or missing platform")
+    # download-artifact v8 extracts a single match directly into the destination.
+    # Multiple matches have separate desktop-<platform> directories.
+    entries = {item.name for item in folder.iterdir()}
+    flat = len(platforms) == 1 and "manifest.json" in entries
+    if not flat:
+        expected_dirs = {"desktop-" + p for p in platforms}
+        require(entries == expected_dirs,
+                f"Expected platform folders {sorted(expected_dirs)}, found {sorted(entries)}")
     result = []
     for p in platforms:
-        directory = folder / ("desktop-" + p)
+        directory = folder if flat else folder / ("desktop-" + p)
         runner, arch, name = PLATFORMS[p]
-        require({f.name for f in directory.iterdir()} == {"manifest.json", name},
-                f"Unexpected files for {p}")
-        data = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        require(directory.is_dir() and not directory.is_symlink(), f"Bad directory: {directory}")
+        files = {f.name for f in directory.iterdir()}
+        require(files == {"manifest.json", name}, f"Unexpected files for {p}: {sorted(files)}")
+        manifest = directory / "manifest.json"
+        require(manifest.is_file() and not manifest.is_symlink(), f"Bad manifest: {manifest}")
+        data = json.loads(manifest.read_text(encoding="utf-8"))
         expected = dict(**common, platform=p, runner=runner, arch=arch, **file_info(directory / name))
         require(all(data.get(k) == v for k, v in expected.items()), f"Identity or checksum mismatch: {p}")
         require(data["rustc"].startswith("rustc " + common["toolchain"] + " ") and
