@@ -109,7 +109,7 @@ fn make_rows(results: &Results, revision: u64, english: bool, ready: Option<&Rea
         let detail = if hit.target().is_some() { if english { "Coordinates" } else { "Координаты" } }
             else if english { "Coordinates · outside map" } else { "Координаты · вне карты" };
         return vec![DesktopSearchRow { title: hit.label().into(), detail: detail.into(),
-            distance, distance_light, distance_dark, description: "".into(), symbol: "⊕".into(),
+            distance, distance_light, distance_dark, description: "".into(), category: "coordinates".into(),
             revision: revision.as_str().into(), row: 0, member: "".into(), expandable: false, expanded: false, navigable: hit.target().is_some(), can_fit: false }];
     }
     let mut rows: Vec<_> = results.session_rows.iter().enumerate().map(|(i, hit)| {
@@ -117,9 +117,14 @@ fn make_rows(results: &Results, revision: u64, english: bool, ready: Option<&Rea
         if !hit.visible { detail.push_str(if english { " · hidden" } else { " · скрыт" }); }
         if hit.target.is_none() { detail.push_str(if english { " · no position" } else { " · нет координат" }); }
         let (distance, distance_light, distance_dark) = distance_fields(hit.distance_metres, english);
-        let symbol = match hit.kind { Kind::Waypoint => "•", Kind::Track => "∿", Kind::Circle => "○", Kind::Polygon => "◇" };
+        let category = match hit.kind {
+            Kind::Waypoint => "waypoint",
+            Kind::Track => "track",
+            Kind::Circle => "circle",
+            Kind::Polygon => "polygon",
+        };
         DesktopSearchRow { title: hit.name.as_str().into(), detail: detail.into(),
-            distance, distance_light, distance_dark, symbol: symbol.into(),
+            distance, distance_light, distance_dark, category: category.into(),
             description: hit.description.as_deref().unwrap_or("").into(),
             revision: revision.as_str().into(), row: i as i32, member: "".into(), expandable: false, expanded: false, navigable: hit.target.is_some(), can_fit: hit.can_fit() }
     }).collect();
@@ -130,8 +135,9 @@ fn make_rows(results: &Results, revision: u64, english: bool, ready: Option<&Rea
         let Some(entry) = index.entries().get(result.group.representative) else { continue; };
         let Some(name) = index.names().get(entry.name_id as usize) else { continue; };
         let shape = matches!(entry.kind, ImgKind::Line | ImgKind::Polygon);
+        let category = entry.object_class(results.family).id();
         let mut detail = if result.collection { if english { "Culverts" } else { "Водопропускные сооружения" } }
-            else { class_label(entry.object_class(results.family).id(), english) }.to_owned();
+            else { class_label(category, english) }.to_owned();
         let (distance, distance_light, distance_dark) = distance_fields(result.navigation.distance_metres, english);
         if shape && !result.collection && !distance.as_str().is_empty() { detail.push_str(if english { " · to anchor" } else { " · до метки" }); }
         if result.navigation.visibility == ImgVisibility::Visible { detail.push_str(if english { " · in view" } else { " · на экране" }); }
@@ -140,20 +146,20 @@ fn make_rows(results: &Results, revision: u64, english: bool, ready: Option<&Rea
         let can_fit = !result.collection && (w < e || s < n) && result.group.members.iter().any(|&id|
             index.entries().get(id).is_some_and(|entry| matches!(entry.kind, ImgKind::Line | ImgKind::Polygon)));
         let is_expanded = result.collection && expanded == Some(row as usize);
-        let symbol = if result.collection { "≡" } else { match entry.kind { ImgKind::Line => "∿", ImgKind::Polygon => "◇", _ => "•" } };
         rows.push(DesktopSearchRow { title: name.text.as_str().into(), detail: detail.into(),
-            distance, distance_light, distance_dark, description: "".into(), symbol: symbol.into(),
+            distance, distance_light, distance_dark, description: "".into(), category: category.into(),
             revision: revision.as_str().into(), row, member: "".into(), expandable: result.collection,
             expanded: is_expanded, navigable: true, can_fit });
         if is_expanded {
             for &id in &result.group.members {
                 let Some(entry) = index.entries().get(id) else { continue; };
                 let Some(name) = index.names().get(entry.name_id as usize) else { continue; };
-                let detail = format!("{} · {:.6}, {:.6}", class_label(entry.object_class(results.family).id(), english),
+                let category = entry.object_class(results.family).id();
+                let detail = format!("{} · {:.6}, {:.6}", class_label(category, english),
                     entry.position.latitude(), entry.position.longitude());
                 rows.push(DesktopSearchRow { title: name.text.as_str().into(), detail: detail.into(),
                     distance: "".into(), distance_light: slint::Color::default(), distance_dark: slint::Color::default(),
-                    description: "".into(), symbol: "↳".into(),
+                    description: "".into(), category: category.into(),
                     revision: revision.as_str().into(), row, member: id.to_string().into(), expandable: false,
                     expanded: false, navigable: true, can_fit: false });
             }
@@ -404,6 +410,7 @@ mod tests {
         let hit = CoordinateHit::from_query("55.511944444444445 82.9038888888889",None,0.,(0.,0.)).unwrap();
         let rows = make_rows(&Results::for_coordinate(hit), u64::MAX, false, None, None);
         assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].category.as_str(), "coordinates");
         assert_eq!(rows[0].title.as_str(), "55.511944  82.903889");
         assert_eq!(rows[0].revision.as_str(), u64::MAX.to_string().as_str());
         assert!(rows[0].navigable && !rows[0].can_fit);

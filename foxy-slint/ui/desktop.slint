@@ -106,7 +106,7 @@ export struct DesktopSearchRow {
     distance-light: color,
     distance-dark: color,
     description: string,
-    symbol: string,
+    category: string,
     revision: string,
     row: int,
     member: string,
@@ -114,6 +114,47 @@ export struct DesktopSearchRow {
     expanded: bool,
     navigable: bool,
     can-fit: bool,
+}
+
+// The category is a session kind or Garmin ObjectClass::id(), independent of the UI language.
+component SearchCategoryIcon inherits Image {
+    in property <string> category;
+    source: {
+        if (root.category == "waypoint") { return @image-url("icons/layout-grid-circles.svg"); }
+        if (root.category == "track") { return @image-url("icons/audio-waveform.svg"); }
+        if (root.category == "circle") { return @image-url("icons/radius.svg"); }
+        if (root.category == "polygon") { return @image-url("icons/pentagon.svg"); }
+        if (root.category == "settlement" || root.category == "neighbourhood") { return @image-url("icons/house.svg"); }
+        if (root.category == "road") { return @image-url("icons/route.svg"); }
+        if (root.category == "trail") { return @image-url("icons/footprints.svg"); }
+        if (root.category == "watercourse" || root.category == "waterbody" || root.category == "wetland") {
+            return @image-url("icons/waves-horizontal.svg");
+        }
+        if (root.category == "water_feature" || root.category == "spring" || root.category == "drinking_water") {
+            return @image-url("icons/droplet.svg");
+        }
+        if (root.category == "railway" || root.category == "railway_station"
+            || root.category == "metro_station" || root.category == "metro_entrance") {
+            return @image-url("icons/train-front.svg");
+        }
+        if (root.category == "transit_stop" || root.category == "transport") { return @image-url("icons/bus.svg"); }
+        if (root.category == "airport") { return @image-url("icons/plane.svg"); }
+        if (root.category == "ferry") { return @image-url("icons/ship.svg"); }
+        if (root.category == "forest" || root.category == "park") { return @image-url("icons/trees.svg"); }
+        if (root.category == "locality" || root.category == "terrain") { return @image-url("icons/mountain.svg"); }
+        if (root.category == "bridge" || root.category == "infrastructure") { return @image-url("icons/construction.svg"); }
+        if (root.category == "culvert" || root.category == "pipeline") { return @image-url("icons/wrench.svg"); }
+        if (root.category == "power_line") { return @image-url("icons/zap.svg"); }
+        if (root.category == "building") { return @image-url("icons/building.svg"); }
+        if (root.category == "medical" || root.category == "emergency") { return @image-url("icons/cross.svg"); }
+        if (root.category == "fuel") { return @image-url("icons/fuel.svg"); }
+        if (root.category == "service") { return @image-url("icons/store.svg"); }
+        if (root.category == "religious") { return @image-url("icons/church.svg"); }
+        if (root.category == "monument") { return @image-url("icons/landmark.svg"); }
+        if (root.category == "boundary" || root.category == "map_background") { return @image-url("icons/map.svg"); }
+        // Coordinates, addresses, cemeteries, POIs and unknown classes.
+        return @image-url("icons/map-pin.svg");
+    }
 }
 
 // Slint's native shortcuts handle Latin keys. For a standard Russian
@@ -1536,6 +1577,7 @@ export component DesktopWindow inherits Window {
     callback map-waypoint-press(float, float) -> bool;
     callback map-waypoint-click(float, float);
     callback draw-point(float, float, bool) -> bool;
+    callback undo-draft-point();
     callback freehand-start(float, float, bool) -> bool;
     callback freehand-move(float, float, bool) -> bool;
     out property <bool> freehand-pressed: map-touch.gesture == 9;
@@ -1971,6 +2013,15 @@ export component DesktopWindow inherits Window {
             }
             if (root.import-stage != 0 || root.export-stage != 0 || root.prop-active || root.wm-selected) {
                 return reject;
+            }
+            if (event.text == Key.Backspace && !event.modifiers.control && !event.modifiers.meta &&
+                !event.modifiers.alt && !event.modifiers.shift &&
+                ((root.map-tool == 4 && root.draw-active) || (root.map-tool == 7 && root.polygon-active))) {
+                if (!event.repeat && root.map-tools-allowed && !root.inspection-active && !root.search-open &&
+                    !root.space-pan && map-touch.gesture == 0) {
+                    root.undo-draft-point();
+                }
+                return accept;
             }
             if ((root.map-tool == 6 || root.map-tool == 8) && root.circle-active && (event.text == Key.Escape || event.text == Key.Return)) {
                 if (!event.repeat) {
@@ -2967,7 +3018,7 @@ export component DesktopWindow inherits Window {
                     }
                     ToolbarButton {
                         glyph: @image-url("icons/pen-tool.svg");
-                        hint: root.english ? ("Draw track by points (T) · Shift: append · Enter: finish · Esc: cancel") : ("Рисование трека поточечно (T) · Shift: продолжить · Enter: завершить · Esc: отменить");
+                        hint: root.english ? ("Draw track (T) · Shift — append · Backspace — undo last point · Enter — finish · Esc — cancel") : ("Трек по точкам (T) · Shift — продолжить · Backspace — убрать точку · Enter — завершить · Esc — отменить");
                         enabled: root.map-tools-allowed;
                         primary: root.map-tool == 4 && !root.space-pan && !root.map-panning;
                         clicked => { root.choose-map-tool(4); }
@@ -2995,7 +3046,7 @@ export component DesktopWindow inherits Window {
                     }
                     ToolbarButton {
                         glyph: @image-url("icons/pentagon.svg");
-                        hint: root.english ? ("Polygon (R) · Click vertices · Enter: close · Esc: cancel") : ("Многоугольник (R) · Вершины щелчками · Enter: замкнуть · Esc: отменить");
+                        hint: root.english ? ("Polygon (R) · Click vertices · Backspace — undo last vertex · Enter — close · Esc — cancel") : ("Многоугольник (R) · Вершины щелчками · Backspace — убрать вершину · Enter — замкнуть · Esc — отменить");
                         enabled: root.map-tools-allowed;
                         primary: root.map-tool == 7 && !root.space-pan && !root.map-panning;
                         clicked => {
@@ -3401,11 +3452,13 @@ export component DesktopWindow inherits Window {
                                 border-radius: 3px;
                                 property <length> inset: hit.member == "" ? 0px : 10px;
                                 property <bool> has-action: hit.expandable || hit.can-fit;
-                                Text {
-                                    x: 5px + parent.inset; width: 18px; height: parent.height;
-                                    text: hit.symbol; font-size: 19px;
-                                    color: root.dark-mode ? #eeeeee : #222222;
-                                    horizontal-alignment: center; vertical-alignment: center;
+                                SearchCategoryIcon {
+                                    category: hit.category;
+                                    width: hit.member == "" ? 20px : 16px;
+                                    height: self.width;
+                                    x: parent.inset + (28px - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    colorize: root.dark-mode ? #eeeeee : #222222;
                                 }
                                 VerticalLayout {
                                     x: 28px + parent.inset; y: 3px;
@@ -3452,12 +3505,19 @@ export component DesktopWindow inherits Window {
                                 }
                                 Rectangle {
                                     visible: parent.has-action;
-                                    x: parent.width - 42px; y: (parent.height - self.height) / 2;
-                                    width: 38px; height: 28px;
+                                    x: parent.width - 44px; y: (parent.height - self.height) / 2;
+                                    width: 42px; height: 28px;
                                     Button {
                                         width: parent.width; height: parent.height;
                                         enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && (hit.navigable && parent.visible);
-                                        text: hit.expandable ? (hit.expanded ? "−" : "+") : "⛶";
+                                        icon: hit.expandable
+                                            ? (hit.expanded ? @image-url("icons/circle-chevron-up.svg") : @image-url("icons/circle-chevron-down.svg"))
+                                            : @image-url("icons/scan-eye.svg");
+                                        icon-size: 18px;
+                                        colorize-icon: true;
+                                        accessible-label: hit.expandable
+                                            ? (hit.expanded ? (root.english ? "Collapse" : "Свернуть") : (root.english ? "Expand" : "Раскрыть"))
+                                            : (root.english ? "Fit to screen" : "Вместить в экран");
                                         clicked => { root.activate-search-row(index, hit.revision, hit.row, hit.member, !hit.expandable, false); }
                                     }
                                     TouchArea {

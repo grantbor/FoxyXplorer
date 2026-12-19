@@ -76,6 +76,11 @@ pub(crate) struct Layer {
 }
 
 impl Layer {
+    // A replacement point can restore the old length before the next frame.
+    pub fn invalidate(&mut self) {
+        self.previous = None;
+    }
+
     pub fn clear(&mut self,ui:&DesktopWindow) {
         self.previous=None; self.declination=None;
         ui.set_draw_active(false);

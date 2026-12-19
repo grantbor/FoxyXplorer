@@ -1,5 +1,8 @@
-name: Desktop candidate
+name: Release
 on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
     inputs:
       platforms:
@@ -17,11 +20,11 @@ on:
           - windows,macos
           - linux,arch
       tag:
-        description: 'Необязательная проверка тега текущего коммита, например v0.6.1'
+        description: 'Проверить тег текущего коммита, например v0.7.0. Ручной запуск ничего не публикует.'
         type: string
         required: false
 
-# Manual candidates only. This workflow cannot publish a release.
+# Only the final tag publication job can write to the repository.
 permissions:
   contents: read
 
@@ -31,6 +34,7 @@ env:
 
 jobs:
   prepare:
+    if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted)
     runs-on: ubuntu-24.04
     outputs:
       sha: ${{ steps.source.outputs.sha }}
@@ -44,7 +48,7 @@ jobs:
       - name: Resolve version and immutable source
         id: source
         env:
-          REQUESTED_TAG: ${{ inputs.tag }}
+          REQUESTED_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
           set -euo pipefail
           python3 packaging/desktop/candidate.py prepare "$PLATFORMS" >> "$GITHUB_OUTPUT"
@@ -141,3 +145,44 @@ jobs:
           name: checksums-${{ needs.prepare.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: summary/
           if-no-files-found: error
+
+  publish:
+    needs: [prepare, verify]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name == format('v{0}', needs.prepare.outputs.version)
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: desktop-*
+          path: artifacts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: checksums-${{ needs.prepare.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release
+      - name: Check release assets against the verified manifest
+        env:
+          FOXY_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          jq -e --arg sha "$FOXY_SHA" --arg tag "$GITHUB_REF_NAME" '
+            .complete == true and .sha == $sha and ("v" + .version) == $tag
+          ' release/manifest.json
+          mv artifacts/desktop-linux/*.AppImage artifacts/desktop-arch/*.pkg.tar.zst \
+             artifacts/desktop-windows/*.exe artifacts/desktop-macos/*.dmg release/
+          cd release
+          sha256sum --strict --check SHA256SUMS
+      - name: Publish GitHub Release for the existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FOXY_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          current=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$current" != "$FOXY_SHA" ]]; then
+            echo "::error::Release tag no longer points to the verified commit"
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "FoxyXplorer $GITHUB_REF_NAME" release/*

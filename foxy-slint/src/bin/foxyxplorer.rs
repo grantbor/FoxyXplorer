@@ -1880,6 +1880,25 @@ impl PreviewState {
         Ok(())
     }
 
+    // Shift-append keeps the source track separate. Only uncommitted clicks
+    // can be removed, and the next first click chooses a fresh target.
+    fn undo_draft_point(&mut self, tool: i32) -> bool {
+        match tool {
+            4 => {
+                let Some(draft) = self.drawing.as_mut() else { return false; };
+                if draft.freehand || draft.points.pop().is_none() { return false; }
+                if draft.points.is_empty() { self.drawing = None; }
+                self.drawing_layer.invalidate();
+            }
+            7 => {
+                if self.polygon_draft.pop().is_none() { return false; }
+                self.area_layer.invalidate_polygon();
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn start_freehand(&mut self, point:(f64,f64), shift:bool)->Result<(),DrawError> {
         if !desktop_drawing::Draft::valid_point(point) {return Err(DrawError::Invalid);}
         if self.drawing.is_some() {return Err(DrawError::Stale);}
@@ -2337,6 +2356,14 @@ impl NativeDialogGuard {
 
 impl Drop for NativeDialogGuard {
     fn drop(&mut self) { NATIVE_DIALOG_ACTIVE.with(|active| active.set(false)); }
+}
+
+fn polygon_draft_hint(english: bool) -> &'static str {
+    if english {
+        "Backspace — undo last vertex · Enter — close polygon · Esc — cancel"
+    } else {
+        "Backspace — убрать последнюю вершину · Enter — замкнуть многоугольник · Esc — отменить"
+    }
 }
 
 fn tracklist_busy(ui: &DesktopWindow) -> bool {
@@ -3448,6 +3475,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        ui.on_undo_draft_point(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if tracklist_busy(&ui) || ui.get_inspection_active() { return; }
+            let Ok(mut state) = state.try_borrow_mut() else { return; };
+            let tool = ui.get_map_tool();
+            if !state.undo_draft_point(tool) { return; }
+            if tool == 4 && state.drawing.is_none() {
+                state.drawing_layer.clear(&ui);
+                state.publish_tracklist_edit_controls(&ui);
+            } else if tool == 7 && state.polygon_draft.is_empty() {
+                state.area_layer.clear_polygon(&ui);
+            }
+            ui.set_object_action_status(if tool == 7 && !state.polygon_draft.is_empty() {
+                polygon_draft_hint(ui.get_english()).into()
+            } else {
+                "".into()
+            });
+        });
+    }
     // Freehand captures motion only while its own left-button gesture is
     // active. No cursor timer may invent fixes or commit a lost grab.
     {
@@ -3732,7 +3781,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Ok(mut state)=state.try_borrow_mut() else {return false;};
             if !state.add_polygon_point((lon,lat)) {return false;}
             ui.set_polygon_active(true);
-            ui.set_object_action_status(if ui.get_english(){"Enter: close polygon; Esc: cancel"}else{"Enter — замкнуть многоугольник, Esc — отменить"}.into());
+            ui.set_object_action_status(polygon_draft_hint(ui.get_english()).into());
             true
         });
     }
@@ -5880,6 +5929,62 @@ mod tests {
         assert_eq!(state.finish_circle(false),Err(DrawError::IdExhausted));
         assert_eq!(state.tracks.len(),2);assert_eq!(state.redo_stack.len(),1);
         assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn backspace_removes_only_uncommitted_clicks_and_allows_restart() {
+        let mut state = history_fixture();
+        let original = state.tracks[0].clone();
+        state.selection.tracks.insert(1);
+        let (a, b, c) = ((82.0, 55.0), (82.1, 55.0), (82.1, 55.1));
+        state.add_drawing_point(a, true).unwrap();
+        state.add_drawing_point(b, false).unwrap();
+        assert!(state.undo_draft_point(4));
+        let draft = state.drawing.as_ref().unwrap();
+        assert_eq!(draft.points, vec![a]);
+        assert!(Arc::ptr_eq(draft.target.as_ref().unwrap(), &original));
+        assert!(state.undo_draft_point(4));
+        assert!(state.drawing.is_none());
+        assert!(!state.undo_draft_point(4));
+        assert!(Arc::ptr_eq(&state.tracks[0], &original));
+        assert!(state.undo_stack.is_empty());
+        assert_eq!(state.next_id, 3);
+
+        for p in [a, b, c] { state.add_drawing_point(p, false).unwrap(); }
+        assert!(state.undo_draft_point(4));
+        assert!(state.undo_draft_point(4));
+        state.add_drawing_point(c, false).unwrap();
+        assert_eq!(state.finish_drawing(true, DEFAULT_TOLERANCE_M), Ok((3, false, 2)));
+        let points = &state.tracks[2].segments[0].points;
+        assert_eq!((points[1].lon, points[1].lat), c);
+        assert_eq!(state.undo_stack.len(), 1);
+        state.start_freehand(a, false).unwrap();
+        assert!(!state.undo_draft_point(5));
+        assert!(!state.undo_draft_point(4));
+        assert_eq!(state.drawing.as_ref().unwrap().points, vec![a]);
+    }
+
+    #[test]
+    fn polygon_backspace_revalidates_remaining_vertices_before_commit() {
+        let mut state = history_fixture();
+        let (a, b, c) = ((82.0, 55.0), (82.1, 55.0), (82.1, 55.1));
+        for p in [a, b, c] { assert!(state.add_polygon_point(p)); }
+        assert!(state.undo_draft_point(7));
+        assert_eq!(state.polygon_draft, vec![a, b]);
+        assert_eq!(state.finish_polygon(true), Err(DrawError::TooShort));
+        assert!(state.undo_draft_point(7));
+        assert_eq!(state.polygon_draft, vec![a]);
+        assert!(state.undo_draft_point(7));
+        assert!(!state.undo_draft_point(7));
+        assert!(state.polygon_draft.is_empty());
+        assert!(state.undo_stack.is_empty());
+        assert_eq!(state.next_id, 3);
+        for p in [a, b, b] { assert!(state.add_polygon_point(p)); }
+        assert!(state.undo_draft_point(7));
+        assert!(state.add_polygon_point(c));
+        assert_eq!(state.finish_polygon(true), Ok(3));
+        assert!(!state.undo_draft_point(7));
+        assert_eq!(state.undo_stack.len(), 1);
     }
 
     #[test]

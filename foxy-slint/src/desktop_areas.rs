@@ -276,7 +276,11 @@ impl Layer {
         self.clear_draft(ui);self.labels.clear();self.polygon_measurements.clear();ui.set_area_labels(label_model(&[]));
     }
 
-    // Append-only creation; resetting the draft also clears its frame key.
+    // A replacement vertex can restore the old length before the next frame.
+    pub fn invalidate_polygon(&mut self) {
+        self.polygon_key = None;
+    }
+
     pub fn update_polygon(&mut self,ui:&DesktopWindow,points:&[Point],id:u64,v:Viewport,c:Camera,cursor:Option<Point>) {
         let english=ui.get_english();
         let key=(points.len(),v,c,cursor,id,english);
