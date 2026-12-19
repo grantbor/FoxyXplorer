@@ -1,0 +1,112 @@
+name: Desktop platform
+on:
+  workflow_call:
+    inputs:
+      platform: { required: true, type: string }
+      runner: { required: true, type: string }
+      sha: { required: true, type: string }
+      version: { required: true, type: string }
+      tag: { required: false, type: string, default: '' }
+      toolchain: { required: true, type: string }
+    secrets:
+      FOXY_WIKIMAPIA_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: ${{ inputs.toolchain }}
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    env:
+      PLATFORM: ${{ inputs.platform }}
+      FOXY_SHA: ${{ inputs.sha }}
+      FOXY_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: bash packaging/desktop/linux-deps.sh
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          if [[ "$PLATFORM" == macos ]]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          fi
+          rustc -Vv
+          cargo -V
+      - name: Build only the production desktop
+        shell: bash
+        env:
+          FOXY_WIKIMAPIA_API_KEY: ${{ secrets.FOXY_WIKIMAPIA_API_KEY }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FOXY_SHA"
+          if [[ "$PLATFORM" == macos ]]; then
+            for target in aarch64-apple-darwin x86_64-apple-darwin; do
+              python packaging/desktop/candidate.py graph "$target"
+              cargo build --locked --release -p foxy-slint --bin foxyxplorer --target "$target"
+            done
+          else
+            target=$(rustc -vV | sed -n 's/^host: //p')
+            python packaging/desktop/candidate.py graph "$target"
+            cargo build --locked --release -p foxy-slint --bin foxyxplorer
+            exe=target/release/foxyxplorer
+            if [[ "$PLATFORM" == windows ]]; then exe+=.exe; fi
+            python packaging/desktop/candidate.py smoke "$exe"
+          fi
+      - name: Package Linux and check the installed binary
+        if: runner.os == 'Linux'
+        run: bash packaging/desktop/linux.sh "$PLATFORM" "$FOXY_VERSION"
+      - name: Inspect portable executable and resources
+        if: runner.os == 'Windows'
+        run: ./packaging/desktop/windows.ps1
+      - name: Package and inspect universal DMG
+        if: runner.os == 'macOS'
+        run: bash packaging/desktop/macos.sh "$FOXY_VERSION"
+      - name: Record package identity
+        shell: bash
+        run: python packaging/desktop/candidate.py record "$PLATFORM"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-${{ inputs.platform }}
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: inputs.tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    # Serialize only updates to one release, never the builds. Keep all waiters.
+    concurrency:
+      group: desktop-release-${{ inputs.tag }}
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-${{ inputs.platform }}
+          path: artifacts
+      - name: Verify and add this package to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FOXY_SHA: ${{ inputs.sha }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          PLATFORM: ${{ inputs.platform }}
+        run: python3 packaging/desktop/publish.py

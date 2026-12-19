@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       platforms:
-        description: 'Платформы для проверки. Только all даёт полный комплект.'
+        description: 'Платформы для сборки'
         type: choice
         default: all
         options:
@@ -20,11 +20,10 @@ on:
           - windows,macos
           - linux,arch
       tag:
-        description: 'Проверить тег текущего коммита, например v0.7.0. Ручной запуск ничего не публикует.'
+        description: 'Тег для публикации, например v0.7.0. Пусто — только артефакты Actions.'
         type: string
         required: false
 
-# Only the final tag publication job can write to the repository.
 permissions:
   contents: read
 
@@ -37,6 +36,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted)
     runs-on: ubuntu-24.04
     outputs:
+      toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      tag: ${{ steps.source.outputs.tag }}
       sha: ${{ steps.source.outputs.sha }}
       version: ${{ steps.source.outputs.version }}
       matrix: ${{ steps.source.outputs.matrix }}
@@ -51,6 +52,16 @@ jobs:
           REQUESTED_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
           set -euo pipefail
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            if [[ ! "$REQUESTED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Expected an existing vX.Y.Z tag"
+              exit 1
+            fi
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              git switch --detach "refs/tags/$REQUESTED_TAG"
+            fi
+          fi
+          echo "tag=$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
           python3 packaging/desktop/candidate.py prepare "$PLATFORMS" >> "$GITHUB_OUTPUT"
       - name: Check packaging rules
         run: python3 -m unittest discover -s packaging/desktop
@@ -60,71 +71,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
-    runs-on: ${{ matrix.os }}
-    env:
-      PLATFORM: ${{ matrix.platform }}
-      FOXY_SHA: ${{ needs.prepare.outputs.sha }}
-      FOXY_VERSION: ${{ needs.prepare.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.12'
-      - name: Install Linux build libraries
-        if: runner.os == 'Linux'
-        run: bash packaging/desktop/linux-deps.sh
-      - name: Install Rust
-        shell: bash
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          if [[ "$PLATFORM" == macos ]]; then
-            rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          fi
-          rustc -Vv
-          cargo -V
-      - name: Build only the production desktop
-        shell: bash
-        env:
-          FOXY_WIKIMAPIA_API_KEY: ${{ secrets.FOXY_WIKIMAPIA_API_KEY }}
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$FOXY_SHA"
-          if [[ "$PLATFORM" == macos ]]; then
-            for target in aarch64-apple-darwin x86_64-apple-darwin; do
-              python packaging/desktop/candidate.py graph "$target"
-              cargo build --locked --release -p foxy-slint --bin foxyxplorer --target "$target"
-            done
-          else
-            target=$(rustc -vV | sed -n 's/^host: //p')
-            python packaging/desktop/candidate.py graph "$target"
-            cargo build --locked --release -p foxy-slint --bin foxyxplorer
-            exe=target/release/foxyxplorer
-            if [[ "$PLATFORM" == windows ]]; then exe+=.exe; fi
-            python packaging/desktop/candidate.py smoke "$exe"
-          fi
-      - name: Package Linux and check the installed binary
-        if: runner.os == 'Linux'
-        run: bash packaging/desktop/linux.sh "$PLATFORM" "$FOXY_VERSION"
-      - name: Inspect portable executable and resources
-        if: runner.os == 'Windows'
-        run: ./packaging/desktop/windows.ps1
-      - name: Package and inspect universal DMG
-        if: runner.os == 'macOS'
-        run: bash packaging/desktop/macos.sh "$FOXY_VERSION"
-      - name: Record package identity
-        shell: bash
-        run: python packaging/desktop/candidate.py record "$PLATFORM"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: desktop-${{ matrix.platform }}
-          path: dist/
-          compression-level: 0
-          if-no-files-found: error
+    permissions:
+      contents: write
+    uses: ./.github/workflows/desktop-platform.yml
+    with:
+      platform: ${{ matrix.platform }}
+      runner: ${{ matrix.os }}
+      sha: ${{ needs.prepare.outputs.sha }}
+      version: ${{ needs.prepare.outputs.version }}
+      tag: ${{ needs.prepare.outputs.tag }}
+      toolchain: ${{ needs.prepare.outputs.toolchain }}
+    secrets:
+      FOXY_WIKIMAPIA_API_KEY: ${{ secrets.FOXY_WIKIMAPIA_API_KEY }}
 
+  # Preserve the strict, combined check for unpublished manual candidates.
   verify:
+    if: needs.prepare.outputs.tag == ''
     needs: [prepare, package]
     runs-on: ubuntu-24.04
     env:
@@ -145,44 +107,3 @@ jobs:
           name: checksums-${{ needs.prepare.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: summary/
           if-no-files-found: error
-
-  publish:
-    needs: [prepare, verify]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name == format('v{0}', needs.prepare.outputs.version)
-    permissions:
-      contents: write
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: desktop-*
-          path: artifacts
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: checksums-${{ needs.prepare.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: release
-      - name: Check release assets against the verified manifest
-        env:
-          FOXY_SHA: ${{ needs.prepare.outputs.sha }}
-        run: |
-          set -euo pipefail
-          jq -e --arg sha "$FOXY_SHA" --arg tag "$GITHUB_REF_NAME" '
-            .complete == true and .sha == $sha and ("v" + .version) == $tag
-          ' release/manifest.json
-          mv artifacts/desktop-linux/*.AppImage artifacts/desktop-arch/*.pkg.tar.zst \
-             artifacts/desktop-windows/*.exe artifacts/desktop-macos/*.dmg release/
-          cd release
-          sha256sum --strict --check SHA256SUMS
-      - name: Publish GitHub Release for the existing tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-          FOXY_SHA: ${{ needs.prepare.outputs.sha }}
-        run: |
-          set -euo pipefail
-          current=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$GITHUB_REF_NAME" --jq .sha)
-          if [[ "$current" != "$FOXY_SHA" ]]; then
-            echo "::error::Release tag no longer points to the verified commit"
-            exit 1
-          fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes --title "FoxyXplorer $GITHUB_REF_NAME" release/*
