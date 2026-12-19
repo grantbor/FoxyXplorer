@@ -1,7 +1,5 @@
 name: Desktop candidate
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       platforms:
@@ -23,7 +21,7 @@ on:
         type: string
         required: false
 
-# Candidates only. Neither tags nor manual builds can publish a release.
+# Manual candidates only. This workflow cannot publish a release.
 permissions:
   contents: read
 
