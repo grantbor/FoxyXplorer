@@ -30,8 +30,11 @@ tiny-skia = "=0.11.4"
 geoio = { path = "../geoio" }
 foxy-core = { path = "../foxy-core" }
 foxy-render = { path = "../foxy-render" }
+foxy-services = { path = "../foxy-services", features = ["garmin-img"] }
+jni = "0.21.1"
 
 [package.metadata.android]
+java_sources = "java"
 package = "org.foxyxplorer.slint.androidtest"
 build_targets = ["aarch64-linux-android"]
 
@@ -43,11 +46,11 @@ min_sdk_version = 24
 target_sdk_version = 36
 
 [package.metadata.android.application]
-label = "FoxyXplorer Slint A4"
+label = "FoxyXplorer Slint A5"
 debuggable = true
 
 [[package.metadata.android.application.activity]]
-name = "android.app.NativeActivity"
+name = "org.foxyxplorer.slint.androidtest.FoxyActivity"
 exported = true
 config_changes = "orientation|keyboardHidden|screenSize"
 

@@ -506,7 +506,14 @@ impl MapRenderer {
     }
     fn open_inner(path: impl AsRef<Path>, cancel: Option<&AtomicBool>) -> io::Result<Self> {
         check_cancelled(cancel)?;
-        let mut img = Img::open(path)?;
+        Self::from_img(Img::open(path)?, cancel)
+    }
+    /// Open an already authorized file without resolving or reopening its path.
+    pub fn from_file_cancellable(file: std::fs::File, cancel: &AtomicBool) -> io::Result<Self> {
+        check_cancelled(Some(cancel))?;
+        Self::from_img(Img::from_file(file)?, Some(cancel))
+    }
+    fn from_img(mut img: Img, cancel: Option<&AtomicBool>) -> io::Result<Self> {
         check_cancelled(cancel)?;
         let names: Vec<_> = img.files().filter(|f| f.name.ends_with(".TRE")).map(|f| f.name.clone()).collect();
         let typs: Vec<_> = img.files().filter(|f| f.name.ends_with(".TYP")).map(|f| f.name.clone()).collect();

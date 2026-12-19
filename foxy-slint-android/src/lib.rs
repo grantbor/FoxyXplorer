@@ -1,4 +1,4 @@
-//! A4: shared desktop map and imported or synthetic tiled geometry on Android.
+//! A5: local Garmin IMG alongside the A4 XYZ and tiled geometry prototype.
 #![cfg(target_os = "android")]
 
 // Keep one implementation of camera math, tile placement, disk decode and
@@ -15,6 +15,8 @@ mod geometry;
 #[allow(dead_code)]
 #[path = "../../foxy-slint/src/geometry_tiles.rs"]
 mod geometry_tiles;
+mod document;
+mod img_view;
 mod overlay;
 mod geodata;
 mod benchmark;
@@ -30,6 +32,10 @@ const START_LON: f64 = 59.587983;
 const MIN_ZOOM: f64 = 13.0;
 const MAX_ZOOM: f64 = 14.0;
 
+fn zoom_limits(img: bool) -> (f64, f64) {
+    if img { (0.0, foxy_core::map::xyz::MAX_CAMERA_ZOOM) } else { (MIN_ZOOM, MAX_ZOOM) }
+}
+
 slint::slint! {
     #[edition = "1.19"]
     import { Button } from "std-widgets.slint";
@@ -43,7 +49,15 @@ slint::slint! {
     }
 
     export component AndroidWindow inherits Window {
-        title: "FoxyXplorer - Android A4.4";
+        title: "FoxyXplorer - Android A5.1";
+        in property <bool> img-active;
+        in property <bool> img-busy;
+        in property <bool> img-osm;
+        in property <string> img-name;
+        in property <string> img-status;
+        in property <TileView> img-tile;
+        callback choose-img();
+        callback close-img();
         in property <string> dataset-info: "Загрузка…";
         in property <[TileView]> geometry-tiles;
         in property <[TileView]> waypoint-images;
@@ -81,11 +95,21 @@ slint::slint! {
             padding-left: 6px + root.safe-area-insets.left;
             padding-right: 6px + root.safe-area-insets.right;
             spacing: 5px;
-            Text {
-                text: "FoxyXplorer · A4.4 · " + root.dataset-info;
-                font-size: 15px;
-                font-weight: 600;
-                overflow: elide;
+            HorizontalLayout {
+                spacing: 5px;
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: root.img-active ? root.img-name : "FoxyXplorer · A5.1 · " + root.dataset-info;
+                    font-size: 15px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                Button {
+                    text: "Открыть IMG";
+                    enabled: !root.img-busy && !root.replay-running;
+                    clicked => { root.choose-img(); }
+                }
             }
             HorizontalLayout {
                 spacing: 5px;
@@ -104,13 +128,25 @@ slint::slint! {
                     enabled: !root.replay-running;
                     clicked => { root.reset-view(); }
                 }
-                Button {
+                if !root.img-active : Button {
                     text: root.fetching ? "Стоп" : "Загрузить";
                     enabled: !root.replay-running;
                     clicked => { root.fetch-visible(); }
                 }
+                if root.img-active : Button {
+                    text: "К XYZ";
+                    enabled: !root.img-busy;
+                    clicked => { root.close-img(); }
+                }
             }
-            HorizontalLayout {
+            if root.img-status != "" : Text {
+                text: root.img-status;
+                font-size: 12px;
+                wrap: word-wrap;
+                overflow: elide;
+                height: 34px;
+            }
+            if !root.img-active : HorizontalLayout {
                 spacing: 5px;
                 Button {
                     text: root.geometry-enabled ? "Гео: вкл" : "Гео: выкл";
@@ -130,15 +166,16 @@ slint::slint! {
                     horizontal-stretch: 1;
                 }
             }
-            HorizontalLayout {
+            if !root.img-active : HorizontalLayout {
                 spacing: 5px;
                 Button {
+                    enabled: !root.img-busy;
                     text: root.replay-running ? "Отмена" : "Тест";
                     clicked => { if (root.replay-running) { root.cancel-replay(); } else { root.run-replay(false); } }
                 }
                 Button {
                     text: "Зум-тест";
-                    enabled: !root.replay-running && root.geometry-enabled;
+                    enabled: !root.img-busy && !root.replay-running && root.geometry-enabled;
                     clicked => { root.run-replay(true); }
                 }
                 Button {
@@ -152,7 +189,7 @@ slint::slint! {
                     clicked => { root.reduced-geometry-dpi = !root.reduced-geometry-dpi; }
                 }
             }
-            Text {
+            if !root.img-active && root.img-status == "" : Text {
                 text: root.replay-info;
                 font-size: 11px;
                 overflow: elide;
@@ -165,6 +202,14 @@ slint::slint! {
                 horizontal-stretch: 1;
                 vertical-stretch: 1;
                 clip: true;
+                if root.img-active : Image {
+                    x: root.img-tile.left * 1px;
+                    y: root.img-tile.top * 1px;
+                    width: root.img-tile.tile-width * 1px;
+                    height: root.img-tile.tile-height * 1px;
+                    image-fit: fill;
+                    source: root.img-tile.picture;
+                }
                 for tile in root.tiles : Image {
                     x: tile.left * 1px;
                     y: tile.top * 1px;
@@ -255,18 +300,19 @@ slint::slint! {
                 font-size: 11px;
                 overflow: elide;
             }
-            Text {
+            if !root.img-active : Text {
                 text: root.display-info;
                 font-size: 11px;
                 wrap: word-wrap;
             }
-            Text {
+            if !root.img-active : Text {
                 text: root.network-info;
                 font-size: 11px;
                 overflow: elide;
             }
-            Text {
-                text: "© OpenStreetMap contributors · HOT / OpenStreetMap France\nopenstreetmap.org/copyright";
+            if !root.img-active || root.img-osm : Text {
+                text: root.img-active ? "© OpenStreetMap contributors · openstreetmap.org/copyright"
+                    : "© OpenStreetMap contributors · HOT / OpenStreetMap France\nopenstreetmap.org/copyright";
                 font-size: 10px;
                 wrap: word-wrap;
             }
@@ -301,8 +347,8 @@ fn android_main(app: slint::android::AndroidApp) {
     let root = files.join("foxy");
     let extra = files.join("foxy-slint");
     println!("[android-a2.2] primary={root:?} supplemental={extra:?} network=on-demand");
-    slint::android::init(app).expect("initialize Slint Android backend");
-    let ui = AndroidWindow::new().expect("create A3 window");
+    slint::android::init(app.clone()).expect("initialize Slint Android backend");
+    let ui = AndroidWindow::new().expect("create Android window");
     let probe=Rc::new(RefCell::new(None::<Frames>));
     let frame_probe_enabled={
         let observer=probe.clone();
@@ -345,7 +391,8 @@ fn android_main(app: slint::android::AndroidApp) {
         let Some(prev) = move_pinch.replace(Some(next)) else { return; };
         if prev.viewport != next.viewport { return; }
         let mut c = move_camera.get();
-        let zoom = (c.zoom + (next.scale / prev.scale).log2()).clamp(MIN_ZOOM, MAX_ZOOM);
+        let (min, max) = zoom_limits(ui.get_img_active());
+        let zoom = (c.zoom + (next.scale / prev.scale).log2()).clamp(min, max);
         c.zoom_to_between(next.viewport, prev.center, next.center, zoom);
         move_camera.set(c);
     });
@@ -358,18 +405,27 @@ fn android_main(app: slint::android::AndroidApp) {
     });
     let zoom_camera = camera.clone();
     let zoom_pinch = pinch.clone();
+    let zoom_ui = ui.as_weak();
     ui.on_zoom_by(move |delta| {
+        let Some(ui) = zoom_ui.upgrade() else { return; };
+        let (min, max) = zoom_limits(ui.get_img_active());
         if !delta.is_finite() || zoom_pinch.get().is_some() { return; }
         let mut c = zoom_camera.get();
-        c.zoom = (c.zoom + f64::from(delta)).clamp(MIN_ZOOM, MAX_ZOOM);
+        c.zoom = (c.zoom + f64::from(delta)).clamp(min, max);
         zoom_camera.set(c);
     });
-    let reset_camera = camera.clone();
-    let reset_pinch = pinch.clone();
-    ui.on_reset_view(move || {
-        reset_pinch.set(None);
-        reset_camera.set(initial);
-    });
+    let reset = Rc::new(Cell::new(false));
+    let button = reset.clone();
+    ui.on_reset_view(move || button.set(true));
+    let choose = Rc::new(Cell::new(false));
+    let button = choose.clone();
+    ui.on_choose_img(move || button.set(true));
+    let close = Rc::new(Cell::new(false));
+    let button = close.clone();
+    ui.on_close_img(move || button.set(true));
+    let mut img = img_view::Viewer::default();
+    let mut poll_at = None::<Instant>;
+    let mut saved_status = slint::SharedString::default();
     // A click starts a finite request for this view, or cancels that request.
     // Merely opening, dragging or zooming the map never starts HTTP work.
     let fetch_request = Rc::new(Cell::new(false));
@@ -412,6 +468,53 @@ fn android_main(app: slint::android::AndroidApp) {
             return;
         };
         let command=request.replace(None);
+        if reset.replace(false) {
+            pinch.set(None);
+            if ui.get_img_active() { img.reset(v, &camera); } else { camera.set(initial); }
+        }
+        if close.replace(false) {
+            pinch.set(None);
+            img.close(&ui, &camera);
+            previous_camera_info.clear();
+            previous = None;
+        }
+        let start = choose.replace(false) && !ui.get_img_busy()
+            && command.is_none() && preparing.is_none() && replay.is_none();
+        if start || poll_at.is_some_and(|t| Instant::now() >= t) {
+            if start {
+                pinch.set(None);
+                saved_status = ui.get_img_status();
+                ui.set_img_busy(true);
+                ui.set_img_status("Выберите локальную карту Garmin IMG".into());
+            }
+            poll_at = None;
+            match document::picker(&app, start) {
+                document::Selection::Pending => poll_at = Some(Instant::now() + Duration::from_millis(100)),
+                document::Selection::Cancelled => {
+                    ui.set_img_busy(false);
+                    ui.set_img_status(saved_status.clone());
+                }
+                document::Selection::Failed(reason) => img_view::error(&ui, reason),
+                document::Selection::File(file, name) => img.open(&ui, file, name, v),
+            }
+        }
+        let was_img = ui.get_img_active();
+        img.tick(&ui, v, &camera);
+        if ui.get_img_active() {
+            if !was_img {
+                // The XYZ benchmark controls have just collapsed. Fit again
+                // once Slint reports the full map viewport on the next tick.
+                reset.set(true);
+                pinch.set(None);
+                fetching = false;
+                ui.set_fetching(false);
+                cache.update(&[], false);
+                overlay.invalidate(&ui);
+                shown_ids.clear();
+                model.set_vec(Vec::new());
+            }
+            return;
+        }
         let interrupted=probe.borrow().as_ref().is_some_and(|f| f.interrupted);
         let cancel=matches!(command,Some(Command::Cancel)) || interrupted
             || preparing.as_ref().is_some_and(|p|p.viewport!=v)

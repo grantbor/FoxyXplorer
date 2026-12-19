@@ -665,14 +665,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "foxy-services"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "foxy-core",
+ "garminimg",
+ "geoio",
+ "grid",
+ "image",
+ "ozf",
+ "ozmap",
+ "reqwest",
+ "resvg 0.48.1",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "foxy-slint-android"
 version = "0.1.0"
 dependencies = [
  "foxy-core",
  "foxy-render",
+ "foxy-services",
  "geoio",
  "httpdate",
  "image",
+ "jni 0.21.1",
  "reqwest",
  "slint",
  "tempfile",
@@ -727,6 +748,10 @@ dependencies = [
  "pin-project-lite",
  "slab",
 ]
+
+[[package]]
+name = "garminimg"
+version = "0.1.0"
 
 [[package]]
 name = "geographiclib-rs"
@@ -1064,7 +1089,7 @@ dependencies = [
  "icu_provider",
  "objc2",
  "pulldown-cmark",
- "resvg",
+ "resvg 0.49.0",
  "skrifa",
 ]
 
@@ -1133,7 +1158,7 @@ dependencies = [
  "pin-weak",
  "portable-atomic",
  "raw-window-handle",
- "resvg",
+ "resvg 0.49.0",
  "rgb",
  "scopeguard",
  "skrifa",
@@ -1965,6 +1990,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ozf"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "image",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ozmap"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "parlance"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2370,6 +2411,24 @@ dependencies = [
 
 [[package]]
 name = "resvg"
+version = "0.48.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e3803f97b999e80cbf7c6ecdd07a8102204d92e1633cf48783720c521196bd"
+dependencies = [
+ "bytemuck",
+ "gif",
+ "image-webp",
+ "log",
+ "pico-args",
+ "rgb",
+ "svgtypes",
+ "tiny-skia 0.12.0",
+ "usvg 0.48.1",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "resvg"
 version = "0.49.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1572844b6727a1bf842190e9947641a68ac44bed83f50afb4bd1407a2564bee8"
@@ -2382,7 +2441,7 @@ dependencies = [
  "rgb",
  "svgtypes",
  "tiny-skia 0.12.0",
- "usvg",
+ "usvg 0.49.0",
  "zune-jpeg",
 ]
 
@@ -3280,6 +3339,34 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+]
+
+[[package]]
+name = "usvg"
+version = "0.48.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "977d0a4abdef933f424a99fe09f95576e089b90aebc6f016a3bc813762493e91"
+dependencies = [
+ "base64 0.23.1",
+ "data-url",
+ "flate2",
+ "fontdb",
+ "harfrust",
+ "imagesize",
+ "kurbo",
+ "log",
+ "pico-args",
+ "roxmltree",
+ "simplecss",
+ "siphasher",
+ "skrifa",
+ "strict-num",
+ "svgtypes",
+ "tiny-skia-path 0.12.0",
+ "unicode-bidi",
+ "unicode-script",
+ "unicode-vo",
+ "xmlwriter",
 ]
 
 [[package]]

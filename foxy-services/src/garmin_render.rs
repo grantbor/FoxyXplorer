@@ -24,10 +24,20 @@ impl Map {
     pub fn open(path: PathBuf, cancel: &AtomicBool) -> Result<Self, String> {
         let reader = MapRenderer::open_cancellable(&path,cancel)
             .map_err(|e| format!("{}: {e}",path.display()))?;
+        Ok(Self::from_reader(path, reader))
+    }
+    /// A document picker grants a file, not necessarily a filesystem path.
+    /// The display name is metadata only. The reader owns the open file.
+    pub fn from_file(file: std::fs::File, name: &str, cancel: &AtomicBool) -> Result<Self, String> {
+        let reader = MapRenderer::from_file_cancellable(file, cancel)
+            .map_err(|e| format!("{name}: {e}"))?;
+        Ok(Self::from_reader(name.into(), reader))
+    }
+    fn from_reader(path: PathBuf, reader: MapRenderer) -> Self {
         let [w,s,e,n] = reader.bounds();
         let (w,s) = merc_of(w,s);
         let (e,n) = merc_of(e,n);
-        Ok(Self {path, bounds:[w,s,e,n], osm_credit:reader.osm_credit(), liza_style:reader.liza_style(), liza_tooltips:reader.liza_tooltips(), reader:Arc::new(Mutex::new(reader)),text_cache:Default::default(),tile_cache:Default::default()})
+        Self {path, bounds:[w,s,e,n], osm_credit:reader.osm_credit(), liza_style:reader.liza_style(), liza_tooltips:reader.liza_tooltips(), reader:Arc::new(Mutex::new(reader)),text_cache:Default::default(),tile_cache:Default::default()}
     }
     pub fn release_render_caches(&mut self) {
         // Do not lock a cache on the UI thread. The obsolete worker retains
@@ -162,6 +172,18 @@ fn font_database()->Arc<resvg::usvg::fontdb::Database> {
     DB.get_or_init(|| {
         let mut options=resvg::usvg::Options::default();
         let db=options.fontdb_mut();db.load_system_fonts();
+        // fontdb does not scan Android's system fonts. Avoid loading the
+        // entire directory (including large CJK fonts) into a mobile process.
+        #[cfg(target_os = "android")]
+        {
+            for file in ["Roboto-Regular.ttf", "RobotoStatic-Regular.ttf", "NotoSans-Regular.ttf"] {
+                if db.load_font_file(format!("/system/fonts/{file}")).is_ok() { break; }
+            }
+            let family = db.faces().find_map(|f| f.families.first().map(|p| p.0.clone()));
+            if let Some(name) = family {
+                db.set_sans_serif_family(name);
+            }
+        }
         // Explicitly select a family that is available on common platforms.
         for name in ["DejaVu Sans","Noto Sans","Arial","Liberation Sans"] {
             if db.faces().any(|f| f.families.iter().any(|(family,_)|family==name)) {
