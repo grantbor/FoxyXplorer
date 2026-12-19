@@ -3,9 +3,9 @@
 # the repository. GUI runs use fresh XDG config/cache directories (Linux).
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-bin="$root/target/release/foxy-desktop"
+bin="$root/target/release/foxyxplorer"
 if [[ ! -x "$bin" ]]; then
-    echo "Build first: cargo build -p foxy-slint --bin foxy-desktop --release --locked" >&2
+    echo "Build first: cargo build -p foxy-slint --bin foxyxplorer --release --locked" >&2
     exit 1
 fi
 sizes=(30000 100000 1000000)

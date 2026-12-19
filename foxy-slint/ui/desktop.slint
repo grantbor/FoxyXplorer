@@ -1400,7 +1400,7 @@ export component DesktopWindow inherits Window {
     callback foxydrop-choose-folder();
     callback foxydrop-start();
     callback foxydrop-stop();
-    // Global upload permission, persisted in the development preferences.
+    // Global upload permission, persisted in the desktop preferences.
     // Explicit read-only FTP checks in the downloader remain independent.
     in-out property <bool> ftp-enabled: false;
     in property <bool> kit-download-simulated;
@@ -3695,7 +3695,7 @@ export component DesktopWindow inherits Window {
                 }
                 if root.kit-download-stage == 1 && root.kit-download-message == "" : Rectangle { vertical-stretch: 1; }
                 if root.kit-download-stage == 6 : Text {
-                    text: root.english ? "Separate development FTP profile (not Iced). Standard FTP is unencrypted." : "Отдельный FTP-профиль разработки (не Iced). Обычный FTP не шифруется.";
+                    text: root.english ? "The profile is stored in the system keyring. FTP is unencrypted." : "Профиль хранится в системном хранилище паролей. FTP не шифруется.";
                     color: Palette.foreground; wrap: word-wrap;
                 }
                 if root.kit-download-stage == 6 : HorizontalLayout {
@@ -4840,12 +4840,15 @@ export component SettingsWindow inherits Window {
                             selected(value) => { root.night = self.current-index == 1; }
                         }
                         SettingsLabel { x: 0px; y: 174px; text: root.english ? "Simplify tolerance" : "Допуск упрощения"; }
-                        Slider {
-                            x: 168px; y: 174px; width: min(230px, parent.width - 248px); height: 32px;
+                        tolerance-slider := Slider {
+                            x: 168px; y: 174px; width: min(230px, parent.width - 278px); height: 32px;
                             minimum: 1; maximum: 100; step: 1; value <=> root.tolerance;
                         }
                         Text {
-                            x: 182px + min(230px, parent.width - 248px); y: 174px; height: 32px;
+                            x: tolerance-slider.x + tolerance-slider.width + 14px;
+                            y: tolerance-slider.y; height: tolerance-slider.height;
+                            width: parent.width - self.x;
+                            horizontal-alignment: left; wrap: no-wrap;
                             color: Palette.foreground; vertical-alignment: center;
                             text: root.english ? "\{round(root.tolerance) / 10} m" : "\{round(root.tolerance) / 10} м";
                         }

@@ -53,6 +53,8 @@ pub(crate) fn snapshot(state: &PreviewState, camera: Camera, flags: ViewFlags,
     result.tracks = state.tracks.clone();
     result.waypoints = state.waypoints.clone();
     result.next_id = state.local_id_floor();
+    if let Some(dir) = &state.last_open_dir { result.last_open_dir = Some(dir.clone()); }
+    if let Some(dir) = &state.last_save_dir { result.last_save_dir = Some(dir.clone()); }
     result.ftp_remote_folder = state.upload_remote_folder().to_owned();
     result.view.cx = view.cx;
     result.view.cy = view.cy;

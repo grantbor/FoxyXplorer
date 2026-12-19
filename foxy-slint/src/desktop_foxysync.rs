@@ -15,7 +15,7 @@ fn preferences(profile: &Path) -> (Role, String) {
     (role, ip.to_owned())
 }
 
-fn remember(profile: &Path, role: Role, ip: &str) -> std::io::Result<()> {
+pub(crate) fn remember(profile: &Path, role: Role, ip: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(profile)?;
     let ip = ip.lines().next().unwrap_or_default().trim();
     foxy_services::atomic_write::write(&profile.join("foxysync.txt"), format!("{}\n{ip}\n", role.as_config()))

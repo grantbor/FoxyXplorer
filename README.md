@@ -2,7 +2,9 @@
 
 Работа с растровыми картами ozf2+ozf.map, векторными картами Garmin IMG и геоданными gpx, plt, wpt, ms, kml, fit, trk
 
-📖 **[Руководство пользователя](docs/user-guide.md)**
+Основной интерфейс этой ветки — Slint. Команда `cargo run --locked` из корня запускает `foxyxplorer`. Перед первым запуском закройте прежнюю версию и ознакомьтесь с [переходом на рабочий профиль](docs/user-guide.md#первый-запуск-slint).
+
+📖 **[Руководство пользователя](docs/user-guide.md)** · [Проверочные сборки Desktop](docs/slint-d9-candidate.md)
 
 <p align="center">
   <img src="docs/screenshots/Screen_1.png" width="32%" />

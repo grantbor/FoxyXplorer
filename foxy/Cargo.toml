@@ -5,6 +5,13 @@ edition = "2024"
 authors = ["Grant Borodin"]
 license = "GPL-3.0-or-later"
 
+# Keep the legacy binary distinct on case-insensitive filesystems.
+autobins = false
+
+[[bin]]
+name = "foxyxplorer-iced"
+path = "src/main.rs"
+
 [build-dependencies]
 winresource = "0.1"
 [dependencies]

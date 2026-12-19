@@ -402,7 +402,7 @@ impl DownloadDisplay {
         match CredentialTask::start(false, desktop_ftp::load_profile) {
             Ok(task) => {
                 self.stage = Stage::ProfileLoading(task);
-                ui.set_kit_download_message(tr(english, "Reading Slint FTP settings…", "Чтение настроек FTP Slint…").into());
+                ui.set_kit_download_message(tr(english, "Reading FTP settings…", "Чтение настроек FTP…").into());
                 ui.set_kit_download_cancelling(false);
                 ui.set_kit_download_stage(7);
             }
@@ -469,7 +469,7 @@ impl DownloadDisplay {
                 self.stage = Stage::FtpLoading(task, path.to_path_buf(), folder, grid);
                 ui.set_kit_download_can_open(false);
                 ui.set_kit_download_cancelling(false);
-                ui.set_kit_download_message(tr(english, "Reading the Slint FTP profile…", "Чтение FTP-профиля Slint…").into());
+                ui.set_kit_download_message(tr(english, "Reading the FTP profile…", "Чтение FTP-профиля…").into());
                 ui.set_kit_download_stage(8);
             }
             Err(_) => self.ftp_result(ui, StoreError::Worker.text(english).into()),
@@ -593,7 +593,7 @@ impl DownloadDisplay {
             Stage::ProfileSaving(task, existing) => {
                 let Some(result) = task.poll() else { return true; };
                 match result {
-                    Ok(()) => self.input(ui, tr(english, "Slint FTP profile saved in the system credential store.", "FTP-профиль Slint сохранён в системном хранилище учётных данных.").into()),
+                    Ok(()) => self.input(ui, tr(english, "FTP profile saved in the system credential store.", "FTP-профиль сохранён в системном хранилище учётных данных.").into()),
                     Err(error) => {
                         let existing = existing.take();
                         self.stage = Stage::ProfileEditing(existing);
@@ -613,7 +613,7 @@ impl DownloadDisplay {
                         }
                         Err(_) => self.ftp_result(ui, StoreError::Worker.text(english).into()),
                     },
-                    Ok(None) => self.ftp_result(ui, tr(english, "No Slint FTP profile. Configure it in the download dialog.", "FTP-профиль Slint не настроен. Настройте его в диалоге скачивания.").into()),
+                    Ok(None) => self.ftp_result(ui, tr(english, "No FTP profile. Configure it in the download dialog.", "FTP-профиль не настроен. Настройте его в диалоге скачивания.").into()),
                     Err(error) => self.ftp_result(ui, error.text(english).into()),
                 }
             }

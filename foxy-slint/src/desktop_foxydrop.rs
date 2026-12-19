@@ -24,7 +24,7 @@ fn text(key: &'static str, english: bool) -> &'static str {
         "msg_0415" => ("Upload failed", "Сбой загрузки"),
         "msg_0416" => ("Unsupported file type", "Неподдерживаемый тип"),
         "msg_0417" => ("Uploaded successfully", "Успешно загружено"),
-        "msg_0418" => ("Upload file", "Загрузить файл"),
+        "msg_0418" => ("Upload files", "Загрузить файлы"),
         "msg_0419" => ("Uploading…", "Загрузка…"),
         "msg_0382" => ("No local IPv4 address found", "Не найден IPv4-адрес локальной сети"),
         "msg_0383" => ("The server stopped unexpectedly", "Сервер неожиданно остановился"),
@@ -104,7 +104,7 @@ impl DropDisplay {
 
     // Session metadata, including a missing directory, is retained exactly.
     // Start performs validation; no automatic directory creation or service
-    // startup, and no fallback to the production Iced profile.
+    // startup. A legacy default applies only during the initial import.
     fn load_folder(&mut self, session: Option<&foxy_core::session::Session>) {
         self.retire_for_workspace();
         // Unlike a manual folder edit, this belongs to the new workspace.

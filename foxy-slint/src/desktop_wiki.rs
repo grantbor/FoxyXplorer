@@ -1,5 +1,5 @@
 //! Desktop adapters for local Wiki-WPT and the shared Wikimapia scheduler.
-//! The trial profile can override the existing key without changing Iced.
+//! The API key remains in the system keyring.
 use crate::{DesktopWaypointLabel, DesktopWindow, desktop_ozf::LocalCache};
 use foxy_core::{map::{MercatorView, merc_of, xyz::{Camera, Viewport}},
     session::{GridData, WikiPoint, replace_kit_overlays}, waypoint_label};
@@ -106,7 +106,7 @@ fn wiki_context_hit(anchor:(f64,f64), pointer:(f64,f64), name:&str,
         && pointer.1>=f64::from(y) && pointer.1<=f64::from(y+h)
 }
 
-const DEV_SERVICE: &str = "FoxyXplorer.SlintDev.Wikimapia";
+const SERVICE: &str = "FoxyXplorer.Wikimapia";
 
 fn entry(service: &str) -> Result<keyring::Entry, &'static str> {
     keyring::Entry::new(service, "api-key").map_err(|_| "wm_key_error")
@@ -121,10 +121,7 @@ fn read_key(service: &str) -> Result<Option<String>, &'static str> {
 }
 
 fn personal_key() -> Result<Option<String>, &'static str> {
-    match read_key(DEV_SERVICE)? {
-        Some(key) => Ok(Some(key)),
-        None => read_key("FoxyXplorer.Wikimapia"),
-    }
+    read_key(SERVICE)
 }
 
 pub(crate) fn application_key() -> Option<&'static str> {
@@ -136,7 +133,7 @@ pub(crate) fn prefer_application() -> bool {
 }
 
 pub(crate) fn save_personal(key: &str) -> Result<(), &'static str> {
-    entry(DEV_SERVICE)?.set_password(key).map_err(|_| "wm_key_error")
+    entry(SERVICE)?.set_password(key).map_err(|_| "wm_key_error")
 }
 
 fn select_key(app:Option<&str>, preference:Option<bool>, personal:impl FnOnce()->Result<Option<String>, &'static str>) -> Result<String,&'static str> {
@@ -220,7 +217,7 @@ fn stamp(places:&[Place])->u64 {
 struct Selection { id:u64, name:String, lang:&'static str, ticket:u64, status:Option<DetailStatus> }
 type PageJob=(u64,JoinHandle<Result<Page,&'static str>>);
 type DetailJob=(u64,JoinHandle<Result<Details,&'static str>>);
-const USER_AGENT:&str=concat!("FoxyXplorer/",env!("CARGO_PKG_VERSION"),"-slint-dev");
+const USER_AGENT:&str=concat!("FoxyXplorer/",env!("FOXY_APP_VERSION"));
 
 pub(crate) struct WikimapiaDisplay {
     state:State, runtime:Runtime,

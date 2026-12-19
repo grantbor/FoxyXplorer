@@ -3,8 +3,8 @@
 # Linux helper. GUI mode is for the generated synthetic fixtures ONLY.
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-slint="$root/target/release/foxy-desktop"
-iced="$root/target/release/foxyXplorer"
+slint="$root/target/release/foxyxplorer"
+iced="$root/target/release/foxyxplorer-iced"
 hit="$root/target/release/examples/hit_bench"
 
 fail() { echo "$*" >&2; exit 1; }
@@ -34,7 +34,7 @@ case ${1:-headless} in
         run=$(mktemp -d "${TMPDIR:-/tmp}/foxy-editor-bench.XXXXXX")
         run=$(cd "$run" && pwd)
         report="$run/report.txt"
-        (cd "$root" && sha256sum target/release/foxy-desktop target/release/examples/hit_bench) > "$run/binaries.sha256"
+        (cd "$root" && sha256sum target/release/foxyxplorer target/release/examples/hit_bench) > "$run/binaries.sha256"
         echo "Report directory: $run"
         {
             echo '=== D6.9b headless (release) ==='
@@ -73,7 +73,7 @@ case ${1:-headless} in
         for app in "${apps[@]}"; do
             if [[ "$app" == slint ]]; then
                 need_bin "$slint"
-                (cd "$root" && grep '  target/release/foxy-desktop$' "$run/binaries.sha256" | sha256sum --check --status) \
+                (cd "$root" && grep '  target/release/foxyxplorer$' "$run/binaries.sha256" | sha256sum --check --status) \
                     || fail 'Slint executable changed since headless run; repeat headless first.'
             else
                 need_bin "$iced"

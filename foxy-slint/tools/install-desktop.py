@@ -36,12 +36,12 @@ def create(path, contents):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", nargs="?", type=Path,
-                        default=ROOT / "target/release/foxy-desktop")
+                        default=ROOT / "target/release/foxyxplorer")
     binary = parser.parse_args().binary.resolve()
     if not sys.platform.startswith("linux"):
         parser.error("Linux only")
     if not binary.is_file() or not os.access(binary, os.X_OK):
-        parser.error(f"Build foxy-desktop first or specify an executable: {binary}")
+        parser.error(f"Build foxyxplorer first or specify an executable: {binary}")
 
     home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
     if not home.is_absolute():

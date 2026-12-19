@@ -1,14 +1,13 @@
-name: Release
+name: Desktop candidate
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       platforms:
-        description: 'Какие платформы собирать'
+        description: 'Платформы для проверки. Только all даёт полный комплект.'
         type: choice
-        default: 'all'
+        default: all
         options:
           - all
           - linux
@@ -20,376 +19,127 @@ on:
           - windows,macos
           - linux,arch
       tag:
-        description: 'Тег для сборки (пусто = текущая ветка)'
+        description: 'Необязательная проверка тега текущего коммита, например v0.6.1'
         type: string
         required: false
 
+# Candidates only. Neither tags nor manual builds can publish a release.
 permissions:
   contents: read
 
+env:
+  RUSTUP_TOOLCHAIN: '1.95.0'
+  PLATFORMS: ${{ inputs.platforms || 'all' }}
+
 jobs:
-  # Resolve the source once for every platform. A manual branch build is
-  # artifacts-only; only a tag build can publish a GitHub Release.
   prepare:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       sha: ${{ steps.source.outputs.sha }}
-      tag: ${{ steps.source.outputs.tag }}
       version: ${{ steps.source.outputs.version }}
+      matrix: ${{ steps.source.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
           persist-credentials: false
-      - name: Resolve release source
+          fetch-depth: 0
+      - name: Resolve version and immutable source
         id: source
         env:
           REQUESTED_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          TAG="$REQUESTED_TAG"
-          if [ -z "$TAG" ] && [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-          fi
-          VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("foxy/Cargo.toml", "rb"))["package"]["version"])')
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.+-]+)?$ ]]; then
-            echo "Invalid Cargo package version" >&2
-            exit 1
-          fi
-          if [ -n "$TAG" ] && [ "$TAG" != "v$VERSION" ] && [ "$TAG" != "$VERSION" ]; then
-            echo "Release tag does not match Cargo package version ($VERSION)" >&2
-            exit 1
-          fi
-          {
-            echo "sha=$(git rev-parse HEAD)"
-            echo "tag=$TAG"
-            echo "version=$VERSION"
-          } >> "$GITHUB_OUTPUT"
+          python3 packaging/desktop/candidate.py prepare "$PLATFORMS" >> "$GITHUB_OUTPUT"
+      - name: Check packaging rules
+        run: python3 -m unittest discover -s packaging/desktop
 
-  # ──────────────────────────────────────────────────────────────
-  # Linux: AppImage через linuxdeploy (build-appimage.fish)
-  # ──────────────────────────────────────────────────────────────
-  build-linux:
+  package:
     needs: prepare
-    if: |
-      github.event_name == 'push' ||
-      inputs.platforms == 'all' ||
-      contains(inputs.platforms, 'linux')
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      FOXY_SHA: ${{ needs.prepare.outputs.sha }}
+      FOXY_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: bash packaging/desktop/linux-deps.sh
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-      - name: Install system libraries (build + AppImage runtime)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libxkbcommon0 libwayland-client0 libwayland-server0 libwayland-egl1 \
-            libx11-6 libx11-xcb1 libxau6 libxdmcp6 libxext6 \
-            libxcb1 libxcb-dri3-0 libxcb-glx0 libxcb-present0 \
-            libxcb-randr0 libxcb-shm0 libxcb-sync1 libxcb-xfixes0 libxshmfence1 \
-            libdbus-1-3 libdbus-1-dev pkg-config libexpat1 libpciaccess0 libsensors5 \
-            zlib1g libzstd1
-      - name: Cache cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-      - name: Download linuxdeploy
-        working-directory: ./foxy
-        run: |
-          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage -O linuxdeploy
-          chmod +x linuxdeploy
-      - name: Build AppImage
-        working-directory: ./foxy
-        env:
-          APPIMAGE_EXTRACT_AND_RUN: 1
-          NO_STRIP: 1
-          FOXY_WIKIMAPIA_API_KEY: ${{ secrets.FOXY_WIKIMAPIA_API_KEY }}
-        run: |
-          cargo build -p foxyXplorer --release --locked
-          mkdir -p AppDir/usr/bin
-          mkdir -p AppDir/usr/share/applications
-          mkdir -p AppDir/usr/share/icons/hicolor/256x256/apps
-          cp ../target/release/foxyXplorer AppDir/usr/bin/
-          cp assets/icon.png AppDir/usr/share/icons/hicolor/256x256/apps/foxyxplorer.png
-          cat > AppDir/usr/share/applications/foxyxplorer.desktop <<'EOF'
-          [Desktop Entry]
-          Name=FoxyXplorer
-          Exec=foxyXplorer
-          Icon=foxyxplorer
-          Type=Application
-          Categories=Utility;
-          EOF
-          # Динамический поиск путей к библиотекам.
-          # ВАЖНО: libxcb-dri3, libxcb-glx, libxcb-present сюда НЕ включены —
-          # они привязаны к GPU-драйверу и должны браться из системы.
-          # Бандлим только то, что не связано с GPU/X11-драйвером.
-          # X11/xcb/wayland — из системы (иначе конфликт с NVIDIA/Mesa).
-          LIBS=""
-          for lib in \
-            libdbus-1.so.3 libexpat.so.1 libpciaccess.so.0 libsensors.so.5 \
-            libz.so.1 libzstd.so.1
-          do
-            LIB_PATH=$(ldconfig -p | grep "$lib" | awk '{print $NF}' | head -n 1)
-            if [ -z "$LIB_PATH" ]; then
-              echo "WARNING: Library $lib not found in ldconfig"
-            else
-              LIBS="$LIBS --library $LIB_PATH"
-            fi
-          done
-          ./linuxdeploy --appdir AppDir \
-            --desktop-file AppDir/usr/share/applications/foxyxplorer.desktop \
-            --icon-file AppDir/usr/share/icons/hicolor/256x256/apps/foxyxplorer.png \
-            $LIBS \
-            --exclude-library "libsystemd*" \
-            --exclude-library "libbsd*" \
-            --exclude-library "libcap*" \
-            --exclude-library "libgcrypt*" \
-            --exclude-library "liblz4*" \
-            --exclude-library "liblzma*" \
-            --exclude-library "libmd*" \
-            --exclude-library "libvulkan*" \
-            --exclude-library "libGL*" \
-            --exclude-library "libEGL*" \
-            --exclude-library "libGLX*" \
-            --exclude-library "libGLdispatch*" \
-            --exclude-library "libdrm*" \
-            --exclude-library "libgbm*" \
-            --exclude-library "libX11*" \
-            --exclude-library "libXau*" \
-            --exclude-library "libXdmcp*" \
-            --exclude-library "libXext*" \
-            --exclude-library "libxcb*" \
-            --exclude-library "libwayland*" \
-            --exclude-library "libxkbcommon*" \
-            --exclude-library "libffi*" \
-            --output appimage
-      - name: Upload AppImage
-        uses: actions/upload-artifact@v4
-        with:
-          name: linux-appimage
-          path: foxy/*.AppImage
-          if-no-files-found: error
-
-  # ──────────────────────────────────────────────────────────────
-  # Arch Linux: pkg.tar.zst через makepkg
-  # ──────────────────────────────────────────────────────────────
-  build-arch:
-    needs: prepare
-    if: |
-      github.event_name == 'push' ||
-      inputs.platforms == 'all' ||
-      contains(inputs.platforms, 'arch')
-    runs-on: ubuntu-latest
-    container: archlinux:latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          persist-credentials: false
-      - name: Install dependencies (as root)
-        run: |
-          pacman -Syu --noconfirm
-          # Устанавливаем полный набор инструментов для сборки ring
-          pacman -S --noconfirm base-devel rustup clang llvm perl
-
-      - name: Create unprivileged builder user
-        run: |
-          useradd -m -G wheel builder
-          echo "builder ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
-          chown -R builder:builder "$GITHUB_WORKSPACE"
-
-      - name: Initialize rustup for builder
-        run: |
-          su builder -c "rustup set profile minimal"
-          su builder -c "rustup default stable"
-          ln -sf /home/builder/.cargo/bin/cargo /usr/local/bin/cargo
-          ln -sf /home/builder/.cargo/bin/rustc /usr/local/bin/rustc
-          ln -sf /home/builder/.cargo/bin/rustup /usr/local/bin/rustup
-
-      - name: Create PKGBUILD
         shell: bash
-        working-directory: ./foxy
-        env:
-          FOXY_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          cat > PKGBUILD <<'EOF'
-          pkgname=foxyxplorer
-          pkgver=0
-          pkgrel=1
-          pkgdesc="FoxyXplorer cartographic app"
-          arch=('x86_64')
-          url="https://github.com/${GITHUB_REPOSITORY}"
-          license=('GPL-3.0-or-later')
-          depends=('gtk3' 'libxkbcommon' 'wayland')
-          makedepends=('cargo' 'clang' 'llvm' 'perl')
-          source=()
-          options=(!strip !debug) 
-
-          build() {
-              cd "$GITHUB_WORKSPACE/foxy"
-              export PATH="/home/builder/.cargo/bin:$PATH"
-              # Указываем использовать clang для компиляции C/ассемблерных файлов ring
-              export CC=clang
-              cargo build -p foxyXplorer --release --locked
-          }
-
-          package() {
-              install -Dm755 "$GITHUB_WORKSPACE/target/release/foxyXplorer" \
-                  "$pkgdir/usr/bin/foxyxplorer"
-              install -Dm644 "$GITHUB_WORKSPACE/foxy/assets/icon.png" \
-                  "$pkgdir/usr/share/icons/hicolor/256x256/apps/foxyxplorer.png"
-              install -Dm644 "$GITHUB_WORKSPACE/foxy/foxyxplorer.desktop" \
-                  "$pkgdir/usr/share/applications/foxyxplorer.desktop"
-              install -Dm644 "$GITHUB_WORKSPACE/LICENSE" \
-                  "$pkgdir/usr/share/licenses/foxyxplorer/LICENSE"
-          }
-          EOF
-          # Arch pkgver cannot contain hyphens; keep prerelease components.
-          PKGVER=${FOXY_VERSION//-/.}
-          sed -i "s/^pkgver=0$/pkgver=$PKGVER/" PKGBUILD
-          chown builder:builder PKGBUILD
-
-      - name: Create desktop file
-        working-directory: ./foxy
-        run: |
-          cat > foxyxplorer.desktop <<'EOF'
-          [Desktop Entry]
-          Name=FoxyXplorer
-          Exec=foxyxplorer
-          Icon=foxyxplorer
-          Type=Application
-          Categories=Utility;
-          EOF
-          chown builder:builder foxyxplorer.desktop
-
-      - name: Build package (as builder)
-        working-directory: ./foxy
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          if [[ "$PLATFORM" == macos ]]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          fi
+          rustc -Vv
+          cargo -V
+      - name: Build only the production desktop
+        shell: bash
         env:
-          GITHUB_WORKSPACE: ${{ github.workspace }}
           FOXY_WIKIMAPIA_API_KEY: ${{ secrets.FOXY_WIKIMAPIA_API_KEY }}
         run: |
-          runuser -u builder -- env PATH="/home/builder/.cargo/bin:$PATH" makepkg -d --noconfirm --noextract
-
-      - name: Upload package
-        uses: actions/upload-artifact@v4
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FOXY_SHA"
+          if [[ "$PLATFORM" == macos ]]; then
+            for target in aarch64-apple-darwin x86_64-apple-darwin; do
+              python packaging/desktop/candidate.py graph "$target"
+              cargo build --locked --release -p foxy-slint --bin foxyxplorer --target "$target"
+            done
+          else
+            target=$(rustc -vV | sed -n 's/^host: //p')
+            python packaging/desktop/candidate.py graph "$target"
+            cargo build --locked --release -p foxy-slint --bin foxyxplorer
+            exe=target/release/foxyxplorer
+            if [[ "$PLATFORM" == windows ]]; then exe+=.exe; fi
+            python packaging/desktop/candidate.py smoke "$exe"
+          fi
+      - name: Package Linux and check the installed binary
+        if: runner.os == 'Linux'
+        run: bash packaging/desktop/linux.sh "$PLATFORM" "$FOXY_VERSION"
+      - name: Inspect portable executable and resources
+        if: runner.os == 'Windows'
+        run: ./packaging/desktop/windows.ps1
+      - name: Package and inspect universal DMG
+        if: runner.os == 'macOS'
+        run: bash packaging/desktop/macos.sh "$FOXY_VERSION"
+      - name: Record package identity
+        shell: bash
+        run: python packaging/desktop/candidate.py record "$PLATFORM"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: arch-package
-          path: foxy/*.pkg.tar.zst
+          name: desktop-${{ matrix.platform }}
+          path: dist/
+          compression-level: 0
           if-no-files-found: error
 
-  # ──────────────────────────────────────────────────────────────
-  # Windows: portable .exe + .msi через cargo-wix
-  # ──────────────────────────────────────────────────────────────
-  build-windows:
-    needs: prepare
-    if: |
-      github.event_name == 'push' ||
-      inputs.platforms == 'all' ||
-      contains(inputs.platforms, 'windows')
-    runs-on: windows-latest
+  verify:
+    needs: [prepare, package]
+    runs-on: ubuntu-24.04
+    env:
+      FOXY_SHA: ${{ needs.prepare.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-      - name: Cache cargo
-        uses: actions/cache@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-      - name: Build release
-        working-directory: ./foxy
-        env:
-          FOXY_WIKIMAPIA_API_KEY: ${{ secrets.FOXY_WIKIMAPIA_API_KEY }}
-        run: cargo build -p foxyXplorer --release --locked
-      - name: Upload portable EXE
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-exe
-          path: target/release/foxyXplorer.exe
-          if-no-files-found: error
-
-  # ──────────────────────────────────────────────────────────────
-  # macOS: universal .app → .dmg через cargo-packager
-  # ──────────────────────────────────────────────────────────────
-  build-macos:
-    needs: prepare
-    if: |
-      github.event_name == 'push' ||
-      inputs.platforms == 'all' ||
-      contains(inputs.platforms, 'macos')
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          persist-credentials: false
-      - name: Install Rust (universal target)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - name: Cache cargo
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-      - name: Install cargo-packager
-        run: cargo install cargo-packager --version 0.11.8 --locked
-      - name: Build DMG (universal)
-        working-directory: ./foxy
-        env:
-          FOXY_WIKIMAPIA_API_KEY: ${{ secrets.FOXY_WIKIMAPIA_API_KEY }}
-        run: cargo packager --release --formats dmg --target universal-apple-darwin
-      - name: Upload DMG
-        uses: actions/upload-artifact@v5
-        with:
-          name: macos-dmg
-          path: foxy/dist/*.dmg
-          if-no-files-found: error
-
-  # ──────────────────────────────────────────────────────────────
-  # GitHub Release: прикрепить все артефакты к тегу
-  # ──────────────────────────────────────────────────────────────
-  release:
-    needs: [prepare, build-linux, build-arch, build-windows, build-macos]
-    if: |
-      always() && needs.prepare.result == 'success' && needs.prepare.outputs.tag != '' &&
-      (needs.build-linux.result == 'success' || needs.build-arch.result == 'success' || needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
-    permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
+          pattern: desktop-*
           path: artifacts
-      - name: Flatten
-        run: |
-          mkdir -p release
-          find artifacts -type f \
-            \( -name '*.AppImage' -o -name '*.msi' -o -name '*.exe' -o -name '*.dmg' -o -name '*.pkg.tar.zst' \) \
-            -exec cp {} release/ \;
-          ls -la release/
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Recompute hashes and check all selected packages
+        run: python3 packaging/desktop/candidate.py collect "$PLATFORMS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          files: release/*
-          fail_on_unmatched_files: true
-          generate_release_notes: true
+          name: checksums-${{ needs.prepare.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: summary/
+          if-no-files-found: error

@@ -814,9 +814,9 @@ settings, autosave, keyring or service startup is involved.
 From the repository root:
 
 ```sh
-cargo test --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
-cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
-cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop -- --session "/path/to/copy.foxy"
+cargo test --manifest-path foxy-slint/Cargo.toml --bin foxyxplorer
+cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxyxplorer
+cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxyxplorer -- --session "/path/to/copy.foxy"
 ```
 
 D3.1 reads only OSM HOT tiles from the existing `dirs::cache_dir()/foxy` cache
@@ -899,8 +899,8 @@ read-only, and session files and production profile are not written. S3 replay
 and Android rendering paths are unchanged. No new dependencies.
 
 ```sh
-cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
-cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxyxplorer
+cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxyxplorer
 ```
 
 ### D3.2b — desktop list filtering and visibility preview
@@ -935,8 +935,8 @@ No dependencies or session format changes. Iced uses a compatibility facade
 for its existing name matcher; the Android and S3 prototypes are unchanged.
 
 ```sh
-cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
-cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxyxplorer
+cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxyxplorer
 ```
 
 ### D4.1b — production XYZ tile service in the desktop shell
@@ -978,8 +978,8 @@ workspace layout are unchanged.
 
 ```sh
 cargo test --release --manifest-path foxy-services/Cargo.toml
-cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
-cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxyxplorer
+cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxyxplorer
 ```
 
 ### D4.2b — local OZF2 map kits
@@ -1031,8 +1031,8 @@ No external Cargo dependency, Iced behavior, CI or workspace change.
 
 ```sh
 cargo test --release --manifest-path foxy-services/Cargo.toml
-cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
-cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxyxplorer
+cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxyxplorer
 ```
 
 ### D4.3b — Garmin IMG desktop preview
@@ -1075,8 +1075,8 @@ Slint manifest; the existing Iced and Android entrypoints, CI, and workspace
 layout are unchanged.
 
 ```sh
-cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
-cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxy-desktop
+cargo test --release --manifest-path foxy-slint/Cargo.toml --bin foxyxplorer
+cargo run --release --manifest-path foxy-slint/Cargo.toml --bin foxyxplorer
 ```
 
 ### D4.3b.3 — event-driven Garmin camera by default

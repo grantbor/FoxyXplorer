@@ -14,12 +14,23 @@ members = [
     "ozf",
     "ozmap",
 ]
-default-members = ["foxy"]
+default-members = ["foxy-slint"]
 exclude = ["foxy-slint-android", "foxy/vendor/lucide-iced"]
 
 [profile.dev]
 incremental = false
 
+# IMG decoding and CPU rasterization are latency-sensitive when panning.
+# Keep the editor and service code debuggable, including debug assertions.
+[profile.dev.package.garminimg]
+opt-level = 2
+
+# resvg 0.48 uses tiny-skia 0.12. Leave the other renderer versions alone.
+[profile.dev.package."tiny-skia:0.12.0"]
+opt-level = 2
+
+[profile.dev.package."tiny-skia-path:0.12.0"]
+opt-level = 2
 
 [profile.release]
 strip = true

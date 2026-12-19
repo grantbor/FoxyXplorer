@@ -55,7 +55,7 @@ impl DemDisplay {
         ui.set_dem_legend_bar_width(legend::LEGEND_BAR_WIDTH);
         Ok(Self {
             state: State::default(), runtime,
-            client: foxy_services::online_tiles::client(concat!(env!("CARGO_PKG_VERSION"), "-slint-dev")),
+            client: foxy_services::online_tiles::client(env!("FOXY_APP_VERSION")),
             jobs: Vec::new(), view: None, error: None, ticks,
         })
     }

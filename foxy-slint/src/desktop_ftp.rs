@@ -1,10 +1,8 @@
-//! Development FTP credentials and presentation for the Slint desktop.
-//! No production credential lookup, plaintext preference, or network I/O on
-//! the GUI thread. The FTP transport itself lives in foxy-services.
+//! Use the installed FoxyUpload keyring entry. No plaintext credentials in preferences.
 use foxy_services::ftp::{Profile, Translate};
 use std::{io, sync::mpsc::{self, Receiver, TryRecvError}, thread::{self, JoinHandle}};
 
-const SERVICE: &str = "FoxyXplorer.SlintDev.FoxyUpload";
+const SERVICE: &str = "FoxyXplorer.FoxyUpload";
 const ACCOUNT: &str = "ftp-connection";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,10 +11,10 @@ pub(crate) enum StoreError { Unavailable, Invalid, Worker }
 impl StoreError {
     pub(crate) fn text(self, english: bool) -> &'static str {
         match (self, english) {
-            (Self::Unavailable, true) => "Cannot access the Slint development credential store.",
-            (Self::Unavailable, false) => "Нет доступа к хранилищу учётных данных Slint (разработка).",
-            (Self::Invalid, true) => "The stored Slint FTP profile is invalid.",
-            (Self::Invalid, false) => "Сохранённый FTP-профиль Slint некорректен.",
+            (Self::Unavailable, true) => "Cannot access the system credential store.",
+            (Self::Unavailable, false) => "Нет доступа к системному хранилищу учётных данных.",
+            (Self::Invalid, true) => "The stored FTP profile is invalid.",
+            (Self::Invalid, false) => "Сохранённый FTP-профиль некорректен.",
             (Self::Worker, true) => "The credential store task failed.",
             (Self::Worker, false) => "Ошибка задачи хранилища учётных данных.",
         }
@@ -181,8 +179,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn separate_dev_namespace_and_profile_schema() {
-        assert_ne!(SERVICE, "FoxyXplorer.FoxyUpload");
+    fn production_namespace_and_profile_schema() {
+        assert_eq!(SERVICE, "FoxyXplorer.FoxyUpload");
         let json = r#"{"host":"example.invalid","port":21,"username":"fixture","password":"secret"}"#;
         let p = decode_profile(json).unwrap();
         assert_eq!(p.host, "example.invalid");

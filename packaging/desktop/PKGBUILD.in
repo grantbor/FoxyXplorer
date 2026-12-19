@@ -1,0 +1,17 @@
+# The CI stages the locked release binary and resources alongside this file.
+pkgname=foxyxplorer
+pkgver=0
+pkgrel=1
+pkgdesc='FoxyXplorer desktop mapping application'
+arch=('x86_64')
+url='https://github.com/grantbor/FoxyXplorer'
+license=('GPL-3.0-or-later')
+depends=('glibc' 'gcc-libs' 'dbus' 'fontconfig' 'libxkbcommon' 'libxkbcommon-x11'
+         'libx11' 'libxcursor' 'libxi' 'libxrandr' 'libxcb' 'wayland' 'libglvnd'
+         'xdg-utils' 'xdg-desktop-portal')
+optdepends=('xdg-desktop-portal-impl: desktop-specific file chooser backend'
+            'org.freedesktop.secrets: FTP credentials and personal Wikimapia key')
+options=(!strip !debug)
+package() {
+    cp -a "$startdir/AppDir/usr" "$pkgdir/"
+}

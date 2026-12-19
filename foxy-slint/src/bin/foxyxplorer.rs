@@ -1,4 +1,9 @@
-//! D5.3c desktop shell: portable sessions, recovery and local map restoration.
+//! FoxyXplorer Desktop.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#[path = "../desktop_profile.rs"]
+mod desktop_profile;
+#[path = "../desktop_file_drop.rs"]
+mod desktop_file_drop;
 
 // Keep the read-only supplemental cache fallback from the experiment.
 #[allow(dead_code)]
@@ -290,6 +295,7 @@ struct Options {
     session: Option<PathBuf>,
     simulated_kit: Option<PathBuf>,
     help: bool,
+    version: bool,
     img_perf: bool,
     autosave_test: bool,
     cleanup_diagnostics: bool,
@@ -304,6 +310,7 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
     let mut opts = Options::default();
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--version" | "-V") => opts.version = true,
             Some("--help" | "-h") => opts.help = true,
             Some("--img-perf") => opts.img_perf = true,
             Some("--autosave-test") => opts.autosave_test = true,
@@ -607,6 +614,8 @@ struct PreviewState {
     session_metadata: Option<Session>,
     // None retains the portable metadata; Some(empty) explicitly resets it.
     ftp_remote_folder_override: Option<String>,
+    last_open_dir: Option<PathBuf>,
+    last_save_dir: Option<PathBuf>,
     cleanup_diagnostics: bool,
     session_path: Option<PathBuf>,
     next_id: u64,
@@ -2570,6 +2579,8 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
     if let Some(theme) = preview.metadata.theme.as_deref() {
         match theme { "light" => ui.set_dark_mode(false), "dark" => ui.set_dark_mode(true), _ => {} }
     }
+    state.last_open_dir = preview.metadata.last_open_dir.clone();
+    state.last_save_dir = preview.metadata.last_save_dir.clone();
     state.session_metadata = Some(preview.metadata);
     state.ftp_remote_folder_override = None;
     state.session_path = Some(preview.source_path);
@@ -2610,15 +2621,25 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = options(std::env::args_os().skip(1)).map_err(io::Error::other)?;
-    if opts.help {
-        println!("FoxyXplorer Desktop D7b.2\n--simulate-kit DIR    local kit simulation without kit downloads; FTP remains explicit\n--cleanup    read-only expert inspection (experimental)\n--tracklist-bench N    headless TrackList benchmark (3..1000000 points)\n--tracklist-fixture DIR    optionally write a synthetic tracklist.foxy into a NEW directory; requires --tracklist-bench\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ maps load visible tiles automatically. DEM and Wikimapia use the network when their layer is enabled. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Interactive map editing, track/waypoint/Area creation and editing, TrackList, and global Undo/Redo are available. HTTPS map kit download, explicit FTP kit retrieval/import and manual FoxyDrop start/stop are available. FoxySync starts only on request, with a separate Slint profile.");
+    if opts.version || opts.help {
+        println!("FoxyXplorer {} (Slint)", env!("FOXY_APP_VERSION"));
+        if opts.version {
+            return Ok(());
+        }
+        println!("--help, -h    show this help\n--version, -V    show version\n--simulate-kit DIR    local kit simulation without kit downloads; FTP remains explicit\n--cleanup    read-only expert inspection (experimental)\n--tracklist-bench N    headless TrackList benchmark (3..1000000 points)\n--tracklist-fixture DIR    optionally write a synthetic tracklist.foxy into a NEW directory; requires --tracklist-bench\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ maps load visible tiles automatically. DEM and Wikimapia use the network when their layer is enabled. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Interactive map editing, track/waypoint/Area creation and editing, TrackList, and global Undo/Redo are available. HTTPS map kit download, explicit FTP kit retrieval/import and manual FoxyDrop start/stop are available. FoxySync starts only on request.");
         return Ok(());
     }
     if let Some(count) = opts.tracklist_bench {
         desktop_tracklist::run_benchmark(count, opts.tracklist_fixture.as_deref())?;
         return Ok(());
     }
-    let profile = dirs::config_dir().ok_or_else(|| io::Error::other("no system config directory"))?.join("foxy-slint-dev");
+    let profile = desktop_profile::directory()?;
+    // The guard remains alive through the final settings and session flush.
+    let (mut autosave, recovered, startup_notice) = desktop_autosave::DesktopAutosave::open(&profile, opts.autosave_test)?;
+    let legacy_folder = desktop_profile::initialize(&profile, recovered.as_ref().and_then(|s| s.view.window_size))?;
+    let fallback_kit = if recovered.is_none() && startup_notice.is_none() && opts.session.is_none() {
+        foxy_core::session::SessionPaths::new(&profile).load_last_kit()
+    } else { None };
     let system_cache = dirs::cache_dir().ok_or_else(|| io::Error::other("no system cache directory"))?;
     let root = opts.cache.unwrap_or_else(|| system_cache.join("foxy"));
     let extra = system_cache.join("foxy-slint");
@@ -2664,7 +2685,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.window().set_maximized(prefs.maximized);
 
     // The local checkpoint and global map preferences are separate from all
-    // portable session files and from the Iced profile.
+    // portable session files.
     let preview_state = Rc::new(RefCell::new(PreviewState { cleanup_diagnostics: opts.cleanup_diagnostics, ..Default::default() }));
     desktop_track_groups::install(&ui, &preview_state);
     desktop_waypoint_groups::install(&ui, &preview_state);
@@ -2689,7 +2710,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.selection_layer.attach(&ui);
         state.vertex_layer.attach(&ui);
     }
-    let (mut autosave, recovered, startup_notice) = desktop_autosave::DesktopAutosave::open(&profile, opts.autosave_test)?;
     let map_preferences = MapPreferences::load(&profile);
     if let Some(notice) = startup_notice {
         eprintln!("[desktop-autosave] {notice}");
@@ -2697,6 +2717,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let explicit = opts.session.as_deref().filter(|path| !desktop_autosave::is_internal_session(&profile,path));
     let restore_global_selection = explicit.is_none();
+    let use_legacy_folder = explicit.is_none() && recovered.as_ref().is_none_or(|s| s.foxydrop_folder.is_empty());
     let initial = if let Some(path) = explicit {
         let preview = read_preview(path)?;
         if recovered.is_some() {
@@ -2984,6 +3005,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         })
     };
+    if let Some(path) = fallback_kit {
+        match install_kit(&ui, &path, false) {
+            Ok(()) => ui.set_import_dirty(false),
+            Err(error) => ui.set_autosave_notice(format!("{}: {error}", path.display()).into()),
+        }
+    }
+    if use_legacy_folder {
+        if let Some(path) = legacy_folder { foxydrop.borrow_mut().set_folder(&ui, path); }
+    }
     {
         let install_kit = install_kit.clone();
         let last_dir = kit_last_dir.clone();
@@ -3001,6 +3031,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("[desktop-ozf] cannot open {}: {error}", path.display());
                 ui.set_kit_error(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().as_ref().into());
             }
+        });
+    }
+    {
+        use desktop_file_drop::DropAction;
+        let install = install_kit.clone();
+        let importer = importer.clone();
+        let grids = grids.clone();
+        let state = preview_state.clone();
+        desktop_file_drop::install(&ui, move |ui, action| match action {
+            DropAction::Kit(path) => {
+                if let Err(error) = install(ui, &path, false) {
+                    eprintln!("[desktop] cannot open kit: {error}");
+                    ui.set_kit_error(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().as_ref().into());
+                }
+            }
+            DropAction::Import(paths) => {
+                state.borrow_mut().last_open_dir = paths.first().and_then(|p| p.parent()).map(Path::to_owned);
+                importer.borrow_mut().start(ui, paths, grids.borrow().import_grid());
+            }
+            DropAction::Garmin => ui.set_import_status((if ui.get_english() {
+                "Choose the Garmin IMG in Settings → Maps."
+            } else { "Выберите Garmin IMG в настройках на вкладке «Карты»." }).into()),
+            DropAction::Unsupported => ui.set_import_status((if ui.get_english() {
+                "Drop geodata files together or one map kit separately."
+            } else { "Перетащите файлы геоданных вместе или один комплект карт отдельно." }).into()),
         });
     }
     // FoxyDrop is application-owned; closing the dialog does not stop it.
@@ -4432,7 +4487,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let directory = export_kit.borrow().as_ref().map(|kit| {
                 let tracks = kit.join("10-Tracks");
                 if tracks.is_dir() { tracks } else { kit.clone() }
-            }).or_else(|| exporter.borrow().directory());
+            }).or_else(|| state.borrow().last_save_dir.clone().filter(|dir| dir.is_dir()));
             // Do not hold an exporter borrow across a native modal dialog.
             let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             match desktop_export::choose_destination(&ui, &plan, directory.as_deref()) {
@@ -4686,7 +4741,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let grids = grids.clone();
         let export_kit = export_kit.clone();
         let weak = ui.as_weak();
-        let last_dir = RefCell::new(None::<PathBuf>);
+        let state = preview_state.clone();
         ui.on_import_files(move || {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
@@ -4698,11 +4753,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &["gpx", "plt", "wpt", "kml", "klm", "ms", "fit", "trk", "GPX", "PLT", "WPT", "KML", "KLM", "MS", "FIT", "TRK"]);
             // Read the current kit at every invocation: session restoration
             // replaces this shared path, including when a kit is unavailable.
-            let directory = desktop_import::import_directory(export_kit.borrow().as_deref(), last_dir.borrow().as_deref());
+            let directory = desktop_import::import_directory(export_kit.borrow().as_deref(), state.borrow().last_open_dir.as_deref());
             if let Some(dir) = directory { dialog = dialog.set_directory(dir); }
             let Some(paths) = dialog.pick_files() else { return };
             if paths.is_empty() { return; }
-            *last_dir.borrow_mut() = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf);
+            state.borrow_mut().last_open_dir = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf);
             importer.borrow_mut().start(&ui, paths, grids.borrow().import_grid());
         });
     }
@@ -5164,7 +5219,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Poll imports even when a basemap has its own early return or the
         // viewport has not yet been laid out. Only this GUI thread installs data.
         importer.borrow_mut().poll(&ui, &mut preview_state.borrow_mut());
-        exporter.borrow_mut().poll(&ui);
+        if let Some(dir) = exporter.borrow_mut().poll(&ui) {
+            preview_state.borrow_mut().last_save_dir = Some(dir);
+        }
         if let Some(folder) = uploader.borrow_mut().poll(&ui) {
             preview_state.borrow_mut().ftp_remote_folder_override = Some(folder);
             ui.set_import_dirty(true);
@@ -8445,6 +8502,9 @@ mod tests {
             assert!(options(args.iter().copied().map(OsString::from)).is_err());
         }
         assert!(options([OsString::from("--online")]).is_err());
+        for arg in ["-V", "--version"] {
+            assert!(options([OsString::from(arg)]).unwrap().version);
+        }
         assert!(options([OsString::from("--img-perf")]).unwrap().img_perf);
         assert!(options([OsString::from("--autosave-test")]).unwrap().autosave_test);
     }

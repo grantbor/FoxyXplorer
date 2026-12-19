@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=FoxyXplorer
+Exec=foxyxplorer
+Icon=foxyxplorer
+StartupWMClass=foxyxplorer
+Terminal=false
+Categories=Utility;

@@ -217,7 +217,6 @@ struct Completed {
 #[derive(Default)]
 pub(crate) struct ExportDisplay {
     worker: Option<Receiver<Completed>>,
-    last_directory: Option<PathBuf>,
 }
 
 pub(crate) fn report_error(ui: &DesktopWindow, error: &str) {
@@ -226,11 +225,8 @@ pub(crate) fn report_error(ui: &DesktopWindow, error: &str) {
 }
 
 impl ExportDisplay {
-    pub(crate) fn directory(&self) -> Option<PathBuf> { self.last_directory.clone() }
-
     pub(crate) fn start(&mut self, ui: &DesktopWindow, plan: Plan, path: PathBuf) {
         if ui.get_export_stage() != 0 || self.worker.is_some() { return; }
-        let directory = path.parent().map(Path::to_path_buf);
         let (sender, receiver) = mpsc::sync_channel(1);
         match thread::Builder::new().name("foxy-desktop-export".into()).spawn(move || {
             let result = plan.write(&path);
@@ -238,7 +234,6 @@ impl ExportDisplay {
         }) {
             Ok(_) => {
                 self.worker = Some(receiver);
-                self.last_directory = directory;
                 ui.set_export_status(choose(ui.get_english(), "Saving…", "Сохранение…").into());
                 ui.set_export_stage(2);
             }
@@ -246,10 +241,10 @@ impl ExportDisplay {
         }
     }
 
-    pub(crate) fn poll(&mut self, ui: &DesktopWindow) {
-        let Some(worker) = &self.worker else { return };
+    pub(crate) fn poll(&mut self, ui: &DesktopWindow) -> Option<PathBuf> {
+        let worker = self.worker.as_ref()?;
         let result = worker.try_recv();
-        if matches!(&result, Err(TryRecvError::Empty)) { return; }
+        if matches!(&result, Err(TryRecvError::Empty)) { return None; }
         self.worker = None;
         ui.set_export_stage(0);
         let english = ui.get_english();
@@ -265,6 +260,7 @@ impl ExportDisplay {
                 };
                 println!("[desktop-export] {message}");
                 ui.set_export_status(message.into());
+                path.parent().map(Path::to_path_buf)
             }
             other => {
                 let error = match other {
@@ -272,6 +268,7 @@ impl ExportDisplay {
                     _ => choose(english, "Export worker failed", "Ошибка фоновой записи").to_owned(),
                 };
                 report_error(ui, &error);
+                None
             }
         }
     }

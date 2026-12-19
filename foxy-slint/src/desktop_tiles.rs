@@ -88,7 +88,7 @@ impl DesktopCache {
     pub fn new(root: PathBuf, extra: PathBuf) -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2)
             .enable_all().thread_name("foxy-desktop-tiles").build()?;
-        let client = service::client(concat!(env!("CARGO_PKG_VERSION"), "-slint-dev"));
+        let client = service::client(env!("FOXY_APP_VERSION"));
         Ok(Self { root, extra, runtime, client, pause: OtmPause::default(),
             source: BasemapSource::Osm, online: false, entries: HashMap::new(),
             visible: HashSet::new(), jobs: Vec::new(), clock: 0, hot_pacer: HotPacer::default() })

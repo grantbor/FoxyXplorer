@@ -1976,7 +1976,7 @@ dependencies = [
 
 [[package]]
 name = "foxy-slint"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "declination",
  "dirs",
@@ -1997,8 +1997,8 @@ dependencies = [
  "tempfile",
  "tiny-skia 0.11.4",
  "tokio",
- "toml",
  "wayland-sys",
+ "winresource",
  "x11-dl",
 ]
 

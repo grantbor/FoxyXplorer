@@ -108,6 +108,10 @@ impl DropService {
         // Проверяем право записи до открытия сокета.
         let probe = tempfile::Builder::new().prefix(".foxydrop-check-").tempfile_in(&folder)
             .map_err(|e| self.locale.format("msg_0411", "error", e))?;
+        // Tie the browser queue to this listener. An old tab may otherwise
+        // send remaining files to another kit after a restart on the same port.
+        // This is a generation ID, not authentication.
+        let run = probe.path().file_name().unwrap().to_string_lossy().into_owned();
         probe.close().map_err(|e| self.locale.format("msg_0411", "error", e))?;
 
         let requested = SocketAddr::new(IpAddr::V4(ip), preferred_port);
@@ -128,8 +132,13 @@ impl DropService {
             locale: self.locale,
         });
         let locale = self.locale;
+        let endpoint = format!("/upload/{run}");
         let router = Router::new()
-            .route("/", get(move || async move { Html(super::page::render(locale)) }))
+            .route("/", get(move || {
+                let page = super::page::render(locale, &run);
+                async move { ([("cache-control", "no-store")], Html(page)) }
+            }))
+            .route(&endpoint, post(upload::handle))
             .route("/upload", post(upload::handle))
             .layer(DefaultBodyLimit::max(upload::MAX_SIZE as usize + 1024 * 1024))
             .with_state(state);
@@ -182,10 +191,15 @@ mod tests {
 
     async fn upload_file(client: &reqwest::Client, addr: SocketAddr, name: &str,
                          bytes: &[u8]) -> (u16, String) {
+        upload_to(client, addr, "/upload", name, bytes).await
+    }
+
+    async fn upload_to(client: &reqwest::Client, addr: SocketAddr, endpoint: &str,
+                       name: &str, bytes: &[u8]) -> (u16, String) {
         let mut body = prefix(name).into_bytes();
         body.extend_from_slice(bytes);
         body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
-        let response = client.post(format!("{}/upload", url(addr)))
+        let response = client.post(format!("{}{endpoint}", url(addr)))
             .header("Content-Type", format!("multipart/form-data; boundary={BOUNDARY}"))
             .header("Connection", "close")
             .body(body).send().await.unwrap();
@@ -234,8 +248,21 @@ mod tests {
         assert!(html.contains("lang=\"en\""));
         assert!(html.contains("Upload file"));
         assert!(html.contains(".fit,.trk"));
+        assert!(html.contains("multiple"));
+        let old_endpoint = html.split_once("fetch('").unwrap().1.split_once('\'').unwrap().0;
+        assert!(old_endpoint.starts_with("/upload/"));
         assert!(file_names(dir.path()).is_empty());
         stop(&service, address).await;
+        let next = service.start(Ipv4Addr::LOCALHOST, 0).await.unwrap();
+        assert_eq!(upload_to(&client(), next, old_endpoint, "old.gpx", b"stale").await.0, 404);
+        assert!(file_names(dir.path()).is_empty());
+        let next_page = client().get(url(next)).send().await.unwrap().text().await.unwrap();
+        let endpoint = next_page.split_once("fetch('").unwrap().1.split_once('\'').unwrap().0;
+        for name in ["one.gpx", "two.wpt", "three.plt"] {
+            assert_eq!(upload_to(&client(), next, endpoint, name, name.as_bytes()).await.0, 200);
+            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), name.as_bytes());
+        }
+        stop(&service, next).await;
         drop(occupied);
         let address = service.start(Ipv4Addr::LOCALHOST, preferred).await.unwrap();
         assert_eq!(address.port(), preferred);

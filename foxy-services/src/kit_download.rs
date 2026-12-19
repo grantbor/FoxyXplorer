@@ -894,6 +894,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listing_distinguishes_missing_kit_outage_and_redirect() {
+        use axum::{Router, routing::get, http::StatusCode, response::Redirect};
+        let app = Router::new()
+            .route("/gone/", get(|| async { StatusCode::GONE }))
+            .route("/offline/", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .route("/moved/", get(|| async { Redirect::temporary("/gone/") }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = client().unwrap();
+        for (path, status) in [("missing", 404), ("gone", 410), ("offline", 503), ("moved", 307)] {
+            let url = Url::parse(&format!("http://{addr}/{path}/")).unwrap();
+            let error = read_listing(&http, &url, &url).await.unwrap_err();
+            match status {
+                404 | 410 => assert!(matches!(error, Error::NotFound)),
+                _ => assert!(matches!(error, Error::Failed(detail) if detail.contains(&status.to_string()))),
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn interrupted_body_and_stalled_request_leave_no_partial_files() {
+        use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+        for stall in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let root = Url::parse(&format!("http://{}/kit/", listener.local_addr().unwrap())).unwrap();
+            let progress = Progress::default();
+            let signal = progress.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8192\r\nConnection: close\r\n\r\nshort").await.unwrap();
+                if stall {
+                    while signal.snapshot().bytes == 0 { tokio::time::sleep(Duration::from_millis(5)).await; }
+                    signal.cancel();
+                    std::future::pending::<()>().await;
+                }
+            });
+            let html = REQUIRED_FILES.map(|f| format!("<a href='{f}'>{f}</a>")).join("");
+            let entries = listing(&html, &root, &root).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let plan = Plan { name: "kit".into(), root, entries };
+            let result = timeout(Duration::from_secs(5), download(plan, dir.path().to_owned(), progress.clone())).await.unwrap();
+            if stall { server.abort(); } else { server.await.unwrap(); }
+            let Err(Error::Partial { path, cause }) = result else { panic!("expected partial kit") };
+            if stall { assert!(matches!(*cause, Error::Cancelled)); }
+            else { assert!(matches!(*cause, Error::Failed(_))); }
+            assert_eq!(path, dir.path().join("kit"));
+            assert_eq!(std::fs::read_dir(path).unwrap().count(), 0);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            assert_eq!(progress.snapshot().completed, 0);
+            assert!(!progress.snapshot().core_ready);
+        }
+    }
+
+    #[tokio::test]
     async fn incomplete_http_response_and_oversized_file_are_rejected_before_creation() {
         use axum::{Router, routing::get, http::StatusCode};
         let router = Router::new()
