@@ -34,6 +34,8 @@ mod geometry;
 mod geometry_tiles;
 #[path = "../desktop_overlay.rs"]
 mod desktop_overlay;
+#[path = "../map_grid.rs"]
+mod map_grid;
 #[path = "../desktop_grid.rs"]
 mod desktop_grid;
 #[path = "../desktop_dem.rs"]

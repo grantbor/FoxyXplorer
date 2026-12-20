@@ -30,7 +30,7 @@ fn view(c: Camera, v: Viewport) -> Option<View> {
 }
 
 enum Source {
-    Open(File, String),
+    Open(File, String, Option<Camera>, bool),
     Redraw(Map, Camera),
 }
 struct Reply {
@@ -60,18 +60,23 @@ impl Job {
             .spawn(move || {
                 let work = || {
                     let (map, camera) = match source {
-                        Source::Open(file, name) => {
+                        Source::Open(file, name, target, fit_outside) => {
                             let map = Map::from_file(file, &name, &flag)?;
-                            let c = fit(&map, v).ok_or("Некорректные границы карты")?;
+                            let c = target
+                                .filter(|&c| {
+                                    !fit_outside
+                                        || view(c, v)
+                                            .and_then(|area| area.rectangle(map.bounds))
+                                            .is_some()
+                                })
+                                .or_else(|| fit(&map, v))
+                                .ok_or("Некорректные границы карты")?;
                             (map, c)
                         }
                         Source::Redraw(map, c) => (map, c),
                     };
                     let area = view(camera, v).ok_or("Некорректное окно карты")?;
                     let frame = service::render(map.clone(), area, &flag)?;
-                    if opening && frame.is_none() {
-                        return Err("Нет данных в границах карты".into());
-                    }
                     Ok(Reply { map, camera, frame })
                 };
                 let _ = tx.send(work());
@@ -89,7 +94,6 @@ impl Job {
 #[derive(Default)]
 pub struct Viewer {
     map: Option<Map>,
-    xyz: Option<Camera>,
     job: Option<Job>,
     shown: Option<(FrameInfo, Image)>,
     frame_status: slint::SharedString,
@@ -110,38 +114,44 @@ fn image(frame: Frame) -> Result<(FrameInfo, Image), String> {
     Ok((frame.info, Image::from_rgba8(pixels)))
 }
 
-pub fn error(ui: &AndroidWindow, reason: String) {
-    eprintln!("[android-img] {reason}");
-    ui.set_img_status(format!("Ошибка IMG · {reason}").into());
-    ui.set_img_busy(false);
-}
-
 impl Viewer {
-    pub fn open(&mut self, ui: &AndroidWindow, file: File, name: String, v: Viewport) {
-        ui.set_img_status(format!("Открываю {name}…").into());
-        self.job = None;
-        match Job::start(Source::Open(file, name), v) {
-            Ok(job) => self.job = Some(job),
-            Err(e) => error(ui, e),
-        }
-    }
-
-    pub fn close(&mut self, ui: &AndroidWindow, camera: &Cell<Camera>) {
-        if let Some(c) = self.xyz {
-            camera.set(c);
-        }
+    pub fn clear(&mut self, ui: &AndroidWindow) {
         *self = Self::default();
+        ui.set_img_name("".into());
+        ui.set_img_osm(false);
+        ui.set_img_problem("".into());
         ui.set_img_tile(TileView::default());
-        ui.set_img_active(false);
-        ui.set_img_busy(false);
-        ui.set_img_status("".into());
     }
 
-    pub fn reset(&mut self, v: Viewport, camera: &Cell<Camera>) {
-        if let Some(c) = self.map.as_ref().and_then(|map| fit(map, v)) {
-            camera.set(c);
+    pub fn available(&self) -> bool {
+        self.map.is_some()
+    }
+    pub fn fit(&self, v: Viewport) -> Option<Camera> {
+        fit(self.map.as_ref()?, v)
+    }
+
+    pub fn open(
+        &mut self,
+        file: File,
+        name: String,
+        v: Viewport,
+        target: Option<Camera>,
+        fit_outside: bool,
+    ) -> Result<(), String> {
+        self.job = None;
+        self.job = Some(Job::start(
+            Source::Open(file, name, target, fit_outside),
+            v,
+        )?);
+        Ok(())
+    }
+
+    pub fn suspend(&mut self) {
+        if self.job.as_ref().is_some_and(|job| !job.opening) {
+            self.job = None;
         }
         self.previous = None;
+        self.redraw = None;
     }
 
     fn receive(
@@ -149,31 +159,26 @@ impl Viewer {
         ui: &AndroidWindow,
         v: Viewport,
         camera: &Cell<Camera>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let Some(job) = self.job.as_ref() else {
-            return Ok(());
+            return Ok(false);
         };
         let result = match job.rx.try_recv() {
-            Err(TryRecvError::Empty) => return Ok(()),
+            Err(TryRecvError::Empty) => return Ok(false),
             Err(TryRecvError::Disconnected) => Err("Поток отрисовки остановлен".into()),
             Ok(r) => r,
         };
         let opening = job.opening;
         let old_v = job.viewport;
         self.job = None;
-        if opening {
-            ui.set_img_busy(false);
-        }
         let reply = result?;
         if !opening && (reply.camera != camera.get() || old_v != v) {
-            return Ok(());
+            return Ok(false);
         }
         let display = reply.frame.map(image).transpose()?;
         // Do not replace a working map if opening or rendering its successor failed.
         if opening {
-            self.xyz.get_or_insert(camera.get());
-            camera.set(fit(&reply.map, v).unwrap_or(reply.camera));
-            ui.set_img_active(true);
+            camera.set(reply.camera);
             ui.set_img_name(reply.map.name().into());
             ui.set_img_osm(reply.map.osm_credit);
             self.map = Some(reply.map);
@@ -185,7 +190,7 @@ impl Viewer {
                 info.labels,
                 info.timings.total.as_millis()
             ),
-            None => "За границами карты · нажмите «Сброс»".into(),
+            None => "За границами IMG".into(),
         };
         println!("[android-img] {status}");
         self.frame_status = status.into();
@@ -195,20 +200,36 @@ impl Viewer {
         self.shown = display;
         self.previous = None;
         self.redraw = None;
-        Ok(())
+        Ok(opening)
     }
 
-    pub fn tick(&mut self, ui: &AndroidWindow, v: Viewport, camera: &Cell<Camera>) {
-        if let Err(e) = self.receive(ui, v, camera) {
-            error(ui, e);
+    pub fn tick(
+        &mut self,
+        ui: &AndroidWindow,
+        v: Viewport,
+        camera: &Cell<Camera>,
+        active: bool,
+    ) -> Option<Result<(), String>> {
+        let opening = self.job.as_ref().is_some_and(|job| job.opening);
+        match self.receive(ui, v, camera) {
+            Ok(true) => return Some(Ok(())),
+            Ok(false) => {}
+            Err(e) if opening => return Some(Err(e)),
+            Err(e) => {
+                eprintln!("[android-img] {e}");
+                ui.set_img_problem(format!("Ошибка IMG · {e}").into());
+            }
+        }
+        if !active {
+            return None;
         }
         let Some(map) = self.map.as_ref() else {
-            return;
+            return None;
         };
         let c = camera.get();
         if self.previous != Some((c, v)) {
             let Some(area) = view(c, v) else {
-                return;
+                return None;
             };
             self.previous = Some((c, v));
             let (lat, lon) = c.lat_lon();
@@ -234,9 +255,14 @@ impl Viewer {
                 .is_some_and(|(info, _)| info.covers(area) || info.viewport == area);
             let inside = area.rectangle(map.bounds).is_some();
             self.redraw = (!covered && inside).then(|| Instant::now() + Duration::from_millis(100));
+            ui.set_img_problem(if !inside {
+                "За границами IMG".into()
+            } else {
+                "".into()
+            });
             if !ui.get_img_busy() {
                 ui.set_img_status(if !inside {
-                    "За границами карты · нажмите «Сброс»".into()
+                    "За границами IMG".into()
                 } else if covered {
                     self.frame_status.clone()
                 } else {
@@ -251,8 +277,9 @@ impl Viewer {
             self.redraw = None;
             match Job::start(Source::Redraw(map.clone(), c), v) {
                 Ok(job) => self.job = Some(job),
-                Err(e) => error(ui, e),
+                Err(e) => ui.set_img_problem(format!("Ошибка IMG · {e}").into()),
             }
         }
+        None
     }
 }

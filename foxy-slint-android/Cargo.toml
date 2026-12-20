@@ -19,19 +19,23 @@ slint = { version = "=1.19.1", default-features = false, features = [
     "std", "compat-1-18", "backend-android-activity-06",
 ] }
 
-# Reuse the desktop XYZ reader and bounded worker/cache unchanged. A2.2
-# allows explicitly requested network loading for the current viewport.
+# Reuse the production desktop XYZ cache and worker for the current viewport.
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 tempfile = "3"
 httpdate = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
 # A3: reuse the desktop geometry importer/rasterizer and line tile cache.
 tiny-skia = "=0.11.4"
 geoio = { path = "../geoio" }
+grid = { path = "../grid" }
 foxy-core = { path = "../foxy-core" }
 foxy-render = { path = "../foxy-render" }
-foxy-services = { path = "../foxy-services", features = ["garmin-img"] }
+foxy-services = { path = "../foxy-services", features = ["garmin-img", "kit-points", "geodata"] }
 jni = "0.21.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rmp-serde = "1.3.1"
 
 [package.metadata.android]
 java_sources = "java"
@@ -46,7 +50,7 @@ min_sdk_version = 24
 target_sdk_version = 36
 
 [package.metadata.android.application]
-label = "FoxyXplorer Slint A5"
+label = "FoxyXplorer Slint A5.9"
 debuggable = true
 
 [[package.metadata.android.application.activity]]

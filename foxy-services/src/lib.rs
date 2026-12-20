@@ -10,6 +10,8 @@ pub mod waypoint_groups;
 mod grid_geometry;
 pub mod grid_style;
 pub mod local_kit;
+#[cfg(feature = "kit-points")]
+mod kit_points;
 
 pub mod local_raster;
 

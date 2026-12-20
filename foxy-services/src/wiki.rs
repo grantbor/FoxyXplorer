@@ -132,7 +132,7 @@ fn first_wiki(files: impl Iterator<Item = (PathBuf, Result<Vec<u8>, String>)>,
 
 /// A points archive can name its grid simply points.gpx while Ozi uses
 /// Kit_500m.gpx. Only accept that alias if its actual nodes agree.
-#[cfg(feature = "kit-download")]
+#[cfg(feature = "kit-points")]
 fn ozi_aliases(dir: &Path, grid: &grid::Grid) -> Vec<(Rank, PathBuf)> {
     let mut files = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else { return files; };
@@ -156,7 +156,7 @@ fn ozi_aliases(dir: &Path, grid: &grid::Grid) -> Vec<(Rank, PathBuf)> {
 /// The selected GPX can exist only inside 3-Points.zip. Use its name for
 /// pairing, and its already parsed nodes for filtering, even if a different
 /// GPX has since been extracted under the same name.
-#[cfg(feature = "kit-download")]
+#[cfg(feature = "kit-points")]
 pub fn load_for_kit(root: &Path, kit: &crate::local_kit::LocalKit) -> Result<Vec<WikiPoint>, String> {
     let Some((grid, _)) = &kit.grid else { return Ok(Vec::new()); };
     let source = kit.grid_member.as_ref().map(|p| root.join(p)).or_else(|| kit.grid_source.clone());
@@ -211,7 +211,7 @@ pub fn load_for_kit(root: &Path, kit: &crate::local_kit::LocalKit) -> Result<Vec
                 && rank(path, &stem, prefix).is_some_and(|(_, kind, _)|
                     kind != 2 || path.parent() == member.parent())
         };
-        let files = crate::kit_download::points_entries(root, matches).map_err(|e| e.to_string())?;
+        let files = crate::kit_points::points_entries(root, matches).map_err(|e| e.to_string())?;
         let mut ranked: Vec<_> = files.into_iter().filter_map(|(path, _, bytes)| {
             Some((rank(&path, &stem, prefix)?, path, bytes))
         }).collect();
@@ -261,7 +261,7 @@ mod tests {
         s
     }
 
-    #[cfg(feature = "kit-download")]
+    #[cfg(feature = "kit-points")]
     mod kit_wiki {
         use super::*;
         use crate::local_kit::{read_downloaded_kit, read_kit_prefer_points};

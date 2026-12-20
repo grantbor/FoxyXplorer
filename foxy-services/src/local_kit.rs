@@ -68,7 +68,7 @@ pub fn read_kit(root: &Path) -> Result<LocalKit, KitLoadError> {
 /// Explicit opening of a freshly downloaded HTTPS kit. Its reference grid
 /// comes from 3-Points.zip even in a minimal, raster-free download. Never
 /// substitute an unrelated GPX from 10-Tracks or another archive.
-#[cfg(feature = "kit-download")]
+#[cfg(feature = "kit-points")]
 pub fn read_downloaded_kit(root: &Path) -> Result<LocalKit, KitLoadError> {
     read_points_kit(root, false)
 }
@@ -77,7 +77,7 @@ pub fn read_downloaded_kit(root: &Path) -> Result<LocalKit, KitLoadError> {
 /// archive. Keep the legacy raster-kit fallback for older full kits, and
 /// the entire legacy search for kits without the points archive. Never use
 /// arbitrary work GPX as a fallback for a mapless kit with the archive.
-#[cfg(feature = "kit-download")]
+#[cfg(feature = "kit-points")]
 pub fn read_kit_prefer_points(root: &Path) -> Result<LocalKit, KitLoadError> {
     match std::fs::symlink_metadata(root.join("3-Points.zip")) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => read_kit(root),
@@ -85,9 +85,9 @@ pub fn read_kit_prefer_points(root: &Path) -> Result<LocalKit, KitLoadError> {
     }
 }
 
-#[cfg(feature = "kit-download")]
+#[cfg(feature = "kit-points")]
 fn read_points_kit(root: &Path, legacy_raster_fallback: bool) -> Result<LocalKit, KitLoadError> {
-    match crate::kit_download::points_grid_members(root) {
+    match crate::kit_points::points_grid_members(root) {
         Ok(members) => read_kit_impl(root, Some(members), legacy_raster_fallback),
         Err(error) => {
             let mut kit = read_kit_impl(root, Some(Vec::new()), legacy_raster_fallback)?;
@@ -210,6 +210,7 @@ fn read_kit_impl(root: &Path, grid_members: Option<Vec<(PathBuf, Option<PathBuf>
                 }
             }
         }
+        paths.sort();
         select_grid(paths.into_iter().filter_map(|path| {
             std::fs::read(&path).ok().map(|bytes| (path, bytes))
         }))
@@ -386,7 +387,7 @@ mod tests {
         // Older manually opened raster kits may have no GPX in 3-Points.
         // Their legacy grid is still usable, but not for a fresh download's
         // strict FTP preflight (which never substitutes raster data).
-        #[cfg(feature = "kit-download")]
+        #[cfg(feature = "kit-points")]
         {
             use std::io::Write;
             let data = root.join("Topo/Data");
