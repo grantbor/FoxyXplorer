@@ -95,106 +95,7 @@ slint::slint! {
             padding-left: 6px + root.safe-area-insets.left;
             padding-right: 6px + root.safe-area-insets.right;
             spacing: 5px;
-            HorizontalLayout {
-                spacing: 5px;
-                Text {
-                    horizontal-stretch: 1;
-                    min-width: 0px;
-                    text: root.img-active ? root.img-name : "FoxyXplorer · A5.1 · " + root.dataset-info;
-                    font-size: 15px;
-                    font-weight: 600;
-                    overflow: elide;
-                }
-                Button {
-                    text: "Открыть IMG";
-                    enabled: !root.img-busy && !root.replay-running;
-                    clicked => { root.choose-img(); }
-                }
-            }
-            HorizontalLayout {
-                spacing: 5px;
-                Button {
-                    text: "−";
-                    enabled: root.can-zoom-out && !root.replay-running;
-                    clicked => { root.zoom-by(-0.5); }
-                }
-                Button {
-                    text: "+";
-                    enabled: root.can-zoom-in && !root.replay-running;
-                    clicked => { root.zoom-by(0.5); }
-                }
-                Button {
-                    text: "Сброс";
-                    enabled: !root.replay-running;
-                    clicked => { root.reset-view(); }
-                }
-                if !root.img-active : Button {
-                    text: root.fetching ? "Стоп" : "Загрузить";
-                    enabled: !root.replay-running;
-                    clicked => { root.fetch-visible(); }
-                }
-                if root.img-active : Button {
-                    text: "К XYZ";
-                    enabled: !root.img-busy;
-                    clicked => { root.close-img(); }
-                }
-            }
-            if root.img-status != "" : Text {
-                text: root.img-status;
-                font-size: 12px;
-                wrap: word-wrap;
-                overflow: elide;
-                height: 34px;
-            }
-            if !root.img-active : HorizontalLayout {
-                spacing: 5px;
-                Button {
-                    text: root.geometry-enabled ? "Гео: вкл" : "Гео: выкл";
-                    enabled: !root.replay-running;
-                    clicked => { root.geometry-enabled = !root.geometry-enabled; }
-                }
-                Button {
-                    text: root.background-geometry ? "Фон" : "Синхр";
-                    enabled: !root.replay-running;
-                    clicked => { root.background-geometry = !root.background-geometry; }
-                }
-                Text {
-                    text: root.geometry-info;
-                    font-size: 11px;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    horizontal-stretch: 1;
-                }
-            }
-            if !root.img-active : HorizontalLayout {
-                spacing: 5px;
-                Button {
-                    enabled: !root.img-busy;
-                    text: root.replay-running ? "Отмена" : "Тест";
-                    clicked => { if (root.replay-running) { root.cancel-replay(); } else { root.run-replay(false); } }
-                }
-                Button {
-                    text: "Зум-тест";
-                    enabled: !root.img-busy && !root.replay-running && root.geometry-enabled;
-                    clicked => { root.run-replay(true); }
-                }
-                Button {
-                    text: root.small-cache ? "Кеш 64" : "Кеш 128";
-                    enabled: !root.replay-running;
-                    clicked => { root.small-cache = !root.small-cache; }
-                }
-                Button {
-                    text: root.reduced-geometry-dpi ? "2.5×" : "HD";
-                    enabled: !root.replay-running;
-                    clicked => { root.reduced-geometry-dpi = !root.reduced-geometry-dpi; }
-                }
-            }
-            if !root.img-active && root.img-status == "" : Text {
-                text: root.replay-info;
-                font-size: 11px;
-                overflow: elide;
-                height: 16px;
-            }
+            
             viewport := Rectangle {
                 background: #d7d9d7;
                 min-height: 48px;
@@ -294,27 +195,32 @@ slint::slint! {
                         }
                     }
                 }
-            }
-            Text {
-                text: root.camera-info;
-                font-size: 11px;
-                overflow: elide;
-            }
-            if !root.img-active : Text {
-                text: root.display-info;
-                font-size: 11px;
-                wrap: word-wrap;
-            }
-            if !root.img-active : Text {
-                text: root.network-info;
-                font-size: 11px;
-                overflow: elide;
-            }
-            if !root.img-active || root.img-osm : Text {
-                text: root.img-active ? "© OpenStreetMap contributors · openstreetmap.org/copyright"
-                    : "© OpenStreetMap contributors · HOT / OpenStreetMap France\nopenstreetmap.org/copyright";
-                font-size: 10px;
-                wrap: word-wrap;
+                TouchArea {
+                    x: viewport.width  - self.width  - 16px;
+                    y: viewport.height - self.height - 16px;
+                    width: 56px;
+                    height: 56px;
+                    enabled: !root.img-busy && !root.replay-running;
+                    clicked => { root.choose-img(); }
+
+                    Rectangle {
+                        width: 56px;
+                        height: 56px;
+                        border-radius: 28px;
+                        background: #1A73E8;
+                        drop-shadow-blur: 6px;
+                        drop-shadow-offset-y: 2px;
+                        drop-shadow-color: #00000055;
+
+                        Image {
+                            width: 24px;
+                            height: 24px;
+                            x: (parent.width  - self.width)  / 2;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("../foxy-slint/ui/icons/package.svg");
+                        }
+                    }
+                }
             }
         }
     }
