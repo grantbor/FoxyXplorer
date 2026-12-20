@@ -24,13 +24,16 @@ pub struct Candidate {
 impl Candidate {
     pub fn read(path: &Path) -> Result<Self, String> {
         if !local_kit::looks_like_map_kit(path) {
-            return Err("В выбранной папке нет комплекта карт".into());
+            return Err("В выбранной папке нет комплекта (карты или 10-Tracks)".into());
         }
         let kit = local_kit::read_kit_prefer_points(path).map_err(|e| format!("{e:?}"))?;
         for note in &kit.notes {
             eprintln!("[android-kit] {note:?}");
         }
-        let mut warning = if kit.grid.is_none() {
+        let mut warning = if kit.layers.is_empty() && kit.grid.is_none() {
+            // An intentional empty work kit needs no reference grid.
+            String::new()
+        } else if kit.grid.is_none() {
             "В комплекте нет сетки GPX".to_owned()
         } else {
             String::new()
@@ -43,9 +46,8 @@ impl Candidate {
             warning.push_str("Ошибка чтения Wiki");
             Vec::new()
         });
-        if kit.layers.is_empty() && kit.grid.is_none() {
-            return Err("В комплекте нет доступных карт или сетки".into());
-        }
+        // The shared loader already requires the 10-Tracks marker for
+        // a mapless kit and rejects unreadable/broken map kits.
         let grid_file = kit
             .grid_member
             .as_ref()
@@ -193,5 +195,21 @@ impl Kit {
             })
             .collect();
         ui.set_wiki_labels(model(rows));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_work_kit_opens_but_unrelated_directory_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(Candidate::read(temp.path()).is_err());
+        std::fs::create_dir(temp.path().join("10-Tracks")).unwrap();
+        let kit = Candidate::read(temp.path()).unwrap().install().unwrap();
+        assert!(kit.cache.is_none());
+        assert!(kit.source_grid().is_none());
+        assert!(kit.fit(Viewport::new(800.0, 600.0, 1.0).unwrap()).is_none());
     }
 }

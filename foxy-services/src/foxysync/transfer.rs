@@ -154,6 +154,11 @@ impl Store {
         })
     }
 
+    pub(super) fn current_local(&self, offer: &FileStamp) -> Option<&Path> {
+        if !self.already_current(offer) { return None; }
+        self.ledger.records.get(&offer.path).map(|r| r.local.as_path())
+    }
+
     fn destination(&self, source: &Path) -> Result<PathBuf, String> {
         // Preserve the established alias when a sync-owned file was removed.
         if let Some(record) = self.ledger.records.get(source) {
@@ -319,7 +324,12 @@ impl Incoming {
         Ok(())
     }
 
-    pub async fn finish(mut self, store: &mut Store, remote_hash: &[u8]) -> Result<FinishResult, String> {
+    pub async fn finish(self, store: &mut Store, remote_hash: &[u8]) -> Result<FinishResult, String> {
+        self.finish_with(store, remote_hash, None).await
+    }
+
+    pub(super) async fn finish_with(mut self, store: &mut Store, remote_hash: &[u8],
+        storage: Option<&dyn super::Storage>) -> Result<FinishResult, String> {
         if self.count != self.offer.size || remote_hash.len() != 32 {
             return Err("Неполная передача геофайла".into());
         }
@@ -335,6 +345,11 @@ impl Incoming {
         // Prefer reusing an existing identical file, including after a ledger
         // reset or reconnect. Do not silently adopt it as a sync-owned file.
         if let Some((existing, owned)) = store.identical_local(&self.offer, remote_hash).await? {
+            if let Some(storage) = storage {
+                if !storage.matches_public(&existing)? {
+                    return Err("Исходный файл изменился после проверки FoxySync".into());
+                }
+            }
             store.record(&self.offer, existing.clone(), remote_hash, owned)?;
             // Drop removes the temporary .part; the pre-existing file is intact.
             return Ok(FinishResult::IdenticalExisting(existing));
@@ -349,6 +364,9 @@ impl Incoming {
         }
         let replace_owned = store.owned_and_unchanged(&self.offer.path)
             && store.ledger.records.get(&self.offer.path).is_some_and(|r| r.local == destination);
+        if let Some(storage) = storage {
+            storage.publish(&self.temp, &destination, replace_owned)?;
+        }
         super::install_received(&self.temp, &target, replace_owned)
             .map_err(|e| format!("Установка принятого файла: {e}"))?;
         self.temp = PathBuf::new();

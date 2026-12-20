@@ -3,6 +3,8 @@
 //! source documents. No source directory is scanned during session restore.
 use foxy_core::domain::{FileSource, Track, Waypoint, recompute_track_stats};
 use foxy_render::scene::Geometry;
+use crate::{map::{Camera, Viewport}, mobile_export::ObjectId};
+use foxy_core::dismissed::Dismissed;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -24,6 +26,8 @@ struct Imported {
     name: String,
     tracks: Vec<Track>,
     waypoints: Vec<Waypoint>,
+    #[serde(default)]
+    sync_stamp: Option<String>,
 }
 
 impl Imported {
@@ -41,6 +45,12 @@ impl Imported {
 pub struct Dataset {
     version: u32,
     files: Vec<Imported>,
+    // Relative source name + ordinal, not the current list position.
+    // Old snapshots deserialize with no dismissals and no reserved floor.
+    #[serde(default)]
+    dismissed: Dismissed,
+    #[serde(default)]
+    next_id_floor: u64,
 }
 
 impl Default for Dataset {
@@ -48,6 +58,8 @@ impl Default for Dataset {
         Self {
             version: 1,
             files: Vec::new(),
+            dismissed: Dismissed::default(),
+            next_id_floor: 0,
         }
     }
 }
@@ -59,8 +71,9 @@ fn safe_component(name: &str) -> bool {
 const MAX_FOLDER_DEPTH: usize = 32;
 const MAX_RELATIVE_BYTES: usize = 3072;
 
-// The relative path below 10-Tracks is the logical source identity.
-// Old snapshots contain a plain filename, which is still a valid path.
+// The relative path below 10-Tracks records provenance, not object identity.
+// Multiple manual imports may use the same path. A FoxySync receiver slot
+// is unique by path. Old snapshots use the same schema.
 fn supported_relative(name: &str) -> bool {
     if name.len() > MAX_RELATIVE_BYTES {
         return false;
@@ -98,6 +111,96 @@ impl Dataset {
 
     pub fn waypoints(&self) -> impl Iterator<Item = &Waypoint> {
         self.files.iter().flat_map(|f| &f.waypoints)
+    }
+
+    /// Fit tracks and mixed groups, but preserve zoom for a single waypoint.
+    /// Selection and visibility are not modified.
+    pub fn center_objects(&self, ids: &[ObjectId], current: Camera, v: Viewport) -> Option<Camera> {
+        if let [ObjectId::Waypoint(id)] = ids {
+            let w = self.waypoints().find(|w| w.id == *id)?;
+            return Camera::from_lat_lon(w.lat, w.lon, current.zoom);
+        }
+        let targets: HashSet<_> = ids.iter().copied().collect();
+        let tracks = self.tracks().filter(|t| targets.contains(&ObjectId::Track(t.id)))
+            .flat_map(|t| t.segments.iter()).flat_map(|s| s.points.iter())
+            .map(|p| (p.lat, p.lon));
+        let points = self.waypoints().filter(|w| targets.contains(&ObjectId::Waypoint(w.id)))
+            .map(|w| (w.lat, w.lon));
+        let projected = tracks.chain(points)
+            .filter(|&(lat, lon)| Camera::from_lat_lon(lat, lon, 0.0).is_some())
+            .map(|(lat, lon)| foxy_core::map::merc_of(lon, lat));
+        let mut xyz = foxy_core::map::fit_mercator_points(projected, (v.w, v.h))?.to_xyz()?;
+        xyz.x = xyz.x.clamp(0.0, 1.0);
+        xyz.y = xyz.y.clamp(0.0, 1.0);
+        Camera::from_xyz_clamped_zoom(xyz)
+    }
+
+    /// Remove session objects only; never unlink or rewrite a source file.
+    /// Preserve the source ordinal of dismissed FoxySync objects across later
+    /// revisions of the same file. Manual copies are independent.
+    pub fn remove_objects(&mut self, ids: &[ObjectId]) -> Result<(usize, usize), String> {
+        let targets: HashSet<_> = ids.iter().copied().collect();
+        let floor = self.next_id()?;
+        let (mut tracks, mut points) = (0, 0);
+        let dismissed = &mut self.dismissed;
+        for file in &mut self.files {
+            let path = Path::new(&file.name);
+            let synced = file.sync_stamp.is_some();
+            let mut track_ordinals = 0usize..;
+            file.tracks.retain(|t| {
+                let ordinal = synced.then(|| track_ordinals.find(|&i| !dismissed.track_hidden(path, i)).unwrap());
+                if !targets.contains(&ObjectId::Track(t.id)) { return true; }
+                if let Some(i) = ordinal { dismissed.hide_track(path, i); }
+                tracks += 1;
+                false
+            });
+            let mut point_ordinals = 0usize..;
+            file.waypoints.retain(|w| {
+                let ordinal = synced.then(|| point_ordinals.find(|&i| !dismissed.waypoint_hidden(path, i)).unwrap());
+                if !targets.contains(&ObjectId::Waypoint(w.id)) { return true; }
+                if let Some(i) = ordinal { dismissed.hide_waypoint(path, i); }
+                points += 1;
+                false
+            });
+        }
+        // Keep even empty receiver slots, to skip unchanged sync files and
+        // keep dismissals; remove fully emptied manual imports.
+        self.files.retain(|f| f.sync_stamp.is_some() || !f.tracks.is_empty() || !f.waypoints.is_empty());
+        if tracks + points > 0 { self.next_id_floor = floor; }
+        Ok((tracks, points))
+    }
+
+    /// A clone is a manual session object, never a second FoxySync slot.
+    pub fn copy_track(&mut self, source_id: u64) -> Result<String, String> {
+        let file = self.files.iter().find(|f| f.tracks.iter().any(|t| t.id == source_id))
+            .ok_or("Трек не найден")?;
+        let source = file.tracks.iter().find(|t| t.id == source_id).unwrap();
+        let name = foxy_core::commands::unique_track_copy_name(
+            &source.name, self.tracks().map(|t| t.name.as_str()), "копия");
+        let copy = foxy_core::commands::independent_track_copy(source, self.next_id()?, name.clone());
+        self.insert(Imported { name: file.name.clone(), tracks: vec![copy],
+            waypoints: Vec::new(), sync_stamp: None })?;
+        Ok(name)
+    }
+
+    /// The projected WPT has its own identity and no backing document.
+    pub fn project_point(&mut self, source_id: u64, azimuth: f64, distance: f64,
+        declination: f64) -> Result<String, String> {
+        let source = self.waypoints().find(|w| w.id == source_id).ok_or("Точка не найдена")?;
+        let point = foxy_core::domain::project_waypoint(source, self.next_id()?, azimuth, distance, declination)
+            .ok_or("Не удалось вычислить проекцию")?;
+        let name = point.name.clone();
+        self.insert(Imported { name: "projection.wpt".into(), tracks: Vec::new(),
+            waypoints: vec![point], sync_stamp: None })?;
+        Ok(name)
+    }
+
+    pub fn track_mut(&mut self, id: u64) -> Option<&mut Track> {
+        self.files.iter_mut().flat_map(|f| &mut f.tracks).find(|t| t.id == id)
+    }
+
+    pub fn waypoint_mut(&mut self, id: u64) -> Option<&mut Waypoint> {
+        self.files.iter_mut().flat_map(|f| &mut f.waypoints).find(|w| w.id == id)
     }
 
     /// The visibility override is saved with the small session metadata.
@@ -167,7 +270,7 @@ impl Dataset {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
-        let mut names = HashSet::new();
+        let mut synced_names = HashSet::new();
         let mut ids = HashSet::new();
         if self.version != 1
             || self.files.len() > MAX_FILES
@@ -175,7 +278,8 @@ impl Dataset {
             || self
                 .files
                 .iter()
-                .any(|f| !supported_relative(&f.name) || !names.insert(&f.name))
+                .any(|f| !supported_relative(&f.name)
+                    || (f.sync_stamp.is_some() && !synced_names.insert(&f.name)))
             || self
                 .tracks()
                 .map(|t| t.id)
@@ -194,13 +298,25 @@ impl Dataset {
             .max()
             .unwrap_or(0)
             .checked_add(1)
+            .map(|id| id.max(self.next_id_floor))
             // Bound even a malformed restored ID before the shared importer increments it.
             .filter(|&id| id < u64::MAX - MAX_POINTS as u64)
             .ok_or_else(|| "Исчерпан диапазон идентификаторов".into())
     }
 
-    fn replace(&mut self, data: Imported) -> Result<(), String> {
-        let prior = self.files.iter().position(|f| f.name == data.name);
+    /// A manual import is an independent copy even if the same source
+    /// was loaded before. Only the auto-imported FoxySync receiver slot is
+    /// updated in place; a manual copy of the same path is never its target.
+    fn synced_file(&self, name: &str) -> Option<&Imported> {
+        self.files.iter().find(|f| f.sync_stamp.is_some() && f.name == name)
+    }
+
+    fn insert(&mut self, data: Imported) -> Result<(), String> {
+        let prior = if data.sync_stamp.is_some() {
+            self.files.iter().position(|f| f.sync_stamp.is_some() && f.name == data.name)
+        } else {
+            None
+        };
         let old_points = prior.map_or(0, |i| self.files[i].points());
         if (prior.is_none() && self.files.len() >= MAX_FILES)
             || self
@@ -241,16 +357,22 @@ impl Dataset {
     /// after deserialization (both autosave and portable named sessions).
     pub(crate) fn refresh_restored(&mut self) {
         for file in &mut self.files {
-            let source = FileSource::File {
-                path: Path::new("10-Tracks").join(&file.name),
-                read_only: true,
+            let path = Path::new("10-Tracks").join(&file.name);
+            let source = if file.sync_stamp.is_some() {
+                FileSource::Synced { path }
+            } else {
+                FileSource::File { path, read_only: true }
             };
             for track in &mut file.tracks {
-                track.source = source.clone();
+                if file.sync_stamp.is_some() || !matches!(&track.source, FileSource::New) {
+                    track.source = source.clone();
+                }
                 recompute_track_stats(track);
             }
             for waypoint in &mut file.waypoints {
-                waypoint.source = source.clone();
+                if file.sync_stamp.is_some() || !matches!(&waypoint.source, FileSource::New) {
+                    waypoint.source = source.clone();
+                }
             }
         }
     }
@@ -387,8 +509,8 @@ pub fn cleanup_stages(root: &Path) {
     }
 }
 
-/// Add successful files, and replace the old contribution of a manually
-/// reselected file. Bad/empty files never remove previously loaded objects.
+/// Add independent copies of successfully parsed files. Bad/empty files
+/// never remove previously loaded objects, including edited ones.
 pub fn import(
     stage: Stage,
     kit: &Path,
@@ -427,10 +549,10 @@ pub fn import(
                 // Opaque SAF access is owned by KitSource. The domain path
                 // records the source's logical name, never a deleted staging
                 // path or a guessed writable Android filesystem location.
-                let source = FileSource::File {
-                    path: Path::new("10-Tracks").join(&name),
-                    read_only: true,
-                };
+                let path = Path::new("10-Tracks").join(&name);
+                // Manual copies are not FoxySync-managed receiver slots,
+                // even if the source path happens to be receipt-owned.
+                let source = FileSource::File { path, read_only: true };
                 for track in &mut content.tracks {
                     track.source = source.clone();
                 }
@@ -440,10 +562,11 @@ pub fn import(
                 for warning in &content.notes {
                     eprintln!("[android-geodata] {name}: {warning}");
                 }
-                data.replace(Imported {
+                data.insert(Imported {
                     name: name.clone(),
                     tracks: content.tracks,
                     waypoints: content.waypoints,
+                    sync_stamp: None,
                 })
             });
         match result {
@@ -472,4 +595,148 @@ pub fn import(
         }
     );
     Ok((prepared, message))
+}
+
+
+/// Only receipt-owned ordinary geodata is imported automatically. 2OK remains
+/// a file exchange. The shared stable parser excludes kit grids and rejects
+/// a file changed while parsing; the mobile session retains unrelated data.
+pub fn sync_import(
+    tracks: &Path,
+    kit: &Path,
+    mut data: Dataset,
+    grid: Option<&grid::Grid>,
+) -> Result<Option<(Prepared, String)>, String> {
+    use foxy_services::foxysync::{self, auto_import::load_stable};
+    let inventory = foxysync::inventory(tracks, true)?;
+    let mut next_id = data.next_id()?;
+    let mut changed = 0;
+    let mut errors = Vec::new();
+    for stamp in inventory.files {
+        let Some(remote) = inventory.owned.get(&stamp.path) else { continue; };
+        let Some(name) = stamp.path.to_str() else { continue; };
+        let sig = format!("{}:{}", stamp.size, stamp.modified_ns);
+        let old = data.synced_file(name);
+        if old.is_some_and(|f| f.sync_stamp.as_ref() == Some(&sig)) { continue; }
+        if stamp.size > MAX_SOURCE_FILE {
+            errors.push(format!("{name}: файл сохранён, но слишком велик для мобильного импорта"));
+            continue;
+        }
+        let mut content = match load_stable(tracks, &stamp, grid) {
+            Ok(Some(content)) => content,
+            Ok(None) => continue,
+            Err(e) => { errors.push(format!("{name}: {e}")); continue; }
+        };
+        content.strip_locations_grid_nodes(grid);
+        // Filter by the original per-file ordinal BEFORE matching live IDs.
+        // The surviving order is the same one used when recording dismissals.
+        let path = Path::new(name);
+        let mut ordinal = 0;
+        content.tracks.retain(|_| {
+            let keep = !data.dismissed.track_hidden(path, ordinal);
+            ordinal += 1;
+            keep
+        });
+        let mut ordinal = 0;
+        content.waypoints.retain(|_| {
+            let keep = !data.dismissed.waypoint_hidden(path, ordinal);
+            ordinal += 1;
+            keep
+        });
+        let source = FileSource::Synced { path: Path::new("10-Tracks").join(name) };
+        for (i, track) in content.tracks.iter_mut().enumerate() {
+            if let Some(previous) = old.and_then(|f| f.tracks.get(i)) {
+                track.id = previous.id; track.visible = previous.visible;
+            } else {
+                track.id = next_id;
+                next_id = next_id.checked_add(1).ok_or("Исчерпан диапазон идентификаторов")?;
+            }
+            track.source = source.clone();
+            track.name = foxysync::alias_track_description(&track.name, remote, &stamp.path);
+            track.props.description = foxysync::alias_track_description(&track.props.description, remote, &stamp.path);
+        }
+        for (i, point) in content.waypoints.iter_mut().enumerate() {
+            if let Some(previous) = old.and_then(|f| f.waypoints.get(i)) {
+                point.id = previous.id; point.visible = previous.visible;
+            } else {
+                point.id = next_id;
+                next_id = next_id.checked_add(1).ok_or("Исчерпан диапазон идентификаторов")?;
+            }
+            point.source = source.clone();
+        }
+        if !foxysync::matches_stamp(&tracks.join(&stamp.path), &stamp) { continue; }
+        match data.insert(Imported {
+            name: name.to_owned(), tracks: content.tracks, waypoints: content.waypoints,
+            sync_stamp: Some(sig),
+        }) {
+            Ok(()) => changed += 1,
+            Err(e) => errors.push(format!("{name}: {e}")),
+        }
+    }
+    if changed == 0 {
+        return if let Some(error) = errors.into_iter().next() { Err(error) } else { Ok(None) };
+    }
+    let prepared = Prepared::new(data)?;
+    prepared.data.save(kit)?;
+    let error = errors.first().map_or_else(String::new, |e| format!(" · {e}"));
+    Ok(Some((prepared, format!("FoxySync: обновлено геофайлов: {changed}{error}"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use foxy_core::domain::new_user_waypoint;
+
+    fn point(id: u64, lon: f64) -> Waypoint {
+        new_user_waypoint(id, id.to_string(), lon, 55.0)
+    }
+
+    #[test]
+    fn remove_selection_preserves_manual_copies_and_sync_ordinals() {
+        let mut data = Dataset::default();
+        for (ids, stamp) in [(vec![1, 2, 3], Some("stamp".into())), (vec![4, 5], None)] {
+            data.insert(Imported {
+                name: "same.wpt".into(),
+                tracks: Vec::new(),
+                waypoints: ids.into_iter().map(|id| point(id, 83.0)).collect(),
+                sync_stamp: stamp,
+            }).unwrap();
+        }
+        let path = Path::new("same.wpt");
+        assert_eq!(data.remove_objects(&[ObjectId::Waypoint(2), ObjectId::Waypoint(5)]).unwrap(), (0, 2));
+        assert_eq!(data.next_id().unwrap(), 6);
+        assert!(data.dismissed.waypoint_hidden(path, 1));
+        assert!(!data.dismissed.waypoint_hidden(path, 0));
+        assert_eq!(data.remove_objects(&[ObjectId::Waypoint(3)]).unwrap(), (0, 1));
+        assert!(data.dismissed.waypoint_hidden(path, 2));
+        assert_eq!(data.waypoints().map(|w| w.id).collect::<Vec<_>>(), vec![1, 4]);
+        data.remove_objects(&[ObjectId::Waypoint(1)]).unwrap();
+        assert_eq!(data.synced_file("same.wpt").unwrap().sync_stamp.as_deref(), Some("stamp"));
+        assert!(data.synced_file("same.wpt").unwrap().waypoints.is_empty());
+        // Dismissals and the high-water ID survive autosave; original files
+        // aren't part of this serialization at all.
+        let restored: Dataset = rmp_serde::from_slice(&rmp_serde::to_vec_named(&data).unwrap()).unwrap();
+        assert!(restored.dismissed.waypoint_hidden(path, 0));
+        assert!(restored.dismissed.waypoint_hidden(path, 2));
+        assert_eq!(restored.next_id().unwrap(), 6);
+        assert_eq!(restored.waypoints().map(|w| w.id).collect::<Vec<_>>(), vec![4]);
+    }
+
+    #[test]
+    fn single_point_center_preserves_zoom_group_fits() {
+        let mut data = Dataset::default();
+        data.insert(Imported {
+            name: "points.wpt".into(),
+            tracks: Vec::new(),
+            waypoints: vec![point(1, 83.0), point(2, 84.0)],
+            sync_stamp: None,
+        }).unwrap();
+        let current = Camera::from_lat_lon(55.0, 82.0, 12.0).unwrap();
+        let viewport = Viewport::new(900.0, 600.0, 1.0).unwrap();
+        let single = data.center_objects(&[ObjectId::Waypoint(1)], current, viewport).unwrap();
+        assert_eq!(single.zoom, current.zoom);
+        assert!((single.lat_lon().1 - 83.0).abs() < 1e-8);
+        let group = data.center_objects(&[ObjectId::Waypoint(1), ObjectId::Waypoint(2)], current, viewport).unwrap();
+        assert!((group.lat_lon().1 - 83.5).abs() < 1e-8);
+    }
 }

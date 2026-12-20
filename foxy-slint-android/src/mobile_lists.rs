@@ -1,15 +1,16 @@
 //! Mobile adapter for the same typed group projections as the desktop.
 //! Folders and filtering are view state only; the stable domain IDs own eyes.
-use crate::{AndroidWindow, GeoListRow, geodata::Dataset};
+use crate::{AndroidWindow, GeoListRow, ExportFormatView, geodata::Dataset, mobile_export::{Format, ObjectId}};
 use foxy_core::waypoint_categories;
 use foxy_services::{track_groups as tg, waypoint_groups as wg};
 use slint::{Color, Model, VecModel};
-use std::{collections::HashMap, rc::Rc, sync::Arc};
+use std::{collections::{HashMap, HashSet}, rc::Rc, sync::Arc};
 
 pub enum ListAction {
     Query(bool, String),
     Group(bool, i32),
     Row(bool, String, bool),
+    Gesture(bool, String, bool, f32, f32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,6 +30,8 @@ pub struct Lists {
     point_folders: HashMap<String, wg::Folder>,
     track_rows: Rc<VecModel<GeoListRow>>,
     point_rows: Rc<VecModel<GeoListRow>>,
+    selected: Vec<ObjectId>,
+    context: Vec<ObjectId>,
 }
 
 fn color([r, g, b]: [u8; 3]) -> Color {
@@ -104,6 +107,7 @@ impl Lists {
     pub fn attach(&self, ui: &AndroidWindow) {
         ui.set_track_rows(self.track_rows.clone().into());
         ui.set_point_rows(self.point_rows.clone().into());
+        ui.set_object_menu(0);
     }
 
     pub fn reset(&mut self, ui: &AndroidWindow) {
@@ -120,8 +124,59 @@ impl Lists {
     }
 
     pub fn update(&mut self, ui: &AndroidWindow, data: &Dataset) {
+        // Sync/import refreshes may remove a previously selected object.
+        let exists: HashSet<_> = data.tracks().map(|t| ObjectId::Track(t.id))
+            .chain(data.waypoints().map(|w| ObjectId::Waypoint(w.id))).collect();
+        self.selected.retain(|id| exists.contains(id));
+        if self.context.iter().any(|id| !exists.contains(id)) {
+            self.context.clear();
+            ui.set_object_menu(0);
+        }
         self.publish_tracks(ui, data);
         self.publish_points(ui, data);
+    }
+
+    pub fn context(&self) -> &[ObjectId] { &self.context }
+
+    fn gesture(&mut self, ui: &AndroidWindow, data: &Dataset, tracks: bool, key: &str,
+        long: bool, x: f32, y: f32) {
+        let Ok(id) = key.parse::<u64>() else { return; };
+        let id = if tracks { ObjectId::Track(id) } else { ObjectId::Waypoint(id) };
+        let exists = match id {
+            ObjectId::Track(id) => data.tracks().any(|t| t.id == id),
+            ObjectId::Waypoint(id) => data.waypoints().any(|w| w.id == id),
+        };
+        if !exists { return; }
+        self.context.clear();
+        ui.set_object_menu(0);
+        if long {
+            if let Some(index) = self.selected.iter().position(|&selected| selected == id) {
+                self.selected.remove(index);
+            } else { self.selected.push(id); }
+        } else {
+            if self.selected.contains(&id) {
+                self.context.extend(self.selected.iter().copied());
+            } else {
+                if !self.selected.is_empty() {
+                    self.selected.clear();
+                    self.update(ui, data);
+                    return;
+                }
+                self.context.push(id);
+            }
+            let tracks = self.context.iter().filter(|id| matches!(id, ObjectId::Track(_))).count();
+            let points = self.context.len() - tracks;
+            let formats = Format::ALL.into_iter().filter(|f| f.valid(tracks, points)).map(|f|
+                ExportFormatView { code: f.extension().into(), label: f.extension().to_uppercase().into() }
+            ).collect::<Vec<_>>();
+            ui.set_export_formats(Rc::new(VecModel::from(formats)).into());
+            ui.set_context_count(self.context.len() as i32);
+            ui.set_context_has_tracks(tracks > 0);
+            ui.set_context_x(x);
+            ui.set_context_y(y);
+            ui.set_object_menu(1);
+        }
+        self.update(ui, data);
     }
 
     fn publish_tracks(&mut self, ui: &AndroidWindow, data: &Dataset) {
@@ -158,6 +213,7 @@ impl Lists {
                         detail: format!("{} точ. · {distance}", t.cached_points).into(),
                         shown: t.visible,
                         marker: color(t.props.line_color),
+                        selected: self.selected.contains(&ObjectId::Track(t.id)),
                         ..Default::default()
                     }
                 }
@@ -198,6 +254,7 @@ impl Lists {
                             .into(),
                         shown: w.visible,
                         marker: color(w.bg_color),
+                        selected: self.selected.contains(&ObjectId::Waypoint(w.id)),
                         ..Default::default()
                     }
                 }
@@ -207,11 +264,18 @@ impl Lists {
     }
 
     pub fn action(&mut self, ui: &AndroidWindow, data: &mut Dataset, action: ListAction) -> Change {
+        if let ListAction::Gesture(tracks, key, long, x, y) = &action {
+            self.gesture(ui, data, *tracks, key, *long, *x, *y);
+            return Change::None;
+        }
+        ui.set_object_menu(0);
         let tracks = match &action {
             ListAction::Query(t, _) | ListAction::Group(t, _) | ListAction::Row(t, _, _) => *t,
+            ListAction::Gesture(..) => unreachable!(),
         };
         let mut change = Change::None;
         match action {
+            ListAction::Gesture(..) => unreachable!(),
             ListAction::Query(true, query) => {
                 self.track_query = query.trim().to_owned();
                 self.tracks.restart_search();

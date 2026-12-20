@@ -4,7 +4,11 @@ import android.app.NativeActivity;
 import android.app.AlertDialog;
 import android.content.UriPermission;
 import android.os.Build;
+import android.os.Bundle;
+import android.util.Log;
 import android.content.Intent;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
@@ -13,6 +17,7 @@ import android.provider.DocumentsContract.Document;
 import android.graphics.Typeface;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -24,6 +29,7 @@ import android.widget.CheckedTextView;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Spinner;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.*;
@@ -38,8 +44,9 @@ import java.util.UUID;
 
 /** Android document access. All map parsing and rendering remain in Rust. */
 public final class FoxyActivity extends NativeActivity {
-    private static final int PICK_ROOT = 53;
-    private static final int PENDING = -1, CANCELLED = -2, FAILED = -3, KIT = -4, ROOT = -5, GEODATA = -6, SESSION_SAVED = -7, CLEAR_SESSION = -8;
+    private static final String TAG = "FoxyActivity";
+    private static final int PICK_ROOT = 53, PICK_EXPORT = 55;
+    private static final int PENDING = -1, CANCELLED = -2, FAILED = -3, KIT = -4, ROOT = -5, GEODATA = -6, SESSION_SAVED = -7, CLEAR_SESSION = -8, REMOTE = -9, FTP_SAVED = -10, FTP_PROFILE = -11, FTP_CONFIRMED = -12, FTP_PUBLISHED = -13, DELETE_OBJECTS = -14;
     private static final int ACCESS = Intent.FLAG_GRANT_READ_URI_PERMISSION
         | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
     private static final String WORKSPACE = "Foxyxplorer";
@@ -47,6 +54,29 @@ public final class FoxyActivity extends NativeActivity {
     private int state = PENDING;
     private String label = "", reference = "", sourceReference = "", progress = "";
     private volatile boolean destroyed;
+
+    private void logLifecycle(String event) {
+        // A second Activity would also create a second native UI/controller.
+        // Do not log intent data, SAF URIs or other private information.
+        Log.i(TAG, event + " instance=" + Integer.toHexString(System.identityHashCode(this))
+            + " task=" + getTaskId());
+    }
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        logLifecycle("create");
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        logLifecycle("new intent");
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        logLifecycle("resume");
+    }
 
     /** First use: select the app's public folder, not the storage root. */
     public void chooseRoot() {
@@ -75,6 +105,10 @@ public final class FoxyActivity extends NativeActivity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == PICK_EXPORT) {
+            finishExportSave(result, data);
+            return;
+        }
         if (request != PICK_ROOT) return;
         if (result != RESULT_OK) { cancelled(); return; }
         final Uri tree = data == null ? null : data.getData();
@@ -84,6 +118,151 @@ public final class FoxyActivity extends NativeActivity {
         }
         final int flags = data.getFlags() & ACCESS;
         new Thread(() -> acceptRoot(tree, flags), "foxy-workspace").start();
+    }
+
+    // Export has its own state; it must not consume the SAF import/session picker result.
+    private volatile String exportStatus = "cancelled";
+    private File pendingExportFile; // UI thread only
+
+    /** Select a fragment of a source path with Android's standard handles.
+     * TextView is intentionally not an EditText: no editable buffer or IME.
+     * This dialog is independent of the file-picker/export state. */
+    public String selectPropertySource(final String source) {
+        if (isFinishing() || isDestroyed()) return "Диалог недоступен";
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            final TextView value = new TextView(this);
+            value.setText(source);
+            value.setTextSize(16);
+            value.setTextIsSelectable(true);
+            final int pad = Math.round(20 * getResources().getDisplayMetrics().density);
+            value.setPadding(pad, pad, pad, pad);
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(value);
+            new AlertDialog.Builder(this).setTitle("Исходник")
+                .setView(scroll)
+                .setNegativeButton("Закрыть", null)
+                .setPositiveButton("Копировать всё", (dialog, which) -> {
+                    ClipboardManager clipboard = (ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+                    if (clipboard != null)
+                        clipboard.setPrimaryClip(ClipData.newPlainText("Исходник", source));
+                })
+                .show();
+        });
+        return "";
+    }
+
+    /** Copy the exact shared-core coordinate representation, on the UI thread. */
+    public String copyCoordinateText(final String text) {
+        if (isFinishing() || isDestroyed()) return "Буфер обмена недоступен";
+        final ClipboardManager clipboard = (ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+        if (clipboard == null) return "Буфер обмена недоступен";
+        runOnUiThread(() -> {
+            if (!isFinishing() && !isDestroyed())
+                clipboard.setPrimaryClip(ClipData.newPlainText("Координаты", text));
+        });
+        return "";
+    }
+
+    public String listHaptic() {
+        runOnUiThread(() -> {
+            if (!destroyed) getWindow().getDecorView().performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        });
+        return "";
+    }
+
+    public String pollExport() { return exportStatus; }
+
+    public synchronized String beginExport(String path, String mode, String root, String kitRef, String kitName) {
+        if (destroyed) return "Приложение закрыто";
+        if ("pending".equals(exportStatus)) return "Экспорт уже выполняется";
+        if (!"save".equals(mode) && !"share".equals(mode)) return "Неизвестный способ экспорта";
+        final File file;
+        final Uri content;
+        try {
+            file = new File(path).getCanonicalFile();
+            content = FoxyExportProvider.uriForFile(this, file);
+        } catch (IOException | RuntimeException e) {
+            return "Экспорт: " + e.getMessage();
+        }
+        exportStatus = "pending";
+        runOnUiThread(() -> {
+            if (destroyed || isFinishing()) {
+                exportStatus = "error:Приложение закрыто";
+                return;
+            }
+            try {
+                if ("share".equals(mode)) {
+                    // Send as a document/attachment, not as plain text/XML.
+                    Intent send = new Intent(Intent.ACTION_SEND).setType("application/octet-stream")
+                        .putExtra(Intent.EXTRA_STREAM, content)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    send.setClipData(ClipData.newRawUri(file.getName(), content));
+                    Intent chooser = Intent.createChooser(send, "Поделиться файлом");
+                    chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(chooser);
+                    // The receiving application opens the URI later; keep the copy.
+                    exportStatus = "shared";
+                } else {
+                    pendingExportFile = file;
+                    Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType(FoxyExportProvider.mime(file.getName()))
+                        .putExtra(Intent.EXTRA_TITLE, file.getName());
+                    // Prefer the active kit's 10-Tracks, if accessible. Files can
+                    // navigate anywhere else, including 2OK and Downloads.
+                    if (Build.VERSION.SDK_INT >= 26 && !root.isEmpty() && !kitRef.isEmpty()) {
+                        try {
+                            Uri tree = workspace(root);
+                            Entry tracks = currentTracks(tree, currentKit(tree, kitRef, kitName), false);
+                            if (tracks != null) save.putExtra(DocumentsContract.EXTRA_INITIAL_URI,
+                                DocumentsContract.buildDocumentUriUsingTree(tree, tracks.id));
+                        } catch (IOException | RuntimeException ignored) {}
+                    }
+                    startActivityForResult(save, PICK_EXPORT);
+                }
+            } catch (RuntimeException e) {
+                pendingExportFile = null;
+                exportStatus = "error:Не удалось открыть экспорт: " + e.getMessage();
+            }
+        });
+        return "";
+    }
+
+    private static void removeExportCopy(File file) {
+        if (file != null && file.delete()) {
+            File parent = file.getParentFile();
+            if (parent != null) parent.delete();
+        }
+    }
+
+    private void finishExportSave(int result, Intent data) {
+        final File file = pendingExportFile;
+        pendingExportFile = null;
+        if (file == null) return;
+        if (result != RESULT_OK || data == null || data.getData() == null) {
+            removeExportCopy(file);
+            exportStatus = "cancelled";
+            return;
+        }
+        final Uri dest = data.getData();
+        new Thread(() -> {
+            // Serialize publication with FoxySync/FoxyDrop's SAF reads/writes.
+            synchronized (geoWriteLock) {
+                try (InputStream in = new FileInputStream(file);
+                     OutputStream out = getContentResolver().openOutputStream(dest, "w")) {
+                    if (out == null) throw new IOException("Документ недоступен");
+                    byte[] buffer = new byte[128 * 1024];
+                    for (int n; (n = in.read(buffer)) != -1;) out.write(buffer, 0, n);
+                    out.flush();
+                } catch (IOException | RuntimeException e) {
+                    exportStatus = "error:Не удалось сохранить файл: " + e.getMessage();
+                    return;
+                }
+            }
+            removeExportCopy(file);
+            exportStatus = "saved";
+        }, "foxy-export-save").start();
     }
 
     private String documentName(Uri uri) throws IOException {
@@ -172,7 +351,7 @@ public final class FoxyActivity extends NativeActivity {
                 final ArrayList<Entry> entries = children(tree, DocumentsContract.getTreeDocumentId(tree));
                 entries.removeIf(e -> img
                     ? e.directory || !e.name.toLowerCase(Locale.ROOT).endsWith(".img")
-                    : !e.directory);
+                    : !e.directory || e.name.startsWith(DOWNLOAD_PREFIX));
                 Collections.sort(entries, Comparator.comparing(e -> e.name, String.CASE_INSENSITIVE_ORDER));
                 if (entries.isEmpty()) {
                     fail(img ? "В папке Foxyxplorer нет карт IMG" : "В папке Foxyxplorer нет комплектов");
@@ -201,6 +380,293 @@ public final class FoxyActivity extends NativeActivity {
                 fail("Не удалось прочитать Foxyxplorer: " + e.getMessage());
             }
         }, "foxy-list").start();
+    }
+
+    private static final String FTP_KEY = "FoxyXplorer.mobile.ftp.v1";
+    private static final String DOWNLOAD_PREFIX = ".foxy-download-";
+
+    private javax.crypto.SecretKey ftpKey(boolean create) throws Exception {
+        java.security.KeyStore store = java.security.KeyStore.getInstance("AndroidKeyStore");
+        store.load(null);
+        java.security.Key key = store.getKey(FTP_KEY, null);
+        if (key instanceof javax.crypto.SecretKey) return (javax.crypto.SecretKey)key;
+        if (!create) throw new IOException("Нет ключа FTP");
+        javax.crypto.KeyGenerator generator = javax.crypto.KeyGenerator.getInstance(
+            android.security.keystore.KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        generator.init(new android.security.keystore.KeyGenParameterSpec.Builder(FTP_KEY,
+            android.security.keystore.KeyProperties.PURPOSE_ENCRYPT | android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256).build());
+        return generator.generateKey();
+    }
+
+    private android.content.SharedPreferences ftpPrefs() {
+        return getSharedPreferences("foxy-credentials", MODE_PRIVATE);
+    }
+
+    private boolean hasFtp() {
+        return ftpPrefs().contains("profile");
+    }
+
+    private String readFtp() throws Exception {
+        String stored = ftpPrefs().getString("profile", "");
+        if (stored.isEmpty()) return "";
+        byte[] all = android.util.Base64.decode(stored, android.util.Base64.NO_WRAP);
+        if (all.length < 29) throw new IOException("Некорректный FTP-профиль");
+        javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(javax.crypto.Cipher.DECRYPT_MODE, ftpKey(false),
+            new javax.crypto.spec.GCMParameterSpec(128, all, 0, 12));
+        return new String(cipher.doFinal(all, 12, all.length - 12), StandardCharsets.UTF_8);
+    }
+
+    private void saveFtp(String json) throws Exception {
+        javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, ftpKey(true));
+        byte[] iv = cipher.getIV();
+        if (iv.length != 12) throw new IOException("Неверный IV");
+        byte[] encrypted = cipher.doFinal(json.getBytes(StandardCharsets.UTF_8));
+        byte[] all = new byte[iv.length + encrypted.length];
+        System.arraycopy(iv, 0, all, 0, iv.length);
+        System.arraycopy(encrypted, 0, all, iv.length, encrypted.length);
+        if (!ftpPrefs().edit().putString("profile",
+            android.util.Base64.encodeToString(all, android.util.Base64.NO_WRAP)).commit())
+            throw new IOException("Не удалось сохранить FTP-профиль");
+    }
+
+    private LinearLayout dialogFields() {
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        int inset = (int)(20 * getResources().getDisplayMetrics().density + 0.5f);
+        content.setPadding(inset, 0, inset, 0);
+        return content;
+    }
+
+    private EditText field(LinearLayout content, String title, String value, int type) {
+        TextView caption = new TextView(this);
+        caption.setText(title);
+        content.addView(caption);
+        EditText edit = new EditText(this);
+        edit.setSingleLine(true);
+        edit.setInputType(type);
+        edit.setText(value);
+        content.addView(edit, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return edit;
+    }
+
+    /** Credentials are never serialized by the Rust session or settings layer. */
+    public void editFtp() {
+        runOnUiThread(() -> {
+            try {
+                org.json.JSONObject old = new org.json.JSONObject();
+                boolean unavailable = false;
+                try {
+                    String json = readFtp();
+                    if (!json.isEmpty()) old = new org.json.JSONObject(json);
+                } catch (Exception e) { unavailable = true; }
+                LinearLayout content = dialogFields();
+                int normal = android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+                EditText host = field(content, "FTP-сервер", old.optString("host"), normal);
+                EditText port = field(content, "FTP-порт", old.optString("port", "21"), android.text.InputType.TYPE_CLASS_NUMBER);
+                EditText login = field(content, "FTP-логин", old.optString("username"), normal);
+                EditText password = field(content, "FTP-пароль", old.optString("password"),
+                    android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                TextView note = new TextView(this);
+                note.setText((unavailable ? "Сохранённый профиль недоступен. Введите параметры заново.\n" : "")
+                    + "FTP не шифрует соединение. Профиль хранится в зашифрованном виде с ключом Android Keystore.");
+                content.addView(note);
+                android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+                scroll.addView(content);
+                AlertDialog dialog = new AlertDialog.Builder(this).setTitle("FTP-профиль")
+                    .setView(scroll).setPositiveButton("Сохранить", null)
+                    .setNeutralButton("Удалить", null)
+                    .setNegativeButton("Отмена", (d, w) -> cancelled())
+                    .setOnCancelListener(d -> cancelled()).create();
+                dialog.show();
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                    String h = host.getText().toString().trim(), u = login.getText().toString().trim();
+                    String p = password.getText().toString();
+                    int n;
+                    try { n = Integer.parseInt(port.getText().toString()); }
+                    catch (NumberFormatException e) { n = 0; }
+                    if (h.isEmpty() || u.isEmpty() || p.isEmpty() || n < 1 || n > 65535 ||
+                        h.matches(".*[/:\\\\].*") || (h + u + p).matches("(?s).*[\\r\\n].*")) {
+                        Toast.makeText(this, "Проверьте сервер, порт, логин и пароль", Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    try {
+                        org.json.JSONObject profile = new org.json.JSONObject();
+                        profile.put("host", h); profile.put("port", n);
+                        profile.put("username", u); profile.put("password", p);
+                        saveFtp(profile.toString());
+                        password.setText("");
+                        synchronized (this) { state = FTP_SAVED; label = "FTP-профиль сохранён"; progress = ""; }
+                        dialog.dismiss();
+                    } catch (Exception e) {
+                        Toast.makeText(this, "Не удалось сохранить профиль в Android Keystore", Toast.LENGTH_LONG).show();
+                    }
+                });
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+                    if (!ftpPrefs().edit().remove("profile").commit()) {
+                        Toast.makeText(this, "Не удалось удалить профиль", Toast.LENGTH_LONG).show(); return;
+                    }
+                    password.setText("");
+                    synchronized (this) { state = FTP_SAVED; label = "FTP-профиль удалён"; progress = ""; }
+                    dialog.dismiss();
+                });
+            } catch (RuntimeException e) { fail("Не удалось открыть FTP-профиль"); }
+        });
+    }
+
+    /** Input follows desktop: full HTTPS link or the kit directory name. */
+    public void chooseRemote(String ref) {
+        runOnUiThread(() -> {
+            try {
+                final Uri tree = workspace(ref);
+                LinearLayout content = dialogFields();
+                EditText input = field(content, "Ссылка HTTPS или имя комплекта", "",
+                    android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+                input.setHint("2026-12-20_Kit");
+                Spinner scope = new Spinner(this);
+                ArrayAdapter<String> adapter = new ArrayAdapter<>(this,
+                    android.R.layout.simple_spinner_item,
+                    new String[]{"Минимальный (1–3)", "Максимальный (1–7)"});
+                adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                content.addView(scope);
+                scope.setAdapter(adapter);
+                scope.setSelection(1);
+                android.widget.CheckBox ftp = new android.widget.CheckBox(this);
+                ftp.setText("Проверить геоданные на FTP (без шифрования)");
+                ftp.setEnabled(hasFtp()); ftp.setChecked(hasFtp());
+                content.addView(ftp);
+                AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Скачать комплект")
+                    .setView(content).setPositiveButton("Скачать", null)
+                    .setNegativeButton("Отмена", (d,w) -> cancelled())
+                    .setOnCancelListener(d -> cancelled()).create();
+                dialog.show();
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                    String name = input.getText().toString().trim();
+                    if (name.isEmpty()) { input.setError("Укажите ссылку или имя"); return; }
+                    try {
+                        String candidate = name.contains("://") ? Uri.parse(name).getLastPathSegment()
+                            : name.replaceFirst("/+$", "");
+                        if (safeName(candidate)) {
+                            try { ensureKitAbsent(tree, DocumentsContract.getTreeDocumentId(tree), candidate); }
+                            catch (IOException e) { input.setError(e.getMessage()); return; }
+                        }
+                        String credentials = ftp.isChecked() ? readFtp() : "";
+                        synchronized (this) {
+                            label = name; reference = scope.getSelectedItemPosition() == 0 ? "0" : "1";
+                            downloadCredentials = credentials;
+                            state = REMOTE; progress = "";
+                        }
+                        dialog.dismiss();
+                    } catch (Exception e) {
+                        Toast.makeText(this, "FTP-профиль недоступен. Настройте его заново или отключите проверку.", Toast.LENGTH_LONG).show();
+                    }
+                });
+            } catch (IOException | RuntimeException e) { fail("Рабочая папка недоступна"); }
+        });
+    }
+
+    private String downloadCredentials = "";
+    public synchronized String takeDownloadCredentials() {
+        String json = downloadCredentials;
+        downloadCredentials = "";
+        return json;
+    }
+
+    private void ensureKitAbsent(Uri tree, String id, String name) throws IOException {
+        for (Entry entry : children(tree, id)) {
+            if (entry.name.equalsIgnoreCase(name))
+                throw new IOException("Комплект уже существует: " + name);
+        }
+    }
+
+    private Uri newDocument(Uri parent, String mime, String name) throws IOException {
+        Uri created = DocumentsContract.createDocument(getContentResolver(), parent, mime, name);
+        if (created == null) throw new IOException("Не удалось создать " + name);
+        try {
+            if (!name.equals(documentName(created))) throw new IOException("Хранилище изменило имя " + name);
+            return created;
+        } catch (IOException | RuntimeException e) {
+            try { DocumentsContract.deleteDocument(getContentResolver(), created); }
+            catch (Exception ignored) {}
+            throw e;
+        }
+    }
+
+    private void publishDirectory(File directory, Uri destination, long[] total) throws IOException {
+        File[] entries = directory.listFiles();
+        if (entries == null) throw new IOException("Не удалось прочитать подготовленный комплект");
+        for (File entry : entries) {
+            if (destroyed) throw new IOException("Сохранение прервано");
+            if (!safeName(entry.getName()) || !entry.getCanonicalFile().equals(entry.getAbsoluteFile()))
+                throw new IOException("Недопустимый путь");
+            if (entry.isDirectory()) publishDirectory(entry,
+                newDocument(destination, Document.MIME_TYPE_DIR, entry.getName()), total);
+            else if (entry.isFile()) {
+                String filename = entry.getName();
+                String mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(
+                    filename.substring(filename.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT));
+                Uri target = newDocument(destination, mime == null ? "application/octet-stream" : mime, filename);
+                ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(target, "w");
+                if (fd == null) throw new IOException("Не удалось открыть " + entry.getName());
+                try (FileOutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(fd);
+                     InputStream in = new FileInputStream(entry)) {
+                    byte[] buf = new byte[128 * 1024];
+                    long last = -1; int n;
+                    while ((n = in.read(buf)) != -1) {
+                        if (destroyed) throw new IOException("Сохранение прервано");
+                        out.write(buf, 0, n); total[0] += n;
+                        long mib = total[0] / (1024 * 1024);
+                        if (last != mib) {
+                            synchronized (this) { progress = "Сохранение комплекта · " + mib + " МиБ · " + entry.getName(); }
+                            last = mib;
+                        }
+                    }
+                    out.getFD().sync();
+                }
+            } else throw new IOException("Недопустимый файл");
+        }
+    }
+
+    /** Publish only a complete HTTPS transfer, using the existing workspace grant. */
+    public void publishKit(String ref, String localPath) {
+        new Thread(() -> {
+            Uri staging = null;
+            try {
+                Uri tree = workspace(ref);
+                File allowed = new File(getFilesDir(), "mobile-downloads").getCanonicalFile();
+                File source = new File(localPath).getCanonicalFile();
+                if (!source.isDirectory() || source.getParentFile() == null ||
+                    !allowed.equals(source.getParentFile().getParentFile()) ||
+                    !safeName(source.getName()) || source.getName().startsWith(DOWNLOAD_PREFIX))
+                    throw new IOException("Некорректная подготовленная папка");
+                String rootId = DocumentsContract.getTreeDocumentId(tree), name = source.getName();
+                ensureKitAbsent(tree, rootId, name);
+                Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, rootId);
+                staging = newDocument(parent, Document.MIME_TYPE_DIR, DOWNLOAD_PREFIX + UUID.randomUUID());
+                publishDirectory(source, staging, new long[]{0});
+                if (destroyed) throw new IOException("Сохранение прервано");
+                ensureKitAbsent(tree, rootId, name);
+                Uri renamed = DocumentsContract.renameDocument(getContentResolver(), staging, name);
+                if (renamed == null) throw new IOException("Не удалось завершить сохранение");
+                staging = renamed;
+                if (!name.equals(documentName(staging))) throw new IOException("Хранилище изменило имя комплекта");
+                Uri complete = staging;
+                staging = null; // Never remove a committed kit.
+                copyKit(tree, DocumentsContract.getDocumentId(complete));
+            } catch (IOException | RuntimeException e) {
+                fail("Не удалось сохранить комплект: " + e.getMessage());
+            } finally {
+                if (staging != null) {
+                    try { DocumentsContract.deleteDocument(getContentResolver(), staging); }
+                    catch (Exception ignored) {}
+                }
+            }
+        }, "foxy-publish-kit").start();
     }
 
     private static final String SESSION_SUFFIX = ".foxy-mobile";
@@ -289,6 +755,24 @@ public final class FoxyActivity extends NativeActivity {
                 fail("Не удалось открыть комплект сессии: " + e.getMessage());
             }
         }, "foxy-session-kit").start();
+    }
+
+    /** Removal affects the current Rust session, never SAF source documents. */
+    public void confirmDeleteObjects(final String message) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) { fail("Диалог недоступен"); return; }
+            try {
+                new AlertDialog.Builder(FoxyActivity.this)
+                    .setTitle("Удалить объекты?")
+                    .setMessage(message)
+                    .setPositiveButton("Удалить", (d, which) -> {
+                        synchronized (FoxyActivity.this) { state = DELETE_OBJECTS; progress = ""; }
+                    })
+                    .setNegativeButton("Отмена", (d, which) -> cancelled())
+                    .setOnCancelListener(d -> cancelled())
+                    .show();
+            } catch (RuntimeException e) { fail("Диалог недоступен"); }
+        });
     }
 
     public void confirmClearSession() {
@@ -490,6 +974,783 @@ public final class FoxyActivity extends NativeActivity {
     private static final String[] GEO_EXTENSIONS = {"", "gpx", "plt", "wpt", "kml", "klm", "fit", "trk", "ms"};
 
     /** Browse only descendants of the active kit's original 10-Tracks. */
+    /** Resolve exactly the currently opened kit within the persisted workspace. */
+    private Entry currentKit(Uri tree, String kitRef, String expectedName) throws IOException {
+        Uri uri = Uri.parse(kitRef);
+        Entry result = null;
+        for (Entry entry : children(tree, DocumentsContract.getTreeDocumentId(tree))) {
+            if (entry.directory && DocumentsContract.buildDocumentUriUsingTree(tree, entry.id).equals(uri)) {
+                if (result != null || !entry.name.equals(expectedName))
+                    throw new IOException("Исходный комплект изменился; откройте его заново");
+                result = entry;
+            }
+        }
+        if (result == null) throw new IOException("Исходная папка комплекта недоступна");
+        return result;
+    }
+
+    private Entry currentTracks(Uri tree, Entry kit, boolean create) throws IOException {
+        Entry found = null;
+        for (Entry entry : children(tree, kit.id)) {
+            if (entry.name.equalsIgnoreCase("10-Tracks")) {
+                if (found != null || !entry.directory || !entry.name.equals("10-Tracks"))
+                    throw new IOException("Некорректная папка 10-Tracks");
+                found = entry;
+            }
+        }
+        if (found != null || !create) return found;
+        Uri created = newDocument(DocumentsContract.buildDocumentUriUsingTree(tree, kit.id),
+            Document.MIME_TYPE_DIR, "10-Tracks");
+        return new Entry(DocumentsContract.getDocumentId(created), "10-Tracks", true);
+    }
+
+    public void chooseGeoSource(String ref, String kitRef, String kitName, String excluded) {
+        new Thread(() -> {
+            try {
+                Uri tree = workspace(ref);
+                currentKit(tree, kitRef, kitName);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) { fail("Диалог недоступен"); return; }
+                    try {
+                        // Without an FTP profile the existing local workflow is unchanged.
+                        if (!hasFtp()) {
+                            chooseGeodata(ref, kitRef, excluded);
+                            return;
+                        }
+                        new AlertDialog.Builder(this).setTitle("Загрузить геоданные")
+                            .setItems(new String[]{"Локальные файлы", "С FTP"}, (d, i) -> {
+                                if (i == 0) { chooseGeodata(ref, kitRef, excluded); return; }
+                                try {
+                                    String profile = readFtp();
+                                    if (profile.isEmpty()) { fail("Настройте FTP-профиль"); return; }
+                                    synchronized (this) {
+                                        downloadCredentials = profile;
+                                        state = FTP_PROFILE;
+                                        progress = "";
+                                    }
+                                } catch (Exception e) {
+                                    fail("FTP-профиль недоступен. Проверьте настройки.");
+                                }
+                            })
+                            .setNegativeButton("Отмена", (d,w) -> cancelled())
+                            .setOnCancelListener(d -> cancelled()).show();
+                    } catch (RuntimeException e) { fail("Диалог недоступен"); }
+                });
+            } catch (IOException | RuntimeException e) {
+                fail("Не удалось открыть комплект: " + e.getMessage());
+            }
+        }, "foxy-geo-source").start();
+    }
+
+    public void confirmFtp(String message, boolean allowDownload) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) { fail("Диалог недоступен"); return; }
+            try {
+                AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle("Геоданные с FTP")
+                    .setMessage(message);
+                if (allowDownload) {
+                    dialog.setPositiveButton("Скачать", (d,w) -> {
+                        synchronized (this) { state = FTP_CONFIRMED; progress = ""; }
+                    }).setNegativeButton("Отмена", (d,w) -> cancelled());
+                } else dialog.setPositiveButton("Закрыть", (d,w) -> cancelled());
+                dialog.setOnCancelListener(d -> cancelled()).show();
+            } catch (RuntimeException e) { fail("Диалог недоступен"); }
+        });
+    }
+
+    private static boolean ftpGeoName(String name) {
+        if (!safeName(name)) return false;
+        String lower = name.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".plt") || lower.endsWith(".wpt");
+    }
+
+    private static String freeGeoName(String name, HashSet<String> occupied) throws IOException {
+        int dot = name.lastIndexOf('.');
+        String stem = name.substring(0, dot), ext = name.substring(dot);
+        for (int i = 0; i <= 10000; i++) {
+            String candidate = i == 0 ? name : stem + " (" + i + ")" + ext;
+            if (occupied.add(candidate.toLowerCase(Locale.ROOT))) return candidate;
+        }
+        throw new IOException("Нет свободного имени: " + name);
+    }
+
+    private void writeFtpFile(File source, Uri target, long[] total) throws IOException {
+        ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(target, "w");
+        if (fd == null) throw new IOException("Не удалось открыть временный файл");
+        try (FileOutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(fd);
+             InputStream in = new FileInputStream(source)) {
+            byte[] buf = new byte[128 * 1024];
+            long last = -1; int n;
+            while ((n = in.read(buf)) != -1) {
+                if (destroyed) throw new IOException("Сохранение прервано");
+                out.write(buf, 0, n); total[0] += n;
+                long mib = total[0] / (1024 * 1024);
+                if (last != mib) {
+                    synchronized (this) { progress = "Сохранение FTP · " + mib + " МиБ · " + source.getName(); }
+                    last = mib;
+                }
+            }
+            out.getFD().sync();
+        }
+    }
+
+    // Serialize SAF publication, not HTTP reception or download.
+    private final Object geoWriteLock = new Object();
+
+    public String localDropIps() {
+        java.util.LinkedHashSet<String> ips = new java.util.LinkedHashSet<>();
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> interfaces = java.net.NetworkInterface.getNetworkInterfaces();
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                java.net.NetworkInterface iface = interfaces.nextElement();
+                if (!iface.isUp()) continue;
+                java.util.Enumeration<java.net.InetAddress> addresses = iface.getInetAddresses();
+                while (addresses.hasMoreElements()) addDropIp(ips, addresses.nextElement());
+            }
+        } catch (Exception ignored) {}
+        // Some Android releases restrict interface enumeration.
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                getSystemService(CONNECTIVITY_SERVICE);
+            if (cm != null) for (android.net.Network network : cm.getAllNetworks()) {
+                android.net.LinkProperties links = cm.getLinkProperties(network);
+                if (links != null) for (android.net.LinkAddress address : links.getLinkAddresses())
+                    addDropIp(ips, address.getAddress());
+            }
+        } catch (Exception ignored) {}
+        return android.text.TextUtils.join("\n", ips);
+    }
+
+    private static void addDropIp(java.util.Set<String> ips, java.net.InetAddress ip) {
+        if (ip instanceof java.net.Inet4Address && !ip.isLoopbackAddress() &&
+            !ip.isAnyLocalAddress() && !ip.isLinkLocalAddress() && !ip.isMulticastAddress())
+            ips.add(ip.getHostAddress());
+    }
+
+    public String prepareDrop(String ref, String kitRef, String kitName) {
+        synchronized (geoWriteLock) {
+            Uri probe = null;
+            try {
+                if (destroyed) throw new IOException("FoxyDrop остановлен");
+                Uri tree = workspace(ref);
+                Entry kit = currentKit(tree, kitRef, kitName);
+                Entry tracks = currentTracks(tree, kit, true);
+                Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, tracks.id);
+                probe = newDocument(parent, "application/octet-stream", "foxy-drop-check-" + UUID.randomUUID() + ".tmp");
+                if (!DocumentsContract.deleteDocument(getContentResolver(), probe))
+                    throw new IOException("Не удалось удалить пробный файл");
+                return "";
+            } catch (IOException | RuntimeException e) {
+                if (probe != null) try { DocumentsContract.deleteDocument(getContentResolver(), probe); }
+                catch (Exception ignored) {}
+                return "10-Tracks: " + e;
+            }
+        }
+    }
+
+    // Synchronous JNI call on a background worker; no picker state is changed.
+    // HTTP success is sent only after the SAF copy and final rename succeed.
+    public String publishDrop(String ref, String kitRef, String kitName, String localPath, String name) {
+        synchronized (geoWriteLock) {
+            Uri temporary = null;
+            try {
+                if (destroyed) throw new IOException("FoxyDrop остановлен");
+                File allowed = new File(getFilesDir(), "mobile-drop").getCanonicalFile();
+                File file = new File(localPath).getCanonicalFile();
+                if (!file.isFile() || !file.equals(new File(localPath).getAbsoluteFile()) ||
+                    !file.getName().startsWith(".foxydrop-") || !file.getName().endsWith(".part") ||
+                    file.getParentFile() == null || !file.getParentFile().getName().startsWith("drop-") ||
+                    !allowed.equals(file.getParentFile().getParentFile()) ||
+                    file.length() > 100L * 1024 * 1024 || !safeName(name) || !geodataName(name))
+                    throw new IOException("Некорректный файл FoxyDrop");
+                Uri tree = workspace(ref);
+                Entry kit = currentKit(tree, kitRef, kitName);
+                Entry tracks = currentTracks(tree, kit, true);
+                Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, tracks.id);
+                temporary = newDocument(parent, "application/octet-stream", "foxy-drop-" + UUID.randomUUID() + ".tmp");
+                ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(temporary, "w");
+                if (fd == null) throw new IOException("Не удалось открыть временный файл");
+                try (FileOutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(fd);
+                     InputStream in = new FileInputStream(file)) {
+                    byte[] buf = new byte[128 * 1024]; int n;
+                    while ((n = in.read(buf)) != -1) {
+                        if (destroyed) throw new IOException("Сохранение прервано");
+                        out.write(buf, 0, n);
+                    }
+                    out.getFD().sync();
+                }
+                if (destroyed) throw new IOException("Сохранение прервано");
+                Entry checked = currentKit(tree, kitRef, kitName);
+                requireMember(children(tree, checked.id), tracks);
+                HashSet<String> occupied = new HashSet<>();
+                for (Entry entry : children(tree, tracks.id)) occupied.add(entry.name.toLowerCase(Locale.ROOT));
+                String finalName = freeGeoName(name, occupied);
+                temporary = renameSessionDocument(temporary, finalName);
+                if (!finalName.equals(documentName(temporary))) throw new IOException("Хранилище изменило имя " + finalName);
+                temporary = null;
+                return "";
+            } catch (IOException | RuntimeException e) {
+                String error = "Не удалось сохранить FoxyDrop: " + e;
+                if (temporary != null) {
+                    try {
+                        if (!DocumentsContract.deleteDocument(getContentResolver(), temporary))
+                            error += " · Проверьте временный файл в 10-Tracks";
+                    } catch (Exception ignored) { error += " · Проверьте временный файл в 10-Tracks"; }
+                }
+                return error;
+            }
+        }
+    }
+
+    // The Rust transport uses a private, persistent mirror. Only the SAF
+    // bridge scans the shared tree and publishes verified incoming bytes.
+    private volatile boolean syncCancelled = true;
+    private volatile long syncForegroundToken;
+    public synchronized String beginSync() {
+        if (destroyed) return "Приложение закрыто";
+        try {
+            syncForegroundToken = FoxySyncForeground.request(this);
+            syncCancelled = false;
+        } catch (RuntimeException e) {
+            syncCancelled = true;
+            return "Не удалось запустить фоновую службу FoxySync: " + e;
+        }
+        // Notification permission is optional for the service on Android 13+.
+        if (Build.VERSION.SDK_INT >= 33) runOnUiThread(() -> {
+            if (destroyed || syncCancelled) return;
+            String permission = "android.permission.POST_NOTIFICATIONS";
+            if (checkSelfPermission(permission) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                    && !getPreferences(MODE_PRIVATE).getBoolean("sync_notification_requested", false)) {
+                getPreferences(MODE_PRIVATE).edit().putBoolean("sync_notification_requested", true).apply();
+                requestPermissions(new String[]{permission}, 54);
+            }
+        });
+        return "";
+    }
+    public String awaitSyncForeground() {
+        if (destroyed || syncCancelled) return "FoxySync остановлен";
+        return FoxySyncForeground.awaitReady(syncForegroundToken);
+    }
+    public String syncForegroundStatus() {
+        if (destroyed || syncCancelled) return "FoxySync остановлен";
+        return FoxySyncForeground.status(syncForegroundToken);
+    }
+    public String cancelSync() {
+        syncCancelled = true;
+        FoxySyncForeground.cancel(syncForegroundToken);
+        return "";
+    }
+    public synchronized String finishSync() {
+        syncCancelled = true;
+        long token = syncForegroundToken;
+        syncForegroundToken = 0;
+        FoxySyncForeground.finish(this, token);
+        return "";
+    }
+
+    private final java.util.HashMap<String, String> syncFingerprints = new java.util.HashMap<>();
+    private static final long SYNC_GEO_MAX = 512L * 1024 * 1024;
+    private static final long SYNC_FILE_MAX = 100L * 1024 * 1024;
+    private static final long SYNC_TOTAL_MAX = 2L * 1024 * 1024 * 1024;
+    private static final String SYNC_QUOTA = ".mobile-sync-quota";
+
+    private File syncRoot(String path) throws IOException {
+        File root = new File(path).getCanonicalFile();
+        File base = new File(getFilesDir(), "mobile-sync").getCanonicalFile();
+        if (!root.getName().equals("10-Tracks") || root.getParentFile() == null ||
+            !root.getParentFile().getName().matches("[0-9a-f]{64}") ||
+            !base.equals(root.getParentFile().getParentFile()) || !root.isDirectory())
+            throw new IOException("Некорректный кэш FoxySync");
+        return root;
+    }
+
+    private static boolean syncGeo(String name) {
+        return !name.startsWith(".") && name.toLowerCase(Locale.ROOT).matches(".*\\.(gpx|plt|wpt|ms|fit|kml|trk)");
+    }
+    private static boolean syncExchange(String name) {
+        return !name.startsWith(".") && (syncGeo(name) ||
+            name.toLowerCase(Locale.ROOT).matches(".*\\.(jpg|jpeg|png|webp|pdf|txt|md|csv|zip)"));
+    }
+    private Entry syncChild(Uri tree, Entry parent, String name, boolean directory, boolean create) throws IOException {
+        Entry found = null;
+        for (Entry entry : children(tree, parent.id)) {
+            if (!entry.name.equalsIgnoreCase(name)) continue;
+            if (found != null || !entry.name.equals(name) || entry.directory != directory)
+                throw new IOException("Конфликт имён FoxySync: " + name);
+            found = entry;
+        }
+        if (found != null || !create) return found;
+        Uri uri = newDocument(DocumentsContract.buildDocumentUriUsingTree(tree, parent.id),
+            directory ? Document.MIME_TYPE_DIR : "application/octet-stream", name);
+        return new Entry(DocumentsContract.getDocumentId(uri), name, directory);
+    }
+    private static final class SyncMeta {
+        final Entry entry;
+        final long[] stat;
+        SyncMeta(Entry entry, long size, long modified) {
+            this.entry = entry;
+            this.stat = new long[]{size, modified};
+        }
+    }
+
+    /** Fetch a whole directory's metadata with one provider query. */
+    private ArrayList<SyncMeta> syncChildren(Uri tree, Entry dir) throws IOException {
+        Uri location = DocumentsContract.buildChildDocumentsUriUsingTree(tree, dir.id);
+        ArrayList<SyncMeta> result = new ArrayList<>();
+        try (Cursor c = getContentResolver().query(location, new String[]{
+                Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
+                Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED}, null, null, null)) {
+            if (c == null) throw new IOException("Папка FoxySync недоступна");
+            while (c.moveToNext()) {
+                if (destroyed || syncCancelled) throw new IOException("FoxySync остановлен");
+                String name = c.getString(1);
+                if (!safeName(name)) continue;
+                Entry entry = new Entry(c.getString(0), name, Document.MIME_TYPE_DIR.equals(c.getString(2)));
+                long size = c.isNull(3) ? -1 : c.getLong(3);
+                result.add(new SyncMeta(entry, size, c.isNull(4) ? 0 : c.getLong(4)));
+                if (result.size() > 10000) throw new IOException("Слишком много документов FoxySync");
+            }
+        }
+        return result;
+    }
+
+    private long[] syncStat(Uri uri) throws IOException {
+        try (Cursor c = getContentResolver().query(uri,
+                new String[]{Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED}, null, null, null)) {
+            if (c == null || !c.moveToFirst() || c.isNull(0))
+                throw new IOException("Не удалось определить размер файла FoxySync");
+            long size = c.getLong(0);
+            if (size < 0) throw new IOException("Некорректный размер файла FoxySync");
+            return new long[]{size, c.isNull(1) ? 0 : c.getLong(1)};
+        }
+    }
+
+    private boolean sameBytes(InputStream left, InputStream right) throws IOException {
+        byte[] a = new byte[128 * 1024], b = new byte[128 * 1024];
+        while (true) {
+            if (destroyed || syncCancelled) throw new IOException("FoxySync остановлен");
+            int n = left.read(a);
+            if (n < 0) return right.read() < 0;
+            int offset = 0;
+            while (offset < n) {
+                int read = right.read(b, offset, n - offset);
+                if (read < 0) return false;
+                offset += read;
+            }
+            for (int i = 0; i < n; i++) if (a[i] != b[i]) return false;
+        }
+    }
+    private boolean sameDocument(Uri uri, File local) throws IOException {
+        if (!local.isFile() || syncStat(uri)[0] != local.length()) return false;
+        try (InputStream a = getContentResolver().openInputStream(uri);
+             InputStream b = new FileInputStream(local)) {
+            return a != null && sameBytes(a, b);
+        }
+    }
+
+    private static String mirrorFingerprint(Entry entry, long[] stat, File file) {
+        return entry.id + "\n" + stat[0] + ":" + stat[1] + ":" + file.length() + ":" + file.lastModified();
+    }
+
+    private void refreshSyncFile(Uri tree, Entry entry, File dest, long[] stat, long limit) throws IOException {
+        if (stat[0] > limit) return;
+        String key = dest.getAbsolutePath();
+        String fingerprint = mirrorFingerprint(entry, stat, dest);
+        if (stat[1] > 0 && dest.isFile() && fingerprint.equals(syncFingerprints.get(key))) return;
+        Uri uri = DocumentsContract.buildDocumentUriUsingTree(tree, entry.id);
+        File temp = File.createTempFile(".mobile-sync-", ".tmp", dest.getParentFile());
+        try {
+            long count = 0;
+            try (InputStream in = getContentResolver().openInputStream(uri);
+                 FileOutputStream out = new FileOutputStream(temp)) {
+                if (in == null) throw new IOException("Недоступен " + entry.name);
+                byte[] buf = new byte[128 * 1024]; int n;
+                while ((n = in.read(buf)) != -1) {
+                    if (destroyed || syncCancelled || n > limit - count) throw new IOException("Копирование FoxySync прервано");
+                    out.write(buf, 0, n); count += n;
+                }
+                out.getFD().sync();
+            }
+            if (count != stat[0] || !java.util.Arrays.equals(stat, syncStat(uri)))
+                throw new IOException("Файл изменился при копировании: " + entry.name);
+            boolean identical = false;
+            if (dest.isFile() && dest.length() == count) {
+                try (InputStream a = new FileInputStream(temp); InputStream b = new FileInputStream(dest)) {
+                    identical = sameBytes(a, b);
+                }
+            }
+            // Preserve the mirror stamp of byte-identical copies, including
+            // received files, so the shared receipt ledger stays valid.
+            if (!identical) {
+                if (dest.isFile() && temp.lastModified() == dest.lastModified()
+                    && !temp.setLastModified(dest.lastModified() + 1))
+                    throw new IOException("Не удалось обновить метку времени кэша " + entry.name);
+                if (!temp.renameTo(dest)) throw new IOException("Не удалось обновить кэш " + entry.name);
+            }
+            syncFingerprints.put(key, mirrorFingerprint(entry, stat, dest));
+        } finally { temp.delete(); }
+    }
+
+    private void removeSyncPrivate(File file) throws IOException {
+        if (file.isDirectory()) {
+            File[] files = file.listFiles();
+            if (files == null) throw new IOException("Недоступен кэш FoxySync");
+            for (File child : files) removeSyncPrivate(child);
+        }
+        if (!file.delete()) throw new IOException("Не удалось очистить кэш " + file.getName());
+        syncFingerprints.remove(file.getAbsolutePath());
+    }
+
+    private void refreshSyncDirectory(Uri tree, Entry dir, File local, boolean exchange, boolean hidden,
+                                      int depth, long[] total, int[] count, java.util.Set<String> keep) throws IOException {
+        if (depth > 32 || ++count[0] > 20000 || destroyed || syncCancelled) throw new IOException("Слишком большой каталог FoxySync");
+        mkdir(local);
+        java.util.HashSet<String> names = new java.util.HashSet<>();
+        for (SyncMeta metadata : syncChildren(tree, dir)) {
+            Entry e = metadata.entry;
+            if (++count[0] > 20000) throw new IOException("Слишком много документов FoxySync");
+            if (!names.add(e.name.toLowerCase(Locale.ROOT))) throw new IOException("Неоднозначное имя " + e.name);
+            boolean excluded = hidden || e.name.startsWith(".");
+            File dest = new File(local, e.name);
+            if (e.directory) {
+                if (exchange && excluded) {
+                    long bytes = syncUsage(tree, e, depth + 1, count);
+                    if (bytes > SYNC_TOTAL_MAX - total[0]) throw new IOException("Папка 2OK больше 2 ГиБ");
+                    total[0] += bytes;
+                    continue;
+                }
+                if ((exchange || syncGeo(e.name)) && dest.isFile()) removeSyncPrivate(dest);
+                if (exchange) {
+                    refreshSyncDirectory(tree, e, dest, true, false, depth + 1, total, count, keep);
+                    keep.add(dest.getAbsolutePath());
+                } else if (syncGeo(e.name)) {
+                    // A directory named like a geofile occupies that name.
+                    mkdir(dest);
+                    keep.add(dest.getAbsolutePath());
+                }
+                continue;
+            }
+            if (!exchange && !syncGeo(e.name)) continue;
+            long[] stat = metadata.stat;
+            if (stat[0] < 0) throw new IOException("Размер неизвестен: " + e.name);
+            if (exchange) {
+                if (stat[0] > SYNC_TOTAL_MAX - total[0]) throw new IOException("Папка 2OK больше 2 ГиБ");
+                total[0] += stat[0];
+            }
+            long limit = exchange ? SYNC_FILE_MAX : SYNC_GEO_MAX;
+            if (excluded || !(exchange ? syncExchange(e.name) : syncGeo(e.name))) continue;
+            if (dest.isDirectory()) removeSyncPrivate(dest);
+            if (stat[0] > limit) {
+                // Ineligible for transmission but must still occupy the
+                // name, so collision aliases work as on desktop.
+                long placeholderSize = exchange ? stat[0] : SYNC_GEO_MAX + 1;
+                if (dest.exists() && dest.length() != placeholderSize) removeSyncPrivate(dest);
+                try (java.io.RandomAccessFile placeholder = new java.io.RandomAccessFile(dest, "rw")) {
+                    placeholder.setLength(placeholderSize);
+                }
+                syncFingerprints.remove(dest.getAbsolutePath());
+            } else {
+                refreshSyncFile(tree, e, dest, stat, limit);
+            }
+            keep.add(dest.getAbsolutePath());
+            if (exchange) total[1] += stat[0];
+        }
+    }
+
+    private void pruneSyncMirror(File dir, java.util.Set<String> keep, boolean exchange) throws IOException {
+        File[] entries = dir.listFiles();
+        if (entries == null) throw new IOException("Кэш FoxySync недоступен");
+        for (File file : entries) {
+            if (!exchange && !syncGeo(file.getName())) continue;
+            if (file.isDirectory()) pruneSyncMirror(file, keep, true);
+            if (!keep.contains(file.getAbsolutePath())) {
+                if (!file.delete()) throw new IOException("Не удалось очистить кэш " + file.getName());
+                syncFingerprints.remove(file.getAbsolutePath());
+            }
+        }
+    }
+
+    public String refreshSync(String ref, String kitRef, String kitName, String localPath, String channel) {
+        synchronized (geoWriteLock) {
+            try {
+                File root = syncRoot(localPath);
+                Uri tree = workspace(ref);
+                Entry kit = currentKit(tree, kitRef, kitName);
+                Entry tracks = currentTracks(tree, kit, true);
+                boolean exchange = channel.equals("exchange");
+                Entry dir = exchange ? syncChild(tree, tracks, "2OK", true, true) : tracks;
+                File local = exchange ? new File(root, "2OK") : root;
+                long[] total = {0, 0};
+                java.util.HashSet<String> keep = new java.util.HashSet<>();
+                refreshSyncDirectory(tree, dir, local, exchange, false, 0, total, new int[]{0}, keep);
+                pruneSyncMirror(local, keep, exchange);
+                // Account for public unsupported/hidden/over-size attachments
+                // without copying them into the eligible mirror.
+                if (exchange) {
+                    try (java.io.RandomAccessFile quota = new java.io.RandomAccessFile(new File(local, SYNC_QUOTA), "rw")) {
+                        quota.setLength(total[0] - total[1]);
+                    }
+                }
+                return "";
+            } catch (IOException | RuntimeException e) { return e.toString(); }
+        }
+    }
+
+    public String checkSync(String ref, String kitRef, String kitName, String localPath, String relative) {
+        synchronized (geoWriteLock) {
+            try {
+                if (destroyed || syncCancelled) throw new IOException("FoxySync остановлен");
+                File root = syncRoot(localPath);
+                String[] parts = relative.split("/", -1);
+                boolean exchange = parts.length > 1 && parts[0].equals("2OK");
+                if (parts.length > 33 || (!exchange && parts.length != 1))
+                    throw new IOException("Некорректный путь FoxySync");
+                for (String part : parts) if (!safeName(part) || part.startsWith("."))
+                    throw new IOException("Некорректный путь FoxySync");
+                Uri tree = workspace(ref);
+                Entry parent = currentTracks(tree, currentKit(tree, kitRef, kitName), false);
+                for (int i = 0; i + 1 < parts.length && parent != null; i++)
+                    parent = syncChild(tree, parent, parts[i], true, false);
+                if (parent == null) return "changed";
+                Entry file = syncChild(tree, parent, parts[parts.length - 1], false, false);
+                if (file == null) return "changed";
+                Uri uri = DocumentsContract.buildDocumentUriUsingTree(tree, file.id);
+                return sameDocument(uri, new File(root, relative)) ? "" : "changed";
+            } catch (IOException | RuntimeException e) { return e.toString(); }
+        }
+    }
+
+    public String publishSync(String ref, String kitRef, String kitName, String localPath,
+                              String sourcePath, String relative, String replace) {
+        synchronized (geoWriteLock) {
+            Uri temporary = null, backup = null;
+            boolean committed = false;
+            String name = "";
+            try {
+                if (destroyed || syncCancelled) throw new IOException("FoxySync остановлен");
+                File root = syncRoot(localPath);
+                File file = new File(sourcePath).getCanonicalFile();
+                if (!file.isFile() || !new File(root, ".foxysync-incoming").equals(file.getParentFile()) ||
+                    !file.getName().endsWith(".part")) throw new IOException("Некорректный временный файл FoxySync");
+                String[] parts = relative.split("/", -1);
+                boolean exchange = parts.length > 1 && parts[0].equals("2OK");
+                if (parts.length > 33 || (!exchange && parts.length != 1))
+                    throw new IOException("Некорректный путь FoxySync");
+                for (String part : parts) if (!safeName(part) || part.startsWith("."))
+                    throw new IOException("Некорректный путь FoxySync");
+                name = parts[parts.length - 1];
+                if (!(exchange ? syncExchange(name) : syncGeo(name)) ||
+                    file.length() > (exchange ? SYNC_FILE_MAX : SYNC_GEO_MAX))
+                    throw new IOException("Недопустимый файл FoxySync");
+                Uri tree = workspace(ref);
+                Entry kit = currentKit(tree, kitRef, kitName);
+                Entry parent = currentTracks(tree, kit, true);
+                for (int i = 0; i + 1 < parts.length; i++) parent = syncChild(tree, parent, parts[i], true, true);
+                Entry old = syncChild(tree, parent, name, false, false);
+                File mirror = new File(root, relative);
+                Uri oldUri = old == null ? null : DocumentsContract.buildDocumentUriUsingTree(tree, old.id);
+                boolean replacing = replace.equals("true");
+                if (replacing ? old == null || !sameDocument(oldUri, mirror) : old != null)
+                    throw new IOException("Исходный файл изменился: " + relative);
+                if (exchange) {
+                    Entry exchangeRoot = syncChild(tree, currentTracks(tree, kit, false), "2OK", true, false);
+                    long used = syncUsage(tree, exchangeRoot, 0, new int[]{0});
+                    long previous = old == null ? 0 : syncStat(oldUri)[0];
+                    if (used - previous + file.length() > SYNC_TOTAL_MAX)
+                        throw new IOException("Превышен лимит 2OK");
+                }
+                Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(tree, parent.id);
+                temporary = newDocument(parentUri, "application/octet-stream", "foxy-sync-" + UUID.randomUUID() + ".tmp");
+                ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(temporary, "w");
+                if (fd == null) throw new IOException("Не удалось открыть временный файл");
+                try (FileOutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(fd);
+                     InputStream in = new FileInputStream(file)) {
+                    byte[] buf = new byte[128 * 1024]; int n;
+                    while ((n = in.read(buf)) != -1) {
+                        if (destroyed || syncCancelled) throw new IOException("FoxySync остановлен");
+                        out.write(buf, 0, n);
+                    }
+                    out.getFD().sync();
+                }
+                if (destroyed || syncCancelled) throw new IOException("FoxySync остановлен");
+                // Validate the full live path again before changing its name.
+                Entry checked = currentTracks(tree, currentKit(tree, kitRef, kitName), false);
+                for (int i = 0; i + 1 < parts.length; i++) checked = syncChild(tree, checked, parts[i], true, false);
+                if (!checked.id.equals(parent.id)) throw new IOException("Каталог обмена изменился");
+                Entry now = syncChild(tree, checked, name, false, false);
+                if (replacing) {
+                    if (now == null || !now.id.equals(old.id) || !sameDocument(oldUri, mirror))
+                        throw new IOException("Исходный файл изменился: " + relative);
+                    backup = renameSessionDocument(oldUri, "foxy-sync-backup-" + UUID.randomUUID() + ".tmp");
+                } else if (now != null) throw new IOException("Файл уже существует: " + relative);
+                temporary = renameSessionDocument(temporary, name);
+                if (!name.equals(documentName(temporary))) throw new IOException("Хранилище изменило имя " + name);
+                // A rename receipt alone is not enough: verify the resulting
+                // document is listed in the exact original SAF directory and
+                // its size matches before acknowledging it to the sender.
+                String publishedId = DocumentsContract.getDocumentId(temporary);
+                requireMember(children(tree, checked.id), new Entry(publishedId, name, false));
+                if (syncStat(temporary)[0] != file.length())
+                    throw new IOException("Размер сохранённого файла FoxySync не совпал: " + name);
+                committed = true;
+                temporary = null;
+                syncFingerprints.remove(mirror.getAbsolutePath());
+                android.util.Log.i("FoxySync", "Сохранён файл: " + publishedId + " (" + file.length() + " байт)");
+                if (backup != null && !DocumentsContract.deleteDocument(getContentResolver(), backup))
+                    android.util.Log.w("FoxySync", "Не удалён резервный файл " + backup);
+                return "";
+            } catch (IOException | RuntimeException e) {
+                if (committed) return ""; // The verified final document is already installed.
+                if (temporary != null) try { DocumentsContract.deleteDocument(getContentResolver(), temporary); }
+                catch (Exception ignored) {}
+                if (backup != null) try {
+                    Uri restored = renameSessionDocument(backup, name);
+                    if (!name.equals(documentName(restored))) throw new IOException("Имя резервной копии изменено");
+                } catch (Exception restoreError) { return e + " · Проверьте резервный файл FoxySync: " + restoreError; }
+                return e.toString();
+            }
+        }
+    }
+
+    private long syncUsage(Uri tree, Entry dir, int depth, int[] count) throws IOException {
+        if (dir == null || depth > 32 || destroyed || syncCancelled) throw new IOException("Папка 2OK недоступна");
+        long total = 0;
+        for (SyncMeta metadata : syncChildren(tree, dir)) {
+            Entry e = metadata.entry;
+            if (++count[0] > 20000) throw new IOException("Слишком много документов FoxySync");
+            long n = e.directory ? syncUsage(tree, e, depth + 1, count) : metadata.stat[0];
+            if (n < 0) throw new IOException("Размер неизвестен: " + e.name);
+            if (n > SYNC_TOTAL_MAX - total) throw new IOException("Папка 2OK больше 2 ГиБ");
+            total += n;
+        }
+        return total;
+    }
+
+    /** The shared FTP service has completed all RETR and manifest checks.
+     * Only now publish new documents. Never replace an existing document.
+     * Roll back only URIs created by this batch if publication fails. */
+    public void publishFtp(String ref, String kitRef, String kitName, String localPath) {
+        new Thread(() -> {
+            synchronized (geoWriteLock) {
+                ArrayList<Uri> created = new ArrayList<>();
+                boolean committed = false;
+                try {
+                    Uri tree = workspace(ref);
+                    Entry kit = currentKit(tree, kitRef, kitName);
+                    File allowed = new File(getFilesDir(), "mobile-ftp").getCanonicalFile();
+                    File directory = new File(localPath).getCanonicalFile();
+                    if (!directory.isDirectory() || !directory.getName().equals("10-Tracks") ||
+                        directory.getParentFile() == null ||
+                        !allowed.equals(directory.getParentFile().getParentFile()))
+                        throw new IOException("Некорректная папка подготовки FTP");
+                    File[] files = directory.listFiles();
+                    if (files == null || files.length == 0 || files.length > 10000)
+                        throw new IOException("Нет подготовленных файлов FTP");
+                    java.util.Arrays.sort(files, Comparator.comparing(File::getName));
+                    for (File file : files) {
+                        if (!file.isFile() || !ftpGeoName(file.getName()) ||
+                            !file.getCanonicalFile().equals(file.getAbsoluteFile()))
+                            throw new IOException("Недопустимый файл FTP");
+                    }
+                    Entry tracks = currentTracks(tree, kit, true);
+                    Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, tracks.id);
+                    long[] bytes = {0};
+                    for (File file : files) {
+                        if (destroyed) throw new IOException("Сохранение прервано");
+                        // Non-geodata extension: an interrupted temporary document is
+                        // never offered by the ordinary local file picker.
+                        Uri temp = newDocument(parent, "application/octet-stream", "foxy-ftp-" + UUID.randomUUID() + ".tmp");
+                        created.add(temp);
+                        writeFtpFile(file, temp, bytes);
+                    }
+                    if (destroyed) throw new IOException("Сохранение прервано");
+                    Entry checked = currentKit(tree, kitRef, kitName);
+                    requireMember(children(tree, checked.id), tracks);
+                    HashSet<String> occupied = new HashSet<>();
+                    for (Entry e : children(tree, tracks.id)) occupied.add(e.name.toLowerCase(Locale.ROOT));
+                    ArrayList<Entry> saved = new ArrayList<>();
+                    for (int i = 0; i < files.length; i++) {
+                        if (destroyed) throw new IOException("Сохранение прервано");
+                        String name = freeGeoName(files[i].getName(), occupied);
+                        Uri renamed = renameSessionDocument(created.get(i), name);
+                        created.set(i, renamed);
+                        if (!name.equals(documentName(renamed)))
+                            throw new IOException("Хранилище изменило имя " + name);
+                        saved.add(new Entry(DocumentsContract.getDocumentId(renamed), name, false));
+                    }
+                    committed = true;
+                    offerFtpImport(tree, kit, tracks, saved);
+                } catch (IOException | RuntimeException e) {
+                    if (committed) ftpPublished("Файлы с FTP сохранены. Импорт не запущен: " + e.getMessage());
+                    else {
+                        int remaining = 0;
+                        for (Uri uri : created) {
+                            try {
+                                if (!DocumentsContract.deleteDocument(getContentResolver(), uri)) remaining++;
+                            } catch (Exception ignored) { remaining++; }
+                        }
+                        fail("Не удалось сохранить геоданные FTP: " + e.getMessage() +
+                            (remaining == 0 ? "" : " · Проверьте 10-Tracks: не удалось убрать " + remaining + " новых документов"));
+                    }
+                }
+            }
+        }, "foxy-publish-ftp").start();
+    }
+
+    private void ftpPublished(String message) {
+        synchronized (this) { label = message; state = FTP_PUBLISHED; progress = ""; }
+    }
+
+    private void offerFtpImport(Uri tree, Entry kit, Entry tracks, ArrayList<Entry> saved) {
+        String message = "Сохранено файлов в 10-Tracks: " + saved.size();
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) { ftpPublished(message); return; }
+            try {
+                AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle("Геоданные с FTP");
+                if (saved.size() <= MAX_GEO_FILES) {
+                    dialog.setMessage(message + "\nИмпортировать сохранённые файлы в текущую сессию?")
+                        .setPositiveButton("Импортировать", (d,w) ->
+                            new Thread(() -> copyFtpForImport(tree, kit, tracks, saved, message),
+                                "foxy-ftp-import").start())
+                        .setNegativeButton("Закрыть", (d,w) -> ftpPublished(message));
+                } else {
+                    dialog.setMessage(message + "\nДля импорта выберите файлы из 10-Tracks (не более 512 за раз).")
+                        .setPositiveButton("Закрыть", (d,w) -> ftpPublished(message));
+                }
+                dialog.setOnCancelListener(d -> ftpPublished(message)).show();
+            } catch (RuntimeException e) { ftpPublished(message + " · Импорт не запущен"); }
+        });
+    }
+
+    private void copyFtpForImport(Uri tree, Entry kit, Entry tracks, ArrayList<Entry> saved, String message) {
+        File staging = null;
+        try {
+            // Validate exact document IDs again, including the parent chain.
+            requireMember(children(tree, DocumentsContract.getTreeDocumentId(tree)), kit);
+            requireMember(children(tree, kit.id), tracks);
+            ArrayList<Entry> current = children(tree, tracks.id);
+            staging = mkdir(new File(mkdir(new File(getFilesDir(), "mobile-geodata-imports")), "geo-" + UUID.randomUUID()));
+            long[] bytes = {0};
+            long mib = 1024L * 1024L;
+            for (Entry entry : saved) {
+                if (!ftpGeoName(entry.name)) throw new IOException("Недопустимый файл");
+                copyFile(tree, requireMember(current, entry), staging, bytes, 64L * mib, 256L * mib, "Геоданные");
+            }
+            synchronized (this) {
+                if (!destroyed) {
+                    reference = staging.getAbsolutePath();
+                    state = GEODATA;
+                    progress = "";
+                    staging = null;
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            ftpPublished(message + " · Не удалось импортировать: " + e.getMessage());
+        } finally {
+            if (staging != null) deleteTree(staging);
+        }
+    }
+
     public void chooseGeodata(final String ref, final String kitRef, final String excluded) {
         new Thread(() -> {
             try {
@@ -1079,13 +2340,16 @@ public final class FoxyActivity extends NativeActivity {
     }
 
     @Override protected void onDestroy() {
+        logLifecycle("destroy");
         synchronized (this) {
             destroyed = true;
+            downloadCredentials = "";
             if (ready != null) {
                 try { ready.close(); } catch (IOException ignored) {}
                 ready = null;
             }
         }
+        finishSync();
         super.onDestroy();
     }
 }

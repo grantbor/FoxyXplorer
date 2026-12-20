@@ -10,6 +10,7 @@ pub struct UploadState {
     pub directory: Arc<RwLock<PathBuf>>,
     pub permits: Arc<Semaphore>,
     pub locale: super::Locale,
+    pub publisher: Option<super::UploadPublisher>,
     pub stopping: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -126,7 +127,16 @@ pub async fn handle(State(state): State<Arc<UploadState>>, mut multipart: Multip
     // A fully written file may finish publishing if Stop races with the final
     // link operation, but an interrupted upload must never publish a partial.
     if *stopping.borrow() { return reply(StatusCode::SERVICE_UNAVAILABLE, state.locale.text("msg_0415")); }
-    if persist_file(&tempfile, &dir, &stem, &ext, state.locale).await.is_err() {
+    let result = if let Some(publish) = state.publisher.clone() {
+        let name = format!("{stem}.{ext}");
+        // Own the staging guard in the worker even if the HTTP connection
+        // is cancelled. Never confirm the upload before public storage commits.
+        tokio::task::spawn_blocking(move || publish(&tempfile, &name))
+            .await.map_err(std::io::Error::other).and_then(|result| result)
+    } else {
+        persist_file(&tempfile, &dir, &stem, &ext, state.locale).await
+    };
+    if result.is_err() {
         return reply(StatusCode::INTERNAL_SERVER_ERROR, state.locale.text("msg_0415"));
     }
     reply(StatusCode::OK, state.locale.text("msg_0417"))

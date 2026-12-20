@@ -29,28 +29,35 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
 tiny-skia = "=0.11.4"
 geoio = { path = "../geoio" }
 grid = { path = "../grid" }
+declination = { path = "../declination" }
 foxy-core = { path = "../foxy-core" }
 foxy-render = { path = "../foxy-render" }
-foxy-services = { path = "../foxy-services", features = ["garmin-img", "kit-points", "geodata"] }
+foxy-services = { path = "../foxy-services", features = ["garmin-img", "kit-points", "geodata", "ftp", "foxydrop", "foxysync"] }
 jni = "0.21.1"
+ring = "0.17.14"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 rmp-serde = "1.3.1"
 
 [package.metadata.android]
 java_sources = "java"
+# Explicit manifest includes the foreground service type and permissions.
+manifest_override = "AndroidManifest.xml"
 package = "org.foxyxplorer.slint.androidtest"
 build_targets = ["aarch64-linux-android"]
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
 
+[[package.metadata.android.uses_permission]]
+name = "android.permission.ACCESS_NETWORK_STATE"
+
 [package.metadata.android.sdk]
 min_sdk_version = 24
 target_sdk_version = 36
 
 [package.metadata.android.application]
-label = "FoxyXplorer Slint A5.9"
+label = "FoxyXplorer Slint A5.17"
 debuggable = true
 
 [[package.metadata.android.application.activity]]

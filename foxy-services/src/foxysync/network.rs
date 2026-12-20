@@ -56,6 +56,7 @@ pub struct Service {
     state: Mutex<Snapshot>,
     shutdown: watch::Sender<bool>,
     approve: watch::Sender<bool>,
+    storage: Option<Arc<dyn super::Storage>>,
 }
 
 impl Service {
@@ -63,9 +64,13 @@ impl Service {
     /// A new service does not touch the disk or start any network activity.
     /// Do not run multiple services against the same profile concurrently.
     pub fn new(identity_dir: PathBuf) -> Arc<Self> {
+        Self::with_storage(identity_dir, None)
+    }
+
+    pub fn with_storage(identity_dir: PathBuf, storage: Option<Arc<dyn super::Storage>>) -> Arc<Self> {
         let (shutdown, _) = watch::channel(false);
         let (approve, _) = watch::channel(false);
-        Arc::new(Self { identity_dir, state: Mutex::new(Snapshot::default()), shutdown, approve })
+        Arc::new(Self { identity_dir, state: Mutex::new(Snapshot::default()), shutdown, approve, storage })
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -122,7 +127,7 @@ impl Service {
     }
 
     /// A delayed UI action must not approve a subsequent handshake.
-    pub(super) fn confirm_displayed_code(&self, displayed: &str) -> bool {
+    pub fn confirm_displayed_code(&self, displayed: &str) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.phase != Phase::Pairing || state.code.as_deref() != Some(displayed)
             || *self.shutdown.borrow() { return false; }
@@ -649,6 +654,16 @@ async fn await_pair_confirmation(svc: &Service, send: &mut SecureSender,
     Ok(())
 }
 
+/// The mirror may have changed outside the network loop. Never acknowledge
+/// an already-current receipt without verifying the public document.
+fn current_on_storage(svc: &Service, local: Option<&Path>, channel: Channel) -> Result<bool, String> {
+    let Some(local) = local else { return Ok(false); };
+    let Some(storage) = svc.storage.as_deref() else { return Ok(true); };
+    if storage.matches_public(local)? { return Ok(true); }
+    storage.refresh(channel)?;
+    Ok(false)
+}
+
 async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
     identity: &Identity, tracks: &Path) -> Outcome {
     let mut stop = svc.shutdown.subscribe();
@@ -669,6 +684,15 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
         if let Err(e) = save_pin(&svc.identity_dir, &peer_key) { return Outcome::Lost(e); }
     }
     svc.status(Phase::Connected, Some("Есть контакт".into()), None);
+
+    if let Some(storage) = svc.storage.clone() {
+        let result = tokio::task::spawn_blocking(move || storage.refresh(Channel::Tracks)).await;
+        match result {
+            Ok(Ok(())) => {},
+            Ok(Err(e)) => return Outcome::Lost(e),
+            Err(e) => return Outcome::Lost(e.to_string()),
+        }
+    }
 
     let mut store = if role == Role::Coordinator {
         match transfer::Store::load(tracks.to_path_buf()) {
@@ -760,14 +784,19 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
                         let needed = match channel {
                             Channel::Tracks => {
                                 let Some(store) = store.as_ref() else { return Outcome::Lost("Нет хранилища треков".into()); };
-                                !store.already_current(&offer)
+                                match current_on_storage(svc, store.current_local(&offer), Channel::Tracks) {
+                                    Ok(current) => !current,
+                                    Err(e) => return Outcome::Lost(e),
+                                }
                             }
                             Channel::Exchange => {
                                 let check = match (&exchange_error, exchange_store.as_ref()) {
                                     (Some(e), _) => Err(e.clone()),
                                     (None, Some(store)) => store.may_offer(&offer).and_then(|allowed| {
-                                        if allowed { Ok(!store.already_current(&offer)) }
-                                        else { Err("Превышен лимит 2OK".into()) }
+                                        if allowed {
+                                            current_on_storage(svc, store.current_local(&offer), Channel::Exchange)
+                                                .map(|current| !current)
+                                        } else { Err("Превышен лимит 2OK".into()) }
                                     }),
                                     (None, None) => Err("Хранилище 2OK ещё недоступно".into()),
                                 };
@@ -848,7 +877,7 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
                         let result = match file {
                             Receiving::Tracks(file) => {
                                 let Some(store) = store.as_mut() else { return Outcome::Lost("Нет хранилища треков".into()); };
-                                match file.finish(store, &sha256).await {
+                                match file.finish_with(store, &sha256, svc.storage.as_deref()).await {
                                     Ok(transfer::FinishResult::Installed(path)) => {
                                         svc.received_file(&path, Role::Cartographer, false);
                                         Ok(())
@@ -860,7 +889,7 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
                             Receiving::Exchange(file) => {
                                 // The store stays loaded throughout an accepted transfer.
                                 let Some(store) = exchange_store.as_mut() else { return Outcome::Lost("Нет хранилища 2OK".into()); };
-                                match file.finish(store, &sha256).await {
+                                match file.finish_with(store, &sha256, svc.storage.as_deref()).await {
                                     Ok(exchange::FinishResult::Installed { path, conflict }) => {
                                         let from = if role == Role::Coordinator { Role::Cartographer } else { Role::Coordinator };
                                         svc.received_file(&path, from, conflict);
@@ -906,14 +935,22 @@ async fn session(svc: &Arc<Service>, tcp: TcpStream, role: Role,
             }
             _ = file_scans.tick() => {
                 let root = tracks.to_path_buf();
-                let result = tokio::task::spawn_blocking(move || scan_geodata(&root)).await;
+                let storage = svc.storage.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    if let Some(storage) = storage { storage.refresh(Channel::Tracks)?; }
+                    scan_geodata(&root)
+                }).await;
                 let mut files = match result {
                     Ok(Ok(files)) => files,
                     Ok(Err(e)) => return Outcome::Lost(e),
                     Err(e) => return Outcome::Lost(format!("Ошибка проверки геоданных: {e}")),
                 };
                 let root = tracks.to_path_buf();
-                let exchange_result = tokio::task::spawn_blocking(move || scan_exchange(&root)).await;
+                let storage = svc.storage.clone();
+                let exchange_result = tokio::task::spawn_blocking(move || {
+                    if let Some(storage) = storage { storage.refresh(Channel::Exchange)?; }
+                    scan_exchange(&root)
+                }).await;
                 let exchange_result = match exchange_result {
                     Ok(result) => result,
                     Err(e) => Err(format!("Ошибка проверки 2OK: {e}")),

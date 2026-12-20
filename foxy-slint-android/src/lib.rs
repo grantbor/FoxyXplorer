@@ -1,4 +1,4 @@
-//! A5.9: named mobile sessions, autosave and session reset. Shared raster and grid adapters are
+//! A5.13: FoxySync with a SAF-backed mirror and coordinator auto-import. Shared raster and grid adapters are
 //! the same as the desktop; Android provides document access and the shell.
 #![cfg(target_os = "android")]
 
@@ -33,7 +33,11 @@ mod geodata;
 mod img_view;
 mod kit;
 mod mobile;
+mod mobile_export;
+mod mobile_foxydrop;
+mod mobile_foxysync;
 mod mobile_lists;
+mod mobile_properties;
 mod session;
 mod settings;
 use map::{Camera, Viewport};
@@ -59,7 +63,9 @@ const START_ZOOM: f64 = 13.0;
 
 slint::slint! {
     #[edition = "1.19"]
-    import { Button, ScrollView, ListView, LineEdit } from "std-widgets.slint";
+    import { Button, ScrollView, ListView, LineEdit, ComboBox } from "std-widgets.slint";
+    import { MobilePropertyForm, MobilePropertyState, MobileSwatch } from "ui/properties.slint";
+    export { MobilePropertyState, MobileSwatch }
 
     export struct TileView {
         left: float, top: float, tile-width: float, tile-height: float, picture: image,
@@ -77,7 +83,69 @@ slint::slint! {
 
     export struct GeoListRow {
         key: string, name: string, detail: string, metric: string,
-        marker: color, shown: bool, partial: bool, folder: bool, expanded: bool,
+        marker: color, shown: bool, partial: bool, folder: bool, expanded: bool, selected: bool,
+    }
+
+    export struct ExportFormatView { code: string, label: string }
+
+    // Do not grab the ListView's scroll gesture. A Flickable cancellation,
+    // a release outside the row or movement beyond the slop disarms the tap.
+    component RowGesture inherits TouchArea {
+        callback tap(float,float);
+        callback hold(float,float);
+        callback begin();
+        property <bool> armed;
+        property <length> start-x;
+        property <length> start-y;
+        function moved-too-far() -> bool {
+            let dx = (self.absolute-position.x + self.mouse-x - self.start-x) / 1px;
+            let dy = (self.absolute-position.y + self.mouse-y - self.start-y) / 1px;
+            return dx * dx + dy * dy >= 64;
+        }
+        Timer {
+            interval: 500ms;
+            running: root.armed && root.pressed && root.enabled;
+            triggered => {
+                if (root.armed && root.pressed && !root.moved-too-far()) {
+                    root.armed = false;
+                    root.hold(root.start-x / 1px, root.start-y / 1px);
+                } else { root.armed = false; }
+            }
+        }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                self.start-x = self.absolute-position.x + self.mouse-x;
+                self.start-y = self.absolute-position.y + self.mouse-y;
+                self.armed = true;
+                root.begin();
+            } else if (event.kind == PointerEventKind.cancel) {
+                self.armed = false;
+            } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
+                let click = self.armed && !self.moved-too-far() &&
+                    self.mouse-x >= 0px && self.mouse-x < self.width &&
+                    self.mouse-y >= 0px && self.mouse-y < self.height;
+                self.armed = false;
+                if (click) { root.tap(self.start-x / 1px, self.start-y / 1px); }
+            }
+        }
+        moved => { if (self.armed && self.moved-too-far()) { self.armed = false; } }
+    }
+
+    component ExportChoiceButton inherits Rectangle {
+        in property <string> label;
+        in property <bool> active;
+        callback clicked();
+        border-radius: 4px; border-width: 1px;
+        border-color: root.active ? #91b9ff : #59616a;
+        background: root.active ? #315587 : touch.pressed ? #737d89 : #454b53;
+        accessible-role: button;
+        accessible-label: root.label;
+        accessible-action-default => { root.clicked(); }
+        Text {
+            text: root.label; color: white; font-size: 13px;
+            horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+        }
+        touch := TouchArea { clicked => { root.clicked(); } }
     }
 
     component ListIcon inherits Rectangle {
@@ -157,8 +225,13 @@ slint::slint! {
         callback toggle();
         callback begin-move();
         callback move-by(length,length);
+        // Don't derive this width from the elided Text's own layout. A model
+        // reset can otherwise leave the caption at its previous small size.
+        property <length> count-width: root.count < 10 ? 24px : root.count < 100 ? 34px :
+            root.count < 1000 ? 46px : root.count < 10000 ? 58px :
+            root.count < 100000 ? 70px : root.count < 1000000 ? 82px : 106px;
         out property <length> caption-width: min(root.expanded ? (root.width < 300px ? 92px : 120px) :
-            max(0px, root.width - 4px), max(52px, count-text.preferred-width + 34px));
+            max(0px, root.width - 4px), max(52px, root.count-width + 34px));
         height: 42px;
         background: title-touch.pressed || root.expanded ? #535b65 : #41464f;
         border-color: #59616a; border-width: 1px;
@@ -261,6 +334,8 @@ slint::slint! {
         callback search(string);
         callback group(int);
         callback row-action(string,bool);
+        callback row-gesture(string,bool,float,float);
+        callback dismiss-context();
         property <length> row-height: root.tracks ? 48px : 60px;
         property <length> group-side: root.width < 300px ? 28px : 34px;
         height: 42px + (root.expanded ? root.body-height : 0px);
@@ -319,9 +394,10 @@ slint::slint! {
             horizontal-scrollbar-policy: always-off;
             visible: root.expanded && root.items.length > 0;
             mouse-drag-pan-enabled: true;
+            changed content-y => { root.dismiss-context(); }
             for item in root.items : Rectangle {
                 height: root.row-height;
-                background: item.folder ? #383e45 : #282b30;
+                background: item.folder ? #383e45 : item.selected ? #315587 : #282b30;
                 accessible-role: list-item;
                 ListIcon {
                     x: item.folder || root.grouping == 0 ? 4px : 17px;
@@ -375,6 +451,20 @@ slint::slint! {
                     if !root.tracks : Text {
                         x: 18px; y: 41px; width: max(0px,parent.width - 18px); height: 17px;
                         text: item.metric; font-size: 12px; color: #bfc6ce; overflow: elide;
+                    }
+                    accessible-role: button;
+                    accessible-label: item.name;
+                    accessible-checkable: true;
+                    accessible-checked: item.selected;
+                    accessible-action-default => {
+                        root.row-gesture(item.key,false,(self.absolute-position.x + self.width / 2) / 1px,
+                            (self.absolute-position.y + self.height / 2) / 1px);
+                    }
+                    RowGesture {
+                        enabled: root.enabled;
+                        begin => { root.dismiss-context(); }
+                        tap(x,y) => { root.row-gesture(item.key,false,x,y); }
+                        hold(x,y) => { root.row-gesture(item.key,true,x,y); }
                     }
                 }
                 Rectangle { x: 4px; y: parent.height - 1px; width: parent.width - 12px; height: 1px; background: #3b4148; }
@@ -493,6 +583,7 @@ slint::slint! {
     }
 
     component ToolbarButton inherits Rectangle {
+        in property <bool> running: false;
         in property <image> glyph;
         in property <string> label;
         in property <bool> enabled: true;
@@ -501,7 +592,7 @@ slint::slint! {
         border-radius: 5px;
         border-width: 1px;
         border-color: #454b53;
-        background: !root.enabled ? #2b2e33 : touch.pressed ? #515b68 : #343940;
+        background: !root.enabled ? #2b2e33 : touch.pressed ? #515b68 : root.running ? #24754f : #343940;
         accessible-role: button;
         accessible-label: root.label;
         accessible-enabled: root.enabled;
@@ -518,9 +609,10 @@ slint::slint! {
     }
 
     export component AndroidWindow inherits Window {
-        title: "FoxyXplorer - Android A5.9";
+        title: "FoxyXplorer - Android A5.13";
         in property <bool> img-active;
         in property <bool> img-busy;
+        in property <bool> download-active;
         in property <bool> img-osm;
         in property <string> img-name;
         in property <string> img-status;
@@ -536,6 +628,39 @@ slint::slint! {
         in property <[GeoListRow]> point-rows;
         in property <int> track-count;
         in property <int> point-count;
+        in property <int> context-count;
+        in property <bool> context-has-tracks;
+        in-out property <int> point-dialog; // 0 closed, 1 projection, 2 measurement
+        in property <string> point-dialog-name;
+        in property <string> point-dialog-declination;
+        in-out property <string> point-dialog-azimuth;
+        in-out property <string> point-dialog-distance;
+        in property <string> point-dialog-error;
+        in property <string> point-measure-from;
+        in property <string> point-measure-to;
+        in property <string> point-measure-distance;
+        in property <string> point-measure-bearing;
+        changed point-dialog => { self.object-menu = 0; }
+        in-out property <bool> prop-open;
+        in property <MobilePropertyState> prop-data;
+        in property <[MobileSwatch]> prop-track-colors;
+        in property <[MobileSwatch]> prop-point-colors;
+        in property <[MobileSwatch]> prop-more-colors;
+        in property <[MobileSwatch]> prop-text-colors;
+        in property <[string]> prop-categories;
+        in property <string> prop-notice;
+        changed prop-open => { self.object-menu = 0; }
+        in property <float> context-x;
+        in property <float> context-y;
+        in property <[ExportFormatView]> export-formats;
+        // 0 closed, 1 icon strip, 2 export, 3 coordinate formats.
+        in-out property <int> object-menu;
+        property <bool> export-to-file;
+        changed open-list => { self.object-menu = 0; }
+        changed settings-open => { self.object-menu = 0; }
+        changed sync-open => { self.object-menu = 0; }
+        changed drop-open => { self.object-menu = 0; }
+        changed img-busy => { if (self.img-busy) { self.object-menu = 0; } }
         in property <bool> tracks-all-visible;
         in property <bool> tracks-any-visible;
         in property <bool> points-all-visible;
@@ -562,6 +687,33 @@ slint::slint! {
         in property <bool> xyz-active: true;
         in property <string> online-credit;
         in-out property <bool> settings-open;
+        in-out property <bool> sync-open;
+        in-out property <int> sync-role;
+        in-out property <int> sync-ip-index: -1;
+        in-out property <string> sync-peer-ip;
+        in property <[string]> sync-ips;
+        in property <bool> sync-active;
+        in property <bool> sync-stopping;
+        in property <bool> sync-blocked;
+        in property <bool> sync-pinned;
+        in-out property <bool> sync-forget-armed;
+        in-out property <bool> sync-confirmed;
+        in property <int> sync-phase;
+        in property <string> sync-folder;
+        in property <string> sync-code;
+        in property <string> sync-status: "Выключен";
+        in property <string> sync-details;
+        in property <string> sync-events;
+        in-out property <bool> drop-open;
+        in property <int> drop-phase;
+        in property <[string]> drop-ips;
+        in-out property <int> drop-ip-index: -1;
+        in property <string> drop-url;
+        in property <image> drop-qr;
+        in property <string> drop-folder;
+        in property <string> drop-error;
+        in property <int> drop-saved;
+
         in property <bool> workspace-configured;
         in property <string> workspace-name;
         in property <bool> img-configured;
@@ -581,10 +733,24 @@ slint::slint! {
         callback pinch-start(float,float,float);
         callback pinch-move(float,float,float);
         callback pinch-end(bool);
+        callback sync-show();
+        callback sync-start();
+        callback sync-stop();
+        callback sync-refresh();
+        callback sync-confirm(string);
+        callback sync-forget();
+        callback drop-show();
+        callback drop-start();
+        callback drop-stop();
+        callback drop-refresh();
+        callback drop-select(int);
         callback choose-root();
         callback choose-img();
         callback clear-img();
         callback choose-kit();
+        callback choose-remote();
+        callback edit-ftp();
+        callback cancel-download();
         callback choose-geodata();
         callback open-session();
         callback save-session();
@@ -592,6 +758,20 @@ slint::slint! {
         callback list-query(bool,string);
         callback list-group(bool,int);
         callback list-row(bool,string,bool);
+        callback list-gesture(bool,string,bool,float,float);
+        callback export-objects(string,bool);
+        callback open-properties();
+        callback center-context();
+        callback delete-context();
+        callback copy-track();
+        callback copy-coordinates(int);
+        callback open-projection();
+        callback measure-points();
+        callback finish-point-dialog(bool,string,string);
+        callback edit-property(int,string);
+        callback finish-properties(bool);
+        callback save-properties(string);
+        callback select-property-source;
         callback select-map(int);
         callback dismiss-message();
         callback fit-map();
@@ -606,38 +786,60 @@ slint::slint! {
             // Fixed, icon-only mobile toolbar. It occupies 40 logical px,
             // outside the map viewport, so projection and hit testing agree.
             Rectangle {
-                height: root.settings-open ? 0px : 40px;
+                height: root.settings-open || root.drop-open || root.sync-open || root.prop-open || root.point-dialog != 0 ? 0px : 40px;
                 vertical-stretch: 0;
-                visible: !root.settings-open;
+                visible: !root.settings-open && !root.drop-open && !root.sync-open && !root.prop-open && root.point-dialog == 0;
                 clip: true;
                 background: #282b30;
+                property <length> button-size: min(36px, max(0px, (self.width - 4px) / 9));
+                property <length> button-gap: self.width >= 360px ? 4px : 0px;
+                property <length> step: self.button-size + self.button-gap;
                 ToolbarButton {
-                    x: 2px; y: 2px; enabled: !root.img-busy;
-                    label: "Комплект"; glyph: @image-url("../foxy-slint/ui/icons/folder-open.svg");
+                    x: 2px; y: 2px; width: parent.button-size; enabled: !root.img-busy;
+                    label: "Скачать комплект"; glyph: @image-url("../foxy-slint/ui/icons/cloud-download.svg");
+                    clicked => { root.choose-remote(); }
+                }
+                ToolbarButton {
+                    x: 2px + parent.step; y: 2px; width: parent.button-size; enabled: !root.img-busy;
+                    label: "Открыть комплект"; glyph: @image-url("../foxy-slint/ui/icons/map.svg");
                     clicked => { root.choose-kit(); }
                 }
                 ToolbarButton {
-                    x: 42px; y: 2px; enabled: root.kit-available && !root.img-busy;
+                    x: 2px + 2 * parent.step; y: 2px; width: parent.button-size; enabled: root.kit-available && !root.img-busy;
                     label: "Геоданные"; glyph: @image-url("../foxy-slint/ui/icons/file-input.svg");
                     clicked => { root.choose-geodata(); }
                 }
                 ToolbarButton {
-                    x: 86px; y: 2px; enabled: !root.img-busy;
-                    label: "Открыть сессию"; glyph: @image-url("../foxy-slint/ui/icons/list.svg");
+                    x: parent.width - 2px - parent.button-size - 5 * parent.step; y: 2px; width: parent.button-size; enabled: !root.img-busy;
+                    label: "Открыть сессию"; glyph: @image-url("../foxy-slint/ui/icons/folder-open.svg");
                     clicked => { root.open-session(); }
                 }
                 ToolbarButton {
-                    x: 126px; y: 2px; enabled: !root.img-busy;
+                    x: parent.width - 2px - parent.button-size - 4 * parent.step; y: 2px; width: parent.button-size; enabled: !root.img-busy;
                     label: "Сохранить сессию"; glyph: @image-url("../foxy-slint/ui/icons/save.svg");
                     clicked => { root.save-session(); }
                 }
                 ToolbarButton {
-                    x: 166px; y: 2px; enabled: !root.img-busy;
+                    x: parent.width - 2px - parent.button-size - 3 * parent.step; y: 2px; width: parent.button-size; enabled: !root.img-busy;
                     label: "Очистить сессию"; glyph: @image-url("../foxy-slint/ui/icons/eraser.svg");
                     clicked => { root.clear-session(); }
                 }
                 ToolbarButton {
-                    x: max(204px, parent.width - 38px); y: 2px; enabled: !root.img-busy;
+                    x: parent.width - 2px - parent.button-size - 2 * parent.step; y: 2px;
+                    width: parent.button-size; enabled: root.kit-available && !root.img-busy;
+                    running: root.sync-active;
+                    label: "FoxySync"; glyph: @image-url("../foxy-slint/ui/icons/folder-sync.svg");
+                    clicked => { root.sync-show(); }
+                }
+                ToolbarButton {
+                    x: parent.width - 2px - parent.button-size - parent.step; y: 2px;
+                    width: parent.button-size; enabled: root.kit-available && !root.img-busy && !root.sync-blocked;
+                    running: root.drop-phase != 0;
+                    label: "FoxyDrop"; glyph: @image-url("../foxy-slint/ui/icons/download.svg");
+                    clicked => { root.drop-show(); }
+                }
+                ToolbarButton {
+                    x: parent.width - 2px - parent.button-size; y: 2px; width: parent.button-size; enabled: !root.img-busy;
                     label: "Настройки"; glyph: @image-url("../foxy-slint/ui/icons/settings.svg");
                     clicked => { root.settings-open = true; root.dismiss-message(); }
                 }
@@ -738,10 +940,10 @@ slint::slint! {
                     height: parent.height;
                     started => {
                         drag.ready = false;
-                        if (!root.img-busy && !root.settings-open) { root.pinch-start(self.center.x / 1px, self.center.y / 1px, self.scale); }
+                        if (!root.img-busy && !root.settings-open && !root.drop-open && !root.sync-open && !root.prop-open && root.point-dialog == 0) { root.pinch-start(self.center.x / 1px, self.center.y / 1px, self.scale); }
                     }
                     updated => {
-                        if (!root.img-busy && !root.settings-open) { root.pinch-move(self.center.x / 1px, self.center.y / 1px, self.scale); }
+                        if (!root.img-busy && !root.settings-open && !root.drop-open && !root.sync-open && !root.prop-open && root.point-dialog == 0) { root.pinch-move(self.center.x / 1px, self.center.y / 1px, self.scale); }
                     }
                     ended => {
                         drag.ready = false;
@@ -763,7 +965,8 @@ slint::slint! {
                         property <float> last-y;
                         pointer-event(event) => {
                             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                                self.ready = !gesture.active && !root.img-busy && !root.settings-open;
+                                root.object-menu = 0;
+                                self.ready = !gesture.active && !root.img-busy && !root.settings-open && !root.drop-open && !root.sync-open && !root.prop-open && root.point-dialog == 0;
                                 self.last-x = self.mouse-x / 1px;
                                 self.last-y = self.mouse-y / 1px;
                             } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
@@ -771,7 +974,7 @@ slint::slint! {
                             }
                         }
                         moved => {
-                            if (self.pressed && self.ready && !gesture.active && !root.img-busy && !root.settings-open) {
+                            if (self.pressed && self.ready && !gesture.active && !root.img-busy && !root.settings-open && !root.drop-open && !root.sync-open && !root.prop-open && root.point-dialog == 0) {
                                 root.pan-by(self.mouse-x / 1px - self.last-x, self.mouse-y / 1px - self.last-y);
                                 self.last-x = self.mouse-x / 1px;
                                 self.last-y = self.mouse-y / 1px;
@@ -782,7 +985,7 @@ slint::slint! {
                 // Overlay: the panel occupies only its own bounds and does
                 // not resize the viewport. Maps stay accessible without a kit.
                 if root.map-rows.length > 0 : Rectangle {
-                    width: min(min(380px, max(0px, viewport.width - 16px)), max(240px, viewport.width * 0.86));
+                    width: min(min(316px, max(0px, viewport.width - 16px)), max(240px, viewport.width * 0.86));
                     property <length> top-limit: 8px;
                     property <length> headers: root.kit-available ? 126px : 42px;
                     property <length> bottom-reserve: min(max(8px, viewport.height - self.top-limit - self.headers - (root.open-list == 0 ? 0px : self.row-height)),
@@ -796,15 +999,12 @@ slint::slint! {
                     height: self.headers + self.body-height;
                     property <length> right-limit: max(8px, viewport.width - self.width - 8px);
                     property <length> bottom-limit: max(self.top-limit, viewport.height - self.height - self.bottom-reserve);
-                    // Measure a three-digit caption (or the longest actual
-                    // count) at the same font size as the header. Keep the
-                    // leading icon and count visible at the viewport edge.
-                    peek-count := Text {
-                        visible: false;
-                        text: "(" + max(999, max(root.map-rows.length, max(root.track-count, root.point-count))) + ")";
-                        font-size: 15px;
-                    }
-                    property <length> peek-width: min(self.width, peek-count.preferred-width + 42px);
+                    // Reserve a stable three-digit gutter and grow it for
+                    // larger sessions without querying an invisible Text.
+                    property <int> max-count: max(root.map-rows.length, max(root.track-count, root.point-count));
+                    property <length> peek-width: min(self.width, self.max-count < 1000 ? 88px :
+                        self.max-count < 10000 ? 100px : self.max-count < 100000 ? 112px :
+                        self.max-count < 1000000 ? 124px : 148px);
                     property <length> dock-x: max(0px, viewport.width - self.peek-width);
                     property <length> expanded-x: root.floating-x < 0 ? self.right-limit :
                         max(8px, min(root.floating-x * 1px, self.right-limit));
@@ -818,7 +1018,10 @@ slint::slint! {
                     property <length> drag-y;
                     callback begin-move();
                     callback move-by(length,length);
-                    begin-move => { self.drag-x = self.expanded-x; self.drag-y = self.y; }
+                    begin-move => {
+                        root.object-menu = 0;
+                        self.drag-x = self.expanded-x; self.drag-y = self.y;
+                    }
                     move-by(dx,dy) => {
                         // Docked headers move vertically along the edge,
                         // without overwriting the last expanded x position.
@@ -862,6 +1065,8 @@ slint::slint! {
                         search(value) => { root.list-query(true,value); }
                         group(mode) => { root.list-group(true,mode); }
                         row-action(key,eye) => { root.list-row(true,key,eye); }
+                        row-gesture(key,long,x,y) => { root.list-gesture(true,key,long,x,y); }
+                        dismiss-context => { root.object-menu = 0; }
                     }
                     if root.kit-available : MobileObjectList {
                         x: 0px; y: 84px + (root.open-list == 3 ? parent.body-height : 0px) +
@@ -877,6 +1082,8 @@ slint::slint! {
                         search(value) => { root.list-query(false,value); }
                         group(mode) => { root.list-group(false,mode); }
                         row-action(key,eye) => { root.list-row(false,key,eye); }
+                        row-gesture(key,long,x,y) => { root.list-gesture(false,key,long,x,y); }
+                        dismiss-context => { root.object-menu = 0; }
                     }
                 }
                 attribution := Rectangle {
@@ -908,14 +1115,285 @@ slint::slint! {
                 }
                 if root.operation-status != "" && !root.settings-open : Rectangle {
                     x: 8px; y: parent.height - self.height - 52px;
-                    width: parent.width - 16px; height: 62px; border-radius: 6px;
+                    width: parent.width - 16px; height: root.download-active ? 102px : 62px; border-radius: 6px;
                     background: #222222dd;
-                    Text { x: 10px; y: 5px; width: parent.width - 20px; height: parent.height - 10px;
+                    Text { x: 10px; y: 5px; width: parent.width - 20px; height: root.download-active ? 52px : parent.height - 10px;
                         text: root.operation-status; wrap: word-wrap; overflow: elide; color: white;
                         font-size: 13px; vertical-alignment: center; }
                     TouchArea { enabled: !root.img-busy; clicked => { root.dismiss-message(); } }
+                    if root.download-active : Button {
+                        x: 10px; y: parent.height - 44px; width: parent.width - 20px; height: 36px;
+                        text: "Отмена";
+                        clicked => { root.cancel-download(); }
+                    }
                 }
 
+                if root.object-menu > 0 && !root.img-busy && !root.settings-open &&
+                        !root.sync-open && !root.drop-open && !root.prop-open && root.point-dialog == 0 : context-strip := Rectangle {
+                    property <bool> single-point: root.context-count == 1 && !root.context-has-tracks;
+                    property <bool> pair: root.context-count == 2 && !root.context-has-tracks;
+                    property <int> icon-count: root.context-count == 1 ? (self.single-point ? 7 : 6) : (self.pair ? 6 : 5);
+                    property <length> icon-side: min(40px, max(24px, (self.width - 8px -
+                        4px * (self.icon-count - 1) - (root.context-count > 1 ? 34px : 0px)) / self.icon-count));
+                    width: min(viewport.width - 12px, root.object-menu == 1 ?
+                        (self.icon-count * 44px + 4px + (root.context-count > 1 ? 34px : 0px)) : 304px);
+                    height: root.object-menu == 1 ? 48px : root.object-menu == 2 ? 92px : 172px;
+                    property <length> finger-x: root.context-x * 1px - viewport.absolute-position.x;
+                    property <length> finger-y: root.context-y * 1px - viewport.absolute-position.y;
+                    x: max(6px, min(self.finger-x - self.width / 2, viewport.width - self.width - 6px));
+                    y: max(6px, min(self.finger-y + 14px + self.height <= viewport.height - 6px ?
+                        self.finger-y + 14px : self.finger-y - self.height - 14px,
+                        viewport.height - self.height - 6px));
+                    background: #282b30; border-color: #69727d; border-width: 1px; border-radius: 6px;
+                    drop-shadow-blur: 7px; drop-shadow-offset-y: 2px; drop-shadow-color: #000000aa;
+                    // Isolate only the strip, not the surrounding list/map.
+                    TouchArea { }
+                    if root.object-menu == 1 : HorizontalLayout {
+                        padding: 4px; spacing: 4px;
+                        ListIcon { width: context-strip.icon-side;
+                            glyph: @image-url("../foxy-slint/ui/icons/settings.svg");
+                            label: "Свойства"; enabled: root.context-count == 1;
+                            clicked => { root.open-properties(); }
+                        }
+                        ListIcon { width: context-strip.icon-side;
+                            glyph: root.context-count == 1 && !root.context-has-tracks ?
+                                @image-url("../foxy-slint/ui/icons/diamond-plus.svg") :
+                                @image-url("../foxy-slint/ui/icons/scan-eye.svg");
+                            label: "В центр";
+                            clicked => { root.center-context(); }
+                        }
+                        if root.context-count == 1 : ListIcon {
+                            width: context-strip.icon-side;
+                            glyph: @image-url("icons/copy.svg");
+                            label: context-strip.single-point ? "Копировать координаты" : "Копировать трек";
+                            clicked => { if (context-strip.single-point) { root.object-menu = 3; } else { root.copy-track(); } }
+                        }
+                        if context-strip.single-point : ListIcon {
+                            width: context-strip.icon-side;
+                            glyph: @image-url("../foxy-slint/ui/icons/circle-arrow-up-right-exit.svg");
+                            label: "Проекция WPT";
+                            clicked => { root.open-projection(); }
+                        }
+                        if context-strip.pair : ListIcon {
+                            width: context-strip.icon-side;
+                            glyph: @image-url("../foxy-slint/ui/icons/ruler.svg");
+                            label: "Измерение между точками";
+                            clicked => { root.measure-points(); }
+                        }
+                        ListIcon { width: context-strip.icon-side;
+                            glyph: @image-url("../foxy-slint/ui/icons/save.svg"); label: "Export";
+                            clicked => { root.export-to-file = false; root.object-menu = 2; }
+                        }
+                        ListIcon { width: context-strip.icon-side;
+                            glyph: @image-url("../foxy-slint/ui/icons/trash.svg"); label: "Удалить";
+                            clicked => { root.delete-context(); }
+                        }
+                        if root.context-count > 1 : Text {
+                            text: root.context-count; font-size: 15px; color: white;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                        ListIcon { width: context-strip.icon-side;
+                            glyph: @image-url("../foxy-slint/ui/icons/x.svg"); label: "Закрыть";
+                            clicked => { root.object-menu = 0; }
+                        }
+                    }
+                    if root.object-menu == 3 : VerticalLayout {
+                        padding: 5px; spacing: 4px;
+                        HorizontalLayout {
+                            Text { text: "Копировать координаты"; color: white; vertical-alignment: center; }
+                            ListIcon { width: 36px; height: 36px; glyph: @image-url("../foxy-slint/ui/icons/x.svg");
+                                label: "Закрыть"; clicked => { root.object-menu = 0; } }
+                        }
+                        for format[index] in ["DD · Градусы", "DM · Градусы и минуты", "DMS · Градусы, минуты, секунды"] : Button {
+                            min-height: 36px; text: format;
+                            clicked => { root.copy-coordinates(index); }
+                        }
+                    }
+                    if root.object-menu == 2 : VerticalLayout {
+                        padding: 5px; spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 3px;
+                            ExportChoiceButton {
+                                label: "Поделиться"; active: !root.export-to-file;
+                                clicked => { root.export-to-file = false; }
+                            }
+                            ExportChoiceButton {
+                                label: "Сохранить"; active: root.export-to-file;
+                                clicked => { root.export-to-file = true; }
+                            }
+                            ListIcon {
+                                width: 36px; height: 36px;
+                                glyph: @image-url("../foxy-slint/ui/icons/x.svg"); label: "Закрыть";
+                                clicked => { root.object-menu = 0; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 3px;
+                            for format in root.export-formats : ExportChoiceButton {
+                                label: format.label;
+                                clicked => { root.export-objects(format.code,root.export-to-file); }
+                            }
+                        }
+                    }
+                }
+                if root.sync-open : Rectangle {
+                    width: parent.width; height: parent.height;
+                    background: #25282d;
+                    TouchArea { }
+                    VerticalLayout {
+                        padding: 14px; spacing: 10px;
+                        HorizontalLayout {
+                            Text { text: "FoxySync"; color: white; font-size: 22px;
+                                font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                            Button { min-height: 44px; text: "Закрыть";
+                                clicked => { root.sync-forget-armed = false; root.sync-open = false; } }
+                        }
+                        Rectangle { height: 1px; background: #52565b; }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            content-width: max(0px, self.width - 10px);
+                            VerticalLayout {
+                                padding: 4px; spacing: 10px;
+                                Text { text: root.sync-folder; color: #d3d9e3; wrap: word-wrap; }
+                                Text { text: "Роль"; color: white; font-size: 17px; }
+                                ComboBox {
+                                    min-height: 44px;
+                                    model: ["Оперативный картограф", "Координатор поиска"];
+                                    current-index: root.sync-role;
+                                    enabled: !root.sync-active && !root.img-busy;
+                                    selected(s) => { root.sync-role = self.current-index; root.sync-forget-armed = false; }
+                                }
+                                if root.sync-role == 0 : VerticalLayout {
+                                    spacing: 5px;
+                                    Text { text: "IP координатора"; color: white; }
+                                    LineEdit {
+                                        min-height: 44px;
+                                        enabled: !root.sync-active && !root.img-busy;
+                                        text <=> root.sync-peer-ip;
+                                        placeholder-text: "Автоматический поиск";
+                                    }
+                                    Text { text: "Пустое поле — автоматический поиск в локальной сети.";
+                                        color: #c3c6cb; font-size: 13px; wrap: word-wrap; }
+                                }
+                                if root.sync-role == 1 : VerticalLayout {
+                                    spacing: 5px;
+                                    Text { text: "Мой IP-адрес"; color: white; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ComboBox {
+                                            min-height: 44px; horizontal-stretch: 1;
+                                            model: root.sync-ips;
+                                            current-index: root.sync-ip-index;
+                                            enabled: !root.sync-active && !root.img-busy;
+                                            selected(s) => { root.sync-ip-index = self.current-index; }
+                                        }
+                                        Button { min-height: 44px; text: "Обновить";
+                                            enabled: !root.sync-active && !root.img-busy;
+                                            clicked => { root.sync-refresh(); } }
+                                    }
+                                }
+                                Button { min-height: 44px;
+                                    enabled: !root.sync-stopping && !root.img-busy;
+                                    text: root.sync-stopping ? "Остановка…" : root.sync-active ? "Остановить" : "Старт";
+                                    clicked => { if (root.sync-active) { root.sync-stop(); } else { root.sync-start(); } }
+                                }
+                                Text { text: root.sync-status; color: root.sync-phase == 3 ? #8cdda9 : #d3d9e3; wrap: word-wrap; }
+                                if root.sync-code != "" : VerticalLayout {
+                                    spacing: 8px;
+                                    Text { text: "Сравните код на обоих устройствах"; color: white; wrap: word-wrap; }
+                                    Text { text: root.sync-code; color: #f0cd89; font-size: 28px;
+                                        horizontal-alignment: center; font-weight: 600; }
+                                    Button { min-height: 44px; enabled: !root.sync-confirmed && !root.img-busy;
+                                        text: root.sync-confirmed ? "Код подтверждён" : "Код совпадает";
+                                        clicked => { root.sync-confirm(root.sync-code); } }
+                                }
+                                if root.sync-pinned && !root.sync-active : Button {
+                                    min-height: 44px; enabled: !root.img-busy;
+                                    text: root.sync-forget-armed ? "Подтвердить сброс сопряжения" : "Забыть сопряжённое устройство";
+                                    clicked => {
+                                        if (root.sync-forget-armed) { root.sync-forget(); }
+                                        else { root.sync-forget-armed = true; }
+                                    }
+                                }
+                                if root.sync-details != "" : Text { text: root.sync-details; color: #f0cd89; wrap: word-wrap; }
+                                if root.sync-events != "" : Text { text: root.sync-events; color: #d3d9e3; wrap: word-wrap; }
+                                if root.operation-status != "" : Text { text: root.operation-status; color: #c3c6cb; wrap: word-wrap; }
+                                Rectangle { vertical-stretch: 1; }
+                            }
+                        }
+                    }
+                }
+                if root.drop-open : Rectangle {
+                    width: parent.width; height: parent.height;
+                    background: #25282d;
+                    TouchArea { }
+                    VerticalLayout {
+                        padding: 14px; spacing: 10px;
+                        HorizontalLayout {
+                            Text { text: "FoxyDrop"; color: white; font-size: 22px;
+                                font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                            Button { min-height: 44px; text: "Закрыть";
+                                clicked => { root.drop-open = false; } }
+                        }
+                        Rectangle { height: 1px; background: #52565b; }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            content-width: max(0px, self.width - 10px);
+                            VerticalLayout {
+                                padding: 4px; spacing: 10px;
+                                Text { text: "Папка приёма"; color: white; font-size: 17px; }
+                                Text { text: root.drop-folder; color: #d3d9e3; wrap: word-wrap; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    ComboBox {
+                                        min-height: 44px; horizontal-stretch: 1;
+                                        model: root.drop-ips;
+                                        current-index: root.drop-ip-index;
+                                        enabled: root.drop-phase == 0;
+                                        selected(s) => { root.drop-ip-index = self.current-index;
+                                            root.drop-select(self.current-index); }
+                                    }
+                                    Button { min-height: 44px; text: "Обновить";
+                                        enabled: root.drop-phase == 0;
+                                        clicked => { root.drop-refresh(); } }
+                                }
+                                if root.drop-ips.length == 0 : Text {
+                                    text: "Нет доступных IPv4-адресов. Подключитесь к локальной сети и обновите список.";
+                                    color: #f0cd89; wrap: word-wrap;
+                                }
+                                Button { min-height: 44px;
+                                    enabled: root.drop-phase != 3 && (root.drop-phase != 0 || root.drop-ip-index >= 0);
+                                    text: root.drop-phase == 0 ? "Запустить" : root.drop-phase == 3 ? "Остановка…" : "Остановить";
+                                    clicked => { if (root.drop-phase == 0) { root.drop-start(); } else { root.drop-stop(); } }
+                                }
+                                Text { color: root.drop-phase == 2 ? #8cdda9 : #d3d9e3;
+                                    text: root.drop-phase == 2 ? "Ожидание файлов" : root.drop-phase == 1 ? "Запуск…" :
+                                          root.drop-phase == 3 ? "Завершение приёма…" : "Сервер остановлен";
+                                }
+                                if root.drop-phase == 2 : VerticalLayout {
+                                    spacing: 8px;
+                                    Text { text: root.drop-url; color: white; horizontal-alignment: center;
+                                        font-size: 17px; wrap: word-wrap; }
+                                    Rectangle {
+                                        height: min(220px, self.width);
+                                        Image {
+                                            width: parent.height; height: parent.height;
+                                            x: (parent.width - self.width) / 2;
+                                            source: root.drop-qr; image-fit: contain; image-rendering: pixelated;
+                                        }
+                                    }
+                                    Text { text: "Откройте адрес или QR-код на другом устройстве в этой сети.";
+                                        color: #d3d9e3; wrap: word-wrap; }
+                                }
+                                Text { text: "Получено файлов: " + root.drop-saved; color: white; }
+                                if root.drop-error != "" : Text { text: root.drop-error; color: #f0cd89; wrap: word-wrap; }
+                                Text { text: "Приём без авторизации — используйте доверенную локальную сеть. Закрытие окна не останавливает сервер.";
+                                    color: #c3c6cb; font-size: 13px; wrap: word-wrap; }
+                                Rectangle { vertical-stretch: 1; }
+                            }
+                        }
+                    }
+                }
                 if root.settings-open : Rectangle {
                     width: parent.width; height: parent.height;
                     background: #25282d;
@@ -978,6 +1456,17 @@ slint::slint! {
                                     text: "IMG открывается автоматически при запуске. Без IMG используется ESRI World Imagery.";
                                     color: #c3c6cb; font-size: 13px; wrap: word-wrap;
                                 }
+                                Rectangle { height: 1px; background: #52565b; }
+                                Text { vertical-stretch: 0; text: "FTP · геоданные"; color: white; font-size: 17px; }
+                                Button { min-height: 44px; vertical-stretch: 0;
+                                    text: "FTP-профиль…";
+                                    enabled: !root.img-busy;
+                                    clicked => { root.edit-ftp(); }
+                                }
+                                Text { vertical-stretch: 0;
+                                    text: "Необязательно. FTP используется для проверки геоданных; комплект скачивается по HTTPS.";
+                                    color: #c3c6cb; font-size: 13px; wrap: word-wrap;
+                                }
                                 if root.operation-status != "" : Text { vertical-stretch: 0;
                                     text: root.operation-status; wrap: word-wrap;
                                     color: #f0cd89; font-size: 13px;
@@ -986,6 +1475,84 @@ slint::slint! {
                             }
                         }
                     }
+                }
+                if root.point-dialog != 0 : Rectangle {
+                    width: parent.width; height: parent.height;
+                    background: #00000066;
+                    TouchArea { }
+                    Rectangle {
+                        width: min(parent.width - 16px, 430px);
+                        height: min(parent.height - 12px, content.preferred-height + 20px);
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        background: #282b30; border-color: #69727d; border-width: 1px; border-radius: 6px;
+                        clip: true;
+                        ScrollView {
+                            x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px;
+                            horizontal-scrollbar-policy: always-off;
+                            content-width: self.width;
+                            content-height: max(self.height, content.preferred-height);
+                            content := VerticalLayout {
+                                width: parent.width; spacing: 7px; padding: 4px;
+                                Text { text: root.point-dialog == 1 ? "Проекция WPT" : "Измерение между точками";
+                                    color: white; font-size: 18px; font-weight: 600; wrap: word-wrap; }
+                                if root.point-dialog == 1 : VerticalLayout {
+                                    spacing: 7px;
+                                    Text { text: root.point-dialog-name; color: white; wrap: word-wrap; font-size: 15px; }
+                                    Text { text: "Магнитное склонение в центре карты: " + root.point-dialog-declination;
+                                        color: #d3d9e3; wrap: word-wrap; font-size: 14px; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            spacing: 3px; horizontal-stretch: 1;
+                                            Text { text: "Магнитный азимут (°)"; color: #d3d9e3; wrap: word-wrap; font-size: 14px; }
+                                            LineEdit { text <=> root.point-dialog-azimuth; min-height: 40px; min-width: 0px;
+                                                accessible-label: "Магнитный азимут"; }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 3px; horizontal-stretch: 1;
+                                            Text { text: "Расстояние (м)"; color: #d3d9e3; wrap: word-wrap; font-size: 14px; }
+                                            LineEdit { text <=> root.point-dialog-distance; min-height: 40px; min-width: 0px;
+                                                accessible-label: "Расстояние (м)"; }
+                                        }
+                                    }
+                                    if root.point-dialog-error != "" : Text { text: root.point-dialog-error; color: #ffb098; wrap: word-wrap; }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Button { text: "Создать"; min-height: 42px; clicked => {
+                                            root.finish-point-dialog(true, root.point-dialog-azimuth, root.point-dialog-distance);
+                                        } }
+                                        Button { text: "Отмена"; min-height: 42px; clicked => { root.finish-point-dialog(false,"",""); } }
+                                    }
+                                }
+                                if root.point-dialog == 2 : VerticalLayout {
+                                    spacing: 7px;
+                                    Text { text: "От: " + root.point-measure-from; color: white; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "До: " + root.point-measure-to; color: white; font-size: 15px; wrap: word-wrap; }
+                                    HorizontalLayout {
+                                        Text { text: "Расстояние:"; color: #d3d9e3; font-size: 15px; vertical-alignment: center; }
+                                        Text { text: root.point-measure-distance; font-size: 20px; color: #83b9ff; horizontal-alignment: right; }
+                                    }
+                                    HorizontalLayout {
+                                        Text { text: "Магн. азимут:"; color: #d3d9e3; font-size: 15px; vertical-alignment: center; }
+                                        Text { text: root.point-measure-bearing; font-size: 20px; color: #ffa64d; horizontal-alignment: right; }
+                                    }
+                                    Button { text: "Закрыть"; min-height: 42px; clicked => { root.finish-point-dialog(false,"",""); } }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.prop-open : MobilePropertyForm {
+                    width: parent.width; height: parent.height;
+                    data: root.prop-data; track-colors: root.prop-track-colors;
+                    point-colors: root.prop-point-colors; more-colors: root.prop-more-colors;
+                    text-colors: root.prop-text-colors; categories: root.prop-categories;
+                    busy: root.img-busy; notice: root.prop-notice;
+                    edit(field,value) => { root.edit-property(field,value); }
+                    finish(apply) => { root.finish-properties(apply); }
+                    save(format) => { root.save-properties(format); }
+                    select-source => { root.select-property-source(); }
                 }
             }
         }
@@ -1039,7 +1606,7 @@ fn android_main(app: slint::android::AndroidApp) {
         if pan_pinch.get().is_some()
             || pan_ui
                 .upgrade()
-                .is_none_or(|ui| ui.get_img_busy() || ui.get_settings_open())
+                .is_none_or(|ui| ui.get_img_busy() || ui.get_settings_open() || ui.get_drop_open() || ui.get_sync_open())
         {
             return;
         }
@@ -1063,7 +1630,7 @@ fn android_main(app: slint::android::AndroidApp) {
         let Some(ui) = move_ui.upgrade() else {
             return;
         };
-        if ui.get_img_busy() || ui.get_settings_open() {
+        if ui.get_img_busy() || ui.get_settings_open() || ui.get_drop_open() || ui.get_sync_open() {
             move_pinch.set(None);
             return;
         }
@@ -1090,11 +1657,39 @@ fn android_main(app: slint::android::AndroidApp) {
     let a = action.clone();
     ui.on_choose_root(move || a.borrow_mut().push_back(Action::ChooseRoot));
     let a = action.clone();
+    ui.on_drop_show(move || a.borrow_mut().push_back(Action::DropOpen));
+    let a = action.clone();
+    ui.on_sync_show(move || a.borrow_mut().push_back(Action::SyncOpen));
+    let a = action.clone();
+    ui.on_sync_start(move || a.borrow_mut().push_back(Action::SyncStart));
+    let a = action.clone();
+    ui.on_sync_stop(move || a.borrow_mut().push_back(Action::SyncStop));
+    let a = action.clone();
+    ui.on_sync_refresh(move || a.borrow_mut().push_back(Action::SyncRefresh));
+    let a = action.clone();
+    ui.on_sync_confirm(move |code| a.borrow_mut().push_back(Action::SyncConfirm(code.to_string())));
+    let a = action.clone();
+    ui.on_sync_forget(move || a.borrow_mut().push_back(Action::SyncForget));
+    let a = action.clone();
+    ui.on_drop_start(move || a.borrow_mut().push_back(Action::DropStart));
+    let a = action.clone();
+    ui.on_drop_stop(move || a.borrow_mut().push_back(Action::DropStop));
+    let a = action.clone();
+    ui.on_drop_refresh(move || a.borrow_mut().push_back(Action::DropRefresh));
+    let a = action.clone();
+    ui.on_drop_select(move |i| a.borrow_mut().push_back(Action::DropIp(i)));
+    let a = action.clone();
     ui.on_clear_img(move || a.borrow_mut().push_back(Action::ClearImg));
     let a = action.clone();
     ui.on_choose_img(move || a.borrow_mut().push_back(Action::ChooseImg));
     let a = action.clone();
     ui.on_choose_kit(move || a.borrow_mut().push_back(Action::ChooseKit));
+    let a = action.clone();
+    ui.on_choose_remote(move || a.borrow_mut().push_back(Action::ChooseRemote));
+    let a = action.clone();
+    ui.on_edit_ftp(move || a.borrow_mut().push_back(Action::EditFtp));
+    let a = action.clone();
+    ui.on_cancel_download(move || a.borrow_mut().push_back(Action::CancelDownload));
     let a = action.clone();
     ui.on_choose_geodata(move || a.borrow_mut().push_back(Action::ChooseGeodata));
     let a = action.clone();
@@ -1124,6 +1719,41 @@ fn android_main(app: slint::android::AndroidApp) {
         a.borrow_mut()
             .push_back(Action::List(ListAction::Row(tracks, key.to_string(), eye)))
     });
+
+    let a = action.clone();
+    ui.on_list_gesture(move |tracks, key, long, x, y| {
+        a.borrow_mut().push_back(Action::List(ListAction::Gesture(tracks, key.to_string(), long, x, y)))
+    });
+    let a = action.clone();
+    ui.on_export_objects(move |format, save| {
+        a.borrow_mut().push_back(Action::Export(format.to_string(), save))
+    });
+
+    let a = action.clone();
+    ui.on_open_properties(move || a.borrow_mut().push_back(Action::OpenProperties));
+    let a = action.clone();
+    ui.on_center_context(move || a.borrow_mut().push_back(Action::CenterContext));
+    let a = action.clone();
+    ui.on_delete_context(move || a.borrow_mut().push_back(Action::DeleteContext));
+    let a = action.clone();
+    ui.on_copy_track(move || a.borrow_mut().push_back(Action::CopyTrack));
+    let a = action.clone();
+    ui.on_copy_coordinates(move |format| a.borrow_mut().push_back(Action::CopyCoordinates(format)));
+    let a = action.clone();
+    ui.on_open_projection(move || a.borrow_mut().push_back(Action::OpenProjection));
+    let a = action.clone();
+    ui.on_measure_points(move || a.borrow_mut().push_back(Action::MeasurePoints));
+    let a = action.clone();
+    ui.on_finish_point_dialog(move |apply, azimuth, distance| a.borrow_mut().push_back(
+        Action::FinishPointDialog(apply, azimuth.to_string(), distance.to_string())));
+    let a = action.clone();
+    ui.on_edit_property(move |field, value| a.borrow_mut().push_back(Action::EditProperty(field, value.to_string())));
+    let a = action.clone();
+    ui.on_finish_properties(move |apply| a.borrow_mut().push_back(Action::FinishProperties(apply)));
+    let a = action.clone();
+    ui.on_save_properties(move |format| a.borrow_mut().push_back(Action::SaveProperties(format.to_string())));
+    let a = action.clone();
+    ui.on_select_property_source(move || a.borrow_mut().push_back(Action::SelectPropertySource));
 
     let timer = Timer::default();
     let weak = ui.as_weak();

@@ -398,6 +398,9 @@ impl Client {
     fn command_expect(&mut self, command: &str, code: u16, label: &str) -> FtpResult<Reply> {
         let reply = self.command(command)?;
         if reply.code == code { Ok(reply) }
+        else if reply.code == 530 && command.starts_with("PASS ") {
+            Err(FtpError::permanent(format!("{} (530)", self.job.text("msg_0275"))))
+        }
         else if reply.code >= 400 && reply.code < 500 { Err(FtpError::temp(format!("{label}: {} {}", self.job.text("msg_0281"), reply.code))) }
         else { Err(FtpError::permanent(format!("{label}: {} {}", self.job.text("msg_0281"), reply.code))) }
     }

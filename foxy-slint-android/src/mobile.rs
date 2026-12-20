@@ -10,10 +10,11 @@ use crate::{
     kit::{Candidate, Kit},
     map::{self, Camera, Viewport},
     mobile_lists::{Change, ListAction, Lists},
+    mobile_export::ObjectId,
     session::{self, KitSource, Layer, NamedSession, NamedView, Session},
     settings::{DocumentRef, Settings},
 };
-use foxy_services::online_tiles::BasemapSource;
+use foxy_services::{ftp, kit_download, online_tiles::BasemapSource};
 use slint::VecModel;
 use std::{
     cell::Cell,
@@ -29,6 +30,20 @@ pub enum Action {
     ChooseImg,
     ClearImg,
     ChooseKit,
+    ChooseRemote,
+    EditFtp,
+    SyncOpen,
+    SyncStart,
+    SyncStop,
+    SyncRefresh,
+    SyncConfirm(String),
+    SyncForget,
+    DropOpen,
+    DropStart,
+    DropStop,
+    DropRefresh,
+    DropIp(i32),
+    CancelDownload,
     ChooseGeodata,
     OpenSession,
     SaveSession,
@@ -37,14 +52,119 @@ pub enum Action {
     Fit,
     Dismiss,
     List(ListAction),
+    Export(String, bool),
+    OpenProperties,
+    CenterContext,
+    DeleteContext,
+    CopyTrack,
+    CopyCoordinates(i32),
+    OpenProjection,
+    MeasurePoints,
+    FinishPointDialog(bool, String, String),
+    EditProperty(i32,String),
+    FinishProperties(bool),
+    SaveProperties(String),
+    SelectPropertySource,
+}
+
+struct DownloadReport {
+    name: String,
+    // Preserve the very profile used for the manifest, not a later edit.
+    ftp: Option<(ftp::Profile, Result<Option<ftp::KitManifest>, String>)>,
+}
+impl DownloadReport {
+    fn message(&self, local: Option<&grid::Grid>) -> String {
+        let mut message = format!("Комплект скачан: {}", self.name);
+        if let Some((_, result)) = &self.ftp {
+            message.push_str(" · ");
+            message.push_str(&ftp_result_message(result, local));
+        }
+        message
+    }
+    fn into_offer(self, source: KitSource) -> Option<FtpOffer> {
+        if self.name != source.document.name {
+            return None;
+        }
+        let (profile, result) = self.ftp?;
+        Some(FtpOffer {
+            source,
+            profile,
+            manifest: result.ok()??,
+        })
+    }
+}
+
+struct FtpOffer {
+    source: KitSource,
+    profile: ftp::Profile,
+    manifest: ftp::KitManifest,
+}
+impl FtpOffer {
+    fn can_fetch(&self, local: Option<&grid::Grid>) -> bool {
+        self.manifest.counts() != (0, 0)
+            && self.manifest.compare_grid(local) != ftp::GridMatch::Different
+    }
+
+    fn message(&self, local: Option<&grid::Grid>) -> String {
+        let (tracks, points) = self.manifest.counts();
+        let grid = match self.manifest.compare_grid(local) {
+            ftp::GridMatch::Matches => "Опорные сетки совпадают.",
+            ftp::GridMatch::Missing => {
+                "ВНИМАНИЕ: на FTP нет опорной сетки. Скачивайте файлы только после проверки, что удалённая папка принадлежит этому комплекту."
+            }
+            ftp::GridMatch::Different => {
+                "Опорная сетка отличается или не проверена. Скачивание заблокировано."
+            }
+        };
+        format!(
+            "Комплект: {}\nФайлы треков (PLT): {tracks}\nФайлы точек (WPT): {points}\n\n{grid}",
+            self.source.document.name
+        )
+    }
+}
+
+fn ftp_result_message(
+    result: &Result<Option<ftp::KitManifest>, String>,
+    local: Option<&grid::Grid>,
+) -> String {
+    match result {
+        Ok(None) => "На FTP нет папки комплекта".into(),
+        Err(error) => format!("Ошибка проверки FTP: {error}"),
+        Ok(Some(manifest)) => {
+            let (tracks, points) = manifest.counts();
+            let grid = match manifest.compare_grid(local) {
+                ftp::GridMatch::Matches => "сетки совпадают",
+                ftp::GridMatch::Missing => "на FTP нет опорной сетки",
+                ftp::GridMatch::Different => {
+                    "сетка отличается или не проверена; скачивание заблокировано"
+                }
+            };
+            format!("FTP: PLT {tracks}, WPT {points}; {grid}")
+        }
+    }
 }
 
 enum PickPurpose {
     Default,
     LoadNamed,
-    SaveNamed { _file: tempfile::NamedTempFile },
-    OpenNamedKit { name: String, session: NamedSession },
+    SaveNamed {
+        _file: tempfile::NamedTempFile,
+    },
+    OpenNamedKit {
+        name: String,
+        session: NamedSession,
+    },
     ClearSession,
+    DeleteObjects(Vec<ObjectId>),
+    FtpOffer(FtpOffer),
+    FtpPublish {
+        _stage: tempfile::TempDir,
+        source: KitSource,
+    },
+    Downloaded {
+        _stage: tempfile::TempDir,
+        report: DownloadReport,
+    },
 }
 
 struct NamedContext {
@@ -59,6 +179,14 @@ enum Work {
         next: Instant,
         purpose: PickPurpose,
     },
+    PropertyCommit { saved: bool, result: Receiver<Result<Prepared,String>> },
+    ExportEncoding {
+        property: bool,
+        save: bool,
+        source: Option<KitSource>,
+        result: Receiver<Result<PathBuf, String>>,
+    },
+    ExportAndroid { next: Instant, property: bool },
     SaveNamed {
         suggested: String,
         result: Receiver<Result<tempfile::NamedTempFile, String>>,
@@ -71,7 +199,24 @@ enum Work {
         context: NamedContext,
         result: Receiver<Result<Prepared, String>>,
     },
+    Download {
+        progress: kit_download::Progress,
+        result: Receiver<Result<(tempfile::TempDir, PathBuf, DownloadReport), String>>,
+    },
+    FtpScan {
+        progress: kit_download::Progress,
+        source: KitSource,
+        profile: ftp::Profile,
+        result: Receiver<Result<Option<ftp::KitManifest>, String>>,
+    },
+    FtpFetch {
+        progress: kit_download::Progress,
+        job: ftp::Job,
+        source: KitSource,
+        result: Receiver<Result<tempfile::TempDir, String>>,
+    },
     Kit {
+        report: Option<DownloadReport>,
         path: PathBuf,
         fresh: bool,
         source: Option<KitSource>,
@@ -80,6 +225,9 @@ enum Work {
     },
     Geodata {
         result: Receiver<Result<(Prepared, String), String>>,
+    },
+    SyncGeo {
+        result: Receiver<Result<Option<(Prepared, String)>, String>>,
     },
     Img {
         doc: DocumentRef,
@@ -95,11 +243,17 @@ pub struct Mobile {
     restore: Option<Session>,
     resume_camera: bool,
     work: Work,
+    foxydrop: crate::mobile_foxydrop::MobileDrop,
+    foxysync: crate::mobile_foxysync::MobileSync,
+    after_network: Option<Action>,
     kit: Option<Kit>,
     geo_root: PathBuf,
     named_root: PathBuf,
+    export_root: PathBuf,
     geodata: GeoLayer,
     lists: Lists,
+    editor: Option<crate::mobile_properties::Editor>,
+    projection: Option<(u64, f64)>,
     img: Viewer,
     active: Layer,
     choices: Vec<Layer>,
@@ -155,6 +309,15 @@ impl Mobile {
         ui.set_img_busy(true);
         ui.set_settings_open(settings.root.is_none());
         ui.set_online_credit(crate::desktop_tiles::attribution(BasemapSource::Esri).into());
+        // Only private failed/interrupted HTTPS staging is removed on startup.
+        let downloads = files.join("mobile-downloads");
+        if downloads.is_dir() {
+            let _ = std::fs::remove_dir_all(&downloads);
+        }
+        let ftp_stage = files.join("mobile-ftp");
+        if ftp_stage.is_dir() {
+            let _ = std::fs::remove_dir_all(&ftp_stage);
+        }
         let geo_root = files.join("mobile-geodata-imports");
         geodata::cleanup_stages(&geo_root);
         let named_root = files.join("mobile-named-transfer");
@@ -175,11 +338,17 @@ impl Mobile {
             settings,
             resume_camera,
             work: Work::Restore,
+            foxydrop: crate::mobile_foxydrop::MobileDrop::new(files.join("mobile-drop")),
+            foxysync: crate::mobile_foxysync::MobileSync::new(ui, &files),
+            after_network: None,
             kit: None,
             geo_root,
             named_root,
+            export_root: files.join("mobile-exports"),
             geodata,
             lists,
+            editor: None,
+            projection: None,
             img: Viewer::default(),
             active: Layer::Xyz,
             choices: Vec::new(),
@@ -194,6 +363,7 @@ impl Mobile {
             xyz,
             xyz_view: None,
         };
+        crate::mobile_properties::install(ui);
         this.update_settings(ui);
         this.update_choices(ui);
         Ok(this)
@@ -468,6 +638,77 @@ impl Mobile {
         }
     }
 
+    fn start_download(
+        &mut self,
+        ui: &AndroidWindow,
+        app: &slint::android::AndroidApp,
+        input: String,
+        extended: bool,
+        profile: Option<ftp::Profile>,
+    ) {
+        let directory = self.root.with_file_name("mobile-downloads");
+        let (tx, rx) = mpsc::channel();
+        let progress = kit_download::Progress::default();
+        let worker = progress.clone();
+        let scope = if extended {
+            kit_download::MobileScope::Extended
+        } else {
+            kit_download::MobileScope::Minimal
+        };
+        let spawned = thread::Builder::new()
+            .name("mobile-kit-download".into())
+            .spawn(move || {
+                let result = (|| {
+                    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+                    let stage = tempfile::Builder::new()
+                        .prefix("kit-")
+                        .tempdir_in(&directory)
+                        .map_err(|e| e.to_string())?;
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| e.to_string())?;
+                    runtime.block_on(async {
+                        let plan = kit_download::check_mobile(input, scope, worker.clone())
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let name = plan.name().to_owned();
+                        let path = kit_download::download_mobile(
+                            plan,
+                            stage.path().to_owned(),
+                            scope,
+                            worker.clone(),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                        let ftp = if let Some(profile) = profile {
+                            worker.checking_ftp();
+                            let result =
+                                ftp::scan_kit(profile.clone(), name.clone(), ftp_translation)
+                                    .wait(&worker)
+                                    .await;
+                            Some((profile, result))
+                        } else {
+                            None
+                        };
+                        Ok((stage, path, DownloadReport { name, ftp }))
+                    })
+                })();
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => {
+                ui.set_download_active(true);
+                ui.set_operation_status("Проверка комплекта…".into());
+                self.work = Work::Download {
+                    progress,
+                    result: rx,
+                };
+            }
+            Err(e) => self.fail(ui, app, e.to_string()),
+        }
+    }
+
     fn start_kit(
         &mut self,
         ui: &AndroidWindow,
@@ -476,6 +717,7 @@ impl Mobile {
         fresh: bool,
         source: Option<KitSource>,
         named: Option<(NamedContext, Dataset)>,
+        report: Option<DownloadReport>,
     ) {
         ui.set_operation_status("Чтение карт, сетки и Wiki…".into());
         let root = self.root.join(&path);
@@ -516,6 +758,7 @@ impl Mobile {
             }) {
             Ok(_) => {
                 self.work = Work::Kit {
+                    report,
                     path,
                     fresh,
                     source,
@@ -549,10 +792,173 @@ impl Mobile {
             Request::ChooseGeodata {
                 root: &source.root,
                 kit: &source.document.uri,
+                name: &source.document.name,
                 excluded: &excluded,
             },
             "Выберите файлы из 10-Tracks…",
         );
+    }
+
+    fn current_ftp_source(&self) -> Option<KitSource> {
+        self.kit.as_ref()?;
+        let source = self.session.kit_source.as_ref()?;
+        (self.settings.root.as_ref()?.uri == source.root).then(|| source.clone())
+    }
+
+    fn ftp_done(&mut self, ui: &AndroidWindow, message: String) {
+        self.work = Work::Idle;
+        ui.set_download_active(false);
+        ui.set_img_busy(false);
+        ui.set_operation_status(message.into());
+    }
+
+    fn ftp_notice(
+        &mut self,
+        ui: &AndroidWindow,
+        app: &slint::android::AndroidApp,
+        message: String,
+    ) {
+        ui.set_download_active(false);
+        self.request(ui, app, Request::FtpNotice(&message), "");
+    }
+
+    fn start_ftp_scan(
+        &mut self,
+        ui: &AndroidWindow,
+        app: &slint::android::AndroidApp,
+        profile: ftp::Profile,
+    ) {
+        let Some(source) = self.current_ftp_source() else {
+            self.fail(ui, app, "Откройте комплект из рабочей папки".into());
+            return;
+        };
+        let progress = kit_download::Progress::default();
+        let worker_progress = progress.clone();
+        let worker_profile = profile.clone();
+        let name = source.document.name.clone();
+        let (tx, rx) = mpsc::channel();
+        match thread::Builder::new()
+            .name("mobile-ftp-scan".into())
+            .spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())
+                    .and_then(|runtime| {
+                        runtime.block_on(async {
+                            ftp::scan_kit(worker_profile, name, ftp_translation)
+                                .wait(&worker_progress)
+                                .await
+                        })
+                    });
+                let _ = tx.send(result);
+            }) {
+            Ok(_) => {
+                ui.set_download_active(true);
+                ui.set_img_busy(true);
+                ui.set_operation_status("Проверка папки FTP и опорной сетки…".into());
+                self.work = Work::FtpScan {
+                    progress,
+                    source,
+                    profile,
+                    result: rx,
+                };
+            }
+            Err(e) => self.fail(ui, app, e.to_string()),
+        }
+    }
+
+    fn offer_ftp(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp, offer: FtpOffer) {
+        let local = self.kit.as_ref().and_then(Kit::source_grid);
+        if self.current_ftp_source().as_ref() != Some(&offer.source) {
+            self.ftp_done(
+                ui,
+                "Текущий комплект изменился. Проверьте FTP заново.".into(),
+            );
+            return;
+        }
+        let mut message = offer.message(local);
+        if !offer.can_fetch(local) {
+            if offer.manifest.counts() == (0, 0) {
+                message.push_str("\nФайлов PLT или WPT нет.");
+            }
+            self.ftp_notice(ui, app, message);
+            return;
+        }
+        message.push_str("\n\nФайлы будут сохранены в 10-Tracks без перезаписи существующих.");
+        self.request_with(
+            ui,
+            app,
+            Request::ConfirmFtp(&message),
+            "",
+            PickPurpose::FtpOffer(offer),
+        );
+    }
+
+    fn start_ftp_fetch(
+        &mut self,
+        ui: &AndroidWindow,
+        app: &slint::android::AndroidApp,
+        offer: FtpOffer,
+    ) {
+        let local = self.kit.as_ref().and_then(Kit::source_grid);
+        if self.current_ftp_source().as_ref() != Some(&offer.source) || !offer.can_fetch(local) {
+            self.ftp_done(
+                ui,
+                "Комплект или сетка изменились. Проверьте FTP заново.".into(),
+            );
+            return;
+        }
+        let FtpOffer {
+            source,
+            profile,
+            manifest,
+        } = offer;
+        let progress = kit_download::Progress::default();
+        let worker_progress = progress.clone();
+        let (tracks, points) = manifest.counts();
+        let job = ftp::Job::new(tracks + points, ftp_translation);
+        let worker_job = job.clone();
+        let directory = self.root.with_file_name("mobile-ftp");
+        let (tx, rx) = mpsc::channel();
+        match thread::Builder::new()
+            .name("mobile-ftp-fetch".into())
+            .spawn(move || {
+                let result = (|| {
+                    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+                    let stage = tempfile::Builder::new()
+                        .prefix("ftp-")
+                        .tempdir_in(&directory)
+                        .map_err(|e| e.to_string())?;
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| e.to_string())?;
+                    let paths = runtime.block_on(async {
+                        ftp::fetch_kit(profile, manifest, stage.path().to_owned(), worker_job)
+                            .wait(&worker_progress)
+                            .await
+                    })?;
+                    if paths.is_empty() {
+                        return Err("FTP не вернул файлов".into());
+                    }
+                    Ok(stage)
+                })();
+                let _ = tx.send(result);
+            }) {
+            Ok(_) => {
+                ui.set_download_active(true);
+                ui.set_img_busy(true);
+                ui.set_operation_status("Скачивание геоданных с FTP…".into());
+                self.work = Work::FtpFetch {
+                    progress,
+                    job,
+                    source,
+                    result: rx,
+                };
+            }
+            Err(e) => self.fail(ui, app, e.to_string()),
+        }
     }
 
     fn start_geodata(
@@ -837,11 +1243,203 @@ impl Mobile {
         }
     }
 
+    fn remove_objects(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp, ids: Vec<ObjectId>) {
+        let Some(relative) = self.session.kit.as_ref() else {
+            self.fail(ui, app, "Комплект не открыт".into());
+            return;
+        };
+        let path = self.root.join(relative);
+        let mut data = self.geodata.data().clone();
+        ui.set_operation_status("Удаление из сессии…".into());
+        let (tx, rx) = mpsc::channel();
+        match thread::Builder::new().name("foxy-remove-objects".into()).spawn(move || {
+            let result = (|| {
+                let (tracks, points) = data.remove_objects(&ids)?;
+                let prepared = Prepared::new(data)?;
+                prepared.data.save(&path)?;
+                Ok((prepared, format!("Удалено из сессии: треков {tracks}, точек {points}")))
+            })();
+            let _ = tx.send(result);
+        }) {
+            Ok(_) => self.work = Work::Geodata { result: rx },
+            Err(e) => self.fail(ui, app, e.to_string()),
+        }
+    }
+
+    /// Commit generated objects through the same snapshot/geometry worker as imports.
+    fn generated_object(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp,
+        update: impl FnOnce(Dataset) -> Result<(Dataset, String), String> + Send + 'static) {
+        let Some(relative) = self.session.kit.as_ref() else { return; };
+        let path = self.root.join(relative);
+        let data = self.geodata.data().clone();
+        let (tx, rx) = mpsc::channel();
+        match thread::Builder::new().name("foxy-create-object".into()).spawn(move || {
+            let result = update(data).and_then(|(data, message)| {
+                let prepared = Prepared::new(data)?;
+                prepared.data.save(&path)?;
+                Ok((prepared, message))
+            });
+            let _ = tx.send(result);
+        }) {
+            Ok(_) => {
+                ui.set_img_busy(true);
+                ui.set_operation_status("Создание объекта…".into());
+                self.work = Work::Geodata { result: rx };
+            }
+            Err(e) => self.fail(ui, app, e.to_string()),
+        }
+    }
+
+    fn current_declination(&self) -> Option<f64> {
+        let (lat, lon) = self.camera.get().lat_lon();
+        let (year, ordinal) = foxy_services::calendar::local_today();
+        declination::declination_deg(lat, lon, year, ordinal).ok().filter(|d| d.is_finite())
+    }
+
+    fn close_properties(&mut self, ui: &AndroidWindow) {
+        self.editor = None;
+        ui.set_prop_open(false);
+        ui.set_prop_notice("".into());
+    }
+
+    fn commit_properties(&mut self, ui: &AndroidWindow, saved: bool) {
+        let Some(editor) = self.editor.as_ref() else { return; };
+        let data = match editor.commit(self.geodata.data(), saved) {
+            Ok(Some(data)) => data,
+            Ok(None) => {
+                self.close_properties(ui);
+                if saved { ui.set_operation_status("Файл сохранён".into()); }
+                return;
+            }
+            Err(e) => {
+                ui.set_prop_notice(if saved { format!("Файл сохранён, но свойства не применены: {e}") } else { e }.into());
+                return;
+            }
+        };
+        let Some(relative) = self.session.kit.as_ref() else { return; };
+        let path = self.root.join(relative);
+        let (tx,rx) = mpsc::channel();
+        match thread::Builder::new().name("foxy-properties".into()).spawn(move || {
+            let result = Prepared::new(data).and_then(|prepared| {
+                prepared.data.save(&path)?;
+                Ok(prepared)
+            });
+            let _ = tx.send(result);
+        }) {
+            Ok(_) => {
+                ui.set_img_busy(true);
+                ui.set_prop_notice("Применение свойств…".into());
+                self.work = Work::PropertyCommit { saved, result:rx };
+            }
+            Err(e) => ui.set_prop_notice(e.to_string().into()),
+        }
+    }
+
+    fn start_export_plan(&mut self, ui:&AndroidWindow, plan:crate::mobile_export::Plan,
+        save:bool, property:bool) {
+        let root=self.export_root.clone();
+        let source=self.current_ftp_source();
+        let (tx,rx)=mpsc::channel();
+        match thread::Builder::new().name("foxy-export".into()).spawn(move || {
+            let _=tx.send(plan.write(&root));
+        }) {
+            Ok(_) => {
+                ui.set_img_busy(true);
+                if property { ui.set_prop_notice("Подготовка файла…".into()); }
+                else { ui.set_operation_status("Подготовка файла…".into()); }
+                self.work=Work::ExportEncoding{property,save,source,result:rx};
+            }
+            Err(e)=>if property {ui.set_prop_notice(e.to_string().into());}
+                else {ui.set_operation_status(e.to_string().into());}
+        }
+    }
+
+    fn export_message(&self,ui:&AndroidWindow,property:bool,message:String) {
+        ui.set_img_busy(false);
+        if property {ui.set_prop_notice(message.into());}
+        else {ui.set_operation_status(message.into());}
+    }
+
     pub fn action(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp, action: Action) {
+        if matches!(action, Action::CancelDownload) {
+            match &self.work {
+                Work::Download { progress, .. } | Work::FtpScan { progress, .. } => {
+                    progress.cancel()
+                }
+                Work::FtpFetch { progress, job, .. } => {
+                    progress.cancel();
+                    job.cancel();
+                }
+                _ => {}
+            }
+            return;
+        }
         if ui.get_img_busy() {
             return;
         }
+        if self.editor.is_some() && !matches!(&action,
+            Action::EditProperty(..) | Action::FinishProperties(_) | Action::SaveProperties(_) | Action::SelectPropertySource) {
+            return;
+        }
+        if ui.get_point_dialog() != 0 && !matches!(&action, Action::FinishPointDialog(..)) {
+            return;
+        }
+        // A running listener is tied to one immutable SAF kit. Complete
+        // shutdown (including SAF writes) before any request can replace it.
+        if (self.foxydrop.active() || self.foxysync.active()) && matches!(action,
+            Action::ChooseRoot | Action::ChooseKit | Action::ChooseRemote |
+            Action::OpenSession | Action::ClearSession) {
+            self.foxydrop.stop(ui);
+            self.foxysync.stop(ui);
+            self.after_network = Some(action);
+            ui.set_img_busy(true);
+            ui.set_operation_status("Остановка сетевых служб…".into());
+            return;
+        }
         match action {
+            Action::SyncOpen => {
+                if let Some(source) = self.current_ftp_source() {
+                    self.foxysync.open(ui, app, &source);
+                } else {
+                    ui.set_operation_status("Повторно выберите комплект в рабочей папке".into());
+                }
+            }
+            Action::SyncStart => {
+                if let Some(source) = self.current_ftp_source() {
+                    self.foxysync.start(ui, app, source);
+                }
+            }
+            Action::SyncStop => self.foxysync.stop(ui),
+            Action::SyncRefresh => self.foxysync.refresh(ui, app),
+            Action::SyncConfirm(code) => self.foxysync.confirm(ui, &code),
+            Action::SyncForget => self.foxysync.forget(ui),
+            Action::DropOpen => {
+                if self.foxysync.locked() { return; }
+                if let Some(source) = self.current_ftp_source() {
+                    self.foxydrop.open(ui, app, &source);
+                } else {
+                    ui.set_operation_status("Повторно выберите комплект в рабочей папке".into());
+                }
+            }
+            Action::DropStart => {
+                if self.foxysync.locked() { return; }
+                if let Some(source) = self.current_ftp_source() {
+                    self.foxydrop.start(ui, app, source);
+                }
+            }
+            Action::DropStop => self.foxydrop.stop(ui),
+            Action::DropRefresh => self.foxydrop.refresh(ui, app),
+            Action::DropIp(i) => self.foxydrop.select(i),
+            Action::CancelDownload => {}
+            Action::EditFtp => self.request(ui, app, Request::EditFtp, ""),
+            Action::ChooseRemote => {
+                if let Some(root) = self.settings.root.clone() {
+                    self.request(ui, app, Request::ChooseRemote(&root.uri), "");
+                } else {
+                    ui.set_settings_open(true);
+                    ui.set_operation_status("Сначала укажите рабочую папку".into());
+                }
+            }
             Action::ChooseRoot => self.request(
                 ui,
                 app,
@@ -908,9 +1506,174 @@ impl Mobile {
                 self.fit_requested = true;
             }
             Action::Dismiss => ui.set_operation_status("".into()),
-            Action::List(action) => {
-                if self.kit.is_none() || ui.get_settings_open() {
+            Action::CenterContext => {
+                if ui.get_object_menu() != 1 || self.kit.is_none() { return; }
+                let ids = self.lists.context();
+                let next = crate::current_viewport(ui).and_then(|v|
+                    self.geodata.data().center_objects(ids, self.camera.get(), v));
+                ui.set_object_menu(0);
+                if let Some(next) = next {
+                    // Hide the floating list so the centered geometry isn't
+                    // obscured on a phone. Keep its selection and search.
+                    ui.set_open_list(0);
+                    self.camera.set(next);
+                    self.save(ui, app);
+                } else {
+                    ui.set_operation_status("Нет координат для центрирования".into());
+                }
+            }
+            Action::DeleteContext => {
+                if ui.get_object_menu() != 1 || self.kit.is_none() { return; }
+                let ids = self.lists.context().to_vec();
+                if ids.is_empty() { return; }
+                let message = format!("Удалить из сессии объектов: {}? Исходные файлы останутся на диске.", ids.len());
+                ui.set_object_menu(0);
+                self.request_with(ui, app, Request::ConfirmDeleteObjects(&message),
+                    "", PickPurpose::DeleteObjects(ids));
+            }
+            Action::CopyTrack => {
+                if ui.get_object_menu() != 1 || self.kit.is_none() { return; }
+                let &[ObjectId::Track(id)] = self.lists.context() else { return; };
+                ui.set_object_menu(0);
+                self.generated_object(ui, app, move |mut data| {
+                    let name = data.copy_track(id)?;
+                    Ok((data, format!("Создана копия: {name}")))
+                });
+            }
+            Action::CopyCoordinates(format) => {
+                if ui.get_object_menu() != 3 { return; }
+                let &[ObjectId::Waypoint(id)] = self.lists.context() else { return; };
+                let Some(w) = self.geodata.data().waypoints().find(|w| w.id == id) else { return; };
+                if !(w.lat.abs() <= 90.0 && w.lon.abs() <= 180.0) { return; }
+                let text = match format {
+                    0 => foxy_core::coordinates::format_decimal_pair(w.lat, w.lon),
+                    1 | 2 => foxy_core::coordinates::waypoint_sexagesimal_copy(w.lat, w.lon, format == 2),
+                    _ => return,
+                };
+                ui.set_object_menu(0);
+                if let Err(e) = document::copy_coordinate_text(app, &text) {
+                    ui.set_operation_status(e.into());
+                }
+            }
+            Action::OpenProjection => {
+                if ui.get_object_menu() != 1 || self.kit.is_none() { return; }
+                let &[ObjectId::Waypoint(id)] = self.lists.context() else { return; };
+                let Some(w) = self.geodata.data().waypoints().find(|w| w.id == id) else { return; };
+                let Some(declination) = self.current_declination() else {
+                    ui.set_operation_status("Магнитное склонение недоступно".into());
+                    ui.set_object_menu(0);
                     return;
+                };
+                ui.set_point_dialog_name(w.name.as_str().into());
+                ui.set_point_dialog_declination(format!("{declination:+.2}°").into());
+                ui.set_point_dialog_azimuth("0".into());
+                ui.set_point_dialog_distance("100".into());
+                ui.set_point_dialog_error("".into());
+                self.projection = Some((id, declination));
+                ui.set_point_dialog(1);
+            }
+            Action::MeasurePoints => {
+                if ui.get_object_menu() != 1 { return; }
+                let &[ObjectId::Waypoint(a), ObjectId::Waypoint(b)] = self.lists.context() else { return; };
+                let data = self.geodata.data();
+                let (Some(from), Some(to)) = (data.waypoints().find(|w| w.id == a),
+                    data.waypoints().find(|w| w.id == b)) else { return; };
+                if ![from, to].iter().all(|w| w.lat.abs() <= 90.0 && w.lon.abs() <= 180.0) { return; }
+                let distance = foxy_core::domain::haversine_m(from.lat, from.lon, to.lat, to.lon);
+                if !distance.is_finite() { return; }
+                let bearing = self.current_declination().filter(|_| distance > 0.0)
+                    .map(|d| (foxy_core::map::true_bearing(from.lat, from.lon, to.lat, to.lon) - d).rem_euclid(360.0))
+                    .filter(|a| a.is_finite());
+                let endpoint = |w: &foxy_core::domain::Waypoint| format!("{} ({:.6}, {:.6})", w.name, w.lat, w.lon);
+                ui.set_point_measure_from(endpoint(from).into());
+                ui.set_point_measure_to(endpoint(to).into());
+                ui.set_point_measure_distance(if distance >= 1000.0 { format!("{:.2} км", distance / 1000.0) }
+                    else { format!("{distance:.0} м") }.into());
+                ui.set_point_measure_bearing(bearing.map_or_else(|| "—".into(), |a| format!("{:.0}°", a.round().rem_euclid(360.0))).into());
+                ui.set_point_dialog(2);
+            }
+            Action::FinishPointDialog(apply, azimuth, distance) => {
+                if ui.get_point_dialog() == 0 { return; }
+                if apply && ui.get_point_dialog() == 1 {
+                    let Some((id, declination)) = self.projection else { return; };
+                    let parse = |s: &str| s.trim().replace(',', ".").parse::<f64>().ok().filter(|n| n.is_finite());
+                    let Some(azimuth) = parse(&azimuth).filter(|n| (0.0..360.0).contains(n)) else {
+                        ui.set_point_dialog_error("Азимут: от 0 до 360° (не включая 360)".into()); return;
+                    };
+                    let Some(distance) = parse(&distance).filter(|n| *n >= 0.0) else {
+                        ui.set_point_dialog_error("Расстояние должно быть неотрицательным числом".into()); return;
+                    };
+                    self.projection = None;
+                    ui.set_point_dialog(0);
+                    self.generated_object(ui, app, move |mut data| {
+                        let name = data.project_point(id, azimuth, distance, declination)?;
+                        Ok((data, format!("Создана проекция: {name}")))
+                    });
+                } else {
+                    self.projection = None;
+                    ui.set_point_dialog(0);
+                }
+            }
+            Action::OpenProperties => {
+                if ui.get_object_menu()!=1 || self.kit.is_none() || ui.get_settings_open()
+                    || ui.get_sync_open() || ui.get_drop_open() {return;}
+                let &[id] = self.lists.context() else {return;};
+                let (lat,lon)=self.camera.get().lat_lon();
+                let (year,ordinal)=foxy_services::calendar::local_today();
+                let declination=if matches!(id,crate::mobile_export::ObjectId::Waypoint(_)) {
+                    declination::declination_deg(lat,lon,year,ordinal).unwrap_or(f64::NAN)
+                } else {f64::NAN};
+                let Some(editor)=crate::mobile_properties::Editor::new(self.geodata.data(),id,declination) else {return;};
+                ui.set_prop_notice("".into());
+                editor.publish(ui);
+                self.editor=Some(editor);
+                ui.set_object_menu(0);
+                ui.set_prop_open(true);
+            }
+            Action::EditProperty(field,value) => {
+                if let Some(editor)=self.editor.as_mut() {
+                    editor.edit(field,&value,self.kit.as_ref().and_then(Kit::source_grid));
+                    editor.publish(ui);
+                    ui.set_prop_notice("".into());
+                }
+            }
+            Action::FinishProperties(apply) => {
+                if apply {self.commit_properties(ui,false);}
+                else {self.close_properties(ui);}
+            }
+            Action::SelectPropertySource => {
+                if self.editor.is_none() || !ui.get_prop_open() { return; }
+                if let Err(e) = crate::document::select_property_source(app, ui.get_prop_data().source.as_str()) {
+                    ui.set_prop_notice(e.into());
+                }
+            }
+            Action::SaveProperties(ext) => {
+                let Some(editor)=self.editor.as_ref() else {return;};
+                let Some(format)=crate::mobile_export::Format::parse(&ext.to_lowercase()) else {return;};
+                match editor.export(format) {
+                    Ok(plan)=>self.start_export_plan(ui,plan,true,true),
+                    Err(e)=>ui.set_prop_notice(e.into()),
+                }
+            }
+            Action::Export(ext, save) => {
+                if ui.get_object_menu() != 2 || self.kit.is_none() ||
+                    ui.get_settings_open() || ui.get_sync_open() || ui.get_drop_open() {
+                    return;
+                }
+                ui.set_object_menu(0);
+                let Some(format) = crate::mobile_export::Format::parse(&ext) else { return; };
+                let plan = match crate::mobile_export::Plan::new(self.geodata.data(), self.lists.context(), format) {
+                    Ok(plan) => plan,
+                    Err(e) => { ui.set_operation_status(e.into()); return; }
+                };
+                self.start_export_plan(ui,plan,save,false);
+            }
+            Action::List(action) => {
+                if self.kit.is_none() || ui.get_settings_open() || ui.get_sync_open() || ui.get_drop_open() {
+                    return;
+                }
+                if matches!(&action, ListAction::Gesture(_, _, true, _, _)) {
+                    document::list_haptic(app);
                 }
                 let changed = self.lists.action(ui, self.geodata.data_mut(), action);
                 if changed != Change::None {
@@ -925,14 +1688,102 @@ impl Mobile {
     }
 
     pub fn tick(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp, v: Viewport) {
+        self.foxydrop.poll(ui);
+        self.foxysync.poll(ui);
+        if self.foxysync.locked() {
+            if self.foxydrop.active() { self.foxydrop.stop(ui); }
+            if ui.get_drop_open() { ui.set_drop_open(false); }
+        }
+        if !self.foxydrop.active() && !self.foxysync.active() {
+            if let Some(action) = self.after_network.take() {
+                ui.set_img_busy(false);
+                ui.set_operation_status("".into());
+                self.action(ui, app, action);
+            }
+        }
         let now = Instant::now();
         let work = std::mem::replace(&mut self.work, Work::Idle);
         match work {
-            Work::Idle => {}
+            Work::Idle => {
+                // Keep the draft and its base revision stable. Network transfer
+                // continues; pending map auto-import resumes after the editor closes.
+                if self.editor.is_none() && ui.get_point_dialog() == 0 && let (Some(tracks), Some(kit), Some(relative)) =
+                    (self.foxysync.take_import(), self.kit.as_ref(), self.session.kit.as_ref()) {
+                    // Session.kit is relative to the private mobile-kits root,
+                    // exactly as in the ordinary geodata import.
+                    let path = self.root.join(relative);
+                    let data = self.geodata.data().clone();
+                    let grid = kit.source_grid().cloned();
+                    let (tx, rx) = mpsc::channel();
+                    match thread::Builder::new().name("foxy-sync-import".into()).spawn(move || {
+                        let result = geodata::sync_import(&tracks, &path, data, grid.as_ref());
+                        let _ = tx.send(result);
+                    }) {
+                        Ok(_) => { ui.set_img_busy(true); self.work = Work::SyncGeo { result: rx }; }
+                        Err(e) => ui.set_operation_status(e.to_string().into()),
+                    }
+                }
+            }
+            Work::PropertyCommit { saved, result } => match result.try_recv() {
+                Err(TryRecvError::Empty) => self.work=Work::PropertyCommit{saved,result},
+                Err(TryRecvError::Disconnected) => {
+                    ui.set_img_busy(false);ui.set_prop_notice("Применение свойств прервано".into());
+                }
+                Ok(Err(e)) => {
+                    ui.set_img_busy(false);
+                    ui.set_prop_notice(if saved {format!("Файл сохранён, но свойства не применены: {e}")} else {e}.into());
+                }
+                Ok(Ok(prepared)) => {
+                    self.geodata.replace(ui,prepared);
+                    self.lists.update(ui,self.geodata.data());
+                    self.session.geo_hidden=Some(self.geodata.data().hidden_ids());
+                    ui.set_img_busy(false);
+                    self.close_properties(ui);
+                    ui.set_operation_status(if saved {"Файл сохранён"} else {""}.into());
+                    self.save(ui,app);
+                }
+            },
+            Work::ExportEncoding { property, save, source, result } => match result.try_recv() {
+                Err(TryRecvError::Empty) => self.work = Work::ExportEncoding { property, save, source, result },
+                Err(TryRecvError::Disconnected) => self.export_message(ui,property,"Прервано формирование файла".into()),
+                Ok(Err(e)) => self.export_message(ui,property,format!("Экспорт: {e}")),
+                Ok(Ok(path)) => match document::begin_export(app, &path, save, source.as_ref()) {
+                    Ok(()) => {
+                        if property {ui.set_prop_notice("Выберите место сохранения…".into());}
+                        else {ui.set_operation_status("".into());}
+                        self.work = Work::ExportAndroid { next: now, property };
+                    }
+                    Err(e) => self.export_message(ui,property,format!("Экспорт: {e}")),
+                }
+            },
+            Work::ExportAndroid { next, property } => {
+                if now < next {
+                    self.work = Work::ExportAndroid { next, property };
+                } else {
+                    match document::poll_export(app) {
+                        Ok(status) if status == "pending" => {
+                            self.work = Work::ExportAndroid { next: now + Duration::from_millis(100), property };
+                        }
+                        Ok(status) if property && status=="saved" => {
+                            ui.set_img_busy(false);
+                            self.commit_properties(ui,true);
+                        }
+                        result => {
+                            let message = match result {
+                                Ok(s) if s == "shared" || s == "cancelled" => String::new(),
+                                Ok(s) if s == "saved" => "Файл сохранён".into(),
+                                Ok(s) => s.strip_prefix("error:").unwrap_or(&s).to_owned(),
+                                Err(e) => format!("Экспорт: {e}"),
+                            };
+                            self.export_message(ui,property,message);
+                        }
+                    }
+                }
+            }
             Work::Restore => {
                 if let Some(path) = self.restore.as_ref().and_then(|s| s.kit.clone()) {
                     let source = self.restore.as_ref().and_then(|s| s.kit_source.clone());
-                    self.start_kit(ui, app, path, false, source, None);
+                    self.start_kit(ui, app, path, false, source, None, None);
                 } else {
                     self.restore_img(ui, app);
                 }
@@ -975,32 +1826,77 @@ impl Mobile {
                             ui.set_operation_status(message.into());
                             self.save(ui, app);
                         }
+                        (Selection::FtpProfile(profile), PickPurpose::Default) => {
+                            self.start_ftp_scan(ui, app, profile);
+                        }
+                        (Selection::FtpConfirmed, PickPurpose::FtpOffer(offer)) => {
+                            self.start_ftp_fetch(ui, app, offer);
+                        }
+                        (Selection::FtpPublished(message), PickPurpose::FtpPublish { .. }) => {
+                            self.ftp_done(ui, message);
+                        }
+                        (Selection::Geodata(path), PickPurpose::FtpPublish { source, .. }) => {
+                            if self.current_ftp_source().as_ref() == Some(&source) {
+                                self.start_geodata(ui, app, path);
+                            } else {
+                                // Drop the exact private import stage without reading it.
+                                let _ = Stage::open(&self.geo_root, &path);
+                                self.ftp_done(
+                                    ui,
+                                    "Файлы с FTP сохранены. Комплект изменился; импорт не запущен."
+                                        .into(),
+                                );
+                            }
+                        }
+                        (Selection::FtpSaved(message), PickPurpose::Default) => {
+                            ui.set_img_busy(false);
+                            ui.set_operation_status(message.into());
+                        }
+                        (
+                            Selection::Download {
+                                input,
+                                extended,
+                                ftp,
+                            },
+                            PickPurpose::Default,
+                        ) => {
+                            self.start_download(ui, app, input, extended, ftp);
+                        }
                         (Selection::ClearSession, PickPurpose::ClearSession) => {
                             self.clear_current(ui, app, None);
+                        }
+                        (Selection::DeleteObjects, PickPurpose::DeleteObjects(ids)) => {
+                            self.remove_objects(ui, app, ids);
                         }
                         (Selection::File(file, doc), PickPurpose::LoadNamed) => {
                             self.read_named(ui, app, file, doc.name);
                         }
                         (
                             Selection::Kit { path, document },
-                            purpose @ (PickPurpose::Default | PickPurpose::OpenNamedKit { .. }),
+                            purpose @ (PickPurpose::Default
+                            | PickPurpose::OpenNamedKit { .. }
+                            | PickPurpose::Downloaded { .. }),
                         ) => match session::relative_kit(&self.root, &path) {
                             Ok(rel) => {
                                 let source = self.settings.root.as_ref().map(|r| KitSource {
                                     root: r.uri.clone(),
                                     document,
                                 });
-                                let named = match purpose {
-                                    PickPurpose::OpenNamedKit { name, session } => Some((
-                                        NamedContext {
-                                            name,
-                                            view: session.view,
-                                        },
-                                        session.data,
-                                    )),
-                                    _ => None,
+                                let (named, report) = match purpose {
+                                    PickPurpose::OpenNamedKit { name, session } => (
+                                        Some((
+                                            NamedContext {
+                                                name,
+                                                view: session.view,
+                                            },
+                                            session.data,
+                                        )),
+                                        None,
+                                    ),
+                                    PickPurpose::Downloaded { report, .. } => (None, Some(report)),
+                                    _ => (None, None),
                                 };
-                                self.start_kit(ui, app, rel, true, source, named);
+                                self.start_kit(ui, app, rel, true, source, named, report);
                             }
                             Err(e) => self.fail(ui, app, e.to_string()),
                         },
@@ -1077,7 +1973,171 @@ impl Mobile {
                     self.save(ui, app);
                 }
             },
+            Work::Download { progress, result } => match result.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    let p = progress.snapshot();
+                    let phase = if p.cancelled {
+                        "Отмена…"
+                    } else {
+                        match p.phase {
+                            kit_download::ProgressPhase::Scanning => "Проверка каталога HTTPS",
+                            kit_download::ProgressPhase::Downloading => "Скачивание",
+                            kit_download::ProgressPhase::Extracting => "Распаковка ZIP",
+                            kit_download::ProgressPhase::Publishing => "Подготовка файлов",
+                            kit_download::ProgressPhase::CheckingFtp => "Проверка FTP",
+                        }
+                    };
+                    ui.set_operation_status(
+                        format!(
+                            "{phase} · {}/{} · {} МиБ",
+                            p.completed,
+                            p.files,
+                            p.bytes / (1024 * 1024)
+                        )
+                        .into(),
+                    );
+                    self.work = Work::Download { progress, result };
+                }
+                ready => {
+                    ui.set_download_active(false);
+                    match ready {
+                        Ok(Ok((stage, path, report))) if !progress.snapshot().cancelled => {
+                            if let Some(root) = self.settings.root.clone() {
+                                self.request_with(
+                                    ui,
+                                    app,
+                                    Request::PublishKit {
+                                        root: &root.uri,
+                                        path: &path.to_string_lossy(),
+                                    },
+                                    "Сохранение комплекта…",
+                                    PickPurpose::Downloaded {
+                                        _stage: stage,
+                                        report,
+                                    },
+                                );
+                            } else {
+                                self.fail(ui, app, "Рабочая папка не подключена".into());
+                            }
+                        }
+                        _ if progress.snapshot().cancelled => {
+                            ui.set_img_busy(false);
+                            ui.set_operation_status("Скачивание отменено".into());
+                        }
+                        Ok(Err(e)) => {
+                            self.fail(ui, app, format!("Не удалось скачать комплект: {e}"))
+                        }
+                        Err(_) => self.fail(ui, app, "Поток скачивания остановлен".into()),
+                        Ok(Ok(_)) => unreachable!(),
+                    }
+                }
+            },
+            Work::FtpScan {
+                progress,
+                source,
+                profile,
+                result,
+            } => match result.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    if progress.snapshot().cancelled {
+                        ui.set_operation_status("Отмена проверки FTP…".into());
+                    }
+                    self.work = Work::FtpScan {
+                        progress,
+                        source,
+                        profile,
+                        result,
+                    };
+                }
+                ready => {
+                    ui.set_download_active(false);
+                    if progress.snapshot().cancelled {
+                        self.ftp_done(ui, "Проверка FTP отменена".into());
+                    } else {
+                        match ready {
+                            Ok(Ok(Some(manifest))) => self.offer_ftp(
+                                ui,
+                                app,
+                                FtpOffer {
+                                    source,
+                                    profile,
+                                    manifest,
+                                },
+                            ),
+                            Ok(Ok(None)) => {
+                                self.ftp_notice(ui, app, "На FTP нет папки комплекта".into())
+                            }
+                            Ok(Err(e)) => {
+                                self.ftp_notice(ui, app, format!("Ошибка проверки FTP: {e}"))
+                            }
+                            Err(_) => self.ftp_done(ui, "Поток проверки FTP остановлен".into()),
+                        }
+                    }
+                }
+            },
+            Work::FtpFetch {
+                progress,
+                job,
+                source,
+                result,
+            } => match result.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    let p = job.snapshot();
+                    let phase = if progress.snapshot().cancelled {
+                        "Отмена FTP…"
+                    } else {
+                        "Скачивание геоданных с FTP"
+                    };
+                    ui.set_operation_status(
+                        format!("{phase} · {}/{}", p.completed, p.total).into(),
+                    );
+                    self.work = Work::FtpFetch {
+                        progress,
+                        job,
+                        source,
+                        result,
+                    };
+                }
+                ready => {
+                    ui.set_download_active(false);
+                    if progress.snapshot().cancelled || job.snapshot().cancelled {
+                        self.ftp_done(ui, "Скачивание с FTP отменено".into());
+                    } else {
+                        match ready {
+                            Ok(Ok(stage))
+                                if self.current_ftp_source().as_ref() == Some(&source) =>
+                            {
+                                let path = stage.path().join("10-Tracks");
+                                self.request_with(
+                                    ui,
+                                    app,
+                                    Request::PublishFtp {
+                                        root: &source.root,
+                                        kit: &source.document.uri,
+                                        name: &source.document.name,
+                                        path: &path.to_string_lossy(),
+                                    },
+                                    "Сохранение геоданных в 10-Tracks…",
+                                    PickPurpose::FtpPublish {
+                                        _stage: stage,
+                                        source: source.clone(),
+                                    },
+                                );
+                            }
+                            Ok(Ok(_)) => self.ftp_done(
+                                ui,
+                                "Текущий комплект изменился. Файлы не сохранены.".into(),
+                            ),
+                            Ok(Err(e)) => {
+                                self.ftp_done(ui, format!("Ошибка скачивания с FTP: {e}"))
+                            }
+                            Err(_) => self.ftp_done(ui, "Поток скачивания FTP остановлен".into()),
+                        }
+                    }
+                }
+            },
             Work::Kit {
+                report,
                 path,
                 fresh,
                 source,
@@ -1086,6 +2146,7 @@ impl Mobile {
             } => match result.try_recv() {
                 Err(TryRecvError::Empty) => {
                     self.work = Work::Kit {
+                        report,
                         path,
                         fresh,
                         source,
@@ -1117,7 +2178,16 @@ impl Mobile {
                                 self.old_kits.push(old);
                             }
                         }
-                        let mut warning = kit.warning.clone();
+                        let mut warning = report
+                            .as_ref()
+                            .map(|r| r.message(kit.source_grid()))
+                            .unwrap_or_default();
+                        if !kit.warning.is_empty() {
+                            if !warning.is_empty() {
+                                warning.push_str(" · ");
+                            }
+                            warning.push_str(&kit.warning);
+                        }
                         match prepared {
                             Ok(prepared) => {
                                 self.geodata.replace(ui, prepared);
@@ -1165,14 +2235,55 @@ impl Mobile {
                             ui.set_img_busy(false);
                             ui.set_operation_status(warning.into());
                             self.save(ui, app);
+                            // The download dialog explicitly requested the FTP
+                            // check. Offer the exact checked manifest only once,
+                            // after the new kit was successfully installed.
+                            let notice =
+                                report
+                                    .as_ref()
+                                    .and_then(|r| r.ftp.as_ref())
+                                    .map(|(_, result)| {
+                                        ftp_result_message(
+                                            result,
+                                            self.kit.as_ref().and_then(Kit::source_grid),
+                                        )
+                                    });
+                            if let Some(offer) = report.and_then(|r| {
+                                self.current_ftp_source()
+                                    .and_then(|source| r.into_offer(source))
+                            }) {
+                                self.offer_ftp(ui, app, offer);
+                            } else if let Some(message) = notice {
+                                self.ftp_notice(ui, app, message);
+                            }
                         }
                     }
                 },
             },
+            Work::SyncGeo { result } => match result.try_recv() {
+                Err(TryRecvError::Empty) => self.work = Work::SyncGeo { result },
+                Err(TryRecvError::Disconnected) => {
+                    ui.set_img_busy(false);
+                    ui.set_operation_status("Импорт FoxySync прерван".into());
+                }
+                Ok(Err(e)) => {
+                    ui.set_img_busy(false);
+                    ui.set_operation_status(format!("FoxySync: импорт на карту: {e}").into());
+                }
+                Ok(Ok(None)) => ui.set_img_busy(false),
+                Ok(Ok(Some((prepared, message)))) => {
+                    self.geodata.replace(ui, prepared);
+                    self.lists.update(ui, self.geodata.data());
+                    self.session.geo_hidden = Some(self.geodata.data().hidden_ids());
+                    ui.set_img_busy(false);
+                    ui.set_operation_status(message.into());
+                    self.save(ui, app);
+                }
+            },
             Work::Geodata { result } => match result.try_recv() {
                 Err(TryRecvError::Empty) => self.work = Work::Geodata { result },
                 Err(TryRecvError::Disconnected) => {
-                    self.fail(ui, app, "Поток импорта остановлен".into())
+                    self.fail(ui, app, "Обработка геоданных прервана".into())
                 }
                 Ok(Err(e)) => self.fail(ui, app, e),
                 Ok(Ok((prepared, message))) => {
@@ -1297,8 +2408,81 @@ impl Mobile {
     }
 
     pub fn shutdown(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp) {
+        self.foxysync.shutdown();
+        self.foxydrop.shutdown();
         if self.restore.is_none() && (self.dirty || self.last_saved != Some(self.camera.get())) {
             self.save(ui, app);
+        }
+    }
+}
+
+// The shared FTP transport still uses legacy keys. The desktop adapter
+// holds the same vocabulary; translation.json no longer has these entries.
+fn ftp_translation(key: &'static str) -> &'static str {
+    match key {
+        "ftp_attempt" => "{file}: попытка {attempt}/{total}",
+        "ftp_cancel_requested" => "Запрошена отмена; закрытие сетевых соединений",
+        "ftp_cancelled" => "Загрузка отменена",
+        "ftp_cancelled_status" => "Загрузка отменена; подтверждено файлов: {uploaded}",
+        "ftp_error" => "Ошибка",
+        "ftp_file_confirmed" => "Передача файла подтверждена",
+        "ftp_job_started" => "Начало FTP-загрузки",
+        "ftp_retry_wait" => "Повтор через {seconds} с",
+        "ftp_wait_greeting" => "Ожидание приветствия сервера (220)",
+        "ftp_wait_transfer_reply" => "Ожидание подтверждения передачи (226/250)",
+        "kit_ftp_changed" => "Содержимое FTP-папки или сетка изменились после проверки. Автоматическая загрузка отменена.",
+        "kit_ftp_fetching" => "Скачивание треков и точек с FTP-сервера…",
+        "kit_ftp_limit" => "Превышено ограничение объёма данных FTP.",
+        "kit_ftp_names" => "Недопустимое имя файла или каталога FTP.",
+        "kit_ftp_saved" => "Скачивание с FTP завершено. Сохранено файлов: {count}.",
+        "msg_0263" => "Заполните FTP-сервер, порт, логин и пароль",
+        "msg_0264" => "Недопустимый символ в параметрах FTP",
+        "msg_0265" => "Укажите имя FTP-сервера без ftp:// и без порта (порт — отдельно)",
+        "msg_0270" => "Укажите простое имя папки FTP (без /, \\ и управляющих символов)",
+        "msg_0271" => "Нет доступных адресов FTP",
+        "msg_0272" => "Подключение",
+        "msg_0273" => "Приветствие FTP",
+        "msg_0274" => "Авторизация",
+        "msg_0275" => "Неверный логин или пароль FTP",
+        "msg_0276" => "Бинарный режим",
+        "msg_0277" => "Папка FTP",
+        "msg_0278" => "Ответ FTP",
+        "msg_0279" => "FTP закрыл соединение",
+        "msg_0280" => "Слишком длинный ответ FTP",
+        "msg_0281" => "ответ FTP",
+        "msg_0282" => "Команда FTP",
+        "msg_0283" => "FTP-сервер не поддерживает SIZE; существующую сетку нельзя безопасно проверить",
+        "msg_0284" => "Проверка сетки",
+        "msg_0285" => "Некорректный EPSV",
+        "msg_0286" => "Некорректный порт EPSV",
+        "msg_0287" => "Некорректный PASV",
+        "msg_0288" => "Некорректный адрес PASV",
+        "msg_0289" => "Недопустимое имя файла",
+        "msg_0290" => "Недопустимое имя FTP-файла",
+        "msg_0291" => "Передача",
+        "msg_0292" => "Завершение передачи",
+        "msg_0293" => "Завершение",
+        "msg_0294" => "размер",
+        "msg_0295" => "вместо",
+        "msg_0296" => "Имя сетки не UTF-8",
+        "msg_0307" => "Существующая сетка на сервере не изменена.",
+        "msg_0336" => "Ошибка сетевой задачи",
+        "msg_0372" => "FTP: передано {uploaded} файлов",
+        "msg_0373" => "FTP: передано {uploaded}, ошибок {errors} — требуется вмешательство",
+        "msg_0401" => "{error} (не удалось за {attempts} попыток или ошибка постоянная)",
+        _ => key,
+    }
+}
+
+impl Drop for Mobile {
+    fn drop(&mut self) {
+        match &self.work {
+            Work::Download { progress, .. } | Work::FtpScan { progress, .. } => progress.cancel(),
+            Work::FtpFetch { progress, job, .. } => {
+                progress.cancel();
+                job.cancel();
+            }
+            _ => {}
         }
     }
 }

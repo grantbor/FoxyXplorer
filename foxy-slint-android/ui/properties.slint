@@ -1,0 +1,521 @@
+import { Button, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+
+export struct MobilePropertyState {
+    tracks: bool, readonly: bool, valid: bool, error: string,
+    name: string, source: string, description: string,
+    date: string, callsign: int, num1: string, num2: string, suffix: string,
+    line-hex: string, line-color: color, line-width: string, line-style: int,
+    polygon: bool, area: int, fill-hex: string, fill-color: color, fill-style: int, template: string,
+    coordinates: string, elevation: string, category: int, unknown-category: string, azimuth: string,
+    background-hex: string, background-color: color, text-color: color,
+}
+export struct MobileSwatch { shade: color, code: string }
+
+// A short label row makes the bottom edges of controls line up, including
+// the number-only thickness field whose label is intentionally empty.
+component Field inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <string> placeholder;
+    in property <bool> writable;
+    callback edited(string);
+    spacing: 3px;
+    min-width: 0px;
+    Text { height: 17px; text: root.label; color: #d3d9e3; font-size: 13px; overflow: elide; }
+    if root.writable : LineEdit {
+        height: 36px; min-width: 0px;
+        text: root.value; placeholder-text: root.placeholder;
+        accessible-label: root.label == "" ? "Толщина" : root.label;
+        edited(value) => { root.edited(value); }
+    }
+    if !root.writable : Rectangle {
+        height: 36px;
+        background: #454b53; border-color: #69727d;
+        border-width: 1px; border-radius: 4px;
+        Text {
+            x: 8px; width: max(0px, parent.width - 16px);
+            height: parent.height;
+            text: root.value;
+            color: #e4e9ef; font-size: 13px;
+            vertical-alignment: center; overflow: elide;
+        }
+    }
+}
+
+component SourceField inherits VerticalLayout {
+    in property <string> value;
+    callback select-source;
+    spacing: 3px;
+    min-width: 0px;
+
+    public function copy-source() {
+        // A renderer that supports StyledText mouse selection can copy it
+        // directly. On touch, offer Android's selectable, non-editable TextView
+        // with native selection handles and an explicit Copy All action.
+        if source-value.has-selection { source-value.copy(); }
+        else { root.select-source(); }
+    }
+
+    HorizontalLayout {
+        height: 17px; spacing: 4px;
+        Text { text: "Исходник"; color: #d3d9e3; font-size: 13px; overflow: elide; }
+        Rectangle {
+            width: 84px; border-radius: 3px;
+            background: copy-touch.pressed ? #454b53 : transparent;
+            Text { text: "Копировать"; color: #9dc8ff; font-size: 12px;
+                horizontal-alignment: right; vertical-alignment: center; }
+            accessible-role: button;
+            accessible-label: "Копировать выделенное или выбрать фрагмент исходника";
+            accessible-action-default => { root.copy-source(); }
+            // TouchArea deliberately does not take keyboard focus away
+            // from the selected StyledText like a focusable button would.
+            copy-touch := TouchArea { clicked => { root.copy-source(); } }
+        }
+    }
+    Rectangle {
+        height: max(36px, source-value.preferred-height + 12px);
+        background: #454b53; border-color: #69727d;
+        border-width: 1px; border-radius: 4px;
+        source-value := StyledText {
+            x: 8px; y: 6px; width: max(0px,parent.width - 16px);
+            height: parent.height - 12px;
+            // Interpolation inserts literal text, never filename markup.
+            text: @markdown("\{root.value}");
+            default-color: #e4e9ef; default-font-size: 13px;
+            vertical-alignment: center;
+            selectable: true;
+            selection-background-color: #365e94;
+            selection-foreground-color: white;
+        }
+    }
+}
+
+component Choice inherits VerticalLayout {
+    in property <string> label;
+    in property <[string]> choices;
+    in property <int> index;
+    in property <bool> writable;
+    callback picked(int);
+    spacing: 3px; min-width: 0px;
+    Text { height: 17px; text: root.label; color: #d3d9e3; font-size: 13px; overflow: elide; }
+    ComboBox {
+        height: 36px; min-width: 0px; model: root.choices; current-index: root.index;
+        enabled: root.writable;
+        selected => { root.picked(self.current-index); }
+    }
+}
+
+component DateField inherits VerticalLayout {
+    in property <string> value;
+    in property <bool> writable;
+    callback edited(string);
+    callback today;
+    callback yesterday;
+    spacing: 3px; min-width: 0px;
+    Text { height: 17px; text: "Дата"; color: #d3d9e3; font-size: 13px; }
+    HorizontalLayout {
+        height: 36px; spacing: 4px;
+        Button { text: "Вчера"; width: 66px; enabled: root.writable; clicked => { root.yesterday(); } }
+        Button { text: "Сегодня"; width: 78px; enabled: root.writable; clicked => { root.today(); } }
+        LineEdit {
+            min-width: 107px; preferred-width: 147px; horizontal-stretch: 1; text: root.value;
+            enabled: root.writable; read-only: !root.writable; placeholder-text: "ГГГГ-ММ-ДД";
+            edited(v) => { root.edited(v); }
+        }
+    }
+}
+
+component Swatch inherits Rectangle {
+    in property <MobileSwatch> item;
+    in property <color> current;
+    in property <bool> writable;
+    callback choose(string);
+    border-radius: 4px; background: root.item.shade;
+    border-color: root.current == root.item.shade ? #ffffff : #888888;
+    border-width: root.current == root.item.shade ? 3px : 1px;
+    accessible-role: button; accessible-label: root.item.code;
+    accessible-enabled: root.writable;
+    accessible-action-default => { if (root.writable) { root.choose(root.item.code); } }
+    TouchArea { enabled: root.writable; clicked => { root.choose(root.item.code); } }
+}
+component PaletteBar inherits VerticalLayout {
+    in property <string> title;
+    in property <[MobileSwatch]> basic;
+    in property <color> current;
+    in property <bool> writable;
+    in property <bool> compact;
+    in-out property <bool> expanded;
+    callback choose(string);
+    spacing: 3px; min-width: 0px;
+    Text { height: 17px; text: root.title; color: #d3d9e3; font-size: 13px; overflow: elide; }
+    Rectangle {
+        height: 36px;
+        property <length> side: min(30px, max(1px, (self.width - (root.basic.length + (root.compact ? 0 : 1) - 1) * 3px) / max(1, root.basic.length + (root.compact ? 0 : 1))));
+        for sample[i] in root.basic : Swatch {
+            x: i * (parent.side + 3px); y: (parent.height - self.height)/2;
+            width: parent.side; height: parent.side;
+            item: sample; current: root.current; writable: root.writable;
+            choose(code) => { root.choose(code); }
+        }
+        if !root.compact : Rectangle {
+            x: root.basic.length * (parent.side + 3px); y: (parent.height - self.height)/2;
+            width: parent.side; height: parent.side; border-radius: 4px;
+            background: #454b53;
+            Image {
+                width: min(20px, parent.width); height: self.width;
+                x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                source: root.expanded ? @image-url("../../foxy-slint/ui/icons/chevron-up.svg") :
+                    @image-url("../../foxy-slint/ui/icons/chevron-down.svg");
+                colorize: white;
+            }
+            accessible-role: button;
+            accessible-label: root.expanded ? "Свернуть палитру" : "Дополнительные цвета";
+            accessible-action-default => { root.expanded = !root.expanded; }
+            TouchArea { clicked => { root.expanded = !root.expanded; } }
+        }
+    }
+}
+
+// Expanded palettes have their own row so extra colours never push the
+// style, width, or fill controls out of alignment.
+component PaletteDetails inherits VerticalLayout {
+    in property <[MobileSwatch]> colors;
+    in property <color> current;
+    in property <string> hex;
+    in property <bool> writable;
+    callback choose(string);
+    spacing: 4px;
+    Rectangle {
+        // Four rows of fifteen on tablets; six rows of ten on phones.
+        property <int> columns: self.width >= 435px ? 15 : 10;
+        property <length> side: min(30px, max(1px, (self.width - (self.columns - 1) * 3px) / self.columns));
+        height: max(0px, ceil(root.colors.length / self.columns) * (self.side + 3px) - 3px);
+        for sample[i] in root.colors : Swatch {
+            x: mod(i,parent.columns) * (parent.side + 3px); y: floor(i/parent.columns) * (parent.side + 3px);
+            width: parent.side; height: parent.side;
+            item: sample; current: root.current; writable: root.writable;
+            choose(code) => { root.choose(code); }
+        }
+    }
+    HorizontalLayout {
+        height: 36px; spacing: 6px; alignment: start;
+        Rectangle { width: 36px; background: root.current; border-width: 1px; border-color: #888; border-radius: 4px; }
+        LineEdit {
+            width: 110px; text: root.hex; placeholder-text: "#RRGGBB";
+            enabled: root.writable; read-only: !root.writable;
+            edited(value) => { root.choose(value); }
+        }
+    }
+}
+
+export component MobilePropertyForm inherits Rectangle {
+    in property <MobilePropertyState> data;
+    in property <[MobileSwatch]> track-colors;
+    in property <[MobileSwatch]> point-colors;
+    in property <[MobileSwatch]> more-colors;
+    in property <[MobileSwatch]> text-colors;
+    in property <[string]> categories;
+    in property <bool> busy;
+    in property <string> notice;
+    callback edit(int,string);
+    callback finish(bool);
+    callback save(string);
+    callback select-source;
+    property <bool> saving-choice;
+    property <bool> line-expanded;
+    property <bool> fill-expanded;
+    property <bool> background-expanded;
+    property <bool> writable: !root.data.readonly && !root.busy;
+    background: #00000066;
+    TouchArea { }
+    panel := Rectangle {
+        width: min(536px, max(0px, parent.width - 12px));
+        height: min(max(180px, outer-layout.preferred-height), max(0px,parent.height - 12px));
+        x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+        background: #282b30; border-color: #69727d; border-width: 1px; border-radius: 6px;
+        TouchArea { }
+        outer-layout := VerticalLayout {
+            padding: 12px; spacing: 8px;
+            HorizontalLayout {
+                height: 36px;
+                Text {
+                    text: root.data.tracks ? "Свойства трека" : "Свойства точки";
+                    color: white; font-size: 19px; font-weight: 600; vertical-alignment: center;
+                }
+                Button { text: "×"; width: 36px; enabled: !root.busy; clicked => { root.finish(false); } }
+            }
+            Rectangle { height: 1px; background: #59616a; }
+            if root.data.readonly : Text {
+                text: "Защищённый объект FoxySync · только просмотр";
+                color: #f0cd89; wrap: word-wrap; font-size: 13px;
+            }
+            ScrollView {
+                vertical-stretch: 1; horizontal-scrollbar-policy: always-off;
+                min-height: 36px;
+                preferred-height: form-body.preferred-height;
+                content-width: max(0px,self.width - 12px);
+                form-body := VerticalLayout {
+                    padding: 2px; spacing: 8px;
+                    property <bool> wide-date: panel.width >= 460px;
+                    property <bool> wide-color: panel.width >= 515px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Field { label: "Имя"; value: root.data.name; writable: root.writable;
+                            preferred-width: 224px; horizontal-stretch: 1; vertical-stretch: 0;
+                            edited(v) => { root.edit(0,v); }
+                        }
+                        SourceField {
+                            value: root.data.source; preferred-width: 252px; horizontal-stretch: 1;
+                            select-source => { root.select-source(); }
+                        }
+                    }
+                    if root.data.tracks : VerticalLayout {
+                        spacing: 8px;
+                        if form-body.wide-date : HorizontalLayout {
+                            spacing: 6px;
+                            DateField { value: root.data.date; writable: root.writable;
+                                    preferred-width: 307px; horizontal-stretch: 2;
+                                    edited(v) => { root.edit(1,v); }
+                                    today => { root.edit(8,""); } yesterday => { root.edit(9,""); }
+                                }
+                            Choice {
+                                    label: "Тип"; choices: root.data.area == 1 ? ["Линия","Окружность"] : ["Линия","Полигон"];
+                                    index: root.data.polygon ? 1 : 0;
+                                    preferred-width: 167px; min-width: 100px; horizontal-stretch: 1;
+                                    writable: root.writable && root.data.area == 0;
+                                    picked(i) => { root.edit(11,""+i); }
+                                }
+                        }
+                        if !form-body.wide-date : VerticalLayout {
+                            spacing: 8px;
+                            DateField { value: root.data.date; writable: root.writable;
+                                    preferred-width: 307px; max-width: 307px; horizontal-stretch: 0;
+                                    edited(v) => { root.edit(1,v); }
+                                    today => { root.edit(8,""); } yesterday => { root.edit(9,""); }
+                                }
+                            Choice {
+                                    label: "Тип"; choices: root.data.area == 1 ? ["Линия","Окружность"] : ["Линия","Полигон"];
+                                    index: root.data.polygon ? 1 : 0;
+                                    preferred-width: 140px; min-width: 100px;
+                                    writable: root.writable && root.data.area == 0;
+                                    picked(i) => { root.edit(11,""+i); }
+                                }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Choice {
+                                    label: "Позывной"; choices: ["Lisa","Veter","Kinolog","BPLA","Bort","Zadacha","Avtonom","Pegas"];
+                                    index: root.data.callsign; writable: root.writable;
+                                    min-width: 84px; preferred-width: 165px; max-width: 170px; horizontal-stretch: 1;
+                                    picked(i) => { root.edit(2,""+i); }
+                                }
+                            Field { label: "#"; value: root.data.num1; writable: root.writable;
+                                    min-width: 46px; preferred-width: 58px; horizontal-stretch: 0;
+                                    edited(v) => { root.edit(3,v); }
+                                }
+                            if root.data.callsign != 5 : Field { label: "#_#"; value: root.data.num2; writable: root.writable;
+                                    min-width: 46px; preferred-width: 58px; horizontal-stretch: 0;
+                                    edited(v) => { root.edit(4,v); }
+                                }
+                            if root.data.callsign != 5 : Field { label: "Суффикс"; value: root.data.suffix; writable: root.writable;
+                                    min-width: 58px; preferred-width: 125px; horizontal-stretch: 1;
+                                    edited(v) => { root.edit(5,v); }
+                                }
+                        }
+                        if form-body.wide-color : HorizontalLayout {
+                            spacing: 6px;
+                            PaletteBar {
+                                    title: "Цвет линии"; basic: root.track-colors;
+                                    current: root.data.line-color; writable: root.writable;
+                                    expanded <=> root.line-expanded;
+                                    preferred-width: 327px; max-width: 327px; horizontal-stretch: 1;
+                                    choose(v) => { root.edit(7,v); }
+                                }
+                            Choice {
+                                    label: "Стиль"; choices: ["Solid","Dash","Dot","DashDot","DashDotDot"];
+                                    index: root.data.line-style; writable: root.writable;
+                                    min-width: 96px; preferred-width: 120px; horizontal-stretch: 1;
+                                    picked(i) => { root.edit(10,""+i); }
+                                }
+                            Field { value: root.data.line-width; writable: root.writable;
+                                    min-width: 30px; preferred-width: 32px; max-width: 40px; horizontal-stretch: 0;
+                                    placeholder: "px"; edited(v) => { root.edit(6,v); }
+                                }
+                        }
+                        if !form-body.wide-color : VerticalLayout {
+                            spacing: 8px;
+                            PaletteBar {
+                                    title: "Цвет линии"; basic: root.track-colors;
+                                    current: root.data.line-color; writable: root.writable;
+                                    expanded <=> root.line-expanded;
+                                    preferred-width: 327px; max-width: 327px; horizontal-stretch: 1;
+                                    choose(v) => { root.edit(7,v); }
+                                }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Choice {
+                                        label: "Стиль"; choices: ["Solid","Dash","Dot","DashDot","DashDotDot"];
+                                        index: root.data.line-style; writable: root.writable;
+                                        min-width: 96px; preferred-width: 120px; horizontal-stretch: 1;
+                                        picked(i) => { root.edit(10,""+i); }
+                                    }
+                                Field { value: root.data.line-width; writable: root.writable;
+                                        min-width: 30px; preferred-width: 32px; max-width: 40px; horizontal-stretch: 0;
+                                        placeholder: "px"; edited(v) => { root.edit(6,v); }
+                                    }
+                            }
+                        }
+                        if root.line-expanded : PaletteDetails {
+                                colors: root.more-colors; current: root.data.line-color;
+                                hex: root.data.line-hex; writable: root.writable;
+                                choose(v) => { root.edit(7,v); }
+                            }
+                        if root.data.polygon && form-body.wide-date : HorizontalLayout {
+                            spacing: 6px;
+                            PaletteBar {
+                                    title: "Цвет заливки"; basic: root.track-colors;
+                                    current: root.data.fill-color; writable: root.writable;
+                                    expanded <=> root.fill-expanded;
+                                    preferred-width: 327px; max-width: 327px; horizontal-stretch: 1;
+                                    choose(v) => { root.edit(12,v); }
+                                }
+                            Choice {
+                                    label: "Заливка";
+                                    choices: ["None","Solid","Diagonal1","Diagonal2","CrossHatch","DiagCross","Horizontal","Vertical"];
+                                    index: root.data.fill-style; writable: root.writable;
+                                    min-width: 120px; preferred-width: 140px; horizontal-stretch: 0;
+                                    picked(i) => { root.edit(13,""+i); }
+                                }
+                        }
+                        if root.data.polygon && !form-body.wide-date : VerticalLayout {
+                            spacing: 8px;
+                            PaletteBar {
+                                    title: "Цвет заливки"; basic: root.track-colors;
+                                    current: root.data.fill-color; writable: root.writable;
+                                    expanded <=> root.fill-expanded;
+                                    preferred-width: 327px; max-width: 327px; horizontal-stretch: 1;
+                                    choose(v) => { root.edit(12,v); }
+                                }
+                            Choice {
+                                    label: "Заливка";
+                                    choices: ["None","Solid","Diagonal1","Diagonal2","CrossHatch","DiagCross","Horizontal","Vertical"];
+                                    index: root.data.fill-style; writable: root.writable;
+                                    min-width: 120px; preferred-width: 140px; horizontal-stretch: 0;
+                                    picked(i) => { root.edit(13,""+i); }
+                                }
+                        }
+                        if root.data.polygon && root.fill-expanded : PaletteDetails {
+                                colors: root.more-colors; current: root.data.fill-color;
+                                hex: root.data.fill-hex; writable: root.writable;
+                                choose(v) => { root.edit(12,v); }
+                            }
+                        Text { text: "Шаблон: " + root.data.template;
+                                color: root.data.line-color == #000000 ? white : root.data.line-color; wrap: word-wrap; }
+                    }
+                    if !root.data.tracks : VerticalLayout {
+                        spacing: 8px;
+                        Field { label: "Описание"; value: root.data.description; writable: root.writable; edited(v) => { root.edit(1,v); } }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Field { label: "Координаты"; value: root.data.coordinates; writable: root.writable;
+                                    min-width: 120px; preferred-width: 240px; horizontal-stretch: 2;
+                                    edited(v) => { root.edit(2,v); }
+                                }
+                            Field { label: "Высота (м)"; value: root.data.elevation; writable: root.writable;
+                                    min-width: 64px; preferred-width: 88px; horizontal-stretch: 0;
+                                    edited(v) => { root.edit(4,v); }
+                                }
+                            Field { label: "Азимут"; value: root.data.azimuth; placeholder: "0–359"; writable: root.writable;
+                                    min-width: 58px; preferred-width: 75px; horizontal-stretch: 0;
+                                    edited(v) => { root.edit(5,v); }
+                                }
+                        }
+                        if form-body.wide-color : HorizontalLayout {
+                            spacing: 6px;
+                            Choice {
+                                    label: "Категория"; choices: root.categories;
+                                    index: root.data.category; writable: root.writable;
+                                    min-width: 112px; preferred-width: 120px; horizontal-stretch: 1;
+                                    picked(i) => { root.edit(3,""+i); }
+                                }
+                            PaletteBar {
+                                    title: "Текст"; basic: root.text-colors; compact: true;
+                                    current: root.data.text-color; writable: root.writable;
+                                    min-width: 60px; preferred-width: 63px; max-width: 63px; horizontal-stretch: 0;
+                                    choose(v) => { root.edit(7,v); }
+                                }
+                            PaletteBar {
+                                    title: "Цвет фона"; basic: root.point-colors;
+                                    current: root.data.background-color; writable: root.writable;
+                                    expanded <=> root.background-expanded;
+                                    preferred-width: 294px; max-width: 294px; horizontal-stretch: 1;
+                                    choose(v) => { root.edit(6,v); }
+                                }
+                        }
+                        if !form-body.wide-color : VerticalLayout {
+                            spacing: 8px;
+                            Choice {
+                                    label: "Категория"; choices: root.categories;
+                                    index: root.data.category; writable: root.writable;
+                                    min-width: 112px; preferred-width: 120px; horizontal-stretch: 1;
+                                    picked(i) => { root.edit(3,""+i); }
+                                }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                PaletteBar {
+                                        title: "Текст"; basic: root.text-colors; compact: true;
+                                        current: root.data.text-color; writable: root.writable;
+                                        min-width: 60px; preferred-width: 63px; max-width: 63px; horizontal-stretch: 0;
+                                        choose(v) => { root.edit(7,v); }
+                                    }
+                                PaletteBar {
+                                        title: "Цвет фона"; basic: root.point-colors;
+                                        current: root.data.background-color; writable: root.writable;
+                                        expanded <=> root.background-expanded;
+                                        preferred-width: 294px; max-width: 294px; horizontal-stretch: 1;
+                                        choose(v) => { root.edit(6,v); }
+                                    }
+                            }
+                        }
+                        if root.data.unknown-category != "" : Text { text: "Исходная категория: " + root.data.unknown-category;
+                                color: #f0cd89; wrap: word-wrap; }
+                        if root.background-expanded : PaletteDetails {
+                                colors: root.more-colors; current: root.data.background-color;
+                                hex: root.data.background-hex; writable: root.writable;
+                                choose(v) => { root.edit(6,v); }
+                            }
+                    }
+                }
+            }
+            if root.data.error != "" || root.notice != "" || root.busy : Text {
+                text: root.data.error != "" ? root.data.error : root.notice != "" ? root.notice : "Сохранение…";
+                color: #f0cd89; font-size: 13px; wrap: word-wrap;
+            }
+            if root.saving-choice && root.data.tracks && !root.busy : HorizontalLayout {
+                spacing: 3px; height: 36px;
+                for format in ["PLT","GPX","MS","KML","FIT"] : Button {
+                    text: format; enabled: root.data.valid && root.writable;
+                    clicked => { root.saving-choice = false; root.save(format); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 6px; height: 38px;
+                if root.data.tracks && !root.data.readonly : Button {
+                    min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+                    text: "Сохранить"; enabled: root.writable && root.data.valid;
+                    clicked => { root.saving-choice = !root.saving-choice; }
+                }
+                if !root.data.readonly : Button {
+                    min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+                    text: "Применить"; enabled: root.writable && root.data.valid;
+                    clicked => { root.finish(true); }
+                }
+                Button {
+                    min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+                    text: root.data.readonly ? "Закрыть" : "Отмена"; enabled: !root.busy;
+                    clicked => { root.finish(false); }
+                }
+            }
+        }
+    }
+}

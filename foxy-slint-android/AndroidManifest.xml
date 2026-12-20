@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Explicit manifest for cargo-apk2: declare the Android 14+ foreground service type.
+     The previously generated 0.1.0 APK had versionCode 16777472. Keep updates monotonic. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.foxyxplorer.slint.androidtest"
+    android:versionCode="16777480" android:versionName="0.1.0">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <application android:label="FoxyXplorer Slint A5.17" android:debuggable="true"
+        android:extractNativeLibs="true">
+        <activity android:name="org.foxyxplorer.slint.androidtest.FoxyActivity"
+            android:exported="true" android:launchMode="singleTask"
+            android:configChanges="orientation|keyboardHidden|screenSize">
+            <meta-data android:name="android.app.lib_name" android:value="foxy_slint_android" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <provider android:name="org.foxyxplorer.slint.androidtest.FoxyExportProvider"
+            android:authorities="org.foxyxplorer.slint.androidtest.exports"
+            android:exported="false" android:grantUriPermissions="true" />
+        <service android:name="org.foxyxplorer.slint.androidtest.FoxySyncForeground"
+            android:exported="false" android:enabled="true"
+            android:foregroundServiceType="connectedDevice" android:stopWithTask="true" />
+    </application>
+</manifest>

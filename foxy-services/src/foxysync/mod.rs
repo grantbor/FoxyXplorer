@@ -70,6 +70,18 @@ pub struct FileStamp {
     pub modified_ns: u128,
 }
 
+/// Optional adapter for a document-backed mirror such as Android SAF.
+/// The network worker serializes refresh and receive operations. Desktop
+/// peers keep using their ordinary filesystem directly.
+pub trait Storage: Send + Sync {
+    fn refresh(&self, channel: Channel) -> Result<(), String>;
+    /// Validate a receipt or identical local copy against public storage.
+    fn matches_public(&self, relative: &Path) -> Result<bool, String>;
+    /// Publish verified bytes before the local receipt/positive wire Ack.
+    /// When replacing, compare the public file against the existing mirror.
+    fn publish(&self, temp: &Path, relative: &Path, replace_owned: bool) -> Result<(), String>;
+}
+
 /// Reject traversal, absolute paths and empty file names BEFORE using paths
 /// provided over a network. This validation is required again at every write.
 pub fn safe_relative(path: &Path) -> bool {

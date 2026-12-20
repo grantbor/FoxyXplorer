@@ -77,12 +77,20 @@ pub struct DropService {
     start_gate: tokio::sync::Mutex<()>,
     directory: Arc<RwLock<PathBuf>>,
     locale: super::Locale,
+    publisher: Option<super::UploadPublisher>,
 }
 
 impl DropService {
     pub fn new(directory: PathBuf, locale: super::Locale) -> Self {
         Self { live: Mutex::new(None), start_gate: tokio::sync::Mutex::new(()),
-            directory: Arc::new(RwLock::new(directory)), locale }
+            directory: Arc::new(RwLock::new(directory)), locale, publisher: None }
+    }
+
+    /// For platforms where the public destination is not a filesystem path.
+    pub fn with_publisher(directory: PathBuf, locale: super::Locale, publisher: super::UploadPublisher) -> Self {
+        let mut service = Self::new(directory, locale);
+        service.publisher = Some(publisher);
+        service
     }
 
     pub fn set_directory(&self, directory: PathBuf) {
@@ -130,6 +138,7 @@ impl DropService {
             directory: Arc::clone(&self.directory),
             permits: Arc::new(Semaphore::new(2)),
             locale: self.locale,
+            publisher: self.publisher.clone(),
         });
         let locale = self.locale;
         let endpoint = format!("/upload/{run}");
@@ -212,6 +221,28 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         names
+    }
+
+    #[tokio::test]
+    async fn platform_publisher_controls_http_success() {
+        let stage = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let folder = destination.path().to_owned();
+        let service = DropService::with_publisher(stage.path().to_owned(), test_locale(),
+            Arc::new(move |path, name| {
+                if name == "fail.gpx" {
+                    return Err(std::io::Error::other("simulated storage failure"));
+                }
+                std::fs::copy(path, folder.join(name)).map(|_| ())
+            }));
+        let addr = service.start(Ipv4Addr::LOCALHOST, 0).await.unwrap();
+        let client = client();
+        assert_eq!(upload_file(&client, addr, "track.GPX", b"complete").await.0, 200);
+        assert_eq!(std::fs::read(destination.path().join("track.gpx")).unwrap(), b"complete");
+        assert_eq!(upload_file(&client, addr, "fail.gpx", b"rejected").await.0, 500);
+        assert_eq!(file_names(destination.path()), vec!["track.gpx".to_owned()]);
+        stop(&service, addr).await;
+        assert!(file_names(stage.path()).is_empty());
     }
 
     async fn wait_until(mut condition: impl FnMut() -> bool) {

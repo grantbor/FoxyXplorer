@@ -12,6 +12,12 @@ pub use upload::MAX_SIZE;
 
 use std::net::SocketAddr;
 
+/// Optional platform storage bridge. Called off the async executor only after
+/// the complete upload is synced to private staging. Success means committed.
+pub type UploadPublisher = std::sync::Arc<
+    dyn Fn(&std::path::Path, &str) -> std::io::Result<()> + Send + Sync,
+>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Stopped,

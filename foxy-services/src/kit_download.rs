@@ -20,8 +20,7 @@ pub struct Plan {
     entries: Vec<Entry>,
 }
 
-/// Select root entries only. Selected directories are recursive except
-/// 10-Tracks, a reserved local work directory, always empty on HTTPS.
+/// Desktop scopes and persisted indices. Keep them independent of mobile choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {
     Minimal,
@@ -44,6 +43,36 @@ impl Scope {
         if entry.directory && entry.path == Path::new("10-Tracks") { return true; }
         let last = if self == Self::Minimal { 4 } else { 8 };
         numbered_prefix(&entry.path).is_some_and(|n| (1..=last).contains(&n))
+    }
+}
+
+/// Mobile clients use their own scope; no desktop setting can select it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MobileScope {
+    Minimal,
+    Extended,
+}
+
+#[derive(Clone, Copy)]
+enum DownloadScope {
+    Desktop(Scope),
+    Mobile(MobileScope),
+}
+
+impl DownloadScope {
+    fn required(self) -> &'static [&'static str] {
+        if matches!(self, Self::Mobile(MobileScope::Minimal)) { &REQUIRED_FILES[..2] } else { &REQUIRED_FILES }
+    }
+
+    fn includes(self, entry: &Entry) -> bool {
+        match self {
+            Self::Desktop(scope) => scope.includes(entry),
+            Self::Mobile(scope) => {
+                if entry.directory && entry.path == Path::new("10-Tracks") { return true; }
+                let last = match scope { MobileScope::Minimal => 3, MobileScope::Extended => 7 };
+                numbered_prefix(&entry.path).is_some_and(|n| (1..=last).contains(&n))
+            }
+        }
     }
 }
 
@@ -81,7 +110,7 @@ pub struct ProgressSnapshot {
     pub bytes: u64,
     pub pending_directories: usize,
     pub cancelled: bool,
-    /// All three required root files have completed publication, including
+    /// All required root files for the selected scope have completed publication, including
     /// successful extraction of their ZIP contents. Not a map-decoder check.
     pub core_ready: bool,
 }
@@ -228,8 +257,10 @@ fn listing(html: &str, directory: &Url, root: &Url) -> Result<Vec<Entry>, Error>
     Ok(entries.into_values().collect())
 }
 
-fn has_required(entries: &[Entry]) -> bool {
-    REQUIRED_FILES.iter().all(|name| entries.iter().any(|e| !e.directory && e.path == Path::new(name)))
+#[cfg(test)]
+fn has_required(entries: &[Entry]) -> bool { has_required_for(entries, DownloadScope::Desktop(Scope::Full)) }
+fn has_required_for(entries: &[Entry], scope: DownloadScope) -> bool {
+    scope.required().iter().all(|name| entries.iter().any(|e| !e.directory && e.path == Path::new(name)))
 }
 
 async fn read_listing(client: &Client, url: &Url, root: &Url) -> Result<Vec<Entry>, Error> {
@@ -255,6 +286,15 @@ pub async fn check(input: String) -> Result<Plan, Error> {
 /// The same preflight with an explicit cancellation token for a desktop task.
 /// No directory is created and no recursive download starts here.
 pub async fn check_cancellable(input: String, progress: Progress) -> Result<Plan, Error> {
+    check_with_scope(input, DownloadScope::Desktop(Scope::Full), progress).await
+}
+
+/// Validate the selected mobile scope without downloading its files.
+pub async fn check_mobile(input: String, scope: MobileScope, progress: Progress) -> Result<Plan, Error> {
+    check_with_scope(input, DownloadScope::Mobile(scope), progress).await
+}
+
+async fn check_with_scope(input: String, scope: DownloadScope, progress: Progress) -> Result<Plan, Error> {
     progress.check_cancelled()?;
     let (root, name) = normalize(&input)?;
     let client = client()?;
@@ -264,7 +304,7 @@ pub async fn check_cancellable(input: String, progress: Progress) -> Result<Plan
         result = read_listing(&client, &root, &root) => result?,
     };
     progress.check_cancelled()?;
-    if !has_required(&entries) { return Err(Error::NotFound); }
+    if !has_required_for(&entries, scope) { return Err(Error::NotFound); }
     Ok(Plan { root, name, entries })
 }
 
@@ -462,7 +502,7 @@ fn publish_file(staging: &Path, destination: &Path, archive: &Path) -> Result<()
     Ok(())
 }
 
-async fn transfer(plan: Plan, parent: &Path, destination: &Path, progress: &Progress) -> Result<(), Error> {
+async fn transfer(plan: Plan, parent: &Path, destination: &Path, progress: &Progress, scope: DownloadScope) -> Result<(), Error> {
     let client = client()?;
     let mut queue: VecDeque<Entry> = ordered(plan.entries).into();
     progress.update(|p| {
@@ -540,7 +580,7 @@ async fn transfer(plan: Plan, parent: &Path, destination: &Path, progress: &Prog
         }
         progress.update(|p| {
             p.completed += 1;
-            p.core_ready = published_required.iter().all(|ready| *ready);
+            p.core_ready = published_required[..scope.required().len()].iter().all(|ready| *ready);
         });
     }
     // A server listing may omit the empty folder. Ensure a complete kit is
@@ -556,11 +596,19 @@ pub async fn download(plan: Plan, parent: PathBuf, progress: Progress) -> Result
     download_scoped(plan, parent, Scope::Full, progress).await
 }
 
-pub async fn download_scoped(mut plan: Plan, parent: PathBuf, scope: Scope, progress: Progress) -> Result<PathBuf, Error> {
+pub async fn download_scoped(plan: Plan, parent: PathBuf, scope: Scope, progress: Progress) -> Result<PathBuf, Error> {
+    download_with_scope(plan, parent, DownloadScope::Desktop(scope), progress).await
+}
+
+pub async fn download_mobile(plan: Plan, parent: PathBuf, scope: MobileScope, progress: Progress) -> Result<PathBuf, Error> {
+    download_with_scope(plan, parent, DownloadScope::Mobile(scope), progress).await
+}
+
+async fn download_with_scope(mut plan: Plan, parent: PathBuf, scope: DownloadScope, progress: Progress) -> Result<PathBuf, Error> {
     progress.update(|p| *p = ProgressSnapshot { cancelled: p.cancelled, ..Default::default() });
     progress.check_cancelled()?;
     plan.entries.retain(|entry| scope.includes(entry));
-    if !has_required(&plan.entries) { return Err(Error::NotFound); }
+    if !has_required_for(&plan.entries, scope) { return Err(Error::NotFound); }
     let destination = parent.join(&plan.name);
     // Reserve the kit name immediately, without merging an existing kit.
     match std::fs::create_dir(&destination) {
@@ -568,7 +616,7 @@ pub async fn download_scoped(mut plan: Plan, parent: PathBuf, scope: Scope, prog
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(Error::AlreadyExists),
         Err(e) => return Err(fail(e)),
     }
-    match transfer(plan, &parent, &destination, &progress).await {
+    match transfer(plan, &parent, &destination, &progress, scope).await {
         Ok(()) => Ok(destination),
         // The kit is already usable by other applications. Never roll it back.
         Err(e) => Err(Error::Partial { path: destination, cause: Box::new(e) }),
@@ -578,6 +626,25 @@ pub async fn download_scoped(mut plan: Plan, parent: PathBuf, scope: Scope, prog
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mobile_scopes_exclude_unrequested_entries_and_allow_mapless_minimum() {
+        let (root, _) = normalize("test").unwrap();
+        let html = "<a href='1-Readme.txt'>1</a><a href='2-Coordinates.txt'>2</a><a href='3-Points.zip'>3</a><a href='4-Garmin.zip'>4</a><a href='5-Ozi/'>5</a><a href='6-Ozi/'>6</a><a href='7-Ozi/'>7</a><a href='8-Android/'>8</a><a href='9-Print/'>9</a><a href='10-Tracks/'>10</a><a href='README'>R</a>";
+        let entries = listing(html, &root, &root).unwrap();
+        for (scope, last) in [(MobileScope::Minimal, 3), (MobileScope::Extended, 7)] {
+            let scope = DownloadScope::Mobile(scope);
+            let selected: Vec<_> = entries.iter().filter(|e| scope.includes(e)).cloned().collect();
+            assert!(has_required_for(&selected, scope));
+            assert_eq!(selected.len(), last + 1);
+            assert!(selected.iter().all(|e| e.path == Path::new("10-Tracks") ||
+                numbered_prefix(&e.path).is_some_and(|n| n <= last as u64)));
+        }
+        let no_garmin: Vec<_> = entries.into_iter().filter(|e| e.path != Path::new("4-Garmin.zip")).collect();
+        assert!(has_required_for(&no_garmin, DownloadScope::Mobile(MobileScope::Minimal)));
+        assert!(!has_required_for(&no_garmin, DownloadScope::Desktop(Scope::Full)));
+        assert!(!has_required_for(&no_garmin, DownloadScope::Mobile(MobileScope::Extended)));
+    }
+
     #[test]
     fn progress_counts_completed_files_not_bytes() {
         let progress = Progress::default();
@@ -1018,6 +1085,8 @@ mod tests {
             assert_eq!(Scope::from_index(scope.index()), Some(scope));
         }
         assert_eq!(Scope::from_index(-1), None);
+        assert_eq!(Scope::from_index(3), None);
+        assert_eq!(Scope::from_index(4), None);
         assert_eq!(Scope::default(), Scope::Full);
     }
 
