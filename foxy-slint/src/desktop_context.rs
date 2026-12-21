@@ -93,7 +93,7 @@ impl Menu {
         menu.add_waypoint(en,false);
         menu.properties(en);
         if t.area.is_none() {
-            menu.add(Command::TrackList,en,"TrackList","TrackList",true);
+            menu.add(Command::TrackList,en,"TrackList","Список точек",true);
             menu.add(Command::Clean,en,
                 if expert { "Inspect track" } else { "Clean" },
                 if expert { "Инспекция трека" } else { "Очистить" },removable || expert);

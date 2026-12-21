@@ -133,15 +133,26 @@ impl Lists {
             ui.set_object_menu(0);
         }
         if ui.get_object_menu() == 1 {
-            let processing = data.processing_ids(&self.context).is_ok();
-            ui.set_context_simplify(processing);
-            ui.set_context_cleanup(processing && self.context.len() == 1);
+            self.publish_context(ui, data);
         }
         self.publish_tracks(ui, data);
         self.publish_points(ui, data);
     }
 
     pub fn context(&self) -> &[ObjectId] { &self.context }
+
+    fn publish_context(&self, ui: &AndroidWindow, data: &Dataset) {
+        let processing = data.processing_ids(&self.context).is_ok();
+        let single = match self.context.as_slice() { [ObjectId::Track(id)] => Some(*id), _ => None };
+        ui.set_context_simplify(processing);
+        ui.set_context_cleanup(processing && single.is_some());
+        ui.set_context_tracklist(single.is_some_and(|id| data.tracklist_source(id).is_ok()));
+        ui.set_context_merge(processing && self.context.len() > 1);
+        ui.set_context_split(processing && single.is_some_and(|id|
+            data.editable_line(id).is_ok_and(|t| t.segments.len() > 1)));
+        ui.set_context_convert(single.is_some_and(|id| data.convertible_area(id)));
+        ui.set_context_geometry(single.is_some_and(|id| data.geometry_source(id).is_ok()));
+    }
 
     fn gesture(&mut self, ui: &AndroidWindow, data: &Dataset, tracks: bool, key: &str,
         long: bool, x: f32, y: f32) {
@@ -177,9 +188,7 @@ impl Lists {
             ui.set_export_formats(Rc::new(VecModel::from(formats)).into());
             ui.set_context_count(self.context.len() as i32);
             ui.set_context_has_tracks(tracks > 0);
-            let processing = data.processing_ids(&self.context).is_ok();
-            ui.set_context_simplify(processing);
-            ui.set_context_cleanup(processing && tracks == 1);
+            self.publish_context(ui, data);
             ui.set_context_x(x);
             ui.set_context_y(y);
             ui.set_object_menu(1);

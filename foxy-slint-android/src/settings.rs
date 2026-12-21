@@ -13,6 +13,29 @@ pub struct DocumentRef {
     pub name: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+impl ThemeMode {
+    pub fn from_index(index: i32) -> Option<Self> {
+        match index { 0 => Some(Self::Dark), 1 => Some(Self::Light), 2 => Some(Self::System), _ => None }
+    }
+
+    pub fn index(self) -> i32 {
+        match self { Self::Dark => 0, Self::Light => 1, Self::System => 2 }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Dark => "dark", Self::Light => "light", Self::System => "system" }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -20,11 +43,12 @@ pub struct Settings {
     pub img: Option<DocumentRef>,
     // Store tenths of a metre, like the desktop slider.
     pub simplify_tenths: u32,
+    pub theme: ThemeMode,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { root: None, img: None,
+        Self { root: None, img: None, theme: ThemeMode::default(),
             simplify_tenths: (foxy_core::domain::simplify::DEFAULT_TOLERANCE_M * 10.0).round() as u32 }
     }
 }

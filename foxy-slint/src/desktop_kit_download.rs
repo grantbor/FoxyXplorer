@@ -609,7 +609,7 @@ impl DownloadDisplay {
                         Ok(job) => {
                             let grid = grid.take();
                             self.stage = Stage::FtpChecking(job, kit.clone(), profile, grid);
-                            ui.set_kit_download_message(tr(english, "Checking the FTP folder and reference grid…", "Проверка папки FTP и опорной сетки…").into());
+                            ui.set_kit_download_message(tr(english, "Checking the FTP folder and reference grid…", "Проверка папки FTP и сетки привязки…").into());
                         }
                         Err(_) => self.ftp_result(ui, StoreError::Worker.text(english).into()),
                     },
@@ -690,13 +690,13 @@ fn ftp_offer_text(english: bool, result: &Result<Option<KitManifest>, String>, l
     };
     let counts = manifest.counts();
     let reason = match offer_kind(counts, manifest.compare_grid(local)) {
-        Offer::Different => tr(english, "The remote reference grid is different or cannot be verified. Retrieval is blocked.", "Опорная сетка на FTP отличается или не проверена. Скачивание заблокировано."),
+        Offer::Different => tr(english, "The remote reference grid is different or cannot be verified. Retrieval is blocked.", "Сетка привязки на FTP отличается или не проверена. Скачивание заблокировано."),
         Offer::Empty => tr(english, "No PLT or WPT files are available.", "Файлов PLT или WPT нет."),
-        Offer::Matches => tr(english, "The reference grids match. Retrieve the tracks and waypoints?", "Опорные сетки совпадают. Скачать треки и точки?"),
-        Offer::MissingGrid => tr(english, "WARNING: No reference grid on FTP. Only retrieve files if you have verified that the remote folder belongs to this kit.", "ВНИМАНИЕ: На FTP нет опорной сетки. Скачивайте файлы только после проверки, что удалённая папка соответствует этому комплекту."),
+        Offer::Matches => tr(english, "The reference grids match. Retrieve the tracks and waypoints?", "Сетки привязки совпадают. Скачать треки и точки?"),
+        Offer::MissingGrid => tr(english, "WARNING: No reference grid on FTP. Only retrieve files if you have verified that the remote folder belongs to this kit.", "ВНИМАНИЕ: На FTP нет сетки привязки. Скачивайте файлы только после проверки, что удалённая папка соответствует этому комплекту."),
     };
     let local_note = if local.is_none() {
-        tr(english, "\nNo usable local reference grid was found in 3-Points.zip.", "\nВ 3-Points.zip не найдена пригодная локальная опорная сетка.")
+        tr(english, "\nNo usable local reference grid was found in 3-Points.zip.", "\nВ 3-Points.zip не найдена пригодная локальная сетка привязки.")
     } else { "" };
     format!("{}: {}\n{}: {}\n\n{reason}{local_note}", tr(english, "Track files (PLT)", "Файлы треков (PLT)"), counts.0,
         tr(english, "Waypoint files (WPT)", "Файлы точек (WPT)"), counts.1)

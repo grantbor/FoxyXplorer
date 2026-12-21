@@ -695,6 +695,17 @@ impl KitManifest {
         (self.files.iter().filter(|n| extension(n, "plt")).count(),
          self.files.iter().filter(|n| extension(n, "wpt")).count())
     }
+    /// Filename comparison only, not a byte/content comparison. Case-fold
+    /// conservatively for mobile SAF and case-insensitive local filesystems.
+    fn missing_names(&self, existing: &[String]) -> Vec<String> {
+        let existing: std::collections::HashSet<_> = existing.iter().map(|name| name.to_lowercase()).collect();
+        self.files.iter().filter(|name| !existing.contains(&name.to_lowercase())).cloned().collect()
+    }
+    pub fn missing_counts(&self, existing: &[String]) -> (usize, usize) {
+        let names = self.missing_names(existing);
+        (names.iter().filter(|n| extension(n, "plt")).count(),
+         names.iter().filter(|n| extension(n, "wpt")).count())
+    }
     pub fn compare_grid(&self, local: Option<&grid::Grid>) -> GridMatch {
         if self.grids.is_empty() { return GridMatch::Missing; }
         let Some(local) = local else { return GridMatch::Different; };
@@ -818,7 +829,15 @@ fn persist_imports(staged: Vec<(String, tempfile::NamedTempFile)>, directory: &P
 }
 
 pub fn fetch_kit(profile: Profile, manifest: KitManifest, kit: PathBuf, job: Job) -> KitRead<Vec<PathBuf>> {
-    job.set_total(manifest.files.len());
+    fetch_kit_missing(profile, manifest, kit, job, &[])
+}
+
+/// Retain the full manifest for both revalidation checks, even when only
+/// a subset of its PLT/WPT names is requested.
+pub fn fetch_kit_missing(profile: Profile, manifest: KitManifest, kit: PathBuf, job: Job,
+    existing: &[String]) -> KitRead<Vec<PathBuf>> {
+    let names = manifest.missing_names(existing);
+    job.set_total(names.len());
     KitRead::start(profile, job, move |profile, job| {
         job.log(job.text("kit_ftp_fetching"));
         let Some(mut ftp) = enter_kit(profile, &manifest.folder, job)? else {
@@ -836,7 +855,7 @@ pub fn fetch_kit(profile: Profile, manifest: KitManifest, kit: PathBuf, job: Job
         }
         let mut staged = Vec::new();
         let mut total = 0u64;
-        for name in &manifest.files {
+        for name in &names {
             job.check()?;
             let mut file = tempfile::NamedTempFile::new_in(&directory).map_err(|e| FtpError::permanent(e.to_string()))?;
             total += ftp.receive(&format!("RETR {name}"), file.as_file_mut(), GEODATA_LIMIT.min(BATCH_LIMIT - total))?;
@@ -929,6 +948,20 @@ mod tests {
     use super::*;
 
     fn test_translate(key: &'static str) -> &'static str { key }
+
+    #[test]
+    fn missing_names_compare_case_insensitively_without_changing_manifest() {
+        let manifest = KitManifest {
+            folder: "Kit".into(),
+            files: vec!["Lisa.PLT".into(), "Waypoints.wpt".into(), "Veter.plt".into()],
+            grids: Vec::new(),
+        };
+        let existing = vec!["lisa.plt".into(), "WAYPOINTS.WPT".into(), "Unrelated.plt".into()];
+        assert_eq!(manifest.missing_counts(&existing), (1, 0));
+        assert_eq!(manifest.missing_names(&existing), vec!["Veter.plt".to_owned()]);
+        assert_eq!(manifest.counts(), (2, 1));
+        assert_eq!(manifest.missing_counts(&[]), (2, 1));
+    }
 
     #[test]
     fn translation_is_owned_by_each_job_and_validation_is_explicit() {

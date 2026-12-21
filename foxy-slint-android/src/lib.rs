@@ -34,11 +34,15 @@ mod img_view;
 mod kit;
 mod mobile;
 mod mobile_export;
+mod mobile_upload;
 mod mobile_foxydrop;
 mod mobile_foxysync;
 mod mobile_lists;
 mod mobile_properties;
 mod mobile_cleanup;
+mod mobile_drawing;
+mod mobile_geometry_edit;
+mod mobile_gestures;
 #[allow(dead_code)]
 #[path = "../../foxy-slint/src/desktop_cleanup.rs"]
 mod desktop_cleanup;
@@ -47,12 +51,13 @@ mod settings;
 use map::{Camera, Viewport};
 use mobile::{Action, Mobile};
 use mobile_lists::ListAction;
+use mobile_gestures::{MapGestureGate, MapEdit};
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 // These adapters only use the generated image/label rows and the raster
@@ -67,7 +72,8 @@ const START_ZOOM: f64 = 13.0;
 
 slint::slint! {
     #[edition = "1.19"]
-    import { Button, ScrollView, ListView, LineEdit, ComboBox, Slider } from "std-widgets.slint";
+    import { Button, ScrollView, ListView, LineEdit, ComboBox, Slider, Palette } from "std-widgets.slint";
+    import { MobileTheme } from "ui/theme.slint";
     import { MobilePropertyForm, MobilePropertyState, MobileSwatch } from "ui/properties.slint";
     export { MobilePropertyState, MobileSwatch }
 
@@ -83,6 +89,38 @@ slint::slint! {
 
     export struct GeoLabel {
         anchor-x: float, anchor-y: float, name: string, background: color, foreground: color,
+    }
+
+    component MapWaypointLabel inherits Rectangle {
+        in property <GeoLabel> waypoint;
+        x: root.waypoint.anchor-x * 1px; y: root.waypoint.anchor-y * 1px;
+        width: 0px; height: 0px;
+        Rectangle {
+            x: -5px; y: -5px; width: 10px; height: 10px;
+            border-radius: 5px; border-width: 1px; border-color: #333;
+            background: root.waypoint.background;
+        }
+        if root.waypoint.name != "" : Rectangle {
+            x: -0.5px; y: -16px; height: 11px; width: 1px; background: #555;
+        }
+        if root.waypoint.name != "" : Rectangle {
+            y: -40px; x: -self.width / 2;
+            width: max(40px, min(240px, geo-text.preferred-width + 16px));
+            height: 24px;
+            border-radius: 3px; border-color: #555; border-width: 1px;
+            background: root.waypoint.background;
+            geo-text := Text {
+                x: 8px; width: parent.width - 16px; height: parent.height;
+                text: root.waypoint.name; font-size: 13px; overflow: elide;
+                color: root.waypoint.foreground; horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+    }
+
+    export struct DrawMarker { x: float, y: float }
+    export struct EditMarker { x: float, y: float, kind: int }
+    export struct DrawLabel {
+        left: float, top: float, label-width: float, label-height: float, text: string, total: bool,
     }
 
     export struct GeoListRow {
@@ -144,13 +182,13 @@ slint::slint! {
         in property <bool> active;
         callback clicked();
         border-radius: 4px; border-width: 1px;
-        border-color: root.active ? #91b9ff : #59616a;
-        background: root.active ? #315587 : touch.pressed ? #737d89 : #454b53;
+        border-color: root.active ? MobileTheme.active-border : MobileTheme.border;
+        background: root.active ? MobileTheme.selected : touch.pressed ? MobileTheme.pressed : MobileTheme.control;
         accessible-role: button;
         accessible-label: root.label;
         accessible-action-default => { root.clicked(); }
         Text {
-            text: root.label; color: white; font-size: 13px;
+            text: root.label; color: MobileTheme.ink; font-size: 13px;
             horizontal-alignment: center; vertical-alignment: center; overflow: elide;
         }
         touch := TouchArea { clicked => { root.clicked(); } }
@@ -165,16 +203,16 @@ slint::slint! {
         width: 40px; height: 40px;
         border-radius: 5px;
         border-width: 1px;
-        border-color: root.active ? #91b9ff : #59616a;
-        background: !root.enabled ? #35393f : root.active ? #315587 : touch.pressed ? #737d89 : #454b53;
+        border-color: root.active ? MobileTheme.active-border : MobileTheme.border;
+        background: !root.enabled ? MobileTheme.disabled : root.active ? MobileTheme.selected : touch.pressed ? MobileTheme.pressed : MobileTheme.control;
         accessible-role: button;
         accessible-label: root.label;
         accessible-enabled: root.enabled;
         accessible-action-default => { if (root.enabled) { root.clicked(); } }
         Image {
             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            width: 21px; height: 21px; source: root.glyph;
-            colorize: root.enabled ? #ffffff : #9ca2aa;
+            width: max(0px, min(21px, min(parent.width, parent.height) - 4px)); height: self.width; source: root.glyph;
+            colorize: root.enabled ? MobileTheme.ink : MobileTheme.disabled-ink;
         }
         touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
     }
@@ -241,8 +279,8 @@ slint::slint! {
         out property <length> caption-width: min(root.expanded ? (root.width < 300px ? 92px : 120px) :
             max(0px, root.width - 4px), max(52px, root.count-width + 34px));
         height: 42px;
-        background: title-touch.pressed || root.expanded ? #535b65 : #41464f;
-        border-color: #59616a; border-width: 1px;
+        background: title-touch.pressed || root.expanded ? MobileTheme.header-active : MobileTheme.header;
+        border-color: MobileTheme.border; border-width: 1px;
         accessible-role: button;
         accessible-label: root.label + " (" + root.count + ")";
         accessible-checkable: true;
@@ -250,13 +288,13 @@ slint::slint! {
         accessible-action-default => { root.toggle(); }
         Image {
             x: 8px; y: (parent.height - 20px) / 2; width: 20px; height: 20px;
-            source: root.glyph; colorize: root.expanded ? #b5d3ff : #ffffff;
+            source: root.glyph; colorize: root.expanded ? MobileTheme.active-ink : MobileTheme.ink;
         }
         count-text := Text {
             x: 31px; width: max(0px, root.caption-width - 31px); height: parent.height;
             text: "(" + root.count + ")";
             font-size: root.expanded && root.width < 300px && root.count > 999 ? 12px : 15px;
-            color: white;
+            color: MobileTheme.ink;
             vertical-alignment: center; overflow: elide;
         }
         title-touch := HeaderGesture {
@@ -277,8 +315,8 @@ slint::slint! {
         width: 34px; height: 34px;
         border-radius: 5px;
         border-width: 1px;
-        border-color: root.active ? #91b9ff : #59616a;
-        background: !root.enabled ? #35393f : root.active ? #315587 : touch.pressed ? #737d89 : #454b53;
+        border-color: root.active ? MobileTheme.active-border : MobileTheme.border;
+        background: !root.enabled ? MobileTheme.disabled : root.active ? MobileTheme.selected : touch.pressed ? MobileTheme.pressed : MobileTheme.control;
         accessible-role: button;
         accessible-label: root.label;
         accessible-enabled: root.enabled;
@@ -286,7 +324,7 @@ slint::slint! {
         Image {
             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
             width: 20px; height: 20px; source: root.glyph;
-            colorize: root.enabled ? #ffffff : #9ca2aa;
+            colorize: root.enabled ? MobileTheme.ink : MobileTheme.disabled-ink;
         }
         touch := HeaderGesture {
             activate => { if (root.enabled) { root.clicked(); } }
@@ -347,7 +385,7 @@ slint::slint! {
         property <length> row-height: root.tracks ? 48px : 60px;
         property <length> group-side: root.width < 300px ? 28px : 34px;
         height: 42px + (root.expanded ? root.body-height : 0px);
-        background: #282b30;
+        background: MobileTheme.surface;
         clip: true;
         changed grouping => { rows.content-y = 0px; }
         changed query => { rows.content-y = 0px; }
@@ -405,7 +443,7 @@ slint::slint! {
             changed content-y => { root.dismiss-context(); }
             for item in root.items : Rectangle {
                 height: root.row-height;
-                background: item.folder ? #383e45 : item.selected ? #315587 : #282b30;
+                background: item.folder ? MobileTheme.folder : item.selected ? MobileTheme.selected : MobileTheme.surface;
                 accessible-role: list-item;
                 ListIcon {
                     x: item.folder || root.grouping == 0 ? 4px : 17px;
@@ -422,11 +460,11 @@ slint::slint! {
                     Image {
                         x: 1px; y: (parent.height - 16px) / 2; width: 16px; height: 16px;
                         source: item.expanded ? @image-url("../foxy-slint/ui/icons/chevron-down.svg") : @image-url("../foxy-slint/ui/icons/chevron-right.svg");
-                        colorize: white;
+                        colorize: MobileTheme.ink;
                     }
                     Text {
                         x: 23px; width: parent.width - 23px; height: parent.height;
-                        text: item.name; font-size: 15px; font-weight: 600; color: white;
+                        text: item.name; font-size: 15px; font-weight: 600; color: MobileTheme.ink;
                         vertical-alignment: center; overflow: elide;
                     }
                     accessible-role: button;
@@ -441,7 +479,7 @@ slint::slint! {
                     width: max(0px,parent.width - self.x - 12px); height: parent.height;
                     Rectangle {
                         x: 0px; y: 9px; width: 12px; height: 12px;
-                        border-width: 1px; border-color: #777777;
+                        border-width: 1px; border-color: MobileTheme.marker-border;
                         border-radius: root.tracks ? 2px : 6px;
                         background: item.marker;
                         opacity: item.shown ? 1 : 0.45;
@@ -449,16 +487,16 @@ slint::slint! {
                     Text {
                         x: 18px; y: 3px; width: max(0px,parent.width - 18px); height: 24px;
                         text: item.name; font-size: 15px;
-                        color: item.shown ? #ffffff : #b4b8bf;
+                        color: item.shown ? MobileTheme.ink : MobileTheme.hidden-ink;
                         vertical-alignment: center; overflow: elide;
                     }
                     Text {
                         x: 18px; y: 25px; width: max(0px,parent.width - 18px); height: 17px;
-                        text: item.detail; font-size: 12px; color: #bfc6ce; overflow: elide;
+                        text: item.detail; font-size: 12px; color: MobileTheme.secondary; overflow: elide;
                     }
                     if !root.tracks : Text {
                         x: 18px; y: 41px; width: max(0px,parent.width - 18px); height: 17px;
-                        text: item.metric; font-size: 12px; color: #bfc6ce; overflow: elide;
+                        text: item.metric; font-size: 12px; color: MobileTheme.secondary; overflow: elide;
                     }
                     accessible-role: button;
                     accessible-label: item.name;
@@ -475,7 +513,7 @@ slint::slint! {
                         hold(x,y) => { root.row-gesture(item.key,true,x,y); }
                     }
                 }
-                Rectangle { x: 4px; y: parent.height - 1px; width: parent.width - 12px; height: 1px; background: #3b4148; }
+                Rectangle { x: 4px; y: parent.height - 1px; width: parent.width - 12px; height: 1px; background: MobileTheme.row-divider; }
             }
         }
         // Mobile scrolling is by swiping the list. Keep a separate, always
@@ -490,19 +528,19 @@ slint::slint! {
             visible: root.expanded && self.limit > 0px && self.height > 0px;
             Rectangle {
                 x: 2px; width: 6px; height: parent.height;
-                border-radius: 3px; background: #41474f;
+                border-radius: 3px; background: MobileTheme.scroll-track;
             }
             Rectangle {
                 x: 2px; width: 6px; height: parent.thumb-size;
                 y: parent.limit > 0px ? (parent.height - self.height) *
                     (max(0px,min(-rows.content-y,parent.limit)) / parent.limit) : 0px;
-                border-radius: 3px; background: #a4afbd;
+                border-radius: 3px; background: MobileTheme.scroll-thumb;
             }
         }
         if root.expanded && root.items.length == 0 : Text {
             x: 8px; y: 42px; width: root.width - 16px; height: root.body-height;
             text: root.query != "" ? "Ничего не найдено" : root.tracks ? "Нет треков" : "Нет точек";
-            font-size: 13px; color: #bfc6ce; vertical-alignment: center; horizontal-alignment: center;
+            font-size: 13px; color: MobileTheme.secondary; vertical-alignment: center; horizontal-alignment: center;
         }
     }
 
@@ -549,7 +587,7 @@ slint::slint! {
             mouse-drag-pan-enabled: true;
             for item[index] in root.items : Rectangle {
                 height: root.row-height;
-                background: root.active-index == index ? #4955b8 : row-touch.pressed ? #454b53 : #282b30;
+                background: root.active-index == index ? MobileTheme.map-selected : row-touch.pressed ? MobileTheme.control : MobileTheme.surface;
                 accessible-role: button;
                 accessible-label: item.name;
                 accessible-checkable: true;
@@ -561,11 +599,11 @@ slint::slint! {
                     source: item.kind == 1 ? @image-url("../foxy-slint/ui/icons/package.svg") :
                             item.kind == 0 ? @image-url("../foxy-slint/ui/icons/folder-kanban.svg") :
                             @image-url("../foxy-slint/ui/icons/globe.svg");
-                    colorize: white;
+                    colorize: MobileTheme.ink;
                 }
                 Text {
                     x: 44px; y: 0px; width: max(0px,parent.width - 50px); height: parent.height;
-                    text: item.name; font-size: 15px; color: white; vertical-alignment: center; overflow: elide;
+                    text: item.name; font-size: 15px; color: MobileTheme.ink; vertical-alignment: center; overflow: elide;
                 }
                 row-touch := TouchArea { enabled: root.enabled; clicked => { root.select-map(index); } }
             }
@@ -579,19 +617,21 @@ slint::slint! {
                 self.height * min(1,self.height / max(1px,self.content-size)));
             visible: root.expanded && self.limit > 0px && self.height > 0px;
             Rectangle {
-                x: 2px; width: 6px; height: parent.height; border-radius: 3px; background: #41474f;
+                x: 2px; width: 6px; height: parent.height; border-radius: 3px; background: MobileTheme.scroll-track;
             }
             Rectangle {
                 x: 2px; width: 6px; height: parent.thumb-size;
                 y: parent.limit > 0px ? (parent.height - self.height) *
                     (max(0px,min(-rows.content-y,parent.limit)) / parent.limit) : 0px;
-                border-radius: 3px; background: #a4afbd;
+                border-radius: 3px; background: MobileTheme.scroll-thumb;
             }
         }
     }
 
     component ToolbarButton inherits Rectangle {
         in property <bool> running: false;
+        in property <bool> selected: false;
+        in property <bool> overlay: false;
         in property <image> glyph;
         in property <string> label;
         in property <bool> enabled: true;
@@ -599,8 +639,10 @@ slint::slint! {
         width: 36px; height: 36px;
         border-radius: 5px;
         border-width: 1px;
-        border-color: #454b53;
-        background: !root.enabled ? #2b2e33 : touch.pressed ? #515b68 : root.running ? #24754f : #343940;
+        border-color: root.selected ? MobileTheme.active-border : MobileTheme.control;
+        background: !root.enabled ? MobileTheme.toolbar-disabled : touch.pressed ? MobileTheme.toolbar-pressed :
+            root.running ? MobileTheme.running : root.selected ? MobileTheme.selected :
+            root.overlay ? MobileTheme.notice : MobileTheme.toolbar-button;
         accessible-role: button;
         accessible-label: root.label;
         accessible-enabled: root.enabled;
@@ -608,7 +650,7 @@ slint::slint! {
         Image {
             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
             width: 20px; height: 20px;
-            source: root.glyph; colorize: root.enabled ? #ffffff : #777e88;
+            source: root.glyph; colorize: root.enabled ? MobileTheme.ink : MobileTheme.toolbar-disabled-ink;
         }
         touch := TouchArea {
             enabled: root.enabled;
@@ -616,8 +658,41 @@ slint::slint! {
         }
     }
 
+    component ServiceBadge inherits Rectangle {
+        in property <image> glyph;
+        in property <string> label;
+        in property <bool> enabled: true;
+        callback clicked();
+        width: 40px; height: 40px;
+        border-radius: 20px;
+        border-width: 1px;
+        border-color: MobileTheme.success;
+        background: touch.pressed ? MobileTheme.pressed : MobileTheme.dark ? #222222b3 : #f9fafbc4;
+        accessible-role: button;
+        accessible-label: root.label;
+        accessible-enabled: root.enabled;
+        accessible-action-default => { if (root.enabled) { root.clicked(); } }
+        Image {
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            width: 22px; height: 22px;
+            source: root.glyph; colorize: MobileTheme.success;
+        }
+        touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    }
+
     export component AndroidWindow inherits Window {
-        title: "FoxyXplorer - Android A5.13";
+        title: "FoxyXplorer - Android A5.25";
+        background: MobileTheme.surface;
+        in property <bool> dark-mode: true;
+        in-out property <int> theme-mode;
+        init => {
+            MobileTheme.dark = root.dark-mode;
+            Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light;
+        }
+        changed dark-mode => {
+            MobileTheme.dark = root.dark-mode;
+            Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light;
+        }
         in property <bool> img-active;
         in property <bool> img-busy;
         in property <bool> download-active;
@@ -632,6 +707,7 @@ slint::slint! {
         in property <[TileView]> geo-tiles;
         in property <[TileView]> geo-markers;
         in property <[GeoLabel]> geo-labels;
+        in property <[GeoLabel]> draft-waypoint-labels;
         in property <[GeoListRow]> track-rows;
         in property <[GeoListRow]> point-rows;
         in property <int> track-count;
@@ -640,6 +716,15 @@ slint::slint! {
         in property <bool> context-has-tracks;
         in property <bool> context-simplify;
         in property <bool> context-cleanup;
+        in property <bool> context-tracklist;
+        in property <bool> context-merge;
+        in property <bool> context-split;
+        in property <bool> context-convert;
+        in property <bool> context-geometry;
+        in property <bool> review-cleanup;
+        in property <bool> review-writable;
+        in property <bool> review-can-split;
+        in property <bool> review-can-stitch;
         in-out property <float> simplify-tenths: 22;
         in property <[ReviewRow]> review-rows;
         in property <string> review-name;
@@ -680,6 +765,20 @@ slint::slint! {
         changed prop-open => { self.object-menu = 0; }
         in property <float> context-x;
         in property <float> context-y;
+        in property <bool> upload-open;
+        // 0 draft, 1 local preparation, 2 ready to send, 3 transferring, 4 result.
+        in property <int> upload-phase;
+        in-out property <string> upload-folder;
+        in-out property <string> upload-wpt;
+        in property <bool> upload-has-points;
+        in property <string> upload-summary;
+        in property <string> upload-status;
+        in property <string> upload-log;
+        in property <string> upload-error;
+        in property <float> upload-percent;
+        in property <bool> upload-remaining;
+        in property <bool> upload-cancelling;
+        changed upload-open => { self.object-menu = 0; }
         in property <[ExportFormatView]> export-formats;
         // 0 closed, 1 icon strip, 2 export, 3 coordinate formats.
         in-out property <int> object-menu;
@@ -689,6 +788,36 @@ slint::slint! {
         changed sync-open => { self.object-menu = 0; }
         changed drop-open => { self.object-menu = 0; }
         changed img-busy => { if (self.img-busy) { self.object-menu = 0; } }
+        property <bool> main-menu-open;
+        in-out property <bool> tools-open;
+        // Keep the tool selection independent of the expanded/collapsed
+        // tool palette. 0 pan, 1 track, 2 polygon, 3 circle, 4 geometry edit, 5 waypoint.
+        in property <int> active-tool: 0;
+        in property <int> draw-count;
+        in property <bool> draw-can-finish;
+        in property <string> draw-line;
+        in property <string> draw-fill;
+        in property <color> draw-color;
+        in property <color> draw-fill-color;
+        in property <[DrawMarker]> draw-markers;
+        in property <[DrawLabel]> draw-labels;
+        in property <bool> edit-active;
+        in property <bool> edit-can-undo;
+        in property <bool> edit-can-delete;
+        in property <bool> edit-dragging;
+        in property <string> edit-line;
+        in property <string> edit-fill;
+        in property <color> edit-color;
+        in property <color> edit-fill-color;
+        in property <[EditMarker]> edit-markers;
+        in property <[DrawLabel]> edit-labels;
+        property <bool> map-chrome-visible: !root.settings-open && !root.drop-open &&
+            !root.sync-open && !root.prop-open && !root.upload-open && root.point-dialog == 0;
+        in property <bool> grid-available;
+        in property <bool> wiki-available;
+        property <bool> show-grid: true;
+        property <bool> show-grid-labels: true;
+        property <bool> show-wiki: true;
         in property <bool> tracks-all-visible;
         in property <bool> tracks-any-visible;
         in property <bool> points-all-visible;
@@ -712,6 +841,14 @@ slint::slint! {
         in property <[MapChoice]> map-rows;
         in-out property <int> map-index;
         in property <string> operation-status;
+        // A message shares the menu row. Collapse the strip only when a
+        // new message arrives (not when another panel opens or a job begins).
+        changed operation-status => { if (self.operation-status != "") { self.main-menu-open = false; } }
+        in property <string> operation-line;
+        in-out property <string> error-notice;
+        changed error-notice => { if (self.error-notice != "") { self.main-menu-open = false; } }
+        // Keep cancellation accessible from the first moment of a transfer.
+        changed download-active => { if (self.download-active) { self.main-menu-open = false; } }
         in property <bool> xyz-active: true;
         in property <string> online-credit;
         in-out property <bool> settings-open;
@@ -758,6 +895,22 @@ slint::slint! {
         out property <float> viewport-width: viewport.width / 1px;
         out property <float> viewport-height: viewport.height / 1px;
         callback pan-by(float,float);
+        callback choose-draw-tool(int);
+        callback draw-tap(float,float,int);
+        callback undo-draw();
+        callback finish-draw();
+        callback cancel-draw();
+        callback edit-geometry();
+        callback undo-geometry();
+        callback delete-geometry-vertex();
+        callback finish-geometry();
+        callback cancel-geometry();
+        callback geometry-press(float,float) -> bool;
+        callback geometry-move(float,float);
+        callback geometry-release(float,float,bool);
+        callback geometry-abort();
+        // Shared guard for potentially synthetic pointer events around a pinch.
+        callback map-contact() -> bool;
         callback pinch-start(float,float,float);
         callback pinch-move(float,float,float);
         callback pinch-end(bool);
@@ -787,14 +940,26 @@ slint::slint! {
         callback list-group(bool,int);
         callback list-row(bool,string,bool);
         callback list-gesture(bool,string,bool,float,float);
+        callback open-upload();
+        callback prepare-upload(string, string);
+        callback send-upload();
+        callback cancel-upload();
+        callback close-upload();
         callback export-objects(string,bool);
         callback open-properties();
         callback center-context();
         callback delete-context();
         callback copy-track();
         callback set-simplify-tolerance(float);
+        callback set-theme(int);
         callback simplify-tracks();
         callback cleanup-track();
+        callback open-track-list();
+        callback merge-tracks();
+        callback split-segments();
+        callback convert-area();
+        callback review-outside-grid();
+        callback review-center();
         callback review-toggle(int);
         callback review-filter(bool);
         callback review-clear();
@@ -820,68 +985,6 @@ slint::slint! {
             padding-left: root.safe-area-insets.left;
             padding-right: root.safe-area-insets.right;
             spacing: 0px;
-
-            // Fixed, icon-only mobile toolbar. It occupies 40 logical px,
-            // outside the map viewport, so projection and hit testing agree.
-            Rectangle {
-                height: root.settings-open || root.drop-open || root.sync-open || root.prop-open || root.point-dialog != 0 ? 0px : 40px;
-                vertical-stretch: 0;
-                visible: !root.settings-open && !root.drop-open && !root.sync-open && !root.prop-open && root.point-dialog == 0;
-                clip: true;
-                background: #282b30;
-                property <length> button-size: min(36px, max(0px, (self.width - 4px) / 9));
-                property <length> button-gap: self.width >= 360px ? 4px : 0px;
-                property <length> step: self.button-size + self.button-gap;
-                ToolbarButton {
-                    x: 2px; y: 2px; width: parent.button-size; enabled: !root.img-busy;
-                    label: "Скачать комплект"; glyph: @image-url("../foxy-slint/ui/icons/cloud-download.svg");
-                    clicked => { root.choose-remote(); }
-                }
-                ToolbarButton {
-                    x: 2px + parent.step; y: 2px; width: parent.button-size; enabled: !root.img-busy;
-                    label: "Открыть комплект"; glyph: @image-url("../foxy-slint/ui/icons/map.svg");
-                    clicked => { root.choose-kit(); }
-                }
-                ToolbarButton {
-                    x: 2px + 2 * parent.step; y: 2px; width: parent.button-size; enabled: root.kit-available && !root.img-busy;
-                    label: "Геоданные"; glyph: @image-url("../foxy-slint/ui/icons/file-input.svg");
-                    clicked => { root.choose-geodata(); }
-                }
-                ToolbarButton {
-                    x: parent.width - 2px - parent.button-size - 5 * parent.step; y: 2px; width: parent.button-size; enabled: !root.img-busy;
-                    label: "Открыть сессию"; glyph: @image-url("../foxy-slint/ui/icons/folder-open.svg");
-                    clicked => { root.open-session(); }
-                }
-                ToolbarButton {
-                    x: parent.width - 2px - parent.button-size - 4 * parent.step; y: 2px; width: parent.button-size; enabled: !root.img-busy;
-                    label: "Сохранить сессию"; glyph: @image-url("../foxy-slint/ui/icons/save.svg");
-                    clicked => { root.save-session(); }
-                }
-                ToolbarButton {
-                    x: parent.width - 2px - parent.button-size - 3 * parent.step; y: 2px; width: parent.button-size; enabled: !root.img-busy;
-                    label: "Очистить сессию"; glyph: @image-url("../foxy-slint/ui/icons/eraser.svg");
-                    clicked => { root.clear-session(); }
-                }
-                ToolbarButton {
-                    x: parent.width - 2px - parent.button-size - 2 * parent.step; y: 2px;
-                    width: parent.button-size; enabled: root.kit-available && !root.img-busy;
-                    running: root.sync-active;
-                    label: "FoxySync"; glyph: @image-url("../foxy-slint/ui/icons/folder-sync.svg");
-                    clicked => { root.sync-show(); }
-                }
-                ToolbarButton {
-                    x: parent.width - 2px - parent.button-size - parent.step; y: 2px;
-                    width: parent.button-size; enabled: root.kit-available && !root.img-busy && !root.sync-blocked;
-                    running: root.drop-phase != 0;
-                    label: "FoxyDrop"; glyph: @image-url("../foxy-slint/ui/icons/download.svg");
-                    clicked => { root.drop-show(); }
-                }
-                ToolbarButton {
-                    x: parent.width - 2px - parent.button-size; y: 2px; width: parent.button-size; enabled: !root.img-busy;
-                    label: "Настройки"; glyph: @image-url("../foxy-slint/ui/icons/settings.svg");
-                    clicked => { root.settings-open = true; root.dismiss-message(); }
-                }
-            }
 
             viewport := Rectangle {
                 background: #d7d9d7;
@@ -913,6 +1016,7 @@ slint::slint! {
                     image-fit: fill; source: marker.picture;
                 }
                 for label in root.wiki-labels : Rectangle {
+                    visible: root.show-wiki;
                     x: label.anchor-x * 1px; y: label.anchor-y * 1px;
                     width: 0px; height: 0px;
                     Rectangle {
@@ -930,45 +1034,82 @@ slint::slint! {
                             text: label.name; font-size: 13px; color: black; horizontal-alignment: center; vertical-alignment: center; }
                     }
                 }
-                if root.grid-lines != "" : Path {
+                if root.show-grid && root.grid-lines != "" : Path {
                     width: parent.width; height: parent.height;
                     viewbox-width: self.width / 1px; viewbox-height: self.height / 1px; fit: fill;
                     commands: root.grid-lines; stroke: root.grid-color; stroke-width: 1.5px;
                 }
-                if root.grid-nodes != "" : Path {
+                if root.show-grid && root.grid-nodes != "" : Path {
                     width: parent.width; height: parent.height;
                     viewbox-width: self.width / 1px; viewbox-height: self.height / 1px; fit: fill;
                     commands: root.grid-nodes; fill: root.grid-color;
                 }
                 for label in root.grid-labels : Rectangle {
+                    visible: root.show-grid && root.show-grid-labels;
                     x: label.left * 1px; y: label.top * 1px;
                     width: label.label-width * 1px; height: label.label-height * 1px;
                     background: #000000b3;
                     Text { x: 3px; width: parent.width - 6px; height: parent.height;
                         text: label.text; color: white; font-size: 13px; vertical-alignment: center; }
                 }
-                for label in root.geo-labels : Rectangle {
-                    x: label.anchor-x * 1px; y: label.anchor-y * 1px;
-                    width: 0px; height: 0px;
-                    Rectangle {
-                        x: -5px; y: -5px; width: 10px; height: 10px;
-                        border-radius: 5px; border-width: 1px; border-color: #333;
-                        background: label.background;
+                for label in root.geo-labels : MapWaypointLabel { waypoint: label; }
+                for label in root.draft-waypoint-labels : MapWaypointLabel { waypoint: label; }
+                // Geographic drafts are rendered above the committed
+                // geometry without touching the map tile or object caches.
+                if root.draw-count > 0 && root.draw-fill != "" : Path {
+                    width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px; fit: fill;
+                    commands: root.draw-fill; fill: root.draw-fill-color;
+                }
+                if root.draw-count > 0 && root.draw-line != "" : Path {
+                    width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px; fit: fill;
+                    commands: root.draw-line; stroke: root.draw-color; stroke-width: 2.2px;
+                }
+                for marker in root.draw-markers : Rectangle {
+                    x: marker.x * 1px - 4.5px; y: marker.y * 1px - 4.5px;
+                    width: 9px; height: 9px; border-radius: 4.5px;
+                    background: root.draw-color; border-color: #ffffff; border-width: 1.5px;
+                }
+                for label in root.draw-labels : Rectangle {
+                    x: label.left * 1px; y: label.top * 1px;
+                    width: label.label-width * 1px; height: label.label-height * 1px;
+                    background: #222222e6; border-radius: 4px; clip: true;
+                    Text {
+                        x: 3px; width: max(0px, parent.width - 6px); height: parent.height;
+                        text: label.text; font-size: label.total ? 13px : 12px;
+                        color: white; wrap: no-wrap; overflow: elide;
+                        horizontal-alignment: center; vertical-alignment: center;
                     }
-                    if label.name != "" : Rectangle {
-                        x: -0.5px; y: -16px; height: 11px; width: 1px; background: #555;
-                    }
-                    if label.name != "" : Rectangle {
-                        y: -40px; x: -self.width / 2;
-                        width: max(40px, min(240px, geo-text.preferred-width + 16px));
-                        height: 24px;
-                        border-radius: 3px; border-color: #555; border-width: 1px;
-                        background: label.background;
-                        geo-text := Text {
-                            x: 8px; width: parent.width - 16px; height: parent.height;
-                            text: label.name; font-size: 13px; overflow: elide;
-                            color: label.foreground; horizontal-alignment: center; vertical-alignment: center;
-                        }
+                }
+                // Geometry-edit draft replaces only the selected object in
+                // the visual overlay. Source data and visibility are untouched.
+                if root.edit-active && root.edit-fill != "" : Path {
+                    width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px; fit: fill;
+                    commands: root.edit-fill; fill: root.edit-fill-color;
+                }
+                if root.edit-active && root.edit-line != "" : Path {
+                    width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px; fit: fill;
+                    commands: root.edit-line; stroke: root.edit-color; stroke-width: 2.5px;
+                }
+                for marker in root.edit-markers : Rectangle {
+                    width: marker.kind == 0 ? 9px : 15px; height: self.width;
+                    x: marker.x * 1px - self.width / 2; y: marker.y * 1px - self.height / 2;
+                    border-radius: marker.kind == 2 ? 3px : self.width / 2;
+                    background: marker.kind == 1 ? #327dff : marker.kind == 2 ? #ffa64d : #ffffff;
+                    border-width: 1.5px; border-color: #222222;
+                }
+                for label in root.edit-labels : Rectangle {
+                    x: label.left * 1px; y: label.top * 1px;
+                    width: label.label-width * 1px; height: label.label-height * 1px;
+                    background: #222222e6; border-radius: 4px; clip: true;
+                    Text {
+                        x: 3px; width: max(0px, parent.width - 6px); height: parent.height;
+                        text: label.text; font-size: label.total ? 13px : 12px;
+                        color: white; wrap: no-wrap; overflow: elide;
+                        horizontal-alignment: center; vertical-alignment: center;
                     }
                 }
                 gesture := ScaleRotateGestureHandler {
@@ -977,6 +1118,7 @@ slint::slint! {
                     width: parent.width;
                     height: parent.height;
                     started => {
+                        if (drag.edit-grabbed) { root.geometry-abort(); drag.edit-grabbed = false; }
                         drag.ready = false;
                         if (!root.img-busy && !root.settings-open && !root.drop-open && !root.sync-open && !root.prop-open && (root.point-dialog == 0 || (root.point-dialog == 3 && root.review-map-only))) { root.pinch-start(self.center.x / 1px, self.center.y / 1px, self.scale); }
                     }
@@ -988,6 +1130,7 @@ slint::slint! {
                         root.pinch-end(false);
                     }
                     cancelled => {
+                        if (drag.edit-grabbed) { root.geometry-abort(); drag.edit-grabbed = false; }
                         drag.ready = false;
                         root.pinch-end(true);
                     }
@@ -1001,21 +1144,78 @@ slint::slint! {
                         property <bool> ready: false;
                         property <float> last-x;
                         property <float> last-y;
+                        property <float> start-x;
+                        property <float> start-y;
+                        property <bool> panned;
+                        property <bool> edit-grabbed;
+                        property <int> press-tool;
+                        function moved-too-far() -> bool {
+                            let dx = self.mouse-x / 1px - self.start-x;
+                            let dy = self.mouse-y / 1px - self.start-y;
+                            return dx * dx + dy * dy >= 36;
+                        }
                         pointer-event(event) => {
                             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
                                 root.object-menu = 0;
-                                self.ready = !gesture.active && !root.img-busy && !root.settings-open && !root.drop-open && !root.sync-open && !root.prop-open && (root.point-dialog == 0 || (root.point-dialog == 3 && root.review-map-only));
+                                let clean-contact = root.map-contact();
+                                self.ready = (clean-contact || root.active-tool == 0) && !gesture.active && !root.img-busy && !root.settings-open && !root.drop-open && !root.sync-open && !root.prop-open && (root.point-dialog == 0 || (root.point-dialog == 3 && root.review-map-only));
                                 self.last-x = self.mouse-x / 1px;
                                 self.last-y = self.mouse-y / 1px;
+                                self.start-x = self.last-x;
+                                self.start-y = self.last-y;
+                                self.press-tool = root.point-dialog == 0 ? root.active-tool : 0;
+                                self.panned = false;
+                                self.edit-grabbed = false;
+                                if (self.ready && root.map-chrome-visible && self.press-tool == 4 && root.edit-active) {
+                                    self.edit-grabbed = root.geometry-press(self.start-x,self.start-y);
+                                    // Blank map pans just as in the hand tool.
+                                    if (!self.edit-grabbed) { self.press-tool = 0; }
+                                }
                             } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                                let clean-contact = root.map-contact();
+                                if (self.edit-grabbed) {
+                                    root.geometry-release(
+                                        self.panned || self.moved-too-far() ? self.mouse-x / 1px : self.start-x,
+                                        self.panned || self.moved-too-far() ? self.mouse-y / 1px : self.start-y,
+                                        event.kind == PointerEventKind.cancel || !clean-contact || !self.ready || gesture.active ||
+                                        root.img-busy || !root.map-chrome-visible);
+                                    self.edit-grabbed = false;
+                                } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left &&
+                                    clean-contact && self.ready && !self.panned && !gesture.active &&
+                                    !root.img-busy && root.map-chrome-visible &&
+                                    ((self.press-tool > 0 && self.press-tool < 4) || self.press-tool == 5) &&
+                                    self.press-tool == root.active-tool &&
+                                    !self.moved-too-far() &&
+                                    self.mouse-x >= 0px && self.mouse-x < self.width &&
+                                    self.mouse-y >= 0px && self.mouse-y < self.height) {
+                                    root.draw-tap(self.mouse-x / 1px, self.mouse-y / 1px, self.press-tool);
+                                }
                                 self.ready = false;
                             }
                         }
                         moved => {
+                            if (self.pressed) {
+                                let clean-contact = root.map-contact();
+                                if (!clean-contact && self.press-tool > 0) {
+                                    if (self.edit-grabbed) { root.geometry-abort(); self.edit-grabbed = false; }
+                                    self.ready = false;
+                                }
+                            }
                             if (self.pressed && self.ready && !gesture.active && !root.img-busy && !root.settings-open && !root.drop-open && !root.sync-open && !root.prop-open && (root.point-dialog == 0 || (root.point-dialog == 3 && root.review-map-only))) {
-                                root.pan-by(self.mouse-x / 1px - self.last-x, self.mouse-y / 1px - self.last-y);
-                                self.last-x = self.mouse-x / 1px;
-                                self.last-y = self.mouse-y / 1px;
+                                // The original pan tool retains immediate dragging.
+                                // In drawing modes small finger jitter is a tap;
+                                // a real drag pans and cannot also add a vertex.
+                                if (self.edit-grabbed) {
+                                    if (self.moved-too-far() || self.panned) {
+                                        self.panned = true;
+                                        root.geometry-move(self.mouse-x / 1px,self.mouse-y / 1px);
+                                    }
+                                } else if (self.press-tool == 0 || self.panned || self.moved-too-far()) {
+                                    self.panned = true;
+                                    root.pan-by(self.mouse-x / 1px - self.last-x, self.mouse-y / 1px - self.last-y);
+                                    self.last-x = self.mouse-x / 1px;
+                                    self.last-y = self.mouse-y / 1px;
+                                }
                             }
                         }
                     }
@@ -1024,10 +1224,10 @@ slint::slint! {
                 // not resize the viewport. Maps stay accessible without a kit.
                 if root.map-rows.length > 0 && root.point-dialog != 3 : Rectangle {
                     width: min(min(316px, max(0px, viewport.width - 16px)), max(240px, viewport.width * 0.86));
-                    property <length> top-limit: 8px;
+                    property <length> top-limit: viewport.width < 528px ? 62px : 48px;
                     property <length> headers: root.kit-available ? 126px : 42px;
                     property <length> bottom-reserve: min(max(8px, viewport.height - self.top-limit - self.headers - (root.open-list == 0 ? 0px : self.row-height)),
-                        root.operation-status != "" ? 122px : attribution.visible ? attribution.height + 8px : 8px);
+                        attribution.visible ? attribution.height + 8px : 8px);
                     property <length> limit-height: max(self.headers, viewport.height - self.top-limit - self.bottom-reserve);
                     property <length> row-height: root.open-list == 3 ? 42px : root.open-list == 1 ? 48px : 60px;
                     property <int> row-count: root.open-list == 3 ? root.map-rows.length :
@@ -1075,9 +1275,8 @@ slint::slint! {
                             root.previous-object-list = 0;
                         }
                         root.open-list = root.open-list == kind ? 0 : kind;
-                        root.dismiss-message();
                     }
-                    background: #282b30;
+                    background: MobileTheme.surface;
                     border-radius: 6px; clip: true;
                     drop-shadow-blur: 7px; drop-shadow-offset-y: 2px; drop-shadow-color: #00000066;
                     TouchArea { }
@@ -1092,7 +1291,7 @@ slint::slint! {
                     }
                     if root.kit-available : MobileObjectList {
                         x: 0px; y: 42px + (root.open-list == 3 ? parent.body-height : 0px); width: parent.width;
-                        tracks: true; expanded: root.open-list == 1; enabled: !root.img-busy;
+                        tracks: true; expanded: root.open-list == 1; enabled: !root.img-busy && !root.edit-active;
                         count: root.track-count; grouping: root.track-grouping;
                         all-visible: root.tracks-all-visible; any-visible: root.tracks-any-visible;
                         items: root.track-rows; body-height: parent.body-height;
@@ -1109,7 +1308,7 @@ slint::slint! {
                     if root.kit-available : MobileObjectList {
                         x: 0px; y: 84px + (root.open-list == 3 ? parent.body-height : 0px) +
                             (root.open-list == 1 ? parent.body-height : 0px); width: parent.width;
-                        expanded: root.open-list == 2; enabled: !root.img-busy;
+                        expanded: root.open-list == 2; enabled: !root.img-busy && !root.edit-active;
                         count: root.point-count; grouping: root.point-grouping;
                         all-visible: root.points-all-visible; any-visible: root.points-any-visible;
                         items: root.point-rows; body-height: parent.body-height;
@@ -1136,46 +1335,303 @@ slint::slint! {
                         color: #333; font-size: 10px; wrap: word-wrap;
                     }
                 }
+                // The two service badges are independent of every menu and
+                // dialog. Reserve only the left-hand corner above attribution.
+                service-badges := Rectangle {
+                    visible: root.map-chrome-visible && (root.sync-active || root.drop-phase != 0);
+                    x: 8px;
+                    y: parent.height - self.height - (attribution.visible ? attribution.height + 8px : 8px);
+                    width: (root.sync-active ? 40px : 0px) + (root.drop-phase != 0 ? 40px : 0px) +
+                        (root.sync-active && root.drop-phase != 0 ? 6px : 0px);
+                    height: self.visible ? 40px : 0px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        if root.sync-active : ServiceBadge {
+                            enabled: root.kit-available && !root.img-busy;
+                            label: "FoxySync"; glyph: @image-url("../foxy-slint/ui/icons/folder-sync.svg");
+                            clicked => { root.sync-show(); }
+                        }
+                        if root.drop-phase != 0 : ServiceBadge {
+                            enabled: root.kit-available && !root.img-busy && !root.sync-blocked;
+                            label: "FoxyDrop"; glyph: @image-url("../foxy-slint/ui/icons/download.svg");
+                            clicked => { root.drop-show(); }
+                        }
+                    }
+                }
                 if !root.img-busy && root.operation-status == "" &&
                     ((root.img-active && root.img-problem != "") ||
                      (root.local-active && root.tile-pending == 0 && root.tile-ready == 0)) : Button {
-                    x: 8px; y: parent.height - self.height - 52px;
+                    x: 8px; y: service-badges.y - self.height - 8px;
                     text: "Вместить карту";
                     clicked => { root.fit-map(); }
                 }
                 if !root.img-busy && root.operation-status == "" &&
                     ((root.img-active && root.img-problem != "") ||
                      (root.local-active && (root.tile-failed > 0 || root.local-limited))) : Text {
-                    x: 8px; y: parent.height - 110px; width: parent.width - 16px;
+                    x: 8px; y: service-badges.y - 74px; width: parent.width - 16px;
                     height: 22px; color: #a00000; font-size: 13px;
                     overflow: elide; text: root.img-active ? root.img-problem :
                         root.local-limited ? "Слишком много блоков · увеличьте масштаб" : "Ошибка чтения OZF2";
                 }
-                if root.operation-status != "" && !root.settings-open && root.point-dialog != 3 : Rectangle {
-                    x: 8px; y: parent.height - self.height - 52px;
-                    width: parent.width - 16px; height: root.download-active ? 102px : 62px; border-radius: 6px;
-                    background: #222222dd;
-                    Text { x: 10px; y: 5px; width: parent.width - 20px; height: root.download-active ? 52px : parent.height - 10px;
-                        text: root.operation-status; wrap: word-wrap; overflow: elide; color: white;
-                        font-size: 13px; vertical-alignment: center; }
-                    TouchArea { enabled: !root.img-busy; clicked => { root.dismiss-message(); } }
+
+                // Persistent vertical editing palette. Picking a tool does not
+                // collapse this palette, and opening another menu does not
+                // discard the current tool.
+                if root.map-chrome-visible : ToolbarButton {
+                    x: 4px; y: 48px;
+                    enabled: !root.img-busy; overlay: true;
+                    selected: root.tools-open || root.active-tool != 0 || root.draw-count > 0 || root.edit-active;
+                    label: "Инструменты"; glyph: @image-url("ui/icons/pencil-sparkles.svg");
+                    clicked => { root.tools-open = !root.tools-open; root.object-menu = 0; }
+                }
+                if root.map-chrome-visible && root.tools-open : tool-strip := Rectangle {
+                    x: 2px; y: 88px;
+                    property <bool> draft-actions: !root.edit-active &&
+                        ((root.active-tool > 0 && root.active-tool < 4) || root.draw-count > 0);
+                    property <length> strip-height: root.edit-active ? 246px : self.draft-actions ? 326px : 200px;
+                    // Smaller landscape screens can scroll the toolbar.
+                    height: max(0px, min(self.strip-height, service-badges.y - self.y - 6px));
+                    width: self.height < self.strip-height ? 56px : 40px;
+                    border-radius: 6px; background: MobileTheme.notice; clip: true;
+                    TouchArea { }
+                    ScrollView {
+                        width: parent.width; height: parent.height;
+                        horizontal-scrollbar-policy: always-off;
+                        vertical-scrollbar-policy: as-needed;
+                        content-width: self.visible-width;
+                        content-height: tool-strip.strip-height;
+                        changed content-x => { if (self.content-x != 0px) { self.content-x = 0px; } }
+                        VerticalLayout {
+                            x: 0px; y: 0px; width: 40px; height: tool-strip.strip-height;
+                            padding: 2px; spacing: 4px;
+                            ToolbarButton {
+                                enabled: !root.img-busy;
+                                selected: root.active-tool == 0;
+                                label: "Панорамирование и масштабирование";
+                                glyph: @image-url("../foxy-slint/ui/icons/hand.svg");
+                                clicked => { root.choose-draw-tool(0); }
+                            }
+                            if !root.edit-active : ToolbarButton {
+                                enabled: !root.img-busy && root.kit-available && root.draw-count == 0;
+                                selected: root.active-tool == 5;
+                                label: "Создать путевую точку";
+                                glyph: @image-url("../foxy-slint/ui/icons/circle-plus.svg");
+                                clicked => { root.choose-draw-tool(5); }
+                            }
+                            if !root.edit-active : ToolbarButton {
+                                enabled: !root.img-busy && root.kit-available;
+                                selected: root.active-tool == 1;
+                                label: "Рисование трека";
+                                glyph: @image-url("../foxy-slint/ui/icons/pen-tool.svg");
+                                clicked => { root.choose-draw-tool(1); }
+                            }
+                            if !root.edit-active : ToolbarButton {
+                                enabled: !root.img-busy && root.kit-available;
+                                selected: root.active-tool == 2;
+                                label: "Рисование многоугольника";
+                                glyph: @image-url("../foxy-slint/ui/icons/pentagon.svg");
+                                clicked => { root.choose-draw-tool(2); }
+                            }
+                            if !root.edit-active : ToolbarButton {
+                                enabled: !root.img-busy && root.kit-available;
+                                selected: root.active-tool == 3;
+                                label: "Рисование окружности";
+                                glyph: @image-url("../foxy-slint/ui/icons/radius.svg");
+                                clicked => { root.choose-draw-tool(3); }
+                            }
+                            if root.edit-active : ToolbarButton {
+                                enabled: !root.img-busy && !root.edit-dragging;
+                                selected: root.active-tool == 4;
+                                label: "Редактирование геометрии";
+                                glyph: @image-url("ui/icons/spline-pointer.svg");
+                                clicked => { root.choose-draw-tool(4); }
+                            }
+                            if root.edit-active || tool-strip.draft-actions : Rectangle {
+                                height: 2px; background: MobileTheme.separator;
+                            }
+                            if root.edit-active : ToolbarButton {
+                                enabled: !root.img-busy && root.edit-can-undo;
+                                label: "Отменить последнее изменение геометрии";
+                                glyph: @image-url("../foxy-slint/ui/icons/undo-2.svg");
+                                clicked => { root.undo-geometry(); }
+                            }
+                            if root.edit-active : ToolbarButton {
+                                enabled: !root.img-busy && root.edit-can-delete;
+                                label: "Удалить выбранную вершину";
+                                glyph: @image-url("../foxy-slint/ui/icons/trash.svg");
+                                clicked => { root.delete-geometry-vertex(); }
+                            }
+                            if root.edit-active : ToolbarButton {
+                                enabled: !root.img-busy && !root.edit-dragging;
+                                label: "Применить изменения геометрии";
+                                glyph: @image-url("ui/icons/check.svg");
+                                clicked => { root.finish-geometry(); }
+                            }
+                            if root.edit-active : ToolbarButton {
+                                enabled: !root.img-busy;
+                                label: "Отменить редактирование";
+                                glyph: @image-url("../foxy-slint/ui/icons/x.svg");
+                                clicked => { root.cancel-geometry(); }
+                            }
+                            if tool-strip.draft-actions : ToolbarButton {
+                                enabled: !root.img-busy && root.draw-count > 0;
+                                label: "Отменить последнюю точку";
+                                glyph: @image-url("../foxy-slint/ui/icons/undo-2.svg");
+                                clicked => { root.undo-draw(); }
+                            }
+                            if tool-strip.draft-actions : ToolbarButton {
+                                enabled: !root.img-busy && root.draw-can-finish;
+                                label: "Завершить рисование";
+                                glyph: @image-url("ui/icons/check.svg");
+                                clicked => { root.finish-draw(); }
+                            }
+                            if tool-strip.draft-actions : ToolbarButton {
+                                enabled: !root.img-busy;
+                                label: "Отменить черновик";
+                                glyph: @image-url("../foxy-slint/ui/icons/x.svg");
+                                clicked => { root.cancel-draw(); }
+                            }
+                        }
+                    }
+                }
+
+                // Main-menu button and one-line notice share the top row.
+                // Neither changes the camera viewport or the list height.
+                if root.map-chrome-visible : ToolbarButton {
+                    x: 4px; y: 4px; enabled: !root.img-busy || root.main-menu-open; overlay: true;
+                    selected: root.main-menu-open;
+                    label: "Меню"; glyph: @image-url("ui/icons/text-align-justify.svg");
+                    clicked => { root.main-menu-open = !root.main-menu-open; root.object-menu = 0; }
+                }
+                if root.map-chrome-visible && !root.main-menu-open &&
+                    (root.operation-line != "" || root.download-active) : Rectangle {
+                    x: 44px; y: 4px; width: max(0px, parent.width - 48px); height: 36px;
+                    border-radius: 5px; background: MobileTheme.notice; clip: true;
+                    Text {
+                        x: 8px; width: max(0px, parent.width - (root.download-active ? 88px : 16px));
+                        height: parent.height; text: root.operation-line;
+                        wrap: no-wrap; overflow: elide; color: MobileTheme.ink;
+                        font-size: 13px; vertical-alignment: center;
+                    }
+                    TouchArea {
+                        enabled: !root.img-busy && !root.download-active;
+                        clicked => { root.error-notice = root.operation-status; root.dismiss-message(); }
+                    }
                     if root.download-active : Button {
-                        x: 10px; y: parent.height - 44px; width: parent.width - 20px; height: 36px;
-                        text: "Отмена";
-                        clicked => { root.cancel-download(); }
+                        x: max(0px, parent.width - 76px); y: 2px; width: 74px; height: 32px;
+                        text: "Отмена"; clicked => { root.cancel-download(); }
+                    }
+                }
+                if root.main-menu-open : Rectangle {
+                    visible: root.map-chrome-visible;
+                    x: 44px; y: 2px; width: max(0px, min(parent.width - 48px, 480px));
+                    height: self.width < 480px ? 56px : 40px;
+                    background: MobileTheme.notice; border-radius: 6px; clip: true;
+                    TouchArea { }
+                    ScrollView {
+                        width: parent.width; height: parent.height;
+                        horizontal-scrollbar-policy: as-needed;
+                        vertical-scrollbar-policy: always-off;
+                        content-width: 480px;
+                        content-height: 40px;
+                        changed content-y => { if (self.content-y != 0px) { self.content-y = 0px; } }
+                        HorizontalLayout {
+                            x: 0px; y: 0px; width: 480px; height: 40px;
+                            padding: 2px; spacing: 4px;
+                            ToolbarButton {
+                                enabled: !root.img-busy;
+                                label: "Скачать комплект"; glyph: @image-url("../foxy-slint/ui/icons/cloud-download.svg");
+                                clicked => { root.choose-remote(); }
+                            }
+                            ToolbarButton {
+                                enabled: !root.img-busy;
+                                label: "Открыть комплект"; glyph: @image-url("../foxy-slint/ui/icons/map.svg");
+                                clicked => { root.choose-kit(); }
+                            }
+                            ToolbarButton {
+                                enabled: root.kit-available && !root.img-busy;
+                                label: "Геоданные"; glyph: @image-url("../foxy-slint/ui/icons/file-input.svg");
+                                clicked => { root.choose-geodata(); }
+                            }
+                            ToolbarButton {
+                                enabled: root.grid-available && !root.img-busy;
+                                selected: root.grid-available && root.show-grid;
+                                label: "Сетка привязки"; glyph: @image-url("../foxy-slint/ui/icons/grid-3x3.svg");
+                                clicked => { root.show-grid = !root.show-grid; }
+                            }
+                            ToolbarButton {
+                                enabled: root.grid-available && root.show-grid && !root.img-busy;
+                                selected: root.grid-available && root.show-grid && root.show-grid-labels;
+                                label: "Подписи сетки"; glyph: @image-url("../foxy-slint/ui/icons/grip.svg");
+                                clicked => { root.show-grid-labels = !root.show-grid-labels; }
+                            }
+                            ToolbarButton {
+                                enabled: root.wiki-available && !root.img-busy;
+                                selected: root.wiki-available && root.show-wiki;
+                                label: "Точки Wiki"; glyph: @image-url("../foxy-slint/ui/icons/map-pin.svg");
+                                clicked => { root.show-wiki = !root.show-wiki; }
+                            }
+                            ToolbarButton {
+                                enabled: !root.img-busy;
+                                label: "Открыть сессию"; glyph: @image-url("../foxy-slint/ui/icons/folder-open.svg");
+                                clicked => { root.open-session(); }
+                            }
+                            ToolbarButton {
+                                enabled: !root.img-busy;
+                                label: "Сохранить сессию"; glyph: @image-url("../foxy-slint/ui/icons/save.svg");
+                                clicked => { root.save-session(); }
+                            }
+                            ToolbarButton {
+                                enabled: !root.img-busy;
+                                label: "Очистить сессию"; glyph: @image-url("../foxy-slint/ui/icons/eraser.svg");
+                                clicked => { root.clear-session(); }
+                            }
+                            ToolbarButton {
+                                enabled: root.kit-available && !root.img-busy;
+                                running: root.sync-active;
+                                label: "FoxySync"; glyph: @image-url("../foxy-slint/ui/icons/folder-sync.svg");
+                                clicked => { root.sync-show(); }
+                            }
+                            ToolbarButton {
+                                enabled: root.kit-available && !root.img-busy && !root.sync-blocked;
+                                running: root.drop-phase != 0;
+                                label: "FoxyDrop"; glyph: @image-url("../foxy-slint/ui/icons/download.svg");
+                                clicked => { root.drop-show(); }
+                            }
+                            ToolbarButton {
+                                enabled: !root.img-busy;
+                                label: "Настройки"; glyph: @image-url("../foxy-slint/ui/icons/settings.svg");
+                                clicked => { root.settings-open = true; root.dismiss-message(); }
+                            }
+                        }
                     }
                 }
 
                 if root.object-menu > 0 && !root.img-busy && !root.settings-open &&
-                        !root.sync-open && !root.drop-open && !root.prop-open && root.point-dialog == 0 : context-strip := Rectangle {
+                        !root.sync-open && !root.drop-open && !root.prop-open && !root.upload-open && root.point-dialog == 0 : context-strip := Rectangle {
                     property <bool> single-point: root.context-count == 1 && !root.context-has-tracks;
                     property <bool> pair: root.context-count == 2 && !root.context-has-tracks;
-                    property <int> icon-count: (root.context-count == 1 ? (self.single-point ? 7 : 6) : (self.pair ? 6 : 5))
-                        + (root.context-has-tracks ? (root.context-count == 1 ? 2 : 1) : 0);
-                    property <length> icon-side: min(40px, max(24px, (self.width - 8px -
-                        4px * (self.icon-count - 1) - (root.context-count > 1 ? 34px : 0px)) / self.icon-count));
-                    width: min(viewport.width - 12px, root.object-menu == 1 ?
-                        (self.icon-count * 44px + 4px + (root.context-count > 1 ? 34px : 0px)) : 304px);
+                    property <bool> single-track: root.context-count == 1 && root.context-has-tracks;
+                    property <bool> extra-track-actions: self.single-track &&
+                        (root.context-tracklist || root.context-split || root.context-convert);
+                    // Count every visible button, including disabled commands,
+                    // and reserve a separate slot for the group selection count.
+                    property <bool> show-upload: !root.sync-active && !root.sync-blocked;
+                    property <int> icon-count: 3 + (self.show-upload ? 1 : 0) + (root.context-count == 1 ? 2 : 0)
+                        + (self.single-point || self.pair ? 1 : 0)
+                        + (root.context-has-tracks ? 1 : 0) + (self.single-track ? 1 : 0)
+                        + (self.extra-track-actions ? 2 : 0) + (root.context-merge ? 1 : 0)
+                        + (root.context-convert ? 1 : 0) + (self.single-track ? 1 : 0);
+                    property <length> count-width: root.context-count > 1 ?
+                        (root.context-count < 1000 ? 34px : root.context-count < 10000 ? 44px : 66px) : 0px;
+                    property <int> gap-count: self.icon-count - 1 + (root.context-count > 1 ? 1 : 0);
+                    property <length> icon-gap: viewport.width < 400px ? 2px : 4px;
+                    width: max(0px, min(viewport.width - 12px, root.object-menu == 1 ?
+                        (8px + self.icon-count * 40px + self.icon-gap * self.gap-count + self.count-width) : 304px));
+                    // Use full-size buttons where possible and share the available
+                    // width evenly on narrow screens instead of wrapping a row.
+                    property <length> icon-side: max(0px, min(40px, (self.width - 8px -
+                        self.icon-gap * self.gap-count - self.count-width) / self.icon-count));
                     height: root.object-menu == 1 ? 48px : root.object-menu == 2 ? 92px : 172px;
                     property <length> finger-x: root.context-x * 1px - viewport.absolute-position.x;
                     property <length> finger-y: root.context-y * 1px - viewport.absolute-position.y;
@@ -1183,15 +1639,16 @@ slint::slint! {
                     y: max(6px, min(self.finger-y + 14px + self.height <= viewport.height - 6px ?
                         self.finger-y + 14px : self.finger-y - self.height - 14px,
                         viewport.height - self.height - 6px));
-                    background: #282b30; border-color: #69727d; border-width: 1px; border-radius: 6px;
+                    background: MobileTheme.surface; border-color: MobileTheme.panel-border; border-width: 1px; border-radius: 6px;
                     drop-shadow-blur: 7px; drop-shadow-offset-y: 2px; drop-shadow-color: #000000aa;
                     // Isolate only the strip, not the surrounding list/map.
                     TouchArea { }
                     if root.object-menu == 1 : HorizontalLayout {
-                        padding: 4px; spacing: 4px;
-                        ListIcon { width: context-strip.icon-side;
+                        x: 0px; y: 0px; width: parent.width; height: 48px;
+                        padding: 4px; spacing: context-strip.icon-gap;
+                        if root.context-count == 1 : ListIcon { width: context-strip.icon-side;
                             glyph: @image-url("../foxy-slint/ui/icons/settings.svg");
-                            label: "Свойства"; enabled: root.context-count == 1;
+                            label: "Свойства";
                             clicked => { root.open-properties(); }
                         }
                         ListIcon { width: context-strip.icon-side;
@@ -1231,27 +1688,60 @@ slint::slint! {
                             label: "Очистить трек"; enabled: root.context-cleanup;
                             clicked => { root.cleanup-track(); }
                         }
+                        if context-strip.extra-track-actions : ListIcon {
+                            width: context-strip.icon-side;
+                            glyph: @image-url("../foxy-slint/ui/icons/list.svg"); label: "Список точек";
+                            enabled: root.context-tracklist;
+                            clicked => { root.open-track-list(); }
+                        }
+                        if root.context-merge : ListIcon {
+                            width: context-strip.icon-side;
+                            glyph: @image-url("../foxy-slint/ui/icons/git-merge.svg"); label: "Объединить треки";
+                            enabled: root.context-merge;
+                            clicked => { root.merge-tracks(); }
+                        }
+                        if context-strip.extra-track-actions : ListIcon {
+                            width: context-strip.icon-side;
+                            glyph: @image-url("../foxy-slint/ui/icons/git-graph.svg"); label: "Разделить по сегментам";
+                            enabled: root.context-split;
+                            clicked => { root.split-segments(); }
+                        }
+                        if context-strip.single-track : ListIcon {
+                            width: context-strip.icon-side;
+                            glyph: @image-url("ui/icons/spline-pointer.svg");
+                            label: "Редактировать геометрию";
+                            enabled: root.context-geometry && !root.edit-active && root.draw-count == 0;
+                            clicked => { root.edit-geometry(); }
+                        }
+                        if root.context-convert : ListIcon {
+                            width: context-strip.icon-side;
+                            glyph: @image-url("../foxy-slint/ui/icons/route.svg"); label: "В трек";
+                            clicked => { root.convert-area(); }
+                        }
                         ListIcon { width: context-strip.icon-side;
                             glyph: @image-url("../foxy-slint/ui/icons/save.svg"); label: "Export";
                             clicked => { root.export-to-file = false; root.object-menu = 2; }
+                        }
+                        if context-strip.show-upload : ListIcon {
+                            width: context-strip.icon-side;
+                            glyph: @image-url("../foxy-slint/ui/icons/cloud-upload.svg");
+                            label: "Отправить на FTP";
+                            clicked => { root.open-upload(); }
                         }
                         ListIcon { width: context-strip.icon-side;
                             glyph: @image-url("../foxy-slint/ui/icons/trash.svg"); label: "Удалить";
                             clicked => { root.delete-context(); }
                         }
                         if root.context-count > 1 : Text {
-                            text: root.context-count; font-size: 15px; color: white;
+                            width: context-strip.count-width; overflow: elide;
+                            text: root.context-count; font-size: 15px; color: MobileTheme.ink;
                             horizontal-alignment: center; vertical-alignment: center;
-                        }
-                        ListIcon { width: context-strip.icon-side;
-                            glyph: @image-url("../foxy-slint/ui/icons/x.svg"); label: "Закрыть";
-                            clicked => { root.object-menu = 0; }
                         }
                     }
                     if root.object-menu == 3 : VerticalLayout {
                         padding: 5px; spacing: 4px;
                         HorizontalLayout {
-                            Text { text: "Копировать координаты"; color: white; vertical-alignment: center; }
+                            Text { text: "Копировать координаты"; color: MobileTheme.ink; vertical-alignment: center; }
                             ListIcon { width: 36px; height: 36px; glyph: @image-url("../foxy-slint/ui/icons/x.svg");
                                 label: "Закрыть"; clicked => { root.object-menu = 0; } }
                         }
@@ -1272,11 +1762,6 @@ slint::slint! {
                                 label: "Сохранить"; active: root.export-to-file;
                                 clicked => { root.export-to-file = true; }
                             }
-                            ListIcon {
-                                width: 36px; height: 36px;
-                                glyph: @image-url("../foxy-slint/ui/icons/x.svg"); label: "Закрыть";
-                                clicked => { root.object-menu = 0; }
-                            }
                         }
                         HorizontalLayout {
                             spacing: 3px;
@@ -1289,24 +1774,24 @@ slint::slint! {
                 }
                 if root.sync-open : Rectangle {
                     width: parent.width; height: parent.height;
-                    background: #25282d;
+                    background: MobileTheme.page;
                     TouchArea { }
                     VerticalLayout {
                         padding: 14px; spacing: 10px;
                         HorizontalLayout {
-                            Text { text: "FoxySync"; color: white; font-size: 22px;
+                            Text { text: "FoxySync"; color: MobileTheme.ink; font-size: 22px;
                                 font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
                             Button { min-height: 44px; text: "Закрыть";
                                 clicked => { root.sync-forget-armed = false; root.sync-open = false; } }
                         }
-                        Rectangle { height: 1px; background: #52565b; }
+                        Rectangle { height: 1px; background: MobileTheme.separator; }
                         ScrollView {
                             vertical-stretch: 1;
                             content-width: max(0px, self.width - 10px);
                             VerticalLayout {
                                 padding: 4px; spacing: 10px;
-                                Text { text: root.sync-folder; color: #d3d9e3; wrap: word-wrap; }
-                                Text { text: "Роль"; color: white; font-size: 17px; }
+                                Text { text: root.sync-folder; color: MobileTheme.label; wrap: word-wrap; }
+                                Text { text: "Роль"; color: MobileTheme.ink; font-size: 17px; }
                                 ComboBox {
                                     min-height: 44px;
                                     model: ["Оперативный картограф", "Координатор поиска"];
@@ -1316,7 +1801,7 @@ slint::slint! {
                                 }
                                 if root.sync-role == 0 : VerticalLayout {
                                     spacing: 5px;
-                                    Text { text: "IP координатора"; color: white; }
+                                    Text { text: "IP координатора"; color: MobileTheme.ink; }
                                     LineEdit {
                                         min-height: 44px;
                                         enabled: !root.sync-active && !root.img-busy;
@@ -1324,11 +1809,11 @@ slint::slint! {
                                         placeholder-text: "Автоматический поиск";
                                     }
                                     Text { text: "Пустое поле — автоматический поиск в локальной сети.";
-                                        color: #c3c6cb; font-size: 13px; wrap: word-wrap; }
+                                        color: MobileTheme.muted; font-size: 13px; wrap: word-wrap; }
                                 }
                                 if root.sync-role == 1 : VerticalLayout {
                                     spacing: 5px;
-                                    Text { text: "Мой IP-адрес"; color: white; }
+                                    Text { text: "Мой IP-адрес"; color: MobileTheme.ink; }
                                     HorizontalLayout {
                                         spacing: 8px;
                                         ComboBox {
@@ -1348,11 +1833,11 @@ slint::slint! {
                                     text: root.sync-stopping ? "Остановка…" : root.sync-active ? "Остановить" : "Старт";
                                     clicked => { if (root.sync-active) { root.sync-stop(); } else { root.sync-start(); } }
                                 }
-                                Text { text: root.sync-status; color: root.sync-phase == 3 ? #8cdda9 : #d3d9e3; wrap: word-wrap; }
+                                Text { text: root.sync-status; color: root.sync-phase == 3 ? MobileTheme.success : MobileTheme.label; wrap: word-wrap; }
                                 if root.sync-code != "" : VerticalLayout {
                                     spacing: 8px;
-                                    Text { text: "Сравните код на обоих устройствах"; color: white; wrap: word-wrap; }
-                                    Text { text: root.sync-code; color: #f0cd89; font-size: 28px;
+                                    Text { text: "Сравните код на обоих устройствах"; color: MobileTheme.ink; wrap: word-wrap; }
+                                    Text { text: root.sync-code; color: MobileTheme.warning; font-size: 28px;
                                         horizontal-alignment: center; font-weight: 600; }
                                     Button { min-height: 44px; enabled: !root.sync-confirmed && !root.img-busy;
                                         text: root.sync-confirmed ? "Код подтверждён" : "Код совпадает";
@@ -1366,9 +1851,9 @@ slint::slint! {
                                         else { root.sync-forget-armed = true; }
                                     }
                                 }
-                                if root.sync-details != "" : Text { text: root.sync-details; color: #f0cd89; wrap: word-wrap; }
-                                if root.sync-events != "" : Text { text: root.sync-events; color: #d3d9e3; wrap: word-wrap; }
-                                if root.operation-status != "" : Text { text: root.operation-status; color: #c3c6cb; wrap: word-wrap; }
+                                if root.sync-details != "" : Text { text: root.sync-details; color: MobileTheme.warning; wrap: word-wrap; }
+                                if root.sync-events != "" : Text { text: root.sync-events; color: MobileTheme.label; wrap: word-wrap; }
+                                if root.operation-status != "" : Text { text: root.operation-status; color: MobileTheme.muted; wrap: word-wrap; }
                                 Rectangle { vertical-stretch: 1; }
                             }
                         }
@@ -1383,19 +1868,19 @@ slint::slint! {
                         height: min(max(180px, drop-layout.preferred-height), max(0px, parent.height - 12px));
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
-                        background: #282b30; border-color: #69727d;
+                        background: MobileTheme.surface; border-color: MobileTheme.panel-border;
                         border-width: 1px; border-radius: 6px;
                         TouchArea { }
                         drop-layout := VerticalLayout {
                             padding: 14px; spacing: 10px;
                             HorizontalLayout {
                                 height: 36px;
-                                Text { text: "FoxyDrop"; color: white; font-size: 22px;
+                                Text { text: "FoxyDrop"; color: MobileTheme.ink; font-size: 22px;
                                     font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
                                 Button { text: "×"; width: 36px; accessible-label: "Закрыть";
                                     clicked => { root.drop-open = false; } }
                             }
-                            Rectangle { height: 1px; background: #52565b; }
+                            Rectangle { height: 1px; background: MobileTheme.separator; }
                             ScrollView {
                                 vertical-stretch: 1;
                                 min-height: 36px; preferred-height: drop-content.preferred-height;
@@ -1405,9 +1890,9 @@ slint::slint! {
                                     padding: 4px; spacing: 10px;
                                     HorizontalLayout {
                                         spacing: 8px; min-height: max(28px, drop-folder-label.preferred-height);
-                                        Text { text: "Папка приёма"; color: white; font-size: 17px;
+                                        Text { text: "Папка приёма"; color: MobileTheme.ink; font-size: 17px;
                                             vertical-alignment: center; }
-                                        drop-folder-label := Text { text: root.drop-folder; color: #d3d9e3; font-size: 15px;
+                                        drop-folder-label := Text { text: root.drop-folder; color: MobileTheme.label; font-size: 15px;
                                             horizontal-stretch: 1; min-width: 0px;
                                             vertical-alignment: center; wrap: word-wrap; }
                                     }
@@ -1428,11 +1913,11 @@ slint::slint! {
                                     }
                                     if root.drop-phase == 0 && root.drop-ips.length == 0 : Text {
                                         text: "Нет доступных IPv4-адресов. Подключитесь к локальной сети и обновите список.";
-                                        color: #f0cd89; wrap: word-wrap;
+                                        color: MobileTheme.warning; wrap: word-wrap;
                                     }
                                     if root.drop-phase == 2 : VerticalLayout {
                                         spacing: 8px;
-                                        Text { text: root.drop-url; color: white; horizontal-alignment: center;
+                                        Text { text: root.drop-url; color: MobileTheme.ink; horizontal-alignment: center;
                                             font-size: 18px; wrap: word-wrap; }
                                         Rectangle {
                                             height: min(224px, self.width);
@@ -1443,17 +1928,17 @@ slint::slint! {
                                             }
                                         }
                                     }
-                                    Text { color: root.drop-phase == 2 ? #8cdda9 : #d3d9e3; font-size: 15px;
+                                    Text { color: root.drop-phase == 2 ? MobileTheme.success : MobileTheme.label; font-size: 15px;
                                         text: root.drop-phase == 2 ? "Ожидание файлов" : root.drop-phase == 1 ? "Запуск…" :
                                               root.drop-phase == 3 ? "Завершение приёма…" : "Сервер остановлен";
                                         wrap: word-wrap;
                                     }
-                                    Text { text: "Получено файлов: " + root.drop-saved; color: white; font-size: 15px; }
-                                    if root.drop-error != "" : Text { text: root.drop-error; color: #f0cd89; wrap: word-wrap; }
+                                    Text { text: "Получено файлов: " + root.drop-saved; color: MobileTheme.ink; font-size: 15px; }
+                                    if root.drop-error != "" : Text { text: root.drop-error; color: MobileTheme.warning; wrap: word-wrap; }
                                     Text { text: "Приём без авторизации — используйте доверенную локальную сеть.";
-                                        color: #c3c6cb; font-size: 13px; wrap: word-wrap; }
+                                        color: MobileTheme.muted; font-size: 13px; wrap: word-wrap; }
                                     Text { text: "Закрытие окна не останавливает сервер.";
-                                        color: #c3c6cb; font-size: 13px; wrap: word-wrap; }
+                                        color: MobileTheme.muted; font-size: 13px; wrap: word-wrap; }
                                 }
                             }
                             HorizontalLayout {
@@ -1472,14 +1957,14 @@ slint::slint! {
                 }
                 if root.settings-open : Rectangle {
                     width: parent.width; height: parent.height;
-                    background: #25282d;
+                    background: MobileTheme.page;
                     TouchArea { }
                     VerticalLayout {
                         padding: 14px; spacing: 10px;
                         HorizontalLayout {
                             spacing: 8px;
                             Text {
-                                text: "Настройки"; color: white; font-size: 22px;
+                                text: "Настройки"; color: MobileTheme.ink; font-size: 22px;
                                 font-weight: 600; vertical-alignment: center;
                                 horizontal-stretch: 1;
                             }
@@ -1489,15 +1974,28 @@ slint::slint! {
                                 clicked => { root.set-simplify-tolerance(root.simplify-tenths); root.settings-open = false; }
                             }
                         }
-                        Rectangle { height: 1px; background: #52565b; }
+                        Rectangle { height: 1px; background: MobileTheme.separator; }
                         ScrollView {
                             vertical-stretch: 1;
                             content-width: max(0px, self.width - 10px);
                             VerticalLayout {
                                 padding: 4px; spacing: 10px;
-                                Text { vertical-stretch: 0; text: "Рабочая папка"; color: white; font-size: 17px; }
+                                HorizontalLayout {
+                                    vertical-stretch: 0; spacing: 10px;
+                                    Text { text: "Тема"; color: MobileTheme.ink; font-size: 17px;
+                                        vertical-alignment: center; }
+                                    ComboBox {
+                                        min-height: 44px; horizontal-stretch: 1;
+                                        model: ["Тёмная", "Светлая", "Системная"];
+                                        current-index: root.theme-mode;
+                                        enabled: !root.img-busy;
+                                        selected => { root.theme-mode = self.current-index; root.set-theme(self.current-index); }
+                                    }
+                                }
+                                Rectangle { height: 1px; background: MobileTheme.separator; }
+                                Text { vertical-stretch: 0; text: "Рабочая папка"; color: MobileTheme.ink; font-size: 17px; }
                                 Text { vertical-stretch: 0;
-                                    text: root.workspace-name; color: #d3d9e3;
+                                    text: root.workspace-name; color: MobileTheme.label;
                                     font-size: 15px; wrap: word-wrap;
                                 }
                                 Button { min-height: 44px; vertical-stretch: 0;
@@ -1507,12 +2005,12 @@ slint::slint! {
                                 }
                                 Text { vertical-stretch: 0;
                                     text: "Выберите папку Foxyxplorer внутри Документов. Если её нет, выберите Документы для создания папки и подтвердите доступ к ней.";
-                                    color: #c3c6cb; font-size: 13px; wrap: word-wrap;
+                                    color: MobileTheme.muted; font-size: 13px; wrap: word-wrap;
                                 }
-                                Rectangle { height: 1px; background: #52565b; }
-                                Text { vertical-stretch: 0; text: "Карта Garmin IMG"; color: white; font-size: 17px; }
+                                Rectangle { height: 1px; background: MobileTheme.separator; }
+                                Text { vertical-stretch: 0; text: "Карта Garmin IMG"; color: MobileTheme.ink; font-size: 17px; }
                                 Text { vertical-stretch: 0;
-                                    text: root.configured-img-name; color: #d3d9e3;
+                                    text: root.configured-img-name; color: MobileTheme.label;
                                     font-size: 15px; wrap: word-wrap;
                                 }
                                 HorizontalLayout { vertical-stretch: 0;
@@ -1530,10 +2028,10 @@ slint::slint! {
                                 }
                                 Text { vertical-stretch: 0;
                                     text: "IMG открывается автоматически при запуске. Без IMG используется ESRI World Imagery.";
-                                    color: #c3c6cb; font-size: 13px; wrap: word-wrap;
+                                    color: MobileTheme.muted; font-size: 13px; wrap: word-wrap;
                                 }
-                                Rectangle { height: 1px; background: #52565b; }
-                                Text { vertical-stretch: 0; text: "Допуск упрощения"; color: white; font-size: 17px; }
+                                Rectangle { height: 1px; background: MobileTheme.separator; }
+                                Text { vertical-stretch: 0; text: "Допуск упрощения"; color: MobileTheme.ink; font-size: 17px; }
                                 HorizontalLayout {
                                     vertical-stretch: 0; spacing: 10px;
                                     Slider {
@@ -1547,23 +2045,23 @@ slint::slint! {
                                         width: 82px; height: 40px;
                                         text: "" + (round(root.simplify-tenths) / 10) + " м";
                                         vertical-alignment: center; horizontal-alignment: right;
-                                        font-size: 17px; color: white;
+                                        font-size: 17px; color: MobileTheme.ink;
                                     }
                                 }
-                                Rectangle { height: 1px; background: #52565b; }
-                                Text { vertical-stretch: 0; text: "FTP · геоданные"; color: white; font-size: 17px; }
+                                Rectangle { height: 1px; background: MobileTheme.separator; }
+                                Text { vertical-stretch: 0; text: "FTP · геоданные"; color: MobileTheme.ink; font-size: 17px; }
                                 Button { min-height: 44px; vertical-stretch: 0;
                                     text: "FTP-профиль…";
                                     enabled: !root.img-busy;
                                     clicked => { root.edit-ftp(); }
                                 }
                                 Text { vertical-stretch: 0;
-                                    text: "Необязательно. FTP используется для проверки геоданных; комплект скачивается по HTTPS.";
-                                    color: #c3c6cb; font-size: 13px; wrap: word-wrap;
+                                    text: "FTP используется для загрузки и отправки геоданных. Комплект скачивается по HTTPS. Обычный FTP не шифруется.";
+                                    color: MobileTheme.muted; font-size: 13px; wrap: word-wrap;
                                 }
                                 if root.operation-status != "" : Text { vertical-stretch: 0;
                                     text: root.operation-status; wrap: word-wrap;
-                                    color: #f0cd89; font-size: 13px;
+                                    color: MobileTheme.warning; font-size: 13px;
                                 }
                                 Rectangle { vertical-stretch: 1; }
                             }
@@ -1574,7 +2072,7 @@ slint::slint! {
                 // a second geodata editor; the controller owns the revision.
                 if root.point-dialog == 3 : Rectangle {
                     width: parent.width; height: parent.height;
-                    background: #25282d; visible: !root.review-map-only;
+                    background: MobileTheme.page; visible: !root.review-map-only;
                     TouchArea { }
                     VerticalLayout {
                         x: 0px; y: 0px; width: parent.width; height: parent.height;
@@ -1583,8 +2081,8 @@ slint::slint! {
                             spacing: 6px;
                             VerticalLayout {
                                 horizontal-stretch: 1; spacing: 2px;
-                                Text { text: root.review-kind; color: white; font-size: 18px; font-weight: 600; }
-                                Text { text: root.review-name; color: #d3d9e3; font-size: 14px; overflow: elide; }
+                                Text { text: root.review-kind; color: MobileTheme.ink; font-size: 18px; font-weight: 600; }
+                                Text { text: root.review-name; color: MobileTheme.label; font-size: 14px; overflow: elide; }
                             }
                             ListIcon { glyph: @image-url("../foxy-slint/ui/icons/x.svg");
                                 label: "Закрыть"; enabled: !root.img-busy; clicked => { root.review-close(); } }
@@ -1596,15 +2094,20 @@ slint::slint! {
                             horizontal-scrollbar-policy: always-off;
                             report := Text { x: 2px; y: 0px; width: max(0px, parent.width - 4px);
                                 height: self.preferred-height; vertical-alignment: top; text: root.review-notice;
-                                color: #f0cd89; font-size: 14px; wrap: word-wrap; }
+                                color: MobileTheme.warning; font-size: 14px; wrap: word-wrap; }
                         }
                         HorizontalLayout {
                             spacing: 4px;
                             Text { text: "Выбрано " + root.review-selected + " / " + root.review-total +
                                     (root.review-hidden-selected > 0 ? "\nСкрыто: " + root.review-hidden-selected : "");
-                                color: white; font-size: 14px; vertical-alignment: center; horizontal-stretch: 1; }
-                            Button { text: root.review-only-suggested ? "Все точки" : "Найденные";
-                                enabled: root.review-suggested > 0 && !root.img-busy;
+                                color: MobileTheme.ink; font-size: 14px; vertical-alignment: center; horizontal-stretch: 1;
+                                min-width: 0px; wrap: word-wrap; }
+                            ListIcon { width: 36px; height: 36px;
+                                glyph: @image-url("../foxy-slint/ui/icons/scan-eye.svg"); label: "В центр выделенных";
+                                enabled: root.review-selected > 0 && !root.img-busy;
+                                clicked => { root.review-center(); } }
+                            if root.review-suggested > 0 : Button { text: root.review-only-suggested ? "Все точки" : "Найденные";
+                                enabled: !root.img-busy;
                                 min-height: 36px; clicked => { root.review-filter(!root.review-only-suggested); } }
                             ListIcon { width: 36px; height: 36px;
                                 glyph: @image-url("../foxy-slint/ui/icons/square-dashed-x.svg");
@@ -1627,18 +2130,18 @@ slint::slint! {
                             changed scroll-revision => { self.scroll-pending = true; }
                             for item in root.review-rows : Rectangle {
                                 height: 68px;
-                                background: item.selected ? #315587 : #282b30;
+                                background: item.selected ? MobileTheme.selected : MobileTheme.surface;
                                 accessible-role: list-item;
-                                Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: item.suggested ? #f0b660 : transparent; }
+                                Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: item.suggested ? MobileTheme.review-mark : transparent; }
                                 Rectangle {
                                     x: 8px; y: 0px; width: max(0px, parent.width - 64px); height: parent.height;
                                     Text { x: 2px; y: 2px; width: parent.width - 4px; height: 18px;
                                         text: "#" + item.number + "  ·  " + item.datetime;
-                                        color: white; font-size: 13px; overflow: elide; }
+                                        color: MobileTheme.ink; font-size: 13px; overflow: elide; }
                                     Text { x: 2px; y: 20px; width: parent.width - 4px; height: 18px;
-                                        text: item.coordinates; color: white; font-size: 14px; overflow: elide; }
+                                        text: item.coordinates; color: MobileTheme.ink; font-size: 14px; overflow: elide; }
                                     Text { x: 2px; y: 38px; width: parent.width - 4px; height: 28px;
-                                        text: item.metrics; color: #d3d9e3; font-size: 12px; wrap: word-wrap; overflow: elide; }
+                                        text: item.metrics; color: MobileTheme.label; font-size: 12px; wrap: word-wrap; overflow: elide; }
                                     accessible-role: button; accessible-checkable: true; accessible-checked: item.selected;
                                     accessible-label: "Точка " + item.number;
                                     accessible-action-default => { if (!root.img-busy) { root.review-toggle(item.source-row); } }
@@ -1652,8 +2155,17 @@ slint::slint! {
                                     enabled: !root.img-busy;
                                     clicked => { root.review-locate(item.source-row); }
                                 }
-                                Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: #454b53; }
+                                Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: MobileTheme.control; }
                             }
+                        }
+                        if !root.review-cleanup : HorizontalLayout {
+                            spacing: 4px;
+                            Button { text: "Разделить"; min-height: 38px; enabled: root.review-can-split && !root.img-busy;
+                                clicked => { root.review-edit(4); } }
+                            Button { text: "Сшить"; min-height: 38px; enabled: root.review-can-stitch && !root.img-busy;
+                                clicked => { root.review-edit(5); } }
+                            Button { text: "Вне сетки"; min-height: 38px; enabled: !root.img-busy;
+                                clicked => { root.review-outside-grid(); } }
                         }
                         if viewport.width < 580px : HorizontalLayout {
                             spacing: 4px;
@@ -1664,12 +2176,12 @@ slint::slint! {
                         }
                         if viewport.width < 580px : HorizontalLayout {
                             spacing: 4px;
-                            Button { text: "Удалить"; min-height: 38px; enabled: root.review-selected > 0 && !root.img-busy;
+                            Button { text: "Удалить"; min-height: 38px; enabled: root.review-writable && root.review-selected > 0 && !root.img-busy;
                                 clicked => { root.review-edit(2); } }
-                            Button { text: "Удалить с разрывом"; min-height: 38px; enabled: root.review-selected > 0 && !root.img-busy;
+                            Button { text: "Удалить с разрывом"; min-height: 38px; enabled: root.review-writable && root.review-selected > 0 && !root.img-busy;
                                 clicked => { root.review-edit(3); } }
                         }
-                        if viewport.width < 580px : Button { text: "Повторить очистку"; enabled: !root.img-busy; min-height: 40px;
+                        if viewport.width < 580px && root.review-cleanup : Button { text: "Повторить очистку"; enabled: !root.img-busy; min-height: 40px;
                             clicked => { root.review-repeat(); } }
                         if viewport.width >= 580px : HorizontalLayout {
                             spacing: 4px;
@@ -1677,21 +2189,21 @@ slint::slint! {
                                 clicked => { root.review-edit(0); } }
                             Button { text: "Соединить"; min-height: 38px; enabled: root.review-can-join && !root.img-busy;
                                 clicked => { root.review-edit(1); } }
-                            Button { text: "Удалить"; min-height: 38px; enabled: root.review-selected > 0 && !root.img-busy;
+                            Button { text: "Удалить"; min-height: 38px; enabled: root.review-writable && root.review-selected > 0 && !root.img-busy;
                                 clicked => { root.review-edit(2); } }
-                            Button { text: "Удалить с разрывом"; min-height: 38px; enabled: root.review-selected > 0 && !root.img-busy;
+                            Button { text: "Удалить с разрывом"; min-height: 38px; enabled: root.review-writable && root.review-selected > 0 && !root.img-busy;
                                 clicked => { root.review-edit(3); } }
-                            Button { text: "Повторить очистку"; enabled: !root.img-busy; min-height: 38px;
+                            if root.review-cleanup : Button { text: "Повторить очистку"; enabled: !root.img-busy; min-height: 38px;
                                 clicked => { root.review-repeat(); } }
                         }
                     }
                 }
                 if root.point-dialog == 3 && root.review-map-only : Rectangle {
                     x: 0px; y: 0px; width: parent.width; height: 44px;
-                    background: #282b30;
+                    background: MobileTheme.surface;
                     HorizontalLayout {
                         padding: 4px; spacing: 6px;
-                        Text { text: root.review-name; color: white; font-size: 14px;
+                        Text { text: root.review-name; color: MobileTheme.ink; font-size: 14px;
                             overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
                         Button { text: "К списку"; clicked => { root.review-map-only = false; } }
                         ListIcon { width: 36px; height: 36px; glyph: @image-url("../foxy-slint/ui/icons/x.svg");
@@ -1714,7 +2226,7 @@ slint::slint! {
                         height: min(parent.height - 12px, content.preferred-height + 20px);
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
-                        background: #282b30; border-color: #69727d; border-width: 1px; border-radius: 6px;
+                        background: MobileTheme.surface; border-color: MobileTheme.panel-border; border-width: 1px; border-radius: 6px;
                         clip: true;
                         ScrollView {
                             x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px;
@@ -1724,28 +2236,28 @@ slint::slint! {
                             content := VerticalLayout {
                                 width: parent.width; spacing: 7px; padding: 4px;
                                 Text { text: root.point-dialog == 1 ? "Проекция WPT" : "Измерение между точками";
-                                    color: white; font-size: 18px; font-weight: 600; wrap: word-wrap; }
+                                    color: MobileTheme.ink; font-size: 18px; font-weight: 600; wrap: word-wrap; }
                                 if root.point-dialog == 1 : VerticalLayout {
                                     spacing: 7px;
-                                    Text { text: root.point-dialog-name; color: white; wrap: word-wrap; font-size: 15px; }
+                                    Text { text: root.point-dialog-name; color: MobileTheme.ink; wrap: word-wrap; font-size: 15px; }
                                     Text { text: "Магнитное склонение в центре карты: " + root.point-dialog-declination;
-                                        color: #d3d9e3; wrap: word-wrap; font-size: 14px; }
+                                        color: MobileTheme.label; wrap: word-wrap; font-size: 14px; }
                                     HorizontalLayout {
                                         spacing: 8px;
                                         VerticalLayout {
                                             spacing: 3px; horizontal-stretch: 1;
-                                            Text { text: "Магнитный азимут (°)"; color: #d3d9e3; wrap: word-wrap; font-size: 14px; }
+                                            Text { text: "Магнитный азимут (°)"; color: MobileTheme.label; wrap: word-wrap; font-size: 14px; }
                                             LineEdit { text <=> root.point-dialog-azimuth; min-height: 40px; min-width: 0px;
                                                 accessible-label: "Магнитный азимут"; }
                                         }
                                         VerticalLayout {
                                             spacing: 3px; horizontal-stretch: 1;
-                                            Text { text: "Расстояние (м)"; color: #d3d9e3; wrap: word-wrap; font-size: 14px; }
+                                            Text { text: "Расстояние (м)"; color: MobileTheme.label; wrap: word-wrap; font-size: 14px; }
                                             LineEdit { text <=> root.point-dialog-distance; min-height: 40px; min-width: 0px;
                                                 accessible-label: "Расстояние (м)"; }
                                         }
                                     }
-                                    if root.point-dialog-error != "" : Text { text: root.point-dialog-error; color: #ffb098; wrap: word-wrap; }
+                                    if root.point-dialog-error != "" : Text { text: root.point-dialog-error; color: MobileTheme.error; wrap: word-wrap; }
                                     HorizontalLayout {
                                         spacing: 6px;
                                         Button { text: "Создать"; min-height: 42px; clicked => {
@@ -1756,18 +2268,114 @@ slint::slint! {
                                 }
                                 if root.point-dialog == 2 : VerticalLayout {
                                     spacing: 7px;
-                                    Text { text: "От: " + root.point-measure-from; color: white; font-size: 15px; wrap: word-wrap; }
-                                    Text { text: "До: " + root.point-measure-to; color: white; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "От: " + root.point-measure-from; color: MobileTheme.ink; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "До: " + root.point-measure-to; color: MobileTheme.ink; font-size: 15px; wrap: word-wrap; }
                                     HorizontalLayout {
-                                        Text { text: "Расстояние:"; color: #d3d9e3; font-size: 15px; vertical-alignment: center; }
-                                        Text { text: root.point-measure-distance; font-size: 20px; color: #83b9ff; horizontal-alignment: right; }
+                                        Text { text: "Расстояние:"; color: MobileTheme.label; font-size: 15px; vertical-alignment: center; }
+                                        Text { text: root.point-measure-distance; font-size: 20px; color: MobileTheme.link; horizontal-alignment: right; }
                                     }
                                     HorizontalLayout {
-                                        Text { text: "Магн. азимут:"; color: #d3d9e3; font-size: 15px; vertical-alignment: center; }
-                                        Text { text: root.point-measure-bearing; font-size: 20px; color: #ffa64d; horizontal-alignment: right; }
+                                        Text { text: "Магн. азимут:"; color: MobileTheme.label; font-size: 15px; vertical-alignment: center; }
+                                        Text { text: root.point-measure-bearing; font-size: 20px; color: MobileTheme.bearing; horizontal-alignment: right; }
                                     }
                                     Button { text: "Закрыть"; min-height: 42px; clicked => { root.finish-point-dialog(false,"",""); } }
                                 }
+                            }
+                        }
+                    }
+                }
+                if root.upload-open : Rectangle {
+                    width: parent.width; height: parent.height;
+                    background: #00000066;
+                    TouchArea { }
+                    Rectangle {
+                        width: max(0px, min(parent.width - 16px, 560px));
+                        height: max(0px, min(parent.height - 16px, root.upload-phase == 0 ? 430px : 560px));
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        background: MobileTheme.surface; border-color: MobileTheme.panel-border;
+                        border-width: 1px; border-radius: 6px; clip: true;
+                        VerticalLayout {
+                            padding: 10px; spacing: 6px;
+                            Text { text: "FoxyUpload · FTP"; color: MobileTheme.ink;
+                                font-size: 20px; font-weight: 600; }
+                            Rectangle { height: 1px; background: MobileTheme.separator; }
+                            if root.upload-phase == 1 || root.upload-phase == 3 : Text {
+                                text: root.upload-status; color: MobileTheme.ink; wrap: word-wrap; font-size: 14px;
+                            }
+                            if root.upload-phase == 3 : Rectangle {
+                                height: 8px; border-radius: 4px; background: MobileTheme.control;
+                                Rectangle { x: 0px; y: 0px; height: parent.height;
+                                    width: parent.width * root.upload-percent / 100;
+                                    background: MobileTheme.link; border-radius: 4px; }
+                            }
+                            if root.upload-error != "" : Text { text: root.upload-error;
+                                color: MobileTheme.error; wrap: word-wrap; font-size: 14px; }
+                            upload-scroll := ScrollView {
+                                vertical-stretch: 1;
+                                min-width: 0px;
+                                horizontal-scrollbar-policy: always-off;
+                                // Use the actual visible canvas, not the outer
+                                // width minus a guessed scrollbar thickness.
+                                content-width: self.visible-width;
+                                content-height: max(self.visible-height, upload-content.preferred-height);
+                                // The log is vertical-only, including touch drags.
+                                changed content-x => { if (self.content-x != 0px) { self.content-x = 0px; } }
+                                upload-content := VerticalLayout {
+                                    x: 0px; y: 0px; width: upload-scroll.content-width;
+                                    padding-left: 8px; padding-right: 12px;
+                                    padding-top: 4px; padding-bottom: 4px; spacing: 7px;
+                                    if root.upload-phase == 0 : VerticalLayout {
+                                        spacing: 4px;
+                                        Text { text: "Папка на FTP-сервере"; color: MobileTheme.label; font-size: 14px; }
+                                        LineEdit { text <=> root.upload-folder; min-height: 40px;
+                                            accessible-label: "Папка на FTP-сервере"; }
+                                        if root.upload-has-points : Text {
+                                            text: "Имя файла точек (WPT)"; color: MobileTheme.label; font-size: 14px;
+                                        }
+                                        if root.upload-has-points : LineEdit {
+                                            text <=> root.upload-wpt; min-height: 40px; accessible-label: "Имя WPT";
+                                        }
+                                        Text { text: "Подготовленные файлы сохраняются в 10-Tracks. При совпадении локальных имён добавляется суффикс, исходные файлы не перезаписываются.";
+                                            color: MobileTheme.label; wrap: word-wrap; font-size: 13px; }
+                                    }
+                                    if root.upload-phase == 4 : Text { text: root.upload-status;
+                                        color: MobileTheme.ink; min-width: 0px; wrap: word-wrap; font-size: 14px; }
+                                    Text { text: root.upload-summary; color: MobileTheme.ink; min-width: 0px;
+                                        wrap: word-wrap; font-size: 14px; }
+                                    if root.upload-log != "" : Text { text: root.upload-log;
+                                        color: MobileTheme.label; min-width: 0px; wrap: word-wrap; font-size: 12px; }
+                                }
+                            }
+                            if root.upload-phase == 2 || (root.upload-phase == 4 && root.upload-remaining) : Text {
+                                text: "FTP не шифруется. Одноимённые PLT/WPT на сервере могут быть заменены; существующая сетка GPX не заменяется.";
+                                color: MobileTheme.warning; wrap: word-wrap; font-size: 13px;
+                            }
+                            if root.upload-phase == 0 : HorizontalLayout {
+                                spacing: 6px;
+                                Button { text: "Подготовить"; min-height: 42px;
+                                    clicked => { root.prepare-upload(root.upload-folder, root.upload-wpt); } }
+                                Button { text: "Отмена"; min-height: 42px; clicked => { root.close-upload(); } }
+                            }
+                            if root.upload-phase == 1 : Text {
+                                text: "Пожалуйста, подождите…"; color: MobileTheme.label; font-size: 14px;
+                            }
+                            if root.upload-phase == 2 : HorizontalLayout {
+                                spacing: 6px;
+                                Button { text: "Отправить на FTP"; min-height: 42px; clicked => { root.send-upload(); } }
+                                Button { text: "Закрыть"; min-height: 42px; clicked => { root.close-upload(); } }
+                            }
+                            if root.upload-phase == 3 : Button {
+                                text: root.upload-cancelling ? "Отмена передачи…" : "Отменить передачу";
+                                enabled: !root.upload-cancelling; min-height: 42px;
+                                clicked => { root.cancel-upload(); }
+                            }
+                            if root.upload-phase == 4 : HorizontalLayout {
+                                spacing: 6px;
+                                if root.upload-remaining : Button {
+                                    text: "Повторить"; min-height: 42px; clicked => { root.send-upload(); }
+                                }
+                                Button { text: "Закрыть"; min-height: 42px; clicked => { root.close-upload(); } }
                             }
                         }
                     }
@@ -1782,6 +2390,37 @@ slint::slint! {
                     finish(apply) => { root.finish-properties(apply); }
                     save(format) => { root.save-properties(format); }
                     select-source => { root.select-property-source(); }
+                }
+                if root.error-notice != "" && !root.img-busy : Rectangle {
+                    width: parent.width; height: parent.height;
+                    background: #00000077;
+                    TouchArea { }
+                    Rectangle {
+                        width: min(parent.width - 24px, 480px);
+                        height: min(parent.height - 24px, 300px);
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 8px; background: MobileTheme.page;
+                        VerticalLayout {
+                            padding: 12px; spacing: 10px;
+                            Text { text: "Сообщение FoxyXplorer"; font-size: 19px; font-weight: 600; color: MobileTheme.ink; }
+                            Rectangle { height: 1px; background: MobileTheme.separator; }
+                            error-scroll := ScrollView {
+                                vertical-stretch: 1; min-width: 0px;
+                                horizontal-scrollbar-policy: always-off;
+                                content-width: self.visible-width;
+                                content-height: max(self.visible-height, error-text.preferred-height + 8px);
+                                changed content-x => { if (self.content-x != 0px) { self.content-x = 0px; } }
+                                error-text := Text {
+                                    x: 4px; y: 4px; width: max(0px, error-scroll.content-width - 12px);
+                                    text: root.error-notice; color: MobileTheme.ink; wrap: word-wrap;
+                                }
+                            }
+                            Button { text: "Закрыть"; min-height: 40px;
+                                clicked => { root.error-notice = ""; }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1827,7 +2466,11 @@ fn android_main(app: slint::android::AndroidApp) {
     let state = Rc::new(RefCell::new(
         Mobile::new(&ui, files, camera.clone()).expect("initialize mobile map"),
     ));
+    state.borrow_mut().refresh_theme(&ui, &app);
     let pinch = Rc::new(Cell::new(None::<PinchSample>));
+    let gestures = Rc::new(RefCell::new(MapGestureGate::default()));
+    let contacts = gestures.clone();
+    ui.on_map_contact(move || contacts.borrow_mut().contact(Instant::now()));
     let pan_camera = camera.clone();
     let pan_pinch = pinch.clone();
     let pan_ui = ui.as_weak();
@@ -1845,7 +2488,16 @@ fn android_main(app: slint::android::AndroidApp) {
     });
     let start_pinch = pinch.clone();
     let start_ui = ui.as_weak();
+    let start_gestures = gestures.clone();
+    let start_state = state.clone();
     ui.on_pinch_start(move |x, y, s| {
+        // A release can be delivered before the scale recognizer starts.
+        // Discard those provisional edits and roll back any grabbed handle,
+        // including a drag whose release has not yet been confirmed.
+        start_gestures.borrow_mut().start(Instant::now());
+        if let Some(ui) = start_ui.upgrade() {
+            if let Ok(mut mobile) = start_state.try_borrow_mut() { mobile.geometry_abort(&ui); }
+        }
         start_pinch.set(
             start_ui
                 .upgrade()
@@ -1880,9 +2532,82 @@ fn android_main(app: slint::android::AndroidApp) {
         move_camera.set(c);
     });
     let end_pinch = pinch.clone();
-    ui.on_pinch_end(move |_| end_pinch.set(None));
+    let end_gestures = gestures.clone();
+    ui.on_pinch_end(move |_| {
+        end_pinch.set(None);
+        end_gestures.borrow_mut().end(Instant::now());
+    });
 
+    let edit_state = state.clone();
+    let edit_ui = ui.as_weak();
+    let press_gestures = gestures.clone();
+    ui.on_geometry_press(move |x,y| {
+        // Keep the previous edit transaction reversible during arbitration.
+        if !press_gestures.borrow().can_press_edit(Instant::now()) { return false; }
+        let Some(ui)=edit_ui.upgrade() else {return false;};
+        let Some(v)=current_viewport(&ui) else {return false;};
+        if let Ok(mut mobile)=edit_state.try_borrow_mut() {
+            mobile.geometry_press(&ui,v,(f64::from(x),f64::from(y)))
+        } else {false}
+    });
+    let edit_state=state.clone();
+    let edit_ui=ui.as_weak();
+    ui.on_geometry_move(move |x,y| {
+        let Some(ui)=edit_ui.upgrade() else {return;};
+        let Some(v)=current_viewport(&ui) else {return;};
+        if let Ok(mut mobile)=edit_state.try_borrow_mut(){mobile.geometry_move(&ui,v,(f64::from(x),f64::from(y)));}
+    });
+    let edit_state=state.clone();
+    let edit_ui=ui.as_weak();
+    let release_gestures = gestures.clone();
+    let release_camera = camera.clone();
+    ui.on_geometry_release(move |x,y,cancel| {
+        let Some(ui)=edit_ui.upgrade() else {return;};
+        let now = Instant::now();
+        if !cancel {
+            if let Some(v) = current_viewport(&ui) {
+                if release_gestures.borrow_mut().defer(now, MapEdit::Release {
+                    viewport: v, camera: release_camera.get(), point: (f64::from(x),f64::from(y)),
+                }) { return; }
+            }
+        }
+        if let Ok(mut mobile)=edit_state.try_borrow_mut(){mobile.geometry_abort(&ui);}
+    });
+    let edit_state=state.clone();
+    let edit_ui=ui.as_weak();
+    ui.on_geometry_abort(move || {
+        let Some(ui)=edit_ui.upgrade() else {return;};
+        if let Ok(mut mobile)=edit_state.try_borrow_mut(){mobile.geometry_abort(&ui);}
+    });
     let action = Rc::new(RefCell::new(VecDeque::<Action>::new()));
+    let a=action.clone();
+    ui.on_edit_geometry(move || a.borrow_mut().push_back(Action::EditGeometry));
+    let a=action.clone();
+    ui.on_undo_geometry(move || a.borrow_mut().push_back(Action::UndoGeometry));
+    let a=action.clone();
+    ui.on_delete_geometry_vertex(move || a.borrow_mut().push_back(Action::DeleteGeometryVertex));
+    let a=action.clone();
+    ui.on_finish_geometry(move || a.borrow_mut().push_back(Action::FinishGeometry));
+    let a=action.clone();
+    ui.on_cancel_geometry(move || a.borrow_mut().push_back(Action::CancelGeometry));
+    let a = action.clone();
+    ui.on_choose_draw_tool(move |tool| a.borrow_mut().push_back(Action::ChooseDrawTool(tool)));
+    let draw_gestures = gestures.clone();
+    let draw_camera = camera.clone();
+    let draw_ui = ui.as_weak();
+    ui.on_draw_tap(move |x, y, tool| {
+        let Some(ui) = draw_ui.upgrade() else { return; };
+        let Some(v) = current_viewport(&ui) else { return; };
+        if let Some(point) = mobile_drawing::coordinates(v, draw_camera.get(), (f64::from(x), f64::from(y))) {
+            draw_gestures.borrow_mut().defer(Instant::now(), MapEdit::Tap(tool, point));
+        }
+    });
+    let a = action.clone();
+    ui.on_undo_draw(move || a.borrow_mut().push_back(Action::UndoDraw));
+    let a = action.clone();
+    ui.on_finish_draw(move || a.borrow_mut().push_back(Action::FinishDraw));
+    let a = action.clone();
+    ui.on_cancel_draw(move || a.borrow_mut().push_back(Action::CancelDraw));
     let a = action.clone();
     ui.on_choose_root(move || a.borrow_mut().push_back(Action::ChooseRoot));
     let a = action.clone();
@@ -1954,6 +2679,16 @@ fn android_main(app: slint::android::AndroidApp) {
         a.borrow_mut().push_back(Action::List(ListAction::Gesture(tracks, key.to_string(), long, x, y)))
     });
     let a = action.clone();
+    ui.on_open_upload(move || a.borrow_mut().push_back(Action::OpenUpload));
+    let a = action.clone();
+    ui.on_prepare_upload(move |folder, wpt| a.borrow_mut().push_back(Action::PrepareUpload(folder.to_string(), wpt.to_string())));
+    let a = action.clone();
+    ui.on_send_upload(move || a.borrow_mut().push_back(Action::SendUpload));
+    let a = action.clone();
+    ui.on_cancel_upload(move || a.borrow_mut().push_back(Action::CancelUpload));
+    let a = action.clone();
+    ui.on_close_upload(move || a.borrow_mut().push_back(Action::CloseUpload));
+    let a = action.clone();
     ui.on_export_objects(move |format, save| {
         a.borrow_mut().push_back(Action::Export(format.to_string(), save))
     });
@@ -1969,9 +2704,23 @@ fn android_main(app: slint::android::AndroidApp) {
     let a = action.clone();
     ui.on_set_simplify_tolerance(move |value| a.borrow_mut().push_back(Action::SetSimplifyTolerance(value)));
     let a = action.clone();
+    ui.on_set_theme(move |mode| a.borrow_mut().push_back(Action::SetTheme(mode)));
+    let a = action.clone();
     ui.on_simplify_tracks(move || a.borrow_mut().push_back(Action::SimplifyTracks));
     let a = action.clone();
     ui.on_cleanup_track(move || a.borrow_mut().push_back(Action::CleanupTrack));
+    let a = action.clone();
+    ui.on_open_track_list(move || a.borrow_mut().push_back(Action::OpenTrackList));
+    let a = action.clone();
+    ui.on_merge_tracks(move || a.borrow_mut().push_back(Action::MergeTracks));
+    let a = action.clone();
+    ui.on_split_segments(move || a.borrow_mut().push_back(Action::SplitSegments));
+    let a = action.clone();
+    ui.on_convert_area(move || a.borrow_mut().push_back(Action::ConvertArea));
+    let a = action.clone();
+    ui.on_review_outside_grid(move || a.borrow_mut().push_back(Action::ReviewOutsideGrid));
+    let a = action.clone();
+    ui.on_review_center(move || a.borrow_mut().push_back(Action::ReviewCenter));
     let a = action.clone();
     ui.on_review_toggle(move |row| a.borrow_mut().push_back(Action::ReviewToggle(row)));
     let a = action.clone();
@@ -2008,6 +2757,7 @@ fn android_main(app: slint::android::AndroidApp) {
     let weak = ui.as_weak();
     let mobile = state.clone();
     let activity = app.clone();
+    let notice_clock = RefCell::new((slint::SharedString::default(), None::<Instant>));
     timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
         let Some(ui) = weak.upgrade() else {
             return;
@@ -2016,14 +2766,44 @@ fn android_main(app: slint::android::AndroidApp) {
             return;
         };
         let mut mobile = mobile.borrow_mut();
-        // Preserve distinct taps, even if Android delivers several events
-        // before a frame. Callbacks never borrow the mobile state reentrantly.
+        // Map releases are provisional until the scale recognizer has had
+        // time to claim them. Preserve distinct taps in geographic coordinates,
+        // even at high zoom or if an ordinary pan follows. Flush before a
+        // toolbar command (e.g. Undo/Finish) to maintain user event ordering.
         let pending: Vec<_> = action.borrow_mut().drain(..).collect();
+        let edits = gestures.borrow_mut().take_ready(Instant::now(), !pending.is_empty());
+        for edit in edits {
+            match edit {
+                MapEdit::Tap(tool, point) => mobile.action(&ui, &activity, Action::DrawTap(tool, point)),
+                MapEdit::Release {viewport, camera: original_camera, point} => {
+                    if viewport == v && original_camera == camera.get() && ui.get_active_tool() == 4 && !ui.get_img_busy() {
+                        mobile.geometry_release(&ui, v, point, false);
+                    } else { mobile.geometry_abort(&ui); }
+                }
+            }
+        }
         for action in pending {
-            pinch.set(None);
+            if !matches!(&action, Action::DrawTap(..)) { pinch.set(None); }
             mobile.action(&ui, &activity, action);
         }
         mobile.tick(&ui, &activity, v);
+        let notice = ui.get_operation_status();
+        let mut clock = notice_clock.borrow_mut();
+        let (previous_notice, notice_since) = &mut *clock;
+        if *previous_notice != notice {
+            let line = notice.as_str().split_whitespace().collect::<Vec<_>>().join(" ");
+            ui.set_operation_line(line.into());
+            *previous_notice = notice.clone();
+            *notice_since = None;
+        }
+        if notice.is_empty() || ui.get_img_busy() || ui.get_download_active() {
+            *notice_since = None;
+        } else if notice_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) {
+            ui.set_operation_status("".into());
+            ui.set_operation_line("".into());
+            *previous_notice = "".into();
+            *notice_since = None;
+        }
     });
     ui.run().expect("run mobile map");
     drop(timer);

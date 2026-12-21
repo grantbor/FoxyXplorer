@@ -4171,7 +4171,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let PreviewState { tracklist, tracks, selection, .. } = &mut *state;
                 tracklist.sync(tracks, selection, ui.get_english(), ui.get_dark_mode());
                 if let Err(error) = tracklist.open(&ui, source, selection, ui.get_english(), ui.get_dark_mode()) {
-                    ui.set_object_action_status(format!("{}: {error}", if ui.get_english() { "Cannot open TrackList" } else { "Не удалось открыть TrackList" }).into());
+                    ui.set_object_action_status(format!("{}: {error}", if ui.get_english() { "Cannot open TrackList" } else { "Не удалось открыть список точек" }).into());
                 } else {
                     let edit_state = weak_state.clone();
                     let edit_parent = weak_parent.clone();
@@ -4369,7 +4369,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         show_review && live.tracklist.map_token(&live.tracks).is_some()
                     } else {
                         if show_review {
-                            status.push_str(if ui.get_english() { " · Cannot open TrackList" } else { " · Не удалось открыть TrackList" });
+                            status.push_str(if ui.get_english() { " · Cannot open TrackList" } else { " · Не удалось открыть список точек" });
                         }
                         false
                     }

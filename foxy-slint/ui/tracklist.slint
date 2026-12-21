@@ -82,7 +82,7 @@ component TrackListCells inherits Rectangle {
 
 export component TrackListWindow inherits Window {
     icon: @image-url("../../foxy/assets/icon.png");
-    title: "TrackList — " + root.track-name;
+    title: (root.english ? "TrackList — " : "Список точек — ") + root.track-name;
     // Reserve room for the localized buttons, including the gap before Close.
     property <length> content-padding: 8px;
     min-width: max(520px, actions.preferred-width + 2 * root.content-padding);

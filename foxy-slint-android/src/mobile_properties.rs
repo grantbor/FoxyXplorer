@@ -1,7 +1,7 @@
 //! Mobile property transaction. No draft is written to the session or source
 //! file until Apply (or the explicit, successful track Save) completes.
-use crate::{AndroidWindow, MobilePropertyState, MobileSwatch, geodata::Dataset,
-    mobile_export::{Format, ObjectId, Plan}};
+use crate::{AndroidWindow, GeoLabel, MobilePropertyState, MobileSwatch, geodata::Dataset,
+    map::{Camera, Viewport}, mobile_export::{Format, ObjectId, Plan}};
 use foxy_core::{coordinates::{format_decimal_pair, parse_search_coords},
     domain::{AreaKind, FileSource, FillType, LineStyle, PolyType, Track, TrackProps, Waypoint},
     properties::{self, TrackPropertyEdit as T, WaypointPropertyEdit as W},
@@ -56,6 +56,8 @@ pub struct Editor {
     display:MobilePropertyState,
     invalid:u16,
     declination:f64,
+    new_point:bool,
+    preview_view:Option<(Viewport, Camera)>,
 }
 
 impl Editor {
@@ -71,10 +73,37 @@ impl Editor {
                 Draft::Point{original:point.clone(),preview:point}
             }
         };
-        let mut editor=Self{draft,display:MobilePropertyState::default(),invalid:0,declination};
+        let mut editor=Self{draft,display:MobilePropertyState::default(),invalid:0,declination,
+            new_point:false,preview_view:None};
         editor.refresh(None);
         Some(editor)
     }
+
+    pub fn new_waypoint(point:Waypoint, declination:f64) -> Self {
+        let draft=Draft::Point{original:point.clone(),preview:point};
+        let mut editor=Self{draft,display:MobilePropertyState::default(),invalid:0,declination,
+            new_point:true,preview_view:None};
+        editor.refresh(None);
+        editor
+    }
+
+    pub fn is_new_point(&self) -> bool { self.new_point }
+
+    /// Match the committed map label's anchor and colors, but keep the
+    /// provisional point outside the dataset, raster cache, and session.
+    pub fn update_preview(&mut self, ui:&AndroidWindow, v:Viewport, c:Camera) {
+        if !self.new_point || self.preview_view==Some((v,c)) { return; }
+        self.preview_view=Some((v,c));
+        let Draft::Point{preview:w,..}=&self.draft else {return;};
+        let rows=foxy_render::layers::WaypointAnchor::new(w)
+            .and_then(|anchor| anchor.screen(c.projection(v),v))
+            .map(|(x,y)| GeoLabel {
+                anchor_x:x as f32, anchor_y:y as f32, name:w.name.as_str().into(),
+                background:color(w.bg_color), foreground:color(w.text_color),
+            }).into_iter().collect::<Vec<_>>();
+        ui.set_draft_waypoint_labels(Rc::new(VecModel::from(rows)).into());
+    }
+
     pub fn publish(&self,ui:&AndroidWindow) {ui.set_prop_data(self.display.clone());}
     fn mark(&mut self, field:i32, valid:bool) {
         let bit=1u16<<field;
@@ -84,7 +113,9 @@ impl Editor {
     fn readonly(&self)->bool { self.display.readonly }
 
     fn refresh(&mut self, raw:Option<(i32,&str)>) {
+        self.preview_view=None;
         let d=&mut self.display;
+        d.new_point=self.new_point;
         let invalid=self.invalid;
         let keep=|field:i32| invalid&(1u16<<field)!=0;
         match &self.draft {
@@ -117,7 +148,8 @@ impl Editor {
                 }
             }
             Draft::Point {original,preview:w}=>{
-                d.tracks=false;d.readonly=protected(&original.source);d.source=source(&original.source);
+                d.tracks=false;d.readonly=protected(&original.source);
+                d.source=if self.new_point {"Будет создана в сессии".into()} else {source(&original.source)};
                 d.name=w.name.as_str().into();d.description=w.description.as_deref().unwrap_or("").into();
                 // Keep the user's coordinate expression while editing unrelated fields.
                 if d.coordinates.is_empty() && !keep(2) {d.coordinates=format_decimal_pair(w.lat,w.lon).into();}
@@ -235,6 +267,12 @@ impl Editor {
                 *current=next;
             }
             Draft::Point{original,preview}=>{
+                if self.new_point {
+                    if saved {return Err("Новая точка ещё не создана".into());}
+                    // Unchanged defaults are a valid creation, not a no-op.
+                    result.insert_new_waypoint(preview.clone())?;
+                    return Ok(Some(result));
+                }
                 let current=result.waypoint_mut(original.id).ok_or("Точка исчезла из сессии")?;
                 if protected(&current.source)||current!=original {return Err("Точка изменилась. Откройте свойства заново.".into());}
                 if preview==current {return Ok(None);}
@@ -242,5 +280,45 @@ impl Editor {
             }
         }
         Ok(Some(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_point_accepts_defaults_and_existing_editor_does_not_duplicate() {
+        let data=Dataset::default();
+        let original=data.new_waypoint_draft(83.123456789,55.123456789).unwrap();
+        let editor=Editor::new_waypoint(original.clone(),0.0);
+        assert!(editor.is_new_point());
+        assert_eq!(data.waypoints().count(),0);
+        let committed=editor.commit(&data,false).unwrap().unwrap();
+        assert_eq!(committed.waypoints().collect::<Vec<_>>(),vec![&original]);
+        let existing=Editor::new(&committed,ObjectId::Waypoint(original.id),0.0).unwrap();
+        assert!(!existing.is_new_point());
+        assert!(existing.commit(&committed,false).unwrap().is_none());
+    }
+
+    #[test]
+    fn new_point_uses_same_properties_and_rejects_invalid_coordinates() {
+        let data=Dataset::default();
+        let point=data.new_waypoint_draft(83.0,55.0).unwrap();
+        let mut editor=Editor::new_waypoint(point,0.0);
+        editor.edit(0,"Камера",None);
+        editor.edit(1,"Описание",None);
+        editor.edit(6,"#FF0000",None);
+        editor.edit(2,"не координаты",None);
+        assert!(editor.commit(&data,false).is_err());
+        editor.edit(2,"55.5 83.5",None);
+        let committed=editor.commit(&data,false).unwrap().unwrap();
+        let point=committed.waypoints().next().unwrap();
+        assert_eq!((point.lat,point.lon),(55.5,83.5));
+        assert_eq!(point.name,"Камера");
+        assert_eq!(point.description.as_deref(),Some("Описание"));
+        assert_eq!(point.bg_color,[255,0,0]);
+        assert_eq!(point.source,FileSource::New);
+        assert_eq!(data.waypoints().count(),0);
     }
 }

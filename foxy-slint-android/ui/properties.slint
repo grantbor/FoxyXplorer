@@ -1,7 +1,8 @@
+import { MobileTheme } from "theme.slint";
 import { Button, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
 
 export struct MobilePropertyState {
-    tracks: bool, readonly: bool, valid: bool, error: string,
+    tracks: bool, readonly: bool, valid: bool, error: string, new-point: bool,
     name: string, source: string, description: string,
     date: string, callsign: int, num1: string, num2: string, suffix: string,
     line-hex: string, line-color: color, line-width: string, line-style: int,
@@ -21,7 +22,7 @@ component Field inherits VerticalLayout {
     callback edited(string);
     spacing: 3px;
     min-width: 0px;
-    Text { height: 17px; text: root.label; color: #d3d9e3; font-size: 13px; overflow: elide; }
+    Text { height: 17px; text: root.label; color: MobileTheme.label; font-size: 13px; overflow: elide; }
     if root.writable : LineEdit {
         height: 36px; min-width: 0px;
         text: root.value; placeholder-text: root.placeholder;
@@ -30,13 +31,13 @@ component Field inherits VerticalLayout {
     }
     if !root.writable : Rectangle {
         height: 36px;
-        background: #454b53; border-color: #69727d;
+        background: MobileTheme.control; border-color: MobileTheme.panel-border;
         border-width: 1px; border-radius: 4px;
         Text {
             x: 8px; width: max(0px, parent.width - 16px);
             height: parent.height;
             text: root.value;
-            color: #e4e9ef; font-size: 13px;
+            color: MobileTheme.source-ink; font-size: 13px;
             vertical-alignment: center; overflow: elide;
         }
     }
@@ -56,11 +57,11 @@ component SourceField inherits VerticalLayout {
 
     HorizontalLayout {
         height: 17px; spacing: 4px;
-        Text { text: "Исходник"; color: #d3d9e3; font-size: 13px; overflow: elide; }
+        Text { text: "Исходник"; color: MobileTheme.label; font-size: 13px; overflow: elide; }
         Rectangle {
             width: 84px; border-radius: 3px;
-            background: copy-touch.pressed ? #454b53 : transparent;
-            Text { text: "Копировать"; color: #9dc8ff; font-size: 12px;
+            background: copy-touch.pressed ? MobileTheme.control : transparent;
+            Text { text: "Копировать"; color: MobileTheme.copy-link; font-size: 12px;
                 horizontal-alignment: right; vertical-alignment: center; }
             accessible-role: button;
             accessible-label: "Копировать исходник или выбрать его фрагмент";
@@ -71,13 +72,13 @@ component SourceField inherits VerticalLayout {
     Rectangle {
         height: 36px;
         clip: true;
-        background: #454b53; border-color: #69727d;
+        background: MobileTheme.control; border-color: MobileTheme.panel-border;
         border-width: 1px; border-radius: 4px;
         Text {
             x: 8px; width: max(0px, parent.width - 16px);
             height: parent.height;
             text: root.value;
-            color: #e4e9ef; font-size: 13px;
+            color: MobileTheme.source-ink; font-size: 13px;
             wrap: no-wrap; overflow: elide;
             vertical-alignment: center;
         }
@@ -91,7 +92,7 @@ component Choice inherits VerticalLayout {
     in property <bool> writable;
     callback picked(int);
     spacing: 3px; min-width: 0px;
-    Text { height: 17px; text: root.label; color: #d3d9e3; font-size: 13px; overflow: elide; }
+    Text { height: 17px; text: root.label; color: MobileTheme.label; font-size: 13px; overflow: elide; }
     ComboBox {
         height: 36px; min-width: 0px; model: root.choices; current-index: root.index;
         enabled: root.writable;
@@ -106,7 +107,7 @@ component DateField inherits VerticalLayout {
     callback today;
     callback yesterday;
     spacing: 3px; min-width: 0px;
-    Text { height: 17px; text: "Дата"; color: #d3d9e3; font-size: 13px; }
+    Text { height: 17px; text: "Дата"; color: MobileTheme.label; font-size: 13px; }
     HorizontalLayout {
         height: 36px; spacing: 4px;
         Button { text: "Вчера"; width: 66px; enabled: root.writable; clicked => { root.yesterday(); } }
@@ -125,7 +126,7 @@ component Swatch inherits Rectangle {
     in property <bool> writable;
     callback choose(string);
     border-radius: 4px; background: root.item.shade;
-    border-color: root.current == root.item.shade ? #ffffff : #888888;
+    border-color: root.current == root.item.shade ? MobileTheme.ink : MobileTheme.swatch-border;
     border-width: root.current == root.item.shade ? 3px : 1px;
     accessible-role: button; accessible-label: root.item.code;
     accessible-enabled: root.writable;
@@ -141,7 +142,7 @@ component PaletteBar inherits VerticalLayout {
     in-out property <bool> expanded;
     callback choose(string);
     spacing: 3px; min-width: 0px;
-    Text { height: 17px; text: root.title; color: #d3d9e3; font-size: 13px; overflow: elide; }
+    Text { height: 17px; text: root.title; color: MobileTheme.label; font-size: 13px; overflow: elide; }
     Rectangle {
         height: 36px;
         property <length> side: min(30px, max(1px, (self.width - (root.basic.length + (root.compact ? 0 : 1) - 1) * 3px) / max(1, root.basic.length + (root.compact ? 0 : 1))));
@@ -154,13 +155,13 @@ component PaletteBar inherits VerticalLayout {
         if !root.compact : Rectangle {
             x: root.basic.length * (parent.side + 3px); y: (parent.height - self.height)/2;
             width: parent.side; height: parent.side; border-radius: 4px;
-            background: #454b53;
+            background: MobileTheme.control;
             Image {
                 width: min(20px, parent.width); height: self.width;
                 x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
                 source: root.expanded ? @image-url("../../foxy-slint/ui/icons/chevron-up.svg") :
                     @image-url("../../foxy-slint/ui/icons/chevron-down.svg");
-                colorize: white;
+                colorize: MobileTheme.ink;
             }
             accessible-role: button;
             accessible-label: root.expanded ? "Свернуть палитру" : "Дополнительные цвета";
@@ -193,7 +194,7 @@ component PaletteDetails inherits VerticalLayout {
     }
     HorizontalLayout {
         height: 36px; spacing: 6px; alignment: start;
-        Rectangle { width: 36px; background: root.current; border-width: 1px; border-color: #888; border-radius: 4px; }
+        Rectangle { width: 36px; background: root.current; border-width: 1px; border-color: MobileTheme.hex-border; border-radius: 4px; }
         LineEdit {
             width: 110px; text: root.hex; placeholder-text: "#RRGGBB";
             enabled: root.writable; read-only: !root.writable;
@@ -226,22 +227,22 @@ export component MobilePropertyForm inherits Rectangle {
         width: min(536px, max(0px, parent.width - 12px));
         height: min(max(180px, outer-layout.preferred-height), max(0px,parent.height - 12px));
         x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
-        background: #282b30; border-color: #69727d; border-width: 1px; border-radius: 6px;
+        background: MobileTheme.surface; border-color: MobileTheme.panel-border; border-width: 1px; border-radius: 6px;
         TouchArea { }
         outer-layout := VerticalLayout {
             padding: 12px; spacing: 8px;
             HorizontalLayout {
                 height: 36px;
                 Text {
-                    text: root.data.tracks ? "Свойства трека" : "Свойства точки";
-                    color: white; font-size: 19px; font-weight: 600; vertical-alignment: center;
+                    text: root.data.tracks ? "Свойства трека" : root.data.new-point ? "Новая точка" : "Свойства точки";
+                    color: MobileTheme.ink; font-size: 19px; font-weight: 600; vertical-alignment: center;
                 }
                 Button { text: "×"; width: 36px; enabled: !root.busy; clicked => { root.finish(false); } }
             }
-            Rectangle { height: 1px; background: #59616a; }
+            Rectangle { height: 1px; background: MobileTheme.border; }
             if root.data.readonly : Text {
                 text: "Защищённый объект FoxySync · только просмотр";
-                color: #f0cd89; wrap: word-wrap; font-size: 13px;
+                color: MobileTheme.warning; wrap: word-wrap; font-size: 13px;
             }
             ScrollView {
                 vertical-stretch: 1; horizontal-scrollbar-policy: always-off;
@@ -258,7 +259,7 @@ export component MobilePropertyForm inherits Rectangle {
                             preferred-width: 224px; horizontal-stretch: 1; vertical-stretch: 0;
                             edited(v) => { root.edit(0,v); }
                         }
-                        SourceField {
+                        if !root.data.new-point : SourceField {
                             value: root.data.source; preferred-width: 252px; horizontal-stretch: 1;
                             select-source => { root.select-source(); }
                         }
@@ -404,7 +405,7 @@ export component MobilePropertyForm inherits Rectangle {
                                 choose(v) => { root.edit(12,v); }
                             }
                         Text { text: "Шаблон: " + root.data.template;
-                                color: root.data.line-color == #000000 ? white : root.data.line-color; wrap: word-wrap; }
+                                color: !MobileTheme.dark || root.data.line-color == #000000 ? MobileTheme.ink : root.data.line-color; wrap: word-wrap; }
                     }
                     if !root.data.tracks : VerticalLayout {
                         spacing: 8px;
@@ -472,7 +473,7 @@ export component MobilePropertyForm inherits Rectangle {
                             }
                         }
                         if root.data.unknown-category != "" : Text { text: "Исходная категория: " + root.data.unknown-category;
-                                color: #f0cd89; wrap: word-wrap; }
+                                color: MobileTheme.warning; wrap: word-wrap; }
                         if root.background-expanded : PaletteDetails {
                                 colors: root.more-colors; current: root.data.background-color;
                                 hex: root.data.background-hex; writable: root.writable;
@@ -483,7 +484,7 @@ export component MobilePropertyForm inherits Rectangle {
             }
             if root.data.error != "" || root.notice != "" || root.busy : Text {
                 text: root.data.error != "" ? root.data.error : root.notice != "" ? root.notice : "Сохранение…";
-                color: #f0cd89; font-size: 13px; wrap: word-wrap;
+                color: MobileTheme.warning; font-size: 13px; wrap: word-wrap;
             }
             if root.saving-choice && root.data.tracks && !root.busy : HorizontalLayout {
                 spacing: 3px; height: 36px;
@@ -501,7 +502,7 @@ export component MobilePropertyForm inherits Rectangle {
                 }
                 if !root.data.readonly : Button {
                     min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
-                    text: "Применить"; enabled: root.writable && root.data.valid;
+                    text: root.data.new-point ? "Создать" : "Применить"; enabled: root.writable && root.data.valid;
                     clicked => { root.finish(true); }
                 }
                 Button {

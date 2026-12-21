@@ -183,6 +183,39 @@ impl Dataset {
         Ok(name)
     }
 
+    /// A new drawing is independent of every imported file and receiver
+    /// slot. Use the same ID allocator, bounds and snapshot as other objects.
+    pub fn insert_drawing(&mut self, draft: &crate::mobile_drawing::Draft) -> Result<String, String> {
+        let track = draft.build_track(self.next_id()?)?;
+        let name = track.name.clone();
+        self.insert(Imported { name: format!("drawing-{}.gpx", track.id),
+            tracks: vec![track], waypoints: Vec::new(), sync_stamp: None })?;
+        Ok(name)
+    }
+
+    /// Allocate a provisional ID, without consuming it or touching the live
+    /// dataset. The property editor owns this draft until Apply.
+    pub fn new_waypoint_draft(&self, lon: f64, lat: f64) -> Result<Waypoint, String> {
+        if !(lat.abs() <= 90.0 && lon.abs() <= 180.0) {
+            return Err("Некорректные координаты точки".into());
+        }
+        let id = self.next_id()?;
+        Ok(foxy_core::domain::new_user_waypoint(id, format!("Новая точка {id}"), lon, lat))
+    }
+
+    /// Commit only a fresh local waypoint. Never replace an imported object
+    /// or write to a source file. Reject a stale draft if its ID was reused.
+    pub fn insert_new_waypoint(&mut self, point: Waypoint) -> Result<(), String> {
+        if point.id != self.next_id()? || !matches!(&point.source, FileSource::New) {
+            return Err("Устаревший черновик новой точки".into());
+        }
+        if !(point.lat.abs() <= 90.0 && point.lon.abs() <= 180.0) {
+            return Err("Некорректные координаты точки".into());
+        }
+        self.insert(Imported { name: format!("waypoint-{}.wpt", point.id),
+            tracks: Vec::new(), waypoints: vec![point], sync_stamp: None })
+    }
+
     /// The projected WPT has its own identity and no backing document.
     pub fn project_point(&mut self, source_id: u64, azimuth: f64, distance: f64,
         declination: f64) -> Result<String, String> {
@@ -193,6 +226,89 @@ impl Dataset {
         self.insert(Imported { name: "projection.wpt".into(), tracks: Vec::new(),
             waypoints: vec![point], sync_stamp: None })?;
         Ok(name)
+    }
+
+    /// Point lists may inspect managed tracks but never an analytic Area.
+    pub fn tracklist_source(&self, id: u64) -> Result<&Track, String> {
+        self.tracks().find(|t| t.id == id && t.area.is_none())
+            .ok_or_else(|| "Список точек недоступен для этой области".into())
+    }
+
+    pub fn convertible_area(&self, id: u64) -> bool {
+        self.files.iter().any(|f| f.sync_stamp.is_none() && f.tracks.iter().any(|t|
+            t.id == id && t.area.is_some() && !matches!(&t.source, FileSource::Synced { .. })))
+    }
+
+    pub fn convert_area(&mut self, id: u64) -> Result<(), String> {
+        if !self.convertible_area(id) { return Err("Преобразование области недоступно".into()); }
+        // Same as desktop: remove only AreaKind, retain ring, style and ID.
+        self.track_mut(id).ok_or("Область не найдена")?.area = None;
+        Ok(())
+    }
+
+    /// The order is the underlying track list, not the order of taps or
+    /// the current grouped/filtered presentation. Retain the first ID.
+    pub fn merge_tracks(&mut self, context: &[ObjectId]) -> Result<String, String> {
+        let ids = self.processing_ids(context)?;
+        let targets: HashSet<_> = ids.iter().copied().collect();
+        if targets.len() != ids.len() || targets.len() < 2 { return Err("Выберите несколько треков".into()); }
+        let merged = foxy_core::domain::merge_tracks_in_order(
+            self.tracks().filter(|t| targets.contains(&t.id)))
+            .ok_or("Не удалось объединить треки")?;
+        let target = merged.id;
+        let name = merged.name.clone();
+        let floor = self.next_id()?;
+        // Reserve removed IDs and never change other files/waypoints.
+        for file in &mut self.files {
+            file.tracks.retain(|t| t.id == target || !targets.contains(&t.id));
+        }
+        *self.track_mut(target).ok_or("Трек не найден")? = merged;
+        self.files.retain(|f| f.sync_stamp.is_some() || !f.tracks.is_empty() || !f.waypoints.is_empty());
+        self.next_id_floor = floor;
+        self.validate()?;
+        Ok(name)
+    }
+
+    pub fn split_segments(&mut self, id: u64) -> Result<usize, String> {
+        let source = self.editable_line(id)?;
+        let (parts, next) = foxy_core::domain::split_track_by_segments(source, self.next_id()?)
+            .ok_or("Трек должен содержать несколько сегментов")?;
+        let count = parts.len();
+        let file = self.files.iter_mut().find(|f| f.tracks.iter().any(|t| t.id == id))
+            .ok_or("Трек не найден")?;
+        let index = file.tracks.iter().position(|t| t.id == id).ok_or("Трек не найден")?;
+        file.tracks.splice(index..=index, parts);
+        self.next_id_floor = next;
+        self.validate()?;
+        Ok(count)
+    }
+
+    /// Both the source marker and receiver slot must permit editing. Areas
+    /// and ordinary tracks are eligible, never a FoxySync-managed source.
+    pub fn geometry_source(&self, id: u64) -> Result<&Track, String> {
+        let file = self.files.iter().find(|f| f.tracks.iter().any(|t| t.id == id))
+            .ok_or("Трек не найден")?;
+        let track = file.tracks.iter().find(|t| t.id == id).unwrap();
+        if file.sync_stamp.is_some() || matches!(&track.source, FileSource::Synced { .. }) {
+            return Err("Защищённый трек FoxySync: сначала создайте копию".into());
+        }
+        Ok(track)
+    }
+
+    pub fn replace_geometry(&mut self, source: &Track, candidate: Track) -> Result<(), String> {
+        let current = self.geometry_source(source.id)?;
+        if candidate.id != source.id || current.segments.identity() != source.segments.identity()
+            || current.area != source.area {
+            return Err("Геометрия объекта изменилась: повторите редактирование".into());
+        }
+        // Keep the receiver/manual import record and identity of the source.
+        let current = self.track_mut(source.id).ok_or("Трек не найден")?;
+        current.segments = candidate.segments;
+        current.area = candidate.area;
+        current.props.poly_type = candidate.props.poly_type;
+        current.visible = candidate.visible;
+        recompute_track_stats(current);
+        self.validate()
     }
 
     /// Both the source marker and the receiver slot protect managed data.
@@ -732,6 +848,27 @@ mod tests {
     }
 
     #[test]
+    fn waypoint_draft_is_independent_and_only_apply_inserts() {
+        let mut data = Dataset::default();
+        let draft = data.new_waypoint_draft(83.123456789, 55.987654321).unwrap();
+        assert_eq!(draft, new_user_waypoint(1, "Новая точка 1".into(), 83.123456789, 55.987654321));
+        assert_eq!(data.waypoints().count(), 0);
+        let mut canceled = draft.clone();
+        canceled.name = "Отменённая".into();
+        drop(canceled);
+        assert_eq!(data.new_waypoint_draft(83.0, 55.0).unwrap().id, draft.id);
+        let mut applied = draft.clone();
+        applied.name = "Камера".into();
+        data.insert_new_waypoint(applied.clone()).unwrap();
+        assert_eq!(data.waypoints().collect::<Vec<_>>(), vec![&applied]);
+        assert!(data.insert_new_waypoint(draft).is_err());
+        assert_eq!(data.new_waypoint_draft(83.0, 55.0).unwrap().id, 2);
+        assert!(data.new_waypoint_draft(f64::NAN, 55.0).is_err());
+        assert!(data.new_waypoint_draft(83.0, 91.0).is_err());
+        data.validate().unwrap();
+    }
+
+    #[test]
     fn remove_selection_preserves_manual_copies_and_sync_ordinals() {
         let mut data = Dataset::default();
         for (ids, stamp) in [(vec![1, 2, 3], Some("stamp".into())), (vec![4, 5], None)] {
@@ -760,6 +897,38 @@ mod tests {
         assert!(restored.dismissed.waypoint_hidden(path, 2));
         assert_eq!(restored.next_id().unwrap(), 6);
         assert_eq!(restored.waypoints().map(|w| w.id).collect::<Vec<_>>(), vec![4]);
+    }
+
+    #[test]
+    fn structure_edits_preserve_unselected_objects_and_sync_slots() {
+        use foxy_core::domain::{new_drawn_track, TrackPoint};
+        let track = |id| new_drawn_track(id, format!("Track {id}"), [1, 2, 3],
+            vec![TrackPoint { lat: 55.0, lon: 83.0, ele: None, time: None, hdop: None, speed_m_s: None },
+                 TrackPoint { lat: 55.01, lon: 83.01, ele: None, time: None, hdop: None, speed_m_s: None }]);
+        let mut data = Dataset::default();
+        for (name, ids, waypoints, stamp) in [
+            ("a.gpx", vec![8, 2], vec![point(5, 83.0)], None),
+            ("b.plt", vec![7], vec![], None),
+            ("2OK/c.plt", vec![9], vec![], Some("stamp".into())),
+        ] {
+            data.insert(Imported { name: name.into(),
+                tracks: ids.into_iter().map(track).collect(), waypoints, sync_stamp: stamp }).unwrap();
+        }
+        assert!(data.tracklist_source(9).is_ok());
+        assert!(data.editable_line(9).is_err());
+        assert!(data.merge_tracks(&[ObjectId::Track(8), ObjectId::Track(9)]).is_err());
+        assert!(data.merge_tracks(&[ObjectId::Track(8), ObjectId::Waypoint(5)]).is_err());
+        // Reverse tap order intentionally: the first item in the flat list wins.
+        assert_eq!(data.merge_tracks(&[ObjectId::Track(7), ObjectId::Track(8)]).unwrap(), "Track 8");
+        assert_eq!(data.tracks().map(|t| t.id).collect::<Vec<_>>(), vec![8, 2, 9]);
+        assert_eq!(data.tracklist_source(8).unwrap().segments.len(), 2);
+        assert!(matches!(&data.tracklist_source(8).unwrap().source, FileSource::New));
+        assert_eq!(data.split_segments(8).unwrap(), 2);
+        assert_eq!(data.tracks().map(|t| t.id).collect::<Vec<_>>(), vec![8, 10, 2, 9]);
+        assert_eq!(data.next_id().unwrap(), 11);
+        assert_eq!(data.waypoints().map(|w| w.id).collect::<Vec<_>>(), vec![5]);
+        assert_eq!(data.synced_file("2OK/c.plt").unwrap().sync_stamp.as_deref(), Some("stamp"));
+        data.validate().unwrap();
     }
 
     #[test]

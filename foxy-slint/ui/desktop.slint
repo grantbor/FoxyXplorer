@@ -644,7 +644,7 @@ component ObjectList inherits Rectangle {
                     clicked => { root.dispatch-context(root.menu-id, root.track-list ? 3 : 7); }
                 }
                 ContextCommand {
-                    text: root.track-list ? "TrackList" : (root.english ? "Copy DM" : "Копировать градусы и минуты");
+                    text: root.track-list ? (root.english ? "TrackList" : "Список точек") : (root.english ? "Copy DM" : "Копировать градусы и минуты");
                     enabled: !root.track-list || root.menu-tracklist-available;
                     clicked => { root.dispatch-context(root.menu-id, root.track-list ? 5 : 8); }
                 }
@@ -1024,7 +1024,7 @@ component ObjectList inherits Rectangle {
             if root.track-list : CommandButton {
                 side: root.side;
                 glyph: @image-url("icons/list.svg");
-                hint: "TrackList";
+                hint: root.english ? "TrackList" : "Список точек";
                 enabled: root.selected-tracklist-available;
                 clicked => { root.reset-click(); root.context-action(root.selected-id, 5); }
             }

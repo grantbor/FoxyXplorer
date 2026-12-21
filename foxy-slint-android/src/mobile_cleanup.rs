@@ -13,6 +13,8 @@ pub struct Seed {
     suggested: Vec<usize>,
     notice: String,
     kind: Option<CleanupReview>,
+    cleanup: bool,
+    writable: bool,
 }
 
 pub struct ResultView {
@@ -38,7 +40,7 @@ pub fn clean(mut data: Dataset, id: u64, path: &Path) -> Result<ResultView, Stri
             .filter_map(|key| table.row_index(key.into())).collect();
         suggested.sort_unstable();
         suggested.dedup();
-        Some(Seed { table, suggested, notice: status.clone(), kind: Some(kind) })
+        Some(Seed { table, suggested, notice: status.clone(), kind: Some(kind), cleanup: true, writable: true })
     } else { None };
     let prepared = if changed {
         let prepared = Prepared::new(data)?;
@@ -48,10 +50,30 @@ pub fn clean(mut data: Dataset, id: u64, path: &Path) -> Result<ResultView, Stri
     Ok(ResultView { prepared, review, status })
 }
 
+/// Open the ordinary lazy point list. The same worker can select original
+/// points beyond the reference-grid threshold without blocking the UI.
+pub fn open(data: Dataset, id: u64, grid: Option<grid::Grid>) -> Result<ResultView, String> {
+    let source = data.tracklist_source(id)?;
+    let table = TrackTable::new(Arc::new(source.clone()));
+    let mut suggested: Vec<_> = table.outside_grid_vertices(grid.as_ref(), 0.0)
+        .filter_map(|v| table.row_index(v)).collect();
+    suggested.sort_unstable();
+    suggested.dedup();
+    let writable = data.editable_line(id).is_ok();
+    let mut notice = format!("Точек: {}  |  Сегментов: {}  |  Длина: {}",
+        table.len(), table.segment_count(),
+        foxy_core::tracklist::format_tracklist_distance(table.distance_m(), "м", "км"));
+    if grid.is_some() { notice.push_str(&format!("  |  Вне сетки: {}", suggested.len())); }
+    if !writable { notice.push_str("  |  FoxySync: только просмотр"); }
+    Ok(ResultView { prepared: None,
+        review: Some(Seed { table, suggested, notice, kind: None, cleanup: false, writable }),
+        status: String::new() })
+}
+
 fn edit_error(error: TrackListEditError) -> String {
     use TrackListEditError::*;
     match error {
-        StaleGeometry => "Трек изменился; повторите очистку",
+        StaleGeometry => "Трек изменился; откройте список заново",
         ProtectedTrack => "Защищённый трек: только просмотр",
         RequiresLine => "Требуется линейный трек",
         InvalidSelection | InvalidStitch(_) => "Недопустимый выбор точек",
@@ -60,7 +82,7 @@ fn edit_error(error: TrackListEditError) -> String {
 }
 
 pub fn edit(mut data: Dataset, id: u64, keys: HashSet<(usize, usize)>,
-    command: TrackListEditCommand, path: &Path) -> Result<ResultView, String> {
+    command: TrackListEditCommand, path: &Path, cleanup: bool) -> Result<ResultView, String> {
     let result = prepare_track_point_edit(data.editable_line(id)?, &keys, command).map_err(edit_error)?;
     let affected = result.affected;
     *data.track_mut(id).ok_or("Трек не найден")? = result.track;
@@ -68,11 +90,14 @@ pub fn edit(mut data: Dataset, id: u64, keys: HashSet<(usize, usize)>,
         TrackListEditCommand::Break => format!("Разорвано связей: {affected}"),
         TrackListEditCommand::Join => format!("Соединено разрывов: {affected}"),
         TrackListEditCommand::Delete { .. } => format!("Удалено точек: {affected}"),
-        _ => return Err("Неизвестная команда".into()),
+        TrackListEditCommand::Split { .. } => "Сегмент разделён".into(),
+        TrackListEditCommand::Stitch => "Сегменты сшиты".into(),
     };
     let table = TrackTable::new(Arc::new(data.editable_line(id)?.clone()));
     let review = Some(Seed { table, suggested: Vec::new(), kind: None,
-        notice: format!("{status}. Повторите очистку для следующего этапа проверки.") });
+        notice: if cleanup { format!("{status}. Повторите очистку для следующего этапа проверки.") }
+        else { format!("{status}. Точек: {} | Сегментов: {}", data.editable_line(id)?.cached_points,
+            data.editable_line(id)?.segments.len()) }, cleanup, writable: true });
     let prepared = Prepared::new(data)?;
     prepared.data.save(path)?;
     Ok(ResultView { prepared: Some(prepared), review, status })
@@ -89,15 +114,35 @@ pub struct Review {
 impl Review {
     pub fn new(seed: Seed) -> Rc<Self> {
         let selected = seed.suggested.iter().copied().collect();
-        let only_suggested = !seed.suggested.is_empty();
+        let only_suggested = seed.cleanup && !seed.suggested.is_empty();
         Rc::new(Self { seed, selected: RefCell::new(selected),
             only_suggested: Cell::new(only_suggested), notify: ModelNotify::default() })
     }
 
     pub fn id(&self) -> u64 { self.seed.table.source_track().id }
     pub fn matches(&self, data: &Dataset) -> bool {
-        data.editable_line(self.id()).is_ok_and(|t| self.seed.table.matches_geometry(t))
+        data.tracklist_source(self.id()).is_ok_and(|t| self.seed.table.matches_geometry(t))
     }
+    pub fn cleanup(&self) -> bool { self.seed.cleanup }
+
+    pub fn writable(&self) -> bool { self.seed.writable }
+
+    pub fn split_anchor(&self) -> Option<foxy_core::map::hit::VertexRef> {
+        let selected = self.selected.borrow();
+        if selected.len() != 1 { return None; }
+        self.seed.table.vertex_at(*selected.iter().next()?)
+    }
+
+    pub fn center(&self, current: crate::map::Camera, viewport: crate::map::Viewport)
+        -> Option<crate::map::Camera> {
+        let selection = foxy_core::selection::Selection {
+            points: self.keys().into_iter().map(|(seg, point)| (self.id(), seg, point)).collect(),
+            ..Default::default()
+        };
+        foxy_core::tracklist::camera_for_tracklist_selection(self.seed.table.source_track(),
+            &selection, current, viewport)
+    }
+
     pub fn keys(&self) -> HashSet<(usize, usize)> {
         self.selected.borrow().iter().filter_map(|&row| self.seed.table.vertex_at(row))
             .map(|v| (v.segment, v.point)).collect()
@@ -109,12 +154,14 @@ impl Review {
     pub fn publish(self: &Rc<Self>, ui: &AndroidWindow) {
         let t = self.seed.table.source_track();
         ui.set_review_name(t.name.as_str().into());
+        ui.set_review_cleanup(self.seed.cleanup);
+        ui.set_review_writable(self.seed.writable);
         ui.set_review_notice(self.seed.notice.as_str().into());
         ui.set_review_kind(match self.seed.kind {
             Some(CleanupReview::Transfers) => "Перелёты",
             Some(CleanupReview::Suspects) => "Подозрительные точки",
             Some(CleanupReview::Joins) => "Разрывы",
-            None => "Проверка трека",
+            None => if self.seed.cleanup { "Проверка трека" } else { "Список точек" },
         }.into());
         ui.set_review_total(self.seed.table.len() as i32);
         ui.set_review_suggested(self.seed.suggested.len() as i32);
@@ -132,10 +179,19 @@ impl Review {
             self.selected.borrow().iter().filter(|row| self.seed.suggested.binary_search(row).is_err()).count()
         } else { 0 };
         ui.set_review_hidden_selected(hidden as i32);
-        ui.set_review_can_break(t.props.poly_type == PolyType::Line
+        ui.set_review_can_break(self.seed.writable && t.props.poly_type == PolyType::Line
             && domain::selected_track_link_count(&t.segments, &selected) > 0);
-        ui.set_review_can_join(t.props.poly_type == PolyType::Line
+        ui.set_review_can_join(self.seed.writable && t.props.poly_type == PolyType::Line
             && !domain::selected_segment_joins(&t.segments, &selected).is_empty());
+        ui.set_review_can_split(self.seed.writable && self.split_anchor().is_some_and(|v|
+            domain::can_split_segment_at_shared_point(&t.segments, v.segment, v.point)));
+        ui.set_review_can_stitch(self.seed.writable && selected.len() == 2 && {
+            let mut keys = selected.iter().copied();
+            let a = keys.next().unwrap();
+            let b = keys.next().unwrap();
+            let (a,b) = if a < b { (a,b) } else { (b,a) };
+            domain::inspect_segment_stitch(&t.segments, a,b).is_ok()
+        });
     }
     pub fn toggle(&self, ui: &AndroidWindow, row: i32) {
         let Ok(row) = usize::try_from(row) else { return; };

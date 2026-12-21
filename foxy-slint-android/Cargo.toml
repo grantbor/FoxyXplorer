@@ -57,13 +57,13 @@ min_sdk_version = 24
 target_sdk_version = 36
 
 [package.metadata.android.application]
-label = "FoxyXplorer Slint A5.18b"
+label = "FoxyXplorer Slint A5.25"
 debuggable = true
 
 [[package.metadata.android.application.activity]]
 name = "org.foxyxplorer.slint.androidtest.FoxyActivity"
 exported = true
-config_changes = "orientation|keyboardHidden|screenSize"
+config_changes = "orientation|keyboardHidden|screenSize|uiMode"
 
 [[package.metadata.android.application.activity.meta_data]]
 name = "android.app.lib_name"

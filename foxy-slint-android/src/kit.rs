@@ -91,6 +91,7 @@ impl Candidate {
                 Err(e) => return Err(e.to_string()),
             }
         };
+        let grid_source = kit.grid_source;
         let grid = kit.grid.map(PreparedGrid::from_data);
         eprintln!(
             "[android-kit] maps={} grid={} wiki={}",
@@ -105,6 +106,7 @@ impl Candidate {
             names,
             grid,
             grid_file,
+            grid_source,
             wiki,
             warning,
             previous: None,
@@ -117,6 +119,7 @@ pub struct Kit {
     pub names: Vec<String>,
     grid: Option<PreparedGrid>,
     pub grid_file: Option<String>,
+    pub grid_source: Option<std::path::PathBuf>,
     wiki: Vec<WikiPoint>,
     pub warning: String,
     previous: Option<(Viewport, Camera, Option<usize>)>,
@@ -127,6 +130,14 @@ fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
 }
 
 impl Kit {
+    pub fn has_grid(&self) -> bool {
+        self.grid.is_some()
+    }
+
+    pub fn has_wiki(&self) -> bool {
+        !self.wiki.is_empty()
+    }
+
     pub fn source_grid(&self) -> Option<&grid::Grid> {
         self.grid.as_ref()?.source.as_ref()
     }

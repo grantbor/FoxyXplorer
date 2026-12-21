@@ -31,7 +31,7 @@ pub enum Selection {
     },
     FtpSaved(String),
     FtpProfile(foxy_services::ftp::Profile),
-    FtpConfirmed,
+    FtpConfirmed(bool),
     FtpPublished(String),
 }
 
@@ -68,13 +68,14 @@ pub enum Request<'a> {
         name: &'a str,
         excluded: &'a str,
     },
-    ConfirmFtp(&'a str),
+    ConfirmFtp(&'a str, bool),
     FtpNotice(&'a str),
     PublishFtp {
         root: &'a str,
         kit: &'a str,
         name: &'a str,
         path: &'a str,
+        missing_only: bool,
     },
     Poll,
     ReleaseRoot(&'a str),
@@ -124,14 +125,15 @@ fn call(app: &AndroidApp, request: Request<'_>) -> jni::errors::Result<Selection
                     &[JValue::Object(&message)])?;
                 return Ok(Selection::Pending(String::new()));
             }
-            Request::ConfirmFtp(message) | Request::FtpNotice(message) => {
-                let allow = matches!(request, Request::ConfirmFtp(_));
+            Request::ConfirmFtp(message, _) | Request::FtpNotice(message) => {
+                let allow = matches!(request, Request::ConfirmFtp(..));
+                let missing = matches!(request, Request::ConfirmFtp(_, true));
                 let message = JObject::from(env.new_string(message)?);
                 env.call_method(
                     &activity,
                     "confirmFtp",
-                    "(Ljava/lang/String;Z)V",
-                    &[JValue::Object(&message), JValue::Bool(u8::from(allow))],
+                    "(Ljava/lang/String;ZZ)V",
+                    &[JValue::Object(&message), JValue::Bool(u8::from(allow)), JValue::Bool(u8::from(missing))],
                 )?;
                 return Ok(Selection::Pending(String::new()));
             }
@@ -194,37 +196,26 @@ fn call(app: &AndroidApp, request: Request<'_>) -> jni::errors::Result<Selection
                 )?;
                 return Ok(Selection::Pending(String::new()));
             }
-            Request::ChooseGeodata {
-                root,
-                kit,
-                name,
-                excluded,
-            }
-            | Request::PublishFtp {
-                root,
-                kit,
-                name,
-                path: excluded,
-            } => {
-                let method = match request {
-                    Request::ChooseGeodata { .. } => "chooseGeoSource",
-                    _ => "publishFtp",
-                };
+            Request::ChooseGeodata { root, kit, name, excluded } => {
                 let root = JObject::from(env.new_string(root)?);
                 let kit = JObject::from(env.new_string(kit)?);
                 let name = JObject::from(env.new_string(name)?);
-                let last = JObject::from(env.new_string(excluded)?);
-                env.call_method(
-                    &activity,
-                    method,
+                let excluded = JObject::from(env.new_string(excluded)?);
+                env.call_method(&activity, "chooseGeoSource",
                     "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
-                    &[
-                        JValue::Object(&root),
-                        JValue::Object(&kit),
-                        JValue::Object(&name),
-                        JValue::Object(&last),
-                    ],
-                )?;
+                    &[JValue::Object(&root), JValue::Object(&kit), JValue::Object(&name),
+                      JValue::Object(&excluded)])?;
+                return Ok(Selection::Pending(String::new()));
+            }
+            Request::PublishFtp { root, kit, name, path, missing_only } => {
+                let root = JObject::from(env.new_string(root)?);
+                let kit = JObject::from(env.new_string(kit)?);
+                let name = JObject::from(env.new_string(name)?);
+                let path = JObject::from(env.new_string(path)?);
+                env.call_method(&activity, "publishFtp",
+                    "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V",
+                    &[JValue::Object(&root), JValue::Object(&kit), JValue::Object(&name),
+                      JValue::Object(&path), JValue::Bool(u8::from(missing_only))])?;
                 return Ok(Selection::Pending(String::new()));
             }
             Request::Poll => {}
@@ -295,7 +286,8 @@ fn call(app: &AndroidApp, request: Request<'_>) -> jni::errors::Result<Selection
                     },
                 );
             }
-            -12 => return Ok(Selection::FtpConfirmed),
+            -12 => return Ok(Selection::FtpConfirmed(false)),
+            -15 => return Ok(Selection::FtpConfirmed(true)),
             -13 => return Ok(Selection::FtpPublished(string(env, "imgLabel")?)),
             // SAFETY: takeImgFd detaches a live descriptor once. Adopt it before
             // any other fallible operation so an error also closes the file.
@@ -372,6 +364,39 @@ impl ActivityBridge {
         result.map_err(|e| e.to_string())
     }
 }
+/// FTP name comparison and upload preparation own a stable SAF destination.
+/// The bridge runs in a worker, just like DropTarget and SyncStorage.
+pub struct FtpStorage {
+    bridge: ActivityBridge,
+    source: crate::session::KitSource,
+}
+
+impl FtpStorage {
+    pub fn new(app: &AndroidApp, source: crate::session::KitSource) -> Result<Self, String> {
+        Ok(Self { bridge: ActivityBridge::new(app).map_err(|e| e.to_string())?, source })
+    }
+    pub fn local_names(&self) -> Result<Vec<String>, String> {
+        let source = &self.source;
+        let result = self.bridge.call("ftpLocalNames", &[
+            &source.root, &source.document.uri, &source.document.name,
+        ])?;
+        serde_json::from_str(&result).map_err(|_| result)
+    }
+    pub fn profile(&self) -> Result<foxy_services::ftp::Profile, String> {
+        let json = self.bridge.call("readFtpForUpload", &[])
+            .map_err(|_| "FTP-профиль недоступен. Проверьте настройки.".to_owned())?;
+        serde_json::from_str(&json).map_err(|_| "Настройте FTP-профиль в настройках приложения.".into())
+    }
+    pub fn publish(&self, directory: &std::path::Path) -> Result<Vec<String>, String> {
+        let source = &self.source;
+        let result = self.bridge.call("publishUpload", &[
+            &source.root, &source.document.uri, &source.document.name,
+            directory.to_str().ok_or("Некорректный путь подготовки FTP")?,
+        ])?;
+        serde_json::from_str(&result).map_err(|_| result)
+    }
+}
+
 /// Native delivery receives only a completed private export file.
 pub fn begin_export(app: &AndroidApp, path: &std::path::Path, save: bool,
     source: Option<&crate::session::KitSource>) -> Result<(), String> {
@@ -385,6 +410,17 @@ pub fn begin_export(app: &AndroidApp, path: &std::path::Path, save: bool,
 
 pub fn poll_export(app: &AndroidApp) -> Result<String, String> {
     ActivityBridge::new(app).map_err(|e| e.to_string())?.call("pollExport", &[])
+}
+
+/// Set the native dialog theme and read Android's effective system night mode.
+pub fn apply_theme(app: &AndroidApp, mode: &str) -> Result<bool, String> {
+    let result = ActivityBridge::new(app).map_err(|e| e.to_string())?
+        .call("applyFoxyTheme", &[mode])?;
+    match result.as_str() {
+        "dark" => Ok(true),
+        "light" => Ok(false),
+        _ => Err("Некорректный ответ Android о теме".into()),
+    }
 }
 
 /// Android TextView provides touch selection handles without enabling editing.

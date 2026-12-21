@@ -1,0 +1,46 @@
+// Interface colors only. Map tiles, grid, waypoint and track colors
+// deliberately do not depend on this palette.
+export global MobileTheme {
+    in property <bool> dark: true;
+    out property <color> surface: dark ? #282b30 : #f5f6f8;
+    out property <color> page: dark ? #25282d : #ffffff;
+    out property <color> control: dark ? #454b53 : #e1e6ed;
+    out property <color> border: dark ? #59616a : #b1bac6;
+    out property <color> panel-border: dark ? #69727d : #a4aebc;
+    out property <color> active-border: dark ? #91b9ff : #3765a0;
+    out property <color> selected: dark ? #315587 : #cbdcf5;
+    out property <color> pressed: dark ? #737d89 : #c1ccda;
+    out property <color> disabled: dark ? #35393f : #eaedf1;
+    out property <color> disabled-ink: dark ? #9ca2aa : #7d8794;
+    out property <color> header-active: dark ? #535b65 : #d2ddeb;
+    out property <color> header: dark ? #41464f : #e2e7ee;
+    out property <color> active-ink: dark ? #b5d3ff : #245691;
+    out property <color> folder: dark ? #383e45 : #e6eaf0;
+    out property <color> marker-border: dark ? #777777 : #828b98;
+    out property <color> hidden-ink: dark ? #b4b8bf : #777f89;
+    out property <color> secondary: dark ? #bfc6ce : #4e5967;
+    out property <color> row-divider: dark ? #3b4148 : #d5dbe3;
+    out property <color> scroll-track: dark ? #41474f : #d8dfe8;
+    out property <color> scroll-thumb: dark ? #a4afbd : #778394;
+    out property <color> map-selected: dark ? #4955b8 : #cfd5fa;
+    out property <color> toolbar-disabled: dark ? #2b2e33 : #e9edf2;
+    out property <color> toolbar-pressed: dark ? #515b68 : #c4cfdd;
+    out property <color> running: dark ? #24754f : #c0e8d0;
+    out property <color> toolbar-button: dark ? #343940 : #e1e6ed;
+    out property <color> toolbar-disabled-ink: dark ? #777e88 : #7a8492;
+    out property <color> notice: dark ? #222222dd : #f9fafbed;
+    out property <color> separator: dark ? #52565b : #c8d0da;
+    out property <color> label: dark ? #d3d9e3 : #364151;
+    out property <color> muted: dark ? #c3c6cb : #525e6b;
+    out property <color> success: dark ? #8cdda9 : #176e43;
+    out property <color> warning: dark ? #f0cd89 : #895800;
+    out property <color> review-mark: dark ? #f0b660 : #b16c0e;
+    out property <color> error: dark ? #ffb098 : #a72c1d;
+    out property <color> link: dark ? #83b9ff : #205ca1;
+    out property <color> bearing: dark ? #ffa64d : #a34c03;
+    out property <color> source-ink: dark ? #e4e9ef : #263342;
+    out property <color> copy-link: dark ? #9dc8ff : #245b9a;
+    out property <color> ink: dark ? #ffffff : #202b37;
+    out property <color> swatch-border: dark ? #888888 : #8993a0;
+    out property <color> hex-border: dark ? #888 : #8993a0;
+}

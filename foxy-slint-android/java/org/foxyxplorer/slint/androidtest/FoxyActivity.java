@@ -3,6 +3,11 @@ package org.foxyxplorer.slint.androidtest;
 import android.app.NativeActivity;
 import android.app.AlertDialog;
 import android.content.UriPermission;
+import android.content.Context;
+import android.content.res.Configuration;
+import android.content.res.Resources;
+import android.view.ContextThemeWrapper;
+import android.view.LayoutInflater;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
@@ -46,7 +51,7 @@ import java.util.UUID;
 public final class FoxyActivity extends NativeActivity {
     private static final String TAG = "FoxyActivity";
     private static final int PICK_ROOT = 53, PICK_EXPORT = 55;
-    private static final int PENDING = -1, CANCELLED = -2, FAILED = -3, KIT = -4, ROOT = -5, GEODATA = -6, SESSION_SAVED = -7, CLEAR_SESSION = -8, REMOTE = -9, FTP_SAVED = -10, FTP_PROFILE = -11, FTP_CONFIRMED = -12, FTP_PUBLISHED = -13, DELETE_OBJECTS = -14;
+    private static final int PENDING = -1, CANCELLED = -2, FAILED = -3, KIT = -4, ROOT = -5, GEODATA = -6, SESSION_SAVED = -7, CLEAR_SESSION = -8, REMOTE = -9, FTP_SAVED = -10, FTP_PROFILE = -11, FTP_CONFIRMED = -12, FTP_PUBLISHED = -13, DELETE_OBJECTS = -14, FTP_MISSING = -15;
     private static final int ACCESS = Intent.FLAG_GRANT_READ_URI_PERMISSION
         | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
     private static final String WORKSPACE = "Foxyxplorer";
@@ -54,6 +59,82 @@ public final class FoxyActivity extends NativeActivity {
     private int state = PENDING;
     private String label = "", reference = "", sourceReference = "", progress = "";
     private volatile boolean destroyed;
+    // The Rust mobile settings are authoritative. No recreation or application
+    // configuration override: System mode always reads the real device mode.
+    private volatile String foxyTheme = "dark";
+    private Boolean barsDark;
+
+    private boolean darkTheme() {
+        if ("light".equals(foxyTheme)) return false;
+        if ("dark".equals(foxyTheme)) return true;
+        return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+            == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    // JNI called at startup, on selection and periodically in System mode.
+    public String applyFoxyTheme(String mode) {
+        if ("dark".equals(mode) || "light".equals(mode) || "system".equals(mode))
+            foxyTheme = mode;
+        final boolean dark = darkTheme();
+        runOnUiThread(() -> applyBarAppearance(darkTheme()));
+        return dark ? "dark" : "light";
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyBarAppearance(boolean dark) {
+        if (isFinishing() || isDestroyed() || (barsDark != null && barsDark == dark)) return;
+        View decor = getWindow().getDecorView();
+        if (Build.VERSION.SDK_INT >= 29) decor.setForceDarkAllowed(false);
+        if (Build.VERSION.SDK_INT >= 30 && getWindow().getInsetsController() != null) {
+            int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            getWindow().getInsetsController().setSystemBarsAppearance(dark ? 0 : mask, mask);
+        } else {
+            int mask = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            if (Build.VERSION.SDK_INT >= 26) mask |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            int flags = decor.getSystemUiVisibility();
+            decor.setSystemUiVisibility(dark ? flags & ~mask : flags | mask);
+        }
+        barsDark = dark;
+    }
+
+    @Override public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        barsDark = null;
+        applyBarAppearance(darkTheme());
+    }
+
+    private Context dialogContext() {
+        // Replace rather than overlay the Activity theme, so a light
+        // text/selection attribute cannot leak into a dark dialog or vice versa.
+        Resources.Theme theme = getResources().newTheme();
+        theme.applyStyle(darkTheme() ? android.R.style.Theme_Material
+            : android.R.style.Theme_Material_Light, true);
+        return new ContextThemeWrapper(this, theme);
+    }
+
+    private AlertDialog.Builder themedDialog() {
+        return new AlertDialog.Builder(dialogContext()) {
+            @Override public AlertDialog create() {
+                AlertDialog dialog = super.create();
+                if (Build.VERSION.SDK_INT >= 29) {
+                    // Android Force Dark must not invert an explicitly light
+                    // dialog when the device is in system night mode.
+                    dialog.setOnShowListener(ignored -> {
+                        if (dialog.getWindow() != null)
+                            dialog.getWindow().getDecorView().setForceDarkAllowed(false);
+                    });
+                }
+                return dialog;
+            }
+
+            @Override public AlertDialog show() {
+                AlertDialog dialog = create();
+                dialog.show();
+                return dialog;
+            }
+        };
+    }
 
     private void logLifecycle(String event) {
         // A second Activity would also create a second native UI/controller.
@@ -76,6 +157,8 @@ public final class FoxyActivity extends NativeActivity {
     @Override protected void onResume() {
         super.onResume();
         logLifecycle("resume");
+        barsDark = null;
+        applyBarAppearance(darkTheme());
     }
 
     /** First use: select the app's public folder, not the storage root. */
@@ -131,15 +214,16 @@ public final class FoxyActivity extends NativeActivity {
         if (isFinishing() || isDestroyed()) return "Диалог недоступен";
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
-            final TextView value = new TextView(this);
+            final AlertDialog.Builder builder = themedDialog();
+            final TextView value = new TextView(builder.getContext());
             value.setText(source);
             value.setTextSize(16);
             value.setTextIsSelectable(true);
             final int pad = Math.round(20 * getResources().getDisplayMetrics().density);
             value.setPadding(pad, pad, pad, pad);
-            ScrollView scroll = new ScrollView(this);
+            ScrollView scroll = new ScrollView(value.getContext());
             scroll.addView(value);
-            new AlertDialog.Builder(this).setTitle("Исходник")
+            builder.setTitle("Исходник")
                 .setView(scroll)
                 .setNegativeButton("Закрыть", null)
                 .setPositiveButton("Копировать всё", (dialog, which) -> {
@@ -362,7 +446,7 @@ public final class FoxyActivity extends NativeActivity {
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) { fail("Диалог недоступен"); return; }
                     try {
-                        new AlertDialog.Builder(FoxyActivity.this)
+                        themedDialog()
                             .setTitle(img ? "Карта Garmin IMG" : "Выберите комплект")
                             .setItems(names, (dialog, which) -> {
                                 Entry entry = entries.get(which);
@@ -434,8 +518,8 @@ public final class FoxyActivity extends NativeActivity {
             throw new IOException("Не удалось сохранить FTP-профиль");
     }
 
-    private LinearLayout dialogFields() {
-        LinearLayout content = new LinearLayout(this);
+    private LinearLayout dialogFields(Context context) {
+        LinearLayout content = new LinearLayout(context);
         content.setOrientation(LinearLayout.VERTICAL);
         int inset = (int)(20 * getResources().getDisplayMetrics().density + 0.5f);
         content.setPadding(inset, 0, inset, 0);
@@ -443,10 +527,10 @@ public final class FoxyActivity extends NativeActivity {
     }
 
     private EditText field(LinearLayout content, String title, String value, int type) {
-        TextView caption = new TextView(this);
+        TextView caption = new TextView(content.getContext());
         caption.setText(title);
         content.addView(caption);
-        EditText edit = new EditText(this);
+        EditText edit = new EditText(content.getContext());
         edit.setSingleLine(true);
         edit.setInputType(type);
         edit.setText(value);
@@ -465,20 +549,21 @@ public final class FoxyActivity extends NativeActivity {
                     String json = readFtp();
                     if (!json.isEmpty()) old = new org.json.JSONObject(json);
                 } catch (Exception e) { unavailable = true; }
-                LinearLayout content = dialogFields();
+                AlertDialog.Builder builder = themedDialog();
+                LinearLayout content = dialogFields(builder.getContext());
                 int normal = android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
                 EditText host = field(content, "FTP-сервер", old.optString("host"), normal);
                 EditText port = field(content, "FTP-порт", old.optString("port", "21"), android.text.InputType.TYPE_CLASS_NUMBER);
                 EditText login = field(content, "FTP-логин", old.optString("username"), normal);
                 EditText password = field(content, "FTP-пароль", old.optString("password"),
                     android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
-                TextView note = new TextView(this);
+                TextView note = new TextView(content.getContext());
                 note.setText((unavailable ? "Сохранённый профиль недоступен. Введите параметры заново.\n" : "")
                     + "FTP не шифрует соединение. Профиль хранится в зашифрованном виде с ключом Android Keystore.");
                 content.addView(note);
-                android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+                android.widget.ScrollView scroll = new android.widget.ScrollView(content.getContext());
                 scroll.addView(content);
-                AlertDialog dialog = new AlertDialog.Builder(this).setTitle("FTP-профиль")
+                AlertDialog dialog = builder.setTitle("FTP-профиль")
                     .setView(scroll).setPositiveButton("Сохранить", null)
                     .setNeutralButton("Удалить", null)
                     .setNegativeButton("Отмена", (d, w) -> cancelled())
@@ -524,23 +609,24 @@ public final class FoxyActivity extends NativeActivity {
         runOnUiThread(() -> {
             try {
                 final Uri tree = workspace(ref);
-                LinearLayout content = dialogFields();
+                AlertDialog.Builder builder = themedDialog();
+                LinearLayout content = dialogFields(builder.getContext());
                 EditText input = field(content, "Ссылка HTTPS или имя комплекта", "",
                     android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
                 input.setHint("2026-12-20_Kit");
-                Spinner scope = new Spinner(this);
-                ArrayAdapter<String> adapter = new ArrayAdapter<>(this,
+                Spinner scope = new Spinner(content.getContext());
+                ArrayAdapter<String> adapter = new ArrayAdapter<>(content.getContext(),
                     android.R.layout.simple_spinner_item,
                     new String[]{"Минимальный (1–3)", "Максимальный (1–7)"});
                 adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
                 content.addView(scope);
                 scope.setAdapter(adapter);
                 scope.setSelection(1);
-                android.widget.CheckBox ftp = new android.widget.CheckBox(this);
+                android.widget.CheckBox ftp = new android.widget.CheckBox(content.getContext());
                 ftp.setText("Проверить геоданные на FTP (без шифрования)");
                 ftp.setEnabled(hasFtp()); ftp.setChecked(hasFtp());
                 content.addView(ftp);
-                AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Скачать комплект")
+                AlertDialog dialog = builder.setTitle("Скачать комплект")
                     .setView(content).setPositiveButton("Скачать", null)
                     .setNegativeButton("Отмена", (d,w) -> cancelled())
                     .setOnCancelListener(d -> cancelled()).create();
@@ -705,7 +791,7 @@ public final class FoxyActivity extends NativeActivity {
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) { fail("Диалог недоступен"); return; }
                     try {
-                        new AlertDialog.Builder(FoxyActivity.this)
+                        themedDialog()
                             .setTitle("Открыть сессию")
                             .setItems(names, (d, which) -> new Thread(() -> {
                                 try {
@@ -762,7 +848,7 @@ public final class FoxyActivity extends NativeActivity {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) { fail("Диалог недоступен"); return; }
             try {
-                new AlertDialog.Builder(FoxyActivity.this)
+                themedDialog()
                     .setTitle("Удалить объекты?")
                     .setMessage(message)
                     .setPositiveButton("Удалить", (d, which) -> {
@@ -779,7 +865,7 @@ public final class FoxyActivity extends NativeActivity {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) { fail("Диалог недоступен"); return; }
             try {
-                new AlertDialog.Builder(FoxyActivity.this)
+                themedDialog()
                     .setTitle("Очистить сессию?")
                     .setMessage("Текущие карты комплекта, треки и точки будут закрыты. Сохранённые сессии и исходные файлы останутся.")
                     .setPositiveButton("Очистить", (d, which) -> {
@@ -797,17 +883,18 @@ public final class FoxyActivity extends NativeActivity {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) { fail("Диалог недоступен"); return; }
             try {
-                EditText name = new EditText(FoxyActivity.this);
+                AlertDialog.Builder builder = themedDialog();
+                EditText name = new EditText(builder.getContext());
                 name.setSingleLine(true);
                 name.setHint("Имя сессии");
                 name.setText(sessionDisplayName(suggested));
                 name.selectAll();
-                LinearLayout content = new LinearLayout(FoxyActivity.this);
+                LinearLayout content = new LinearLayout(name.getContext());
                 int inset = (int)(20 * getResources().getDisplayMetrics().density + 0.5f);
                 content.setPadding(inset, 0, inset, 0);
                 content.addView(name, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-                AlertDialog dialog = new AlertDialog.Builder(FoxyActivity.this)
+                AlertDialog dialog = builder
                     .setTitle("Сохранить сессию")
                     .setView(content)
                     .setPositiveButton("Сохранить", null)
@@ -851,7 +938,7 @@ public final class FoxyActivity extends NativeActivity {
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) { fail("Диалог недоступен"); return; }
                 try {
-                    new AlertDialog.Builder(FoxyActivity.this)
+                    themedDialog()
                         .setTitle("Заменить сессию?")
                         .setMessage(sessionDisplayName(old.name))
                         .setPositiveButton("Заменить", (d, which) -> new Thread(() ->
@@ -1017,7 +1104,7 @@ public final class FoxyActivity extends NativeActivity {
                             chooseGeodata(ref, kitRef, excluded);
                             return;
                         }
-                        new AlertDialog.Builder(this).setTitle("Загрузить геоданные")
+                        themedDialog().setTitle("Загрузить геоданные")
                             .setItems(new String[]{"Локальные файлы", "С FTP"}, (d, i) -> {
                                 if (i == 0) { chooseGeodata(ref, kitRef, excluded); return; }
                                 try {
@@ -1042,16 +1129,24 @@ public final class FoxyActivity extends NativeActivity {
         }, "foxy-geo-source").start();
     }
 
-    public void confirmFtp(String message, boolean allowDownload) {
+    public void confirmFtp(String message, boolean allowDownload, boolean missing) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) { fail("Диалог недоступен"); return; }
             try {
-                AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle("Геоданные с FTP")
+                AlertDialog.Builder dialog = themedDialog().setTitle("Геоданные с FTP")
                     .setMessage(message);
                 if (allowDownload) {
-                    dialog.setPositiveButton("Скачать", (d,w) -> {
+                    if (missing) {
+                        dialog.setPositiveButton("Только отсутствующие", (d,w) -> {
+                            synchronized (this) { state = FTP_MISSING; progress = ""; }
+                        }).setNegativeButton("Отмена", (d,w) -> cancelled());
+                    } else {
+                        // With no new names, closing is the default action.
+                        dialog.setPositiveButton("Закрыть", (d,w) -> cancelled());
+                    }
+                    dialog.setNeutralButton("Все файлы", (d,w) -> {
                         synchronized (this) { state = FTP_CONFIRMED; progress = ""; }
-                    }).setNegativeButton("Отмена", (d,w) -> cancelled());
+                    });
                 } else dialog.setPositiveButton("Закрыть", (d,w) -> cancelled());
                 dialog.setOnCancelListener(d -> cancelled()).show();
             } catch (RuntimeException e) { fail("Диалог недоступен"); }
@@ -1064,6 +1159,25 @@ public final class FoxyActivity extends NativeActivity {
         return lower.endsWith(".plt") || lower.endsWith(".wpt");
     }
 
+    // Actual files in the direct destination, not objects imported into the
+    // session or files in the separate 2OK exchange subtree.
+    public String ftpLocalNames(String ref, String kitRef, String kitName) {
+        synchronized (geoWriteLock) {
+            try {
+                Uri tree = workspace(ref);
+                Entry kit = currentKit(tree, kitRef, kitName);
+                Entry tracks = currentTracks(tree, kit, false);
+                org.json.JSONArray names = new org.json.JSONArray();
+                if (tracks != null) for (Entry entry : children(tree, tracks.id)) {
+                    if (!entry.directory && ftpGeoName(entry.name)) names.put(entry.name);
+                }
+                return names.toString();
+            } catch (IOException | RuntimeException e) {
+                return "Не удалось прочитать 10-Tracks: " + e;
+            }
+        }
+    }
+
     private static String freeGeoName(String name, HashSet<String> occupied) throws IOException {
         int dot = name.lastIndexOf('.');
         String stem = name.substring(0, dot), ext = name.substring(dot);
@@ -1074,7 +1188,7 @@ public final class FoxyActivity extends NativeActivity {
         throw new IOException("Нет свободного имени: " + name);
     }
 
-    private void writeFtpFile(File source, Uri target, long[] total) throws IOException {
+    private void writeFtpFile(File source, Uri target, long[] total, boolean reportProgress) throws IOException {
         ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(target, "w");
         if (fd == null) throw new IOException("Не удалось открыть временный файл");
         try (FileOutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(fd);
@@ -1085,7 +1199,7 @@ public final class FoxyActivity extends NativeActivity {
                 if (destroyed) throw new IOException("Сохранение прервано");
                 out.write(buf, 0, n); total[0] += n;
                 long mib = total[0] / (1024 * 1024);
-                if (last != mib) {
+                if (reportProgress && last != mib) {
                     synchronized (this) { progress = "Сохранение FTP · " + mib + " МиБ · " + source.getName(); }
                     last = mib;
                 }
@@ -1629,72 +1743,123 @@ public final class FoxyActivity extends NativeActivity {
     /** The shared FTP service has completed all RETR and manifest checks.
      * Only now publish new documents. Never replace an existing document.
      * Roll back only URIs created by this batch if publication fails. */
-    public void publishFtp(String ref, String kitRef, String kitName, String localPath) {
+    private static final class FtpPublication {
+        final Uri tree;
+        final Entry kit, tracks;
+        final ArrayList<Entry> saved;
+        FtpPublication(Uri tree, Entry kit, Entry tracks, ArrayList<Entry> saved) {
+            this.tree = tree; this.kit = kit; this.tracks = tracks; this.saved = saved;
+        }
+    }
+
+    // Both FTP directions save complete, new SAF documents. Never replace
+    // existing 10-Tracks files, including FoxySync files or manual edits.
+    // Caller holds geoWriteLock.
+    private FtpPublication publishGeoBatch(String ref, String kitRef, String kitName,
+                                            String localPath, String stagingRoot,
+                                            boolean reportProgress, boolean missingOnly) throws IOException {
+        ArrayList<Uri> created = new ArrayList<>();
+        try {
+            Uri tree = workspace(ref);
+            Entry kit = currentKit(tree, kitRef, kitName);
+            File allowed = new File(getFilesDir(), stagingRoot).getCanonicalFile();
+            File directory = new File(localPath).getCanonicalFile();
+            if (!directory.isDirectory() || !directory.getName().equals("10-Tracks") || directory.getParentFile() == null ||
+                !allowed.equals(directory.getParentFile().getParentFile()))
+                throw new IOException("Некорректная папка подготовки FTP");
+            File[] files = directory.listFiles();
+            if (files == null || files.length == 0 || files.length > 10000)
+                throw new IOException("Нет подготовленных файлов FTP");
+            java.util.Arrays.sort(files, Comparator.comparing(File::getName));
+            for (File file : files) {
+                if (!file.isFile() || !ftpGeoName(file.getName()) ||
+                    !file.getCanonicalFile().equals(file.getAbsoluteFile()))
+                    throw new IOException("Недопустимый файл FTP");
+            }
+            Entry tracks = currentTracks(tree, kit, true);
+            Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, tracks.id);
+            long[] bytes = {0};
+            for (File file : files) {
+                if (destroyed) throw new IOException("Сохранение прервано");
+                Uri temp = newDocument(parent, "application/octet-stream", "foxy-ftp-" + UUID.randomUUID() + ".tmp");
+                created.add(temp);
+                writeFtpFile(file, temp, bytes, reportProgress);
+            }
+            if (destroyed) throw new IOException("Сохранение прервано");
+            Entry checked = currentKit(tree, kitRef, kitName);
+            requireMember(children(tree, checked.id), tracks);
+            HashSet<String> occupied = new HashSet<>();
+            for (Entry e : children(tree, tracks.id)) occupied.add(e.name.toLowerCase(Locale.ROOT));
+            ArrayList<Entry> saved = new ArrayList<>();
+            for (int i = 0; i < files.length; i++) {
+                if (destroyed) throw new IOException("Сохранение прервано");
+                if (missingOnly && occupied.contains(files[i].getName().toLowerCase(Locale.ROOT))) {
+                    if (!DocumentsContract.deleteDocument(getContentResolver(), created.get(i)))
+                        throw new IOException("Не удалось удалить временный файл FTP");
+                    created.set(i, null);
+                    continue;
+                }
+                String name = freeGeoName(files[i].getName(), occupied);
+                Uri renamed = renameSessionDocument(created.get(i), name);
+                created.set(i, renamed);
+                if (!name.equals(documentName(renamed)))
+                    throw new IOException("Хранилище изменило имя " + name);
+                saved.add(new Entry(DocumentsContract.getDocumentId(renamed), name, false));
+            }
+            return new FtpPublication(tree, kit, tracks, saved);
+        } catch (IOException | RuntimeException e) {
+            int remaining = 0;
+            for (Uri uri : created) {
+                if (uri == null) continue;
+                try {
+                    if (!DocumentsContract.deleteDocument(getContentResolver(), uri)) remaining++;
+                } catch (Exception ignored) { remaining++; }
+            }
+            throw new IOException("Не удалось сохранить геоданные FTP: " + e.getMessage() +
+                (remaining == 0 ? "" : " · Проверьте 10-Tracks: не удалось убрать " + remaining + " новых документов"));
+        }
+    }
+
+    public void publishFtp(String ref, String kitRef, String kitName, String localPath, boolean missingOnly) {
         new Thread(() -> {
             synchronized (geoWriteLock) {
-                ArrayList<Uri> created = new ArrayList<>();
-                boolean committed = false;
+                FtpPublication publication;
                 try {
-                    Uri tree = workspace(ref);
-                    Entry kit = currentKit(tree, kitRef, kitName);
-                    File allowed = new File(getFilesDir(), "mobile-ftp").getCanonicalFile();
-                    File directory = new File(localPath).getCanonicalFile();
-                    if (!directory.isDirectory() || !directory.getName().equals("10-Tracks") ||
-                        directory.getParentFile() == null ||
-                        !allowed.equals(directory.getParentFile().getParentFile()))
-                        throw new IOException("Некорректная папка подготовки FTP");
-                    File[] files = directory.listFiles();
-                    if (files == null || files.length == 0 || files.length > 10000)
-                        throw new IOException("Нет подготовленных файлов FTP");
-                    java.util.Arrays.sort(files, Comparator.comparing(File::getName));
-                    for (File file : files) {
-                        if (!file.isFile() || !ftpGeoName(file.getName()) ||
-                            !file.getCanonicalFile().equals(file.getAbsoluteFile()))
-                            throw new IOException("Недопустимый файл FTP");
-                    }
-                    Entry tracks = currentTracks(tree, kit, true);
-                    Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, tracks.id);
-                    long[] bytes = {0};
-                    for (File file : files) {
-                        if (destroyed) throw new IOException("Сохранение прервано");
-                        // Non-geodata extension: an interrupted temporary document is
-                        // never offered by the ordinary local file picker.
-                        Uri temp = newDocument(parent, "application/octet-stream", "foxy-ftp-" + UUID.randomUUID() + ".tmp");
-                        created.add(temp);
-                        writeFtpFile(file, temp, bytes);
-                    }
-                    if (destroyed) throw new IOException("Сохранение прервано");
-                    Entry checked = currentKit(tree, kitRef, kitName);
-                    requireMember(children(tree, checked.id), tracks);
-                    HashSet<String> occupied = new HashSet<>();
-                    for (Entry e : children(tree, tracks.id)) occupied.add(e.name.toLowerCase(Locale.ROOT));
-                    ArrayList<Entry> saved = new ArrayList<>();
-                    for (int i = 0; i < files.length; i++) {
-                        if (destroyed) throw new IOException("Сохранение прервано");
-                        String name = freeGeoName(files[i].getName(), occupied);
-                        Uri renamed = renameSessionDocument(created.get(i), name);
-                        created.set(i, renamed);
-                        if (!name.equals(documentName(renamed)))
-                            throw new IOException("Хранилище изменило имя " + name);
-                        saved.add(new Entry(DocumentsContract.getDocumentId(renamed), name, false));
-                    }
-                    committed = true;
-                    offerFtpImport(tree, kit, tracks, saved);
+                    publication = publishGeoBatch(ref, kitRef, kitName, localPath, "mobile-ftp", true, missingOnly);
                 } catch (IOException | RuntimeException e) {
-                    if (committed) ftpPublished("Файлы с FTP сохранены. Импорт не запущен: " + e.getMessage());
-                    else {
-                        int remaining = 0;
-                        for (Uri uri : created) {
-                            try {
-                                if (!DocumentsContract.deleteDocument(getContentResolver(), uri)) remaining++;
-                            } catch (Exception ignored) { remaining++; }
-                        }
-                        fail("Не удалось сохранить геоданные FTP: " + e.getMessage() +
-                            (remaining == 0 ? "" : " · Проверьте 10-Tracks: не удалось убрать " + remaining + " новых документов"));
-                    }
+                    fail(e.getMessage());
+                    return;
+                }
+                try {
+                    offerFtpImport(publication.tree, publication.kit, publication.tracks, publication.saved);
+                } catch (RuntimeException e) {
+                    ftpPublished("Файлы с FTP сохранены. Импорт не запущен: " + e.getMessage());
                 }
             }
         }, "foxy-publish-ftp").start();
+    }
+
+    // Direct JNI calls from the upload preparation worker. The existing
+    // Android Keystore profile is the only credential source. Do not copy
+    // credentials to the picker state, UI, logs or the session.
+    public String readFtpForUpload() {
+        try {
+            if (destroyed) return "";
+            return readFtp();
+        } catch (Exception e) { return ""; }
+    }
+
+    public String publishUpload(String ref, String kitRef, String kitName, String localPath) {
+        synchronized (geoWriteLock) {
+            try {
+                FtpPublication publication = publishGeoBatch(ref, kitRef, kitName, localPath, "mobile-upload", false, false);
+                org.json.JSONArray names = new org.json.JSONArray();
+                for (Entry entry : publication.saved) names.put(entry.name);
+                return names.toString();
+            } catch (IOException | RuntimeException e) {
+                return e.getMessage() == null ? "Не удалось сохранить файлы" : e.getMessage();
+            }
+        }
     }
 
     private void ftpPublished(String message) {
@@ -1703,10 +1868,11 @@ public final class FoxyActivity extends NativeActivity {
 
     private void offerFtpImport(Uri tree, Entry kit, Entry tracks, ArrayList<Entry> saved) {
         String message = "Сохранено файлов в 10-Tracks: " + saved.size();
+        if (saved.isEmpty()) { ftpPublished("Все выбранные файлы уже присутствуют в 10-Tracks"); return; }
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) { ftpPublished(message); return; }
             try {
-                AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle("Геоданные с FTP");
+                AlertDialog.Builder dialog = themedDialog().setTitle("Геоданные с FTP");
                 if (saved.size() <= MAX_GEO_FILES) {
                     dialog.setMessage(message + "\nИмпортировать сохранённые файлы в текущую сессию?")
                         .setPositiveButton("Импортировать", (d,w) ->
@@ -1904,10 +2070,11 @@ public final class FoxyActivity extends NativeActivity {
                 // Keep native list and dialog buttons. The title area contains
                 // the persistent filter, the current-folder selection command
                 // and an explicit filtered vs. total selection count.
-                LinearLayout header = new LinearLayout(FoxyActivity.this);
+                AlertDialog.Builder builder = themedDialog();
+                LinearLayout header = new LinearLayout(builder.getContext());
                 header.setOrientation(LinearLayout.VERTICAL);
                 header.setPadding(inset, inset, inset, inset / 4);
-                TextView heading = new TextView(FoxyActivity.this);
+                TextView heading = new TextView(header.getContext());
                 heading.setText(title);
                 heading.setTextSize(18);
                 heading.setTypeface(null, Typeface.BOLD);
@@ -1915,16 +2082,16 @@ public final class FoxyActivity extends NativeActivity {
                 heading.setEllipsize(TextUtils.TruncateAt.END);
                 header.addView(heading);
 
-                LinearLayout tools = new LinearLayout(FoxyActivity.this);
+                LinearLayout tools = new LinearLayout(header.getContext());
                 tools.setGravity(Gravity.CENTER_VERTICAL);
                 tools.setOrientation(LinearLayout.HORIZONTAL);
 
-                Spinner filter = new Spinner(FoxyActivity.this);
+                Spinner filter = new Spinner(header.getContext());
                 String[] labels = new String[GEO_EXTENSIONS.length];
                 labels[0] = "Все форматы";
                 for (int i = 1; i < labels.length; i++)
                     labels[i] = GEO_EXTENSIONS[i].toUpperCase(Locale.ROOT);
-                ArrayAdapter<String> formats = new ArrayAdapter<>(FoxyActivity.this,
+                ArrayAdapter<String> formats = new ArrayAdapter<>(header.getContext(),
                     android.R.layout.simple_spinner_item, labels);
                 formats.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
                 filter.setAdapter(formats);
@@ -1933,7 +2100,7 @@ public final class FoxyActivity extends NativeActivity {
                 tools.addView(filter, new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
-                Button all = new Button(FoxyActivity.this);
+                Button all = new Button(header.getContext());
                 all.setAllCaps(false);
                 all.setText("Выбрать все");
                 tools.addView(all, new LinearLayout.LayoutParams(
@@ -1941,7 +2108,7 @@ public final class FoxyActivity extends NativeActivity {
                 header.addView(tools, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-                TextView status = new TextView(FoxyActivity.this);
+                TextView status = new TextView(header.getContext());
                 status.setTextSize(13);
                 status.setPadding(0, 0, 0, inset / 4);
                 header.addView(status);
@@ -1955,14 +2122,14 @@ public final class FoxyActivity extends NativeActivity {
                     @Override public View getView(int position, View recycled, ViewGroup container) {
                         Entry item = getItem(position);
                         if (item == null || item.directory) {
-                            TextView row = new TextView(FoxyActivity.this);
+                            TextView row = new TextView(container.getContext());
                             row.setText(item == null ? "↑  На уровень выше" : "▸  " + item.name);
                             row.setTextSize(16);
                             row.setPadding(inset, inset, inset, inset);
                             row.setGravity(Gravity.CENTER_VERTICAL);
                             return row;
                         }
-                        CheckedTextView row = (CheckedTextView)getLayoutInflater().inflate(
+                        CheckedTextView row = (CheckedTextView)LayoutInflater.from(container.getContext()).inflate(
                             android.R.layout.simple_list_item_multiple_choice, container, false);
                         row.setText(item.name);
                         row.setChecked(selected.containsKey(new PickedGeo(parents, item).relative));
@@ -1971,7 +2138,7 @@ public final class FoxyActivity extends NativeActivity {
                         return row;
                     }
                 };
-                AlertDialog dialog = new AlertDialog.Builder(FoxyActivity.this)
+                AlertDialog dialog = builder
                     .setCustomTitle(header)
                     .setAdapter(adapter, null)
                     .setPositiveButton("Загрузить", (d, which) -> {

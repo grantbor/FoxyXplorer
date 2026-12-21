@@ -37,6 +37,7 @@ pub struct GeoLayer {
     background: Option<Background>,
     preparing: Option<Receiver<Result<Arc<Geometry>, String>>>,
     geometry_stale: bool,
+    edit_excluded: Option<u64>,
     previous: Option<(Viewport, Camera)>,
     tiles: Rc<VecModel<TileView>>,
     tile_ids: Vec<Id>,
@@ -60,6 +61,7 @@ impl GeoLayer {
             background: None,
             preparing: None,
             geometry_stale: false,
+            edit_excluded: None,
             previous: None,
             tiles,
             tile_ids: Vec::new(),
@@ -143,6 +145,15 @@ impl GeoLayer {
         self.geometry_stale = true;
     }
 
+    /// Suppress only the original render layer of the edited object. Its
+    /// stored visibility and all other session data remain unchanged.
+    pub fn edit_exclude(&mut self, ui: &AndroidWindow, id: Option<u64>) {
+        if self.edit_excluded != id {
+            self.edit_excluded = id;
+            self.visibility_changed(ui, true);
+        }
+    }
+
     fn install_geometry(&mut self, ui: &AndroidWindow, result: Result<Arc<Geometry>, String>) {
         match result {
             Ok(geometry) => {
@@ -178,7 +189,8 @@ impl GeoLayer {
             }
         }
         if std::mem::take(&mut self.geometry_stale) {
-            let tracks = self.data.visible_tracks();
+            let mut tracks = self.data.visible_tracks();
+            if let Some(id) = self.edit_excluded { tracks.retain(|t| t.id != id); }
             if tracks.is_empty() {
                 return;
             }
