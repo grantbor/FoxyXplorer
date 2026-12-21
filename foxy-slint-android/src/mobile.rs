@@ -11,6 +11,7 @@ use crate::{
     map::{self, Camera, Viewport},
     mobile_lists::{Change, ListAction, Lists},
     mobile_export::ObjectId,
+    mobile_cleanup::{self, Review, ResultView},
     session::{self, KitSource, Layer, NamedSession, NamedView, Session},
     settings::{DocumentRef, Settings},
 };
@@ -57,6 +58,16 @@ pub enum Action {
     CenterContext,
     DeleteContext,
     CopyTrack,
+    SetSimplifyTolerance(f32),
+    SimplifyTracks,
+    CleanupTrack,
+    ReviewToggle(i32),
+    ReviewFilter(bool),
+    ReviewClear,
+    ReviewLocate(i32),
+    ReviewEdit(i32),
+    ReviewRepeat,
+    ReviewClose,
     CopyCoordinates(i32),
     OpenProjection,
     MeasurePoints,
@@ -180,6 +191,7 @@ enum Work {
         purpose: PickPurpose,
     },
     PropertyCommit { saved: bool, result: Receiver<Result<Prepared,String>> },
+    Cleanup { result: Receiver<Result<ResultView, String>> },
     ExportEncoding {
         property: bool,
         save: bool,
@@ -254,6 +266,8 @@ pub struct Mobile {
     lists: Lists,
     editor: Option<crate::mobile_properties::Editor>,
     projection: Option<(u64, f64)>,
+    review: Option<Rc<Review>>,
+    review_located: Option<(f64, f64)>,
     img: Viewer,
     active: Layer,
     choices: Vec<Layer>,
@@ -349,6 +363,8 @@ impl Mobile {
             lists,
             editor: None,
             projection: None,
+            review: None,
+            review_located: None,
             img: Viewer::default(),
             active: Layer::Xyz,
             choices: Vec::new(),
@@ -536,6 +552,7 @@ impl Mobile {
     }
 
     fn update_settings(&self, ui: &AndroidWindow) {
+        ui.set_simplify_tenths(self.settings.simplify_tenths as f32);
         ui.set_workspace_configured(self.settings.root.is_some());
         ui.set_workspace_name(
             self.settings
@@ -1290,6 +1307,42 @@ impl Mobile {
         }
     }
 
+    fn close_review(&mut self, ui: &AndroidWindow) {
+        self.review = None;
+        self.review_located = None;
+        ui.set_review_rows(Default::default());
+        ui.set_review_map_only(false);
+        ui.set_review_marker_visible(false);
+        ui.set_point_dialog(0);
+    }
+
+    fn cleanup_worker(&mut self, ui: &AndroidWindow,
+        update: impl FnOnce(Dataset, &std::path::Path) -> Result<ResultView, String> + Send + 'static) {
+        let Some(relative) = self.session.kit.as_ref() else { return; };
+        let path = self.root.join(relative);
+        let data = self.geodata.data().clone();
+        let (tx, rx) = mpsc::channel();
+        match thread::Builder::new().name("foxy-track-cleanup".into()).spawn(move || {
+            let _ = tx.send(update(data, &path));
+        }) {
+            Ok(_) => {
+                ui.set_object_menu(0);
+                ui.set_review_map_only(false);
+                ui.set_img_busy(true);
+                if self.review.is_some() {
+                    ui.set_review_notice("Обработка трека…".into());
+                } else {
+                    ui.set_operation_status("Очистка трека…".into());
+                }
+                self.work = Work::Cleanup { result: rx };
+            }
+            Err(e) => {
+                if self.review.is_some() { ui.set_review_notice(e.to_string().into()); }
+                else { ui.set_operation_status(e.to_string().into()); }
+            }
+        }
+    }
+
     fn current_declination(&self) -> Option<f64> {
         let (lat, lon) = self.camera.get().lat_lon();
         let (year, ordinal) = foxy_services::calendar::local_today();
@@ -1381,8 +1434,13 @@ impl Mobile {
             Action::EditProperty(..) | Action::FinishProperties(_) | Action::SaveProperties(_) | Action::SelectPropertySource) {
             return;
         }
-        if ui.get_point_dialog() != 0 && !matches!(&action, Action::FinishPointDialog(..)) {
-            return;
+        match ui.get_point_dialog() {
+            0 => {},
+            3 if matches!(&action, Action::ReviewToggle(_) | Action::ReviewFilter(_)
+                | Action::ReviewClear | Action::ReviewLocate(_) | Action::ReviewEdit(_)
+                | Action::ReviewRepeat | Action::ReviewClose) => {},
+            1 | 2 if matches!(&action, Action::FinishPointDialog(..)) => {},
+            _ => return,
         }
         // A running listener is tied to one immutable SAF kit. Complete
         // shutdown (including SAF writes) before any request can replace it.
@@ -1531,6 +1589,78 @@ impl Mobile {
                 self.request_with(ui, app, Request::ConfirmDeleteObjects(&message),
                     "", PickPurpose::DeleteObjects(ids));
             }
+            Action::SetSimplifyTolerance(value) => {
+                if !value.is_finite() { return; }
+                let tenths = value.round().clamp(1.0, 100.0) as u32;
+                if tenths == self.settings.simplify_tenths { return; }
+                let mut candidate = self.settings.clone();
+                candidate.simplify_tenths = tenths;
+                match candidate.save(&self.settings_path) {
+                    Ok(()) => self.settings = candidate,
+                    Err(e) => ui.set_operation_status(format!("Не удалось сохранить допуск: {e}").into()),
+                }
+                ui.set_simplify_tenths(self.settings.simplify_tenths as f32);
+            }
+            Action::SimplifyTracks => {
+                if ui.get_object_menu() != 1 || self.kit.is_none() { return; }
+                let ids = match self.geodata.data().processing_ids(self.lists.context()) {
+                    Ok(ids) => ids,
+                    Err(e) => { ui.set_operation_status(e.into()); return; }
+                };
+                let tolerance = f64::from(self.settings.simplify_tenths) / 10.0;
+                ui.set_object_menu(0);
+                self.generated_object(ui, app, move |mut data| {
+                    let (before, after) = data.simplify_tracks(&ids, tolerance)?;
+                    Ok((data, format!("Упрощено треков: {} ({tolerance:.1} м), точек: {before} → {after}", ids.len())))
+                });
+                if ui.get_img_busy() { ui.set_operation_status("Упрощение треков…".into()); }
+            }
+            Action::CleanupTrack => {
+                if ui.get_object_menu() != 1 || self.kit.is_none() { return; }
+                let &[ObjectId::Track(id)] = self.lists.context() else { return; };
+                if let Err(e) = self.geodata.data().editable_line(id) {
+                    ui.set_operation_status(e.into()); return;
+                }
+                self.cleanup_worker(ui, move |data, path| mobile_cleanup::clean(data, id, path));
+            }
+            Action::ReviewToggle(row) => {
+                if let Some(review) = self.review.as_ref() { review.toggle(ui, row); }
+            }
+            Action::ReviewFilter(only) => {
+                if let Some(review) = self.review.as_ref() { review.filter(ui, only); }
+            }
+            Action::ReviewClear => {
+                if let Some(review) = self.review.as_ref() { review.clear_selection(ui); }
+            }
+            Action::ReviewLocate(row) => {
+                let Some(review) = self.review.as_ref() else { return; };
+                let Some((lat, lon)) = review.point(row) else { return; };
+                let Some(camera) = Camera::from_lat_lon(lat, lon, self.camera.get().zoom) else { return; };
+                self.camera.set(camera);
+                self.review_located = Some((lat,lon));
+                ui.set_review_map_only(true);
+            }
+            Action::ReviewEdit(code) => {
+                use foxy_core::tracklist::TrackListEditCommand as C;
+                let Some(review) = self.review.as_ref() else { return; };
+                if !review.matches(self.geodata.data()) {
+                    ui.set_review_notice("Трек изменился; повторите очистку".into()); return;
+                }
+                let id = review.id();
+                let keys = review.keys();
+                let command = match code {
+                    0 => C::Break, 1 => C::Join,
+                    2 => C::Delete { leave_gap: false }, 3 => C::Delete { leave_gap: true },
+                    _ => return,
+                };
+                self.cleanup_worker(ui, move |data, path| mobile_cleanup::edit(data, id, keys, command, path));
+            }
+            Action::ReviewRepeat => {
+                let Some(review) = self.review.as_ref() else { return; };
+                let id = review.id();
+                self.cleanup_worker(ui, move |data, path| mobile_cleanup::clean(data, id, path));
+            }
+            Action::ReviewClose => self.close_review(ui),
             Action::CopyTrack => {
                 if ui.get_object_menu() != 1 || self.kit.is_none() { return; }
                 let &[ObjectId::Track(id)] = self.lists.context() else { return; };
@@ -2280,6 +2410,37 @@ impl Mobile {
                     self.save(ui, app);
                 }
             },
+            Work::Cleanup { result } => match result.try_recv() {
+                Err(TryRecvError::Empty) => self.work = Work::Cleanup { result },
+                Err(TryRecvError::Disconnected) => {
+                    ui.set_img_busy(false);
+                    if self.review.is_some() { ui.set_review_notice("Обработка трека прервана".into()); }
+                    else { ui.set_operation_status("Обработка трека прервана".into()); }
+                }
+                Ok(Err(e)) => {
+                    ui.set_img_busy(false);
+                    if self.review.is_some() { ui.set_review_notice(e.into()); }
+                    else { ui.set_operation_status(e.into()); }
+                }
+                Ok(Ok(result)) => {
+                    if let Some(prepared) = result.prepared {
+                        self.geodata.replace(ui, prepared);
+                        self.lists.update(ui, self.geodata.data());
+                        self.session.geo_hidden = Some(self.geodata.data().hidden_ids());
+                        self.save(ui, app);
+                    }
+                    ui.set_img_busy(false);
+                    ui.set_operation_status(result.status.into());
+                    self.review_located = None;
+                    if let Some(seed) = result.review {
+                        let review = Review::new(seed);
+                        review.publish(ui);
+                        self.review = Some(review);
+                        ui.set_review_map_only(false);
+                        ui.set_point_dialog(3);
+                    } else { self.close_review(ui); }
+                }
+            },
             Work::Geodata { result } => match result.try_recv() {
                 Err(TryRecvError::Empty) => self.work = Work::Geodata { result },
                 Err(TryRecvError::Disconnected) => {
@@ -2398,6 +2559,15 @@ impl Mobile {
             kit.update_overlays(ui, v, c, local);
         }
         self.geodata.update(ui, v, c);
+        if ui.get_point_dialog() == 3 && ui.get_review_map_only() {
+            let mark = self.review_located.and_then(|(lat, lon)| foxy_core::map::xyz::project_world(lat, lon))
+                .map(|world| c.projection(v).world_to_screen(world));
+            if let Some((x,y)) = mark {
+                ui.set_review_marker_x(x as f32);
+                ui.set_review_marker_y(y as f32);
+                ui.set_review_marker_visible(x >= 0.0 && x <= v.w && y >= 0.0 && y <= v.h);
+            } else { ui.set_review_marker_visible(false); }
+        } else { ui.set_review_marker_visible(false); }
         if self.restore.is_none()
             && !ui.get_img_busy()
             && self.last_save.elapsed() >= Duration::from_millis(750)

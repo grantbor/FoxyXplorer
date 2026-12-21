@@ -195,6 +195,46 @@ impl Dataset {
         Ok(name)
     }
 
+    /// Both the source marker and the receiver slot protect managed data.
+    pub fn editable_line(&self, id: u64) -> Result<&Track, String> {
+        let file = self.files.iter().find(|f| f.tracks.iter().any(|t| t.id == id))
+            .ok_or("Трек не найден")?;
+        let track = file.tracks.iter().find(|t| t.id == id).unwrap();
+        if file.sync_stamp.is_some() || matches!(&track.source, FileSource::Synced { .. }) {
+            return Err("Защищённый трек FoxySync: сначала создайте копию".into());
+        }
+        if track.area.is_some() { return Err("Требуется линейный трек".into()); }
+        Ok(track)
+    }
+
+    pub fn processing_ids(&self, context: &[ObjectId]) -> Result<Vec<u64>, String> {
+        if context.is_empty() { return Err("Выберите треки".into()); }
+        let mut ids = Vec::with_capacity(context.len());
+        for object in context {
+            let ObjectId::Track(id) = *object else { return Err("Выберите только треки".into()); };
+            self.editable_line(id)?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    /// Validate the complete batch before changing any geometry.
+    pub fn simplify_tracks(&mut self, ids: &[u64], tolerance_m: f64) -> Result<(usize, usize), String> {
+        if ids.is_empty() || !(0.1..=10.0).contains(&tolerance_m) {
+            return Err("Недопустимый допуск упрощения".into());
+        }
+        for &id in ids { self.editable_line(id)?; }
+        let mut before = 0;
+        let mut after = 0;
+        for &id in ids {
+            let track = self.track_mut(id).ok_or("Трек не найден")?;
+            before += track.segments.iter().map(|s| s.points.len()).sum::<usize>();
+            foxy_core::domain::simplify::simplify_track(track, tolerance_m);
+            after += track.cached_points;
+        }
+        Ok((before, after))
+    }
+
     pub fn track_mut(&mut self, id: u64) -> Option<&mut Track> {
         self.files.iter_mut().flat_map(|f| &mut f.tracks).find(|t| t.id == id)
     }

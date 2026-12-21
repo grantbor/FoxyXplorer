@@ -13,17 +13,32 @@ pub struct DocumentRef {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub root: Option<DocumentRef>,
     pub img: Option<DocumentRef>,
+    // Store tenths of a metre, like the desktop slider.
+    pub simplify_tenths: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { root: None, img: None,
+            simplify_tenths: (foxy_core::domain::simplify::DEFAULT_TOLERANCE_M * 10.0).round() as u32 }
+    }
 }
 
 impl Settings {
     pub fn load(path: &Path) -> io::Result<Self> {
         match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+            Ok(bytes) => {
+                let mut settings: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                if !(1..=100).contains(&settings.simplify_tenths) {
+                    settings.simplify_tenths = Self::default().simplify_tenths;
+                }
+                Ok(settings)
+            },
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
         }

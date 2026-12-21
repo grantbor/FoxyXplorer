@@ -49,11 +49,9 @@ component SourceField inherits VerticalLayout {
     min-width: 0px;
 
     public function copy-source() {
-        // A renderer that supports StyledText mouse selection can copy it
-        // directly. On touch, offer Android's selectable, non-editable TextView
-        // with native selection handles and an explicit Copy All action.
-        if source-value.has-selection { source-value.copy(); }
-        else { root.select-source(); }
+        // Keep the entire source available in Android's read-only,
+        // selectable TextView, independent of the shortened preview.
+        root.select-source();
     }
 
     HorizontalLayout {
@@ -65,27 +63,23 @@ component SourceField inherits VerticalLayout {
             Text { text: "Копировать"; color: #9dc8ff; font-size: 12px;
                 horizontal-alignment: right; vertical-alignment: center; }
             accessible-role: button;
-            accessible-label: "Копировать выделенное или выбрать фрагмент исходника";
+            accessible-label: "Копировать исходник или выбрать его фрагмент";
             accessible-action-default => { root.copy-source(); }
-            // TouchArea deliberately does not take keyboard focus away
-            // from the selected StyledText like a focusable button would.
             copy-touch := TouchArea { clicked => { root.copy-source(); } }
         }
     }
     Rectangle {
-        height: max(36px, source-value.preferred-height + 12px);
+        height: 36px;
+        clip: true;
         background: #454b53; border-color: #69727d;
         border-width: 1px; border-radius: 4px;
-        source-value := StyledText {
-            x: 8px; y: 6px; width: max(0px,parent.width - 16px);
-            height: parent.height - 12px;
-            // Interpolation inserts literal text, never filename markup.
-            text: @markdown("\{root.value}");
-            default-color: #e4e9ef; default-font-size: 13px;
+        Text {
+            x: 8px; width: max(0px, parent.width - 16px);
+            height: parent.height;
+            text: root.value;
+            color: #e4e9ef; font-size: 13px;
+            wrap: no-wrap; overflow: elide;
             vertical-alignment: center;
-            selectable: true;
-            selection-background-color: #365e94;
-            selection-foreground-color: white;
         }
     }
 }

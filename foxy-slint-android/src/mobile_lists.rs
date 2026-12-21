@@ -132,6 +132,11 @@ impl Lists {
             self.context.clear();
             ui.set_object_menu(0);
         }
+        if ui.get_object_menu() == 1 {
+            let processing = data.processing_ids(&self.context).is_ok();
+            ui.set_context_simplify(processing);
+            ui.set_context_cleanup(processing && self.context.len() == 1);
+        }
         self.publish_tracks(ui, data);
         self.publish_points(ui, data);
     }
@@ -172,6 +177,9 @@ impl Lists {
             ui.set_export_formats(Rc::new(VecModel::from(formats)).into());
             ui.set_context_count(self.context.len() as i32);
             ui.set_context_has_tracks(tracks > 0);
+            let processing = data.processing_ids(&self.context).is_ok();
+            ui.set_context_simplify(processing);
+            ui.set_context_cleanup(processing && tracks == 1);
             ui.set_context_x(x);
             ui.set_context_y(y);
             ui.set_object_menu(1);
