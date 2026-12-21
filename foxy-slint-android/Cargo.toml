@@ -32,7 +32,7 @@ grid = { path = "../grid" }
 declination = { path = "../declination" }
 foxy-core = { path = "../foxy-core" }
 foxy-render = { path = "../foxy-render" }
-foxy-services = { path = "../foxy-services", features = ["garmin-img", "kit-points", "geodata", "ftp", "foxydrop", "foxysync"] }
+foxy-services = { path = "../foxy-services", features = ["garmin-img", "kit-points", "geodata", "ftp", "foxydrop", "foxysync", "dem", "wikimapia"] }
 jni = "0.21.1"
 ring = "0.17.14"
 serde = { version = "1.0", features = ["derive"] }
@@ -57,7 +57,7 @@ min_sdk_version = 24
 target_sdk_version = 36
 
 [package.metadata.android.application]
-label = "FoxyXplorer Slint A5.25"
+label = "FoxyXplorer Slint A5.34"
 debuggable = true
 
 [[package.metadata.android.application.activity]]

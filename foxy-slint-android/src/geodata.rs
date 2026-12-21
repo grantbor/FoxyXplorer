@@ -135,6 +135,128 @@ impl Dataset {
         Camera::from_xyz_clamped_zoom(xyz)
     }
 
+    /// Like desktop Undo, retain only local data in history. Live FoxySync
+    /// ownership, file revisions and permanent dismissals are not rolled back.
+    pub(crate) fn history_snapshot(&self) -> Self {
+        Self {
+            version: self.version,
+            files: self.files.iter().filter(|f| f.sync_stamp.is_none()).cloned().collect(),
+            dismissed: Dismissed::default(),
+            next_id_floor: self.next_id_floor,
+        }
+    }
+
+    pub(crate) fn local_history_changed(&self, other: &Self) -> bool {
+        fn same_track(a: &Track, b: &Track) -> bool {
+            if a.id != b.id || a.name != b.name || a.color != b.color ||
+                a.props != b.props || a.area != b.area || a.source != b.source ||
+                a.needs_simplification != b.needs_simplification || a.visible != b.visible {
+                return false;
+            }
+            if a.segments.identity() == b.segments.identity() { return true; }
+            a.segments.len() == b.segments.len() &&
+                a.segments.iter().zip(b.segments.iter()).all(|(a,b)| {
+                    a.points.len() == b.points.len() &&
+                    a.points.iter().zip(&b.points).all(|(a,b)| {
+                        a.lon.to_bits() == b.lon.to_bits() && a.lat.to_bits() == b.lat.to_bits() &&
+                        a.ele.map(f64::to_bits) == b.ele.map(f64::to_bits) &&
+                        a.time.map(f64::to_bits) == b.time.map(f64::to_bits) &&
+                        a.hdop.map(f64::to_bits) == b.hdop.map(f64::to_bits) &&
+                        a.speed_m_s.map(f64::to_bits) == b.speed_m_s.map(f64::to_bits)
+                    })
+                })
+        }
+        let mut a = self.files.iter().filter(|f| f.sync_stamp.is_none());
+        let mut b = other.files.iter().filter(|f| f.sync_stamp.is_none());
+        loop {
+            match (a.next(), b.next()) {
+                (None,None) => return false,
+                (Some(a),Some(b)) if a.name == b.name && a.waypoints == b.waypoints &&
+                    a.tracks.len() == b.tracks.len() &&
+                    a.tracks.iter().zip(&b.tracks).all(|(a,b)| same_track(a,b)) => {},
+                _ => return true,
+            }
+        }
+    }
+
+    /// Restore the historical manual import groups while keeping today's
+    /// managed receiver slots, dismissals and monotonic identity allocator.
+    pub(crate) fn restore_history(&self, mut snapshot: Self) -> Result<Self,String> {
+        snapshot.dismissed = self.dismissed.clone();
+        let mut next = self.next_id()?.max(snapshot.next_id()?);
+        let track_eyes: std::collections::HashMap<_,_> =
+            self.files.iter().filter(|f| f.sync_stamp.is_none())
+                .flat_map(|f| f.tracks.iter().map(|t| (t.id,t.visible))).collect();
+        let point_eyes: std::collections::HashMap<_,_> =
+            self.files.iter().filter(|f| f.sync_stamp.is_none())
+                .flat_map(|f| f.waypoints.iter().map(|w| (w.id,w.visible))).collect();
+        let mut occupied: HashSet<_> = self.files.iter().filter(|f| f.sync_stamp.is_some())
+            .flat_map(|f| f.tracks.iter().map(|t| t.id).chain(f.waypoints.iter().map(|w| w.id)))
+            .collect();
+        let mut claim = |id: &mut u64| -> Result<(),String> {
+            if !occupied.insert(*id) {
+                *id = next;
+                next = next.checked_add(1).ok_or("Исчерпан диапазон идентификаторов")?;
+                occupied.insert(*id);
+            }
+            Ok(())
+        };
+        for file in &mut snapshot.files {
+            for track in &mut file.tracks {
+                if let Some(&visible) = track_eyes.get(&track.id) { track.visible = visible; }
+                claim(&mut track.id)?;
+            }
+            for point in &mut file.waypoints {
+                if let Some(&visible) = point_eyes.get(&point.id) { point.visible = visible; }
+                claim(&mut point.id)?;
+            }
+        }
+        snapshot.next_id_floor = next;
+        snapshot.files.extend(self.files.iter().filter(|f| f.sync_stamp.is_some()).cloned());
+        snapshot.validate()?;
+        snapshot.next_id()?;
+        Ok(snapshot)
+    }
+
+    pub(crate) fn has_managed_objects(&self, ids: &[ObjectId]) -> bool {
+        let ids: HashSet<_> = ids.iter().copied().collect();
+        self.files.iter().filter(|f| f.sync_stamp.is_some()).any(|f|
+            f.tracks.iter().any(|t| ids.contains(&ObjectId::Track(t.id))) ||
+            f.waypoints.iter().any(|w| ids.contains(&ObjectId::Waypoint(w.id))))
+    }
+
+    /// Conservative retained-memory accounting. Track vertex storage is
+    /// shared with the live dataset and other snapshots, so count it once.
+    pub(crate) fn history_bytes(&self, buffers: &mut HashSet<usize>) -> usize {
+        use std::mem::size_of;
+        let mut total = size_of::<Self>();
+        for file in &self.files {
+            total = total.saturating_add(size_of::<Imported>() + file.name.capacity());
+            for t in &file.tracks {
+                total = total.saturating_add(size_of::<Track>() + t.name.capacity() +
+                    t.props.description.capacity() + t.props.date_str.capacity() +
+                    t.props.callsign.capacity() + t.props.suffix.capacity() +
+                    match &t.source {
+                        FileSource::File {path,..} | FileSource::Synced {path} => path.as_os_str().len(),
+                        FileSource::New => 0,
+                    });
+                if buffers.insert(t.segments.identity() as usize) {
+                    total = total.saturating_add(t.segments.allocated_bytes());
+                }
+            }
+            for w in &file.waypoints {
+                total = total.saturating_add(size_of::<Waypoint>() + w.name.capacity() +
+                    [&w.symbol,&w.description,&w.category_code,&w.timezone_id].into_iter()
+                        .filter_map(|s| s.as_ref()).map(String::capacity).sum::<usize>() +
+                    match &w.source {
+                        FileSource::File {path,..} | FileSource::Synced {path} => path.as_os_str().len(),
+                        FileSource::New => 0,
+                    });
+            }
+        }
+        total
+    }
+
     /// Remove session objects only; never unlink or rewrite a source file.
     /// Preserve the source ordinal of dismissed FoxySync objects across later
     /// revisions of the same file. Manual copies are independent.
@@ -845,6 +967,61 @@ mod tests {
 
     fn point(id: u64, lon: f64) -> Waypoint {
         new_user_waypoint(id, id.to_string(), lon, 55.0)
+    }
+
+    #[test]
+    fn mobile_history_tracks_commits_and_preserves_live_eyes() {
+        let mut data = Dataset::default();
+        data.insert(Imported {name:"local.wpt".into(), tracks:Vec::new(),
+            waypoints:vec![point(1,83.0),point(2,84.0)], sync_stamp:None}).unwrap();
+        let mut history = crate::mobile_history::History::default();
+        let mut changed = data.clone();
+        changed.remove_objects(&[ObjectId::Waypoint(1)]).unwrap();
+        history.record(&data,&changed,"удаление");
+        // An eye change is not a new edit.
+        changed.waypoint_mut(2).unwrap().visible = false;
+        let (target,_) = history.target(false).unwrap();
+        let restored = changed.restore_history(target).unwrap();
+        assert_eq!(restored.counts().2, 2);
+        assert!(!restored.waypoints().find(|w| w.id == 2).unwrap().visible);
+        history.complete(false,&changed,&restored);
+        let (target,_) = history.target(true).unwrap();
+        let redone = restored.restore_history(target).unwrap();
+        assert_eq!(redone.counts().2, 1);
+        assert!(!redone.waypoints().next().unwrap().visible);
+        history.complete(true,&restored,&redone);
+        let (target,_) = history.target(false).unwrap();
+        let restored = redone.restore_history(target).unwrap();
+        history.complete(false,&redone,&restored);
+        history.record(&restored,&restored,"без изменений");
+        assert!(history.target(true).is_some());
+        let mut edited = restored.clone();
+        edited.waypoint_mut(1).unwrap().name = "Новая точка".into();
+        history.record(&restored,&edited,"свойства");
+        assert!(history.target(true).is_none());
+    }
+
+    #[test]
+    fn history_keeps_current_sync_slots_dismissals_and_id_floor() {
+        let mut data = Dataset::default();
+        for (name,id,stamp) in [("local.wpt",1,None),("sync.wpt",2,Some("v1".to_owned()))] {
+            data.insert(Imported { name:name.into(), tracks:Vec::new(),
+                waypoints:vec![point(id,83.0)], sync_stamp:stamp }).unwrap();
+        }
+        let before = data.history_snapshot();
+        data.remove_objects(&[ObjectId::Waypoint(1),ObjectId::Waypoint(2)]).unwrap();
+        // Synced files are not resurrected, but the local waypoint is.
+        let restored = data.restore_history(before.clone()).unwrap();
+        assert_eq!(restored.waypoints().map(|w| w.id).collect::<Vec<_>>(), vec![1]);
+        assert!(restored.dismissed.waypoint_hidden(Path::new("sync.wpt"),0));
+        assert!(restored.synced_file("sync.wpt").is_some());
+        assert!(restored.next_id().unwrap() >= 3);
+        // A later FoxySync import remains live across restoration.
+        data.insert(Imported {name:"later.wpt".into(), tracks:Vec::new(),
+            waypoints:vec![point(5,84.0)], sync_stamp:Some("v2".into())}).unwrap();
+        let restored = data.restore_history(before).unwrap();
+        assert_eq!(restored.waypoints().map(|w| w.id).collect::<Vec<_>>(), vec![1,5]);
+        assert!(restored.next_id().unwrap() >= 6);
     }
 
     #[test]

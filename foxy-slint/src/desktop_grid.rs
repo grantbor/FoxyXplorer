@@ -2,12 +2,15 @@
 //! native paths and text; no texture uploads or session-geometry invalidation.
 use crate::{DesktopGridLabel, DesktopWindow, desktop_ozf::LocalCache, desktop_wiki::WikiDisplay};
 use foxy_core::{
-    map::{MercatorView, merc_of, utm::{self, LabelLayout, LabelRect}, xyz::{Camera, Viewport}},
+    map::{merc_of, xyz::{Camera, Viewport}},
     session::{GridData, KitOverlays, WikiPoint},
 };
 use foxy_services::{grid_style::effective_grid_color, online_tiles::BasemapSource};
 use slint::{Color, Model, VecModel};
-use std::{fmt::Write as _, rc::Rc};
+use std::rc::Rc;
+use crate::desktop_utm::{UtmDisplay, publish_labels};
+#[cfg(test)]
+use foxy_core::map::MercatorView;
 
 use crate::map_grid::{PreparedGrid, XY, grid_label_bounds};
 #[cfg(test)]
@@ -22,29 +25,6 @@ fn grid_context_hit(pointer:XY, anchor:XY, name:&str, names:bool, v:Viewport) ->
     if !names || name.is_empty() { return false; }
     let b=grid_label_bounds(anchor,name);
     pointer.0>=b.left && pointer.0<=b.right && pointer.1>=b.top && pointer.1<=b.bottom
-}
-
-fn utm_paths(v: Viewport, view: MercatorView, english: bool) -> (String,String,Vec<DesktopGridLabel>) {
-    // Unlike Iced, the tools and status are outside the map viewport, so
-    // those screen reservations do not apply here.
-    let overlay=utm::build_overlay(view,(v.w as f32,v.h as f32),LabelLayout::default(),
-        if english { "UTM — zoom in" } else { "UTM — увеличьте масштаб" },
-        if english { "Outside UTM coverage" } else { "Вне зоны покрытия UTM" });
-    let (mut normal,mut boundary)=(String::new(),String::new());
-    for stroke in overlay.strokes {
-        let path=if stroke.width>1.0 { &mut boundary } else { &mut normal };
-        for subpath in stroke.subpaths {
-            if let Some((&(x,y),rest))=subpath.split_first() {
-                let _=write!(path,"M{x:.2} {y:.2}");
-                for &(x,y) in rest { let _=write!(path,"L{x:.2} {y:.2}"); }
-            }
-        }
-    }
-    let labels=overlay.labels.into_iter().map(|l| {
-        let LabelRect { x,y,width,height }=l.rect;
-        DesktopGridLabel { left:x,top:y,label_width:width,label_height:height,text:l.text.into() }
-    }).collect();
-    (normal,boundary,labels)
 }
 
 pub(crate) fn manual_color(index:i32) -> Option<[u8;3]> {
@@ -64,25 +44,16 @@ pub(crate) struct GridDisplay {
     // None means legacy session/unknown. Some(None) explicitly means empty.
     embedded: Option<Option<PreparedGrid>>,
     gpx_key: Option<(Option<(Viewport,Camera)>,bool)>,
-    utm_key: Option<(Option<(Viewport,Camera)>,bool)>,
     gpx_labels: Rc<VecModel<DesktopGridLabel>>,
-    utm_labels: Rc<VecModel<DesktopGridLabel>>,
+    utm: UtmDisplay,
     color: Option<[u8;3]>,
     wiki: WikiDisplay,
-}
-
-fn publish_labels(model: &VecModel<DesktopGridLabel>, rows: Vec<DesktopGridLabel>) {
-    // Keep repeated items when the same visible names move with the camera.
-    if model.row_count()==rows.len() && rows.iter().enumerate().all(|(i,row)|
-        model.row_data(i).is_some_and(|old| old.text==row.text)) {
-        for (i,row) in rows.into_iter().enumerate() { model.set_row_data(i,row); }
-    } else { model.set_vec(rows); }
 }
 
 impl GridDisplay {
     pub(crate) fn attach(&self, ui:&DesktopWindow) {
         ui.set_gpx_labels(self.gpx_labels.clone().into());
-        ui.set_utm_labels(self.utm_labels.clone().into());
+        self.utm.attach(ui);
         self.wiki.attach(ui);
     }
 
@@ -194,7 +165,6 @@ impl GridDisplay {
     pub(crate) fn update(&mut self, ui:&DesktopWindow, v:Viewport, c:Camera, local:Option<&LocalCache>) {
         self.wiki.update(ui,v,c);
         let show_gpx=ui.get_show_grid();
-        let show_utm=ui.get_show_utm_grid();
         let show_labels=ui.get_show_grid_labels();
         let english=ui.get_english();
         let source=usize::try_from(ui.get_basemap_index()).ok().and_then(BasemapSource::from_index).unwrap_or(BasemapSource::Osm);
@@ -210,7 +180,6 @@ impl GridDisplay {
             self.color=Some(color);
             let [r,g,b]=color;
             ui.set_grid_color(Color::from_rgb_u8(r,g,b));
-            ui.set_utm_color(Color::from_argb_u8(217,r,g,b));
         }
         let Some(view)=c.to_mercator() else { return; };
         let available=self.current().is_some();
@@ -232,20 +201,7 @@ impl GridDisplay {
                 self.gpx_labels.set_vec(Vec::<DesktopGridLabel>::new());
             }
         }
-        let utm_key=(show_utm.then_some((v,c)),show_utm && english);
-        if self.utm_key!=Some(utm_key) {
-            self.utm_key=Some(utm_key);
-            if show_utm {
-                let (lines,boundaries,labels)=utm_paths(v,view,english);
-                ui.set_utm_lines(lines.into());
-                ui.set_utm_boundaries(boundaries.into());
-                publish_labels(&self.utm_labels,labels);
-            } else if !ui.get_utm_lines().is_empty() || !ui.get_utm_boundaries().is_empty() || self.utm_labels.row_count()>0 {
-                ui.set_utm_lines("".into());
-                ui.set_utm_boundaries("".into());
-                self.utm_labels.set_vec(Vec::<DesktopGridLabel>::new());
-            }
-        }
+        self.utm.update(ui,v,c,english,color,None);
     }
 }
 
@@ -302,19 +258,6 @@ mod tests {
         assert!(grid_context_hit((60.0,31.0),(50.0,50.0),"A1",true,v));
         assert!(!grid_context_hit((60.0,31.0),(50.0,50.0),"A1",false,v));
         assert!(!grid_context_hit((0.0,50.0),(-8.0,50.0),"A1",false,v));
-    }
-
-    #[test]
-    fn utm_uses_shared_geometry_and_localized_zoom_hint() {
-        let v=Viewport::new(800.0,600.0,1.25).unwrap();
-        let view=Camera::from_lat_lon(55.0,83.0,14.0).unwrap().to_mercator().unwrap();
-        let (lines,_,labels)=utm_paths(v,view,true);
-        assert!(!lines.is_empty());
-        assert!(labels.iter().any(|label| label.text.as_str()=="UTM 44N"));
-        let wide=Camera::from_lat_lon(55.0,83.0,1.0).unwrap().to_mercator().unwrap();
-        let (lines,borders,labels)=utm_paths(v,wide,false);
-        assert!(lines.is_empty() && borders.is_empty());
-        assert!(labels.iter().any(|label| label.text.as_str()=="UTM — увеличьте масштаб"));
     }
 
     #[test]

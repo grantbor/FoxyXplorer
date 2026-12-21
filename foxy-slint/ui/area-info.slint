@@ -1,0 +1,24 @@
+// Shared saved/draft area measurement plaque.
+export struct DesktopAreaInfo {
+    left: float,
+    top: float,
+    label-width: float,
+    name: string,
+    first: string,
+    second: string,
+}
+
+// A measurement plaque uses the same dimensions for a saved or draft Area.
+export component AreaInfo inherits Rectangle {
+    in property <DesktopAreaInfo> info;
+    x: root.info.left * 1px; y: root.info.top * 1px;
+    width: root.info.label-width * 1px; height: 62px;
+    background: #000000d1;
+    Text { x: 3px; width: max(0px,parent.width - 6px); y: 1px; height: 22px; text: root.info.name;
+        color: white; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+    Rectangle { x: 8px; y: 22px; width: max(0px,parent.width - 16px); height: 1px; background: #ffffff59; }
+    Text { x: 3px; width: max(0px,parent.width - 6px); y: 24px; height: 18px; text: root.info.first;
+        color: white; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+    Text { x: 3px; width: max(0px,parent.width - 6px); y: 42px; height: 18px; text: root.info.second;
+        color: white; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+}

@@ -37,6 +37,7 @@ struct Reply {
     map: Map,
     camera: Camera,
     frame: Option<Frame>,
+    index_file: Option<File>,
 }
 struct Job {
     opening: bool,
@@ -59,8 +60,9 @@ impl Job {
             .name("foxy-mobile-img".into())
             .spawn(move || {
                 let work = || {
-                    let (map, camera) = match source {
+                    let (map, camera, index_file) = match source {
                         Source::Open(file, name, target, fit_outside) => {
+                            let index_file = file.try_clone().ok();
                             let map = Map::from_file(file, &name, &flag)?;
                             let c = target
                                 .filter(|&c| {
@@ -71,13 +73,13 @@ impl Job {
                                 })
                                 .or_else(|| fit(&map, v))
                                 .ok_or("Некорректные границы карты")?;
-                            (map, c)
+                            (map, c, index_file)
                         }
-                        Source::Redraw(map, c) => (map, c),
+                        Source::Redraw(map, c) => (map, c, None),
                     };
                     let area = view(camera, v).ok_or("Некорректное окно карты")?;
                     let frame = service::render(map.clone(), area, &flag)?;
-                    Ok(Reply { map, camera, frame })
+                    Ok(Reply { map, camera, frame, index_file })
                 };
                 let _ = tx.send(work());
             })
@@ -94,6 +96,7 @@ impl Job {
 #[derive(Default)]
 pub struct Viewer {
     map: Option<Map>,
+    index_file: Option<File>,
     job: Option<Job>,
     shown: Option<(FrameInfo, Image)>,
     frame_status: slint::SharedString,
@@ -126,6 +129,10 @@ impl Viewer {
     pub fn available(&self) -> bool {
         self.map.is_some()
     }
+    pub fn index_source(&self) -> Option<(File, foxy_services::garmin_index::IndexOptions)> {
+        Some((self.index_file.as_ref()?.try_clone().ok()?, self.map.as_ref()?.index_options()))
+    }
+
     pub fn fit(&self, v: Viewport) -> Option<Camera> {
         fit(self.map.as_ref()?, v)
     }
@@ -181,6 +188,7 @@ impl Viewer {
             camera.set(reply.camera);
             ui.set_img_name(reply.map.name().into());
             ui.set_img_osm(reply.map.osm_credit);
+            self.index_file = reply.index_file;
             self.map = Some(reply.map);
         }
         let status = match &display {

@@ -1,6 +1,7 @@
 //! Small private mobile session. A stored path is relative to the import root;
 //! The persistent IMG and workspace are settings, not part of this session.
 use crate::{geodata::Dataset, map::Camera, settings::DocumentRef};
+use foxy_services::{online_tiles::BasemapSource, track_display::Mode as TrackDisplay};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -10,10 +11,67 @@ use std::{
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Layer {
+    // Keep the original serialized unit variant: older mobile sessions
+    // use "Xyz" to mean Esri, not the first entry in the online menu.
     #[default]
     Xyz,
     Img,
     Kit(usize),
+    Osm,
+    OpenTopoMap,
+    Sentinel2,
+}
+
+impl Layer {
+    pub const fn from_basemap(source: BasemapSource) -> Self {
+        match source {
+            BasemapSource::Osm => Self::Osm,
+            BasemapSource::OpenTopoMap => Self::OpenTopoMap,
+            BasemapSource::Sentinel2 => Self::Sentinel2,
+            BasemapSource::Esri => Self::Xyz,
+        }
+    }
+
+    pub const fn basemap_source(self) -> Option<BasemapSource> {
+        match self {
+            Self::Osm => Some(BasemapSource::Osm),
+            Self::OpenTopoMap => Some(BasemapSource::OpenTopoMap),
+            Self::Sentinel2 => Some(BasemapSource::Sentinel2),
+            Self::Xyz => Some(BasemapSource::Esri),
+            Self::Img | Self::Kit(_) => None,
+        }
+    }
+}
+
+/// Session-local view preferences. Store the requested visibility even if
+/// the current kit/viewport cannot render that layer yet. Never store API
+/// keys, cached images, selection or transient dialogs here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplayState {
+    pub grid: bool,
+    pub grid_labels: bool,
+    pub utm: bool,
+    pub wiki: bool,
+    pub area_labels: bool,
+    pub dem: bool,
+    pub wikimapia: bool,
+    pub track_display: TrackDisplay,
+}
+
+impl Default for DisplayState {
+    fn default() -> Self {
+        Self {
+            grid: true,
+            grid_labels: true,
+            utm: false,
+            wiki: true,
+            area_labels: true,
+            dem: false,
+            wikimapia: false,
+            track_display: TrackDisplay::default(),
+        }
+    }
 }
 
 /// The private map copy is separate from the granted original kit. User
@@ -38,6 +96,8 @@ pub struct Session {
     pub geo_hidden: Option<Vec<u64>>,
     pub layer: Layer,
     pub position: [f64; 3],
+    #[serde(default)]
+    pub display: DisplayState,
 }
 
 impl Session {
@@ -51,6 +111,7 @@ impl Session {
             geo_hidden: None,
             layer: Layer::Xyz,
             position: [lat, lon, camera.zoom],
+            display: DisplayState::default(),
         }
     }
 
@@ -112,6 +173,8 @@ pub struct NamedView {
     pub layer: Layer,
     pub map_name: Option<String>,
     pub position: [f64; 3],
+    #[serde(default)]
+    pub display: DisplayState,
 }
 
 impl NamedView {
@@ -258,6 +321,80 @@ pub fn cleanup_orphans(root: &Path, keep: Option<&Path>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn basemap_layers_roundtrip_and_preserve_legacy_esri() {
+        let legacy: Layer = serde_json::from_str(r#""Xyz""#).unwrap();
+        assert_eq!(legacy.basemap_source(), Some(BasemapSource::Esri));
+        assert_eq!(Layer::default(), legacy);
+        assert!(Layer::Img.basemap_source().is_none());
+        assert!(Layer::Kit(0).basemap_source().is_none());
+        let camera=Camera::from_lat_lon(55.0,83.0,16.0).unwrap();
+        for source in BasemapSource::MENU {
+            let layer=Layer::from_basemap(source);
+            assert_eq!(layer.basemap_source(),Some(source));
+            let mut session=Session::new(camera);
+            session.layer=layer;
+            let stored=serde_json::to_vec(&session).unwrap();
+            let restored:Session=serde_json::from_slice(&stored).unwrap();
+            assert_eq!(restored.layer,layer);
+            let named=NamedSession::new(NamedView {
+                kit:None, layer, map_name:None, position:session.position,
+                display: session.display,
+            }, Dataset::default());
+            let bytes=rmp_serde::to_vec_named(&named).unwrap();
+            let restored:NamedSession=rmp_serde::from_slice(&bytes).unwrap();
+            restored.validate().unwrap();
+            assert_eq!(restored.view.layer,layer);
+        }
+    }
+
+    #[test]
+    fn display_roundtrips_in_private_and_named_sessions() {
+        let camera=Camera::from_lat_lon(55.,83.,14.).unwrap();
+        for track_display in [TrackDisplay::Properties, TrackDisplay::Rainbow(u64::MAX - 1), TrackDisplay::Chronology] {
+            let display = DisplayState {
+                grid: false, grid_labels: true, utm: true, wiki: false,
+                area_labels: false, dem: true, wikimapia: true, track_display,
+            };
+            let mut session=Session::new(camera);
+            session.display=display;
+            let stored=serde_json::to_vec(&session).unwrap();
+            let restored:Session=serde_json::from_slice(&stored).unwrap();
+            assert_eq!(restored.display,display);
+            let named=NamedSession::new(NamedView {
+                kit:None, layer:Layer::Osm, map_name:None, position:session.position, display,
+            }, Dataset::default());
+            let bytes=rmp_serde::to_vec_named(&named).unwrap();
+            let restored:NamedSession=rmp_serde::from_slice(&bytes).unwrap();
+            restored.validate().unwrap();
+            assert_eq!(restored.view.display,display);
+        }
+    }
+
+    #[test]
+    fn older_sessions_without_display_use_original_defaults() {
+        let camera=Camera::from_lat_lon(55.,83.,14.).unwrap();
+        let session=Session::new(camera);
+        let mut old=serde_json::to_value(&session).unwrap();
+        old.as_object_mut().unwrap().remove("display");
+        let restored:Session=serde_json::from_value(old).unwrap();
+        assert_eq!(restored.display,DisplayState::default());
+        let named=NamedSession::new(NamedView {
+            kit:None, layer:Layer::Xyz, map_name:None, position:session.position,
+            display: DisplayState::default(),
+        }, Dataset::default());
+        // Old portable v1 files use named MessagePack fields, just without
+        // the display entry in the nested view.
+        let mut old=serde_json::to_value(&named).unwrap();
+        old["view"].as_object_mut().unwrap().remove("display");
+        let bytes=rmp_serde::to_vec_named(&old).unwrap();
+        let restored:NamedSession=rmp_serde::from_slice(&bytes).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored.view.display,DisplayState::default());
+        let partial:DisplayState=serde_json::from_str(r#"{"utm":true}"#).unwrap();
+        assert_eq!(partial,DisplayState{utm:true,..DisplayState::default()});
+    }
+
     #[test]
     fn only_private_import_paths() {
         assert!(valid_kit(Path::new("kit-123/2026-12-20_Test")));

@@ -7,8 +7,10 @@ use std::{collections::VecDeque, time::{Duration, Instant}};
 const SETTLE: Duration = Duration::from_millis(180);
 
 pub enum MapEdit {
+    SearchDismiss,
     Tap(i32, (f64, f64)),
     Release { viewport: Viewport, camera: Camera, point: (f64, f64) },
+    Wikimapia { viewport: Viewport, camera: Camera, point: (f64, f64) },
 }
 
 #[derive(Default)]
@@ -74,6 +76,18 @@ impl MapGestureGate {
 mod tests {
     use super::*;
     fn tap(x: f64) -> MapEdit { MapEdit::Tap(1, (x, 0.0)) }
+
+    #[test]
+    fn pinch_cancels_pending_wikimapia_tap() {
+        let t = Instant::now();
+        let mut g = MapGestureGate::default();
+        let viewport = Viewport::new(360., 640., 2.).unwrap();
+        let camera = Camera::from_lat_lon(55., 83., 14.).unwrap();
+        assert!(g.defer(t, MapEdit::Wikimapia {viewport, camera, point: (10., 20.)}));
+        g.start(t + Duration::from_millis(30));
+        g.end(t + Duration::from_millis(500));
+        assert!(g.take_ready(t + Duration::from_secs(1), false).is_empty());
+    }
 
     #[test]
     fn pinch_discards_early_release_and_suppresses_trailing_contact() {

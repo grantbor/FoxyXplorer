@@ -1,5 +1,6 @@
 //! GUI-independent preparation of a Garmin IMG search index.
-use garminimg::index::{IndexOptions, SearchIndex, cache::Source};
+pub use garminimg::index::IndexOptions;
+use garminimg::index::{SearchIndex, cache::Source};
 use std::{io, path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,22 +47,37 @@ pub fn prepare(request: Request, cancel: &AtomicBool) -> Result<Arc<Ready>, Stri
 
 fn prepare_inner(request: Request, cancel: &AtomicBool) -> io::Result<Ready> {
     let started = Instant::now();
-    let mut source = Source::open_cancellable(&request.path, cancel)?;
+    let source = Source::open_cancellable(&request.path, cancel)?;
+    prepare_source(source, request.options, started, cancel)
+}
+
+/// Prepare an index from the exact opened SAF document. Only the sidecar
+/// is written to app-private storage; no copy of the regional IMG is made.
+pub fn prepare_file(file: std::fs::File, sidecar: PathBuf, options: IndexOptions,
+    cancel: &AtomicBool) -> Result<Arc<Ready>, String> {
+    let started = Instant::now();
+    let result = Source::from_file_cancellable(file, sidecar, cancel)
+        .and_then(|source| prepare_source(source, options, started, cancel));
+    result.map(Arc::new).map_err(|e| e.to_string())
+}
+
+fn prepare_source(mut source: Source, options: IndexOptions, started: Instant,
+    cancel: &AtomicBool) -> io::Result<Ready> {
     let fingerprint = started.elapsed();
     let stage = Instant::now();
     let mut save = Duration::ZERO;
     let mut save_error = None;
-    let (index, origin, prepare) = match source.load_cancellable(request.options, cancel) {
+    let (index, origin, prepare) = match source.load_cancellable(options, cancel) {
         Ok(index) => (index, Origin::Loaded, stage.elapsed()),
         Err(_) => {
             // A missing, obsolete or invalid sidecar is normal. But never
             // start another scan after a cancelled load.
             check(cancel)?;
             let stage = Instant::now();
-            let index = SearchIndex::build_cancellable(&mut source.reader()?, request.options, cancel)?;
+            let index = SearchIndex::build_cancellable(&mut source.reader()?, options, cancel)?;
             let prepare = stage.elapsed();
             let stage = Instant::now();
-            let origin = match source.save_cancellable(request.options, &index, cancel) {
+            let origin = match source.save_cancellable(options, &index, cancel) {
                 Ok(()) => Origin::Saved,
                 Err(error) => {
                     check(cancel)?;
@@ -79,7 +95,7 @@ fn prepare_inner(request: Request, cancel: &AtomicBool) -> io::Result<Ready> {
     check(cancel)?;
     let retained_bytes = index.retained_bytes();
     check(cancel)?;
-    let family = if request.options.liza_water_codes { garminimg::index::classification::MapFamily::LizaAlert }
+    let family = if options.liza_water_codes { garminimg::index::classification::MapFamily::LizaAlert }
         else { garminimg::index::classification::MapFamily::Standard };
     Ok(Ready { index, family, origin, fingerprint, prepare, save,
         elapsed: started.elapsed(), retained_bytes, save_error })
@@ -104,16 +120,27 @@ struct Running {
     started: Instant,
 }
 
-#[derive(Default)]
-pub struct State {
+pub struct State<R = Request> {
     generation: u64,
-    pending: Option<Request>,
+    pending: Option<R>,
     running: Option<Running>,
     pub ready: Option<Arc<Ready>>,
     error: Option<String>,
 }
 
-impl State {
+impl<R> Default for State<R> {
+    fn default() -> Self {
+        Self { generation: 0, pending: None, running: None, ready: None, error: None }
+    }
+}
+
+impl State<Request> {
+    pub fn request(&mut self, path: PathBuf, options: IndexOptions) {
+        self.request_job(Request { path, options });
+    }
+}
+
+impl<R> State<R> {
     pub fn generation(&self) -> u64 { self.generation }
     pub fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
@@ -125,12 +152,12 @@ impl State {
         self.error = None;
     }
 
-    pub fn request(&mut self, path: PathBuf, options: IndexOptions) {
+    pub fn request_job(&mut self, request: R) {
         self.clear();
-        self.pending = Some(Request { path, options });
+        self.pending = Some(request);
     }
 
-    pub fn begin(&mut self) -> Option<(u64, Request, Arc<AtomicBool>)> {
+    pub fn begin(&mut self) -> Option<(u64, R, Arc<AtomicBool>)> {
         if self.running.is_some() { return None; }
         let request = self.pending.take()?;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -178,7 +205,7 @@ impl State {
     }
 }
 
-impl Drop for State {
+impl<R> Drop for State<R> {
     fn drop(&mut self) {
         if let Some(job) = &self.running { job.cancel.store(true, Ordering::Relaxed); }
     }

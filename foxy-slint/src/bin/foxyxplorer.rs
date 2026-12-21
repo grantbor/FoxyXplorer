@@ -38,10 +38,14 @@ mod desktop_overlay;
 mod map_grid;
 #[path = "../desktop_grid.rs"]
 mod desktop_grid;
+#[path = "../desktop_utm.rs"]
+mod desktop_utm;
 #[path = "../desktop_dem.rs"]
 mod desktop_dem;
 #[path = "../desktop_wiki.rs"]
 mod desktop_wiki;
+#[path = "../desktop_wikimapia.rs"]
+mod desktop_wikimapia;
 #[path = "../desktop_import.rs"]
 mod desktop_import;
 #[path = "../desktop_export.rs"]
@@ -92,6 +96,8 @@ mod desktop_vertex_layer;
 mod desktop_map_vertices;
 #[path = "../desktop_search.rs"]
 mod desktop_search;
+#[path = "../search_presentation.rs"]
+mod search_presentation;
 #[path = "../desktop_context.rs"]
 mod desktop_context;
 #[path = "../desktop_tracklist.rs"]
@@ -1392,10 +1398,7 @@ impl PreviewState {
     fn display_track(&self, source: &Arc<Track>) -> Arc<Track> {
         let track = self.track_edit.as_ref().filter(|e| e.id() == source.id)
             .map(|e| e.render_track()).unwrap_or(source);
-        let Some(&color) = self.display_colors.get(&track.id) else { return track.clone() };
-        let mut copy = track.as_ref().clone();
-        copy.props.line_color = color;
-        Arc::new(copy)
+        foxy_services::track_display::render_track(track, &self.display_colors)
     }
 
     fn sync_selection_layer(&mut self) {

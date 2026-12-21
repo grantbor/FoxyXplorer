@@ -30,6 +30,7 @@ pub enum Selection {
         ftp: Option<foxy_services::ftp::Profile>,
     },
     FtpSaved(String),
+    WikimapiaSaved(String),
     FtpProfile(foxy_services::ftp::Profile),
     FtpConfirmed(bool),
     FtpPublished(String),
@@ -42,6 +43,7 @@ pub enum Request<'a> {
     ChooseKit(&'a str),
     ChooseRemote(&'a str),
     EditFtp,
+    EditWikimapia,
     PublishKit {
         root: &'a str,
         path: &'a str,
@@ -109,6 +111,10 @@ fn call(app: &AndroidApp, request: Request<'_>) -> jni::errors::Result<Selection
         match request {
             Request::ChooseRoot => {
                 env.call_method(&activity, "chooseRoot", "()V", &[])?;
+                return Ok(Selection::Pending(String::new()));
+            }
+            Request::EditWikimapia => {
+                env.call_method(&activity, "editWikimapia", "()V", &[])?;
                 return Ok(Selection::Pending(String::new()));
             }
             Request::EditFtp => {
@@ -277,6 +283,7 @@ fn call(app: &AndroidApp, request: Request<'_>) -> jni::errors::Result<Selection
                 });
             }
             -10 => return Ok(Selection::FtpSaved(string(env, "imgLabel")?)),
+            -16 => return Ok(Selection::WikimapiaSaved(string(env, "imgLabel")?)),
             -11 => {
                 let profile = string(env, "takeDownloadCredentials")?;
                 return Ok(
@@ -364,6 +371,20 @@ impl ActivityBridge {
         result.map_err(|e| e.to_string())
     }
 }
+/// Only private, decrypted credentials needed by the map worker cross JNI.
+pub fn wikimapia_key(app: &AndroidApp) -> Result<String, &'static str> {
+    let bridge = ActivityBridge::new(app).map_err(|_| "wm_key_error")?;
+    let result = bridge.call("readWikimapiaForMap", &[]).map_err(|_| "wm_key_error")?;
+    let key = result.strip_prefix("ok:").ok_or("wm_key_error")?.trim();
+    if key.is_empty() { Err("wm_key_missing") } else { Ok(key.to_owned()) }
+}
+
+pub fn open_wikimapia_url(app: &AndroidApp, url: &str) -> Result<(), &'static str> {
+    let bridge = ActivityBridge::new(app).map_err(|_| "Не удалось открыть Wikimapia")?;
+    let result = bridge.call("openWikimapiaUrl", &[url]).map_err(|_| "Не удалось открыть Wikimapia")?;
+    if result == "ok" { Ok(()) } else { Err("Не удалось открыть Wikimapia") }
+}
+
 /// FTP name comparison and upload preparation own a stable SAF destination.
 /// The bridge runs in a worker, just like DropTarget and SyncStorage.
 pub struct FtpStorage {

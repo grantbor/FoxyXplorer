@@ -7,18 +7,20 @@ use crate::track_groups::date;
 use foxy_core::domain::Track;
 use foxy_core::track_style::parse_named_track;
 
-#[derive(Debug, Default)]
+/// Only the presentation mode and a portable rainbow seed are serialized.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Mode {
     #[default]
     Properties,
-    Rainbow(RandomState),
+    Rainbow(u64),
     Chronology,
 }
 
 impl Mode {
     pub fn next(&self) -> Self {
         match self {
-            Self::Properties => Self::Rainbow(RandomState::new()),
+            Self::Properties => Self::Rainbow(RandomState::new().hash_one("rainbow")),
             Self::Rainbow(_) => Self::Chronology,
             Self::Chronology => Self::Properties,
         }
@@ -33,10 +35,10 @@ impl Mode {
                 let mut ids: Vec<_> = tracks.iter()
                     .filter(|t| t.area.is_none() && !special(t).protected_in_rainbow())
                     .map(|t| t.id).collect();
-                ids.sort_unstable_by_key(|&id| (seed.hash_one(id), id));
+                ids.sort_unstable_by_key(|&id| (rainbow_mix(*seed ^ id), id));
                 ids.dedup();
                 let count = ids.len();
-                let phase = (seed.hash_one("rainbow hue") % 3600) as f64 / 10.0;
+                let phase = (rainbow_mix(*seed ^ 0xd1b5_4a32_d192_ed03) % 3600) as f64 / 10.0;
                 ids.into_iter().enumerate().map(|(i, id)| {
                     let hue = phase + 360.0 * i as f64 / count as f64;
                     (id, rainbow_rgb(hue))
@@ -58,6 +60,24 @@ impl Mode {
             }
         }
     }
+}
+
+// A fixed 64-bit mixer makes the seeded order and hue independent of
+// RandomState's process-local secrets and standard-library hash versions.
+fn rainbow_mix(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+/// Render-only copy. SharedSegments keeps the vertex buffers shared;
+/// all provenance, geometry, visibility, and original properties stay intact.
+pub fn render_track(source: &Arc<Track>, colors: &HashMap<u64, [u8; 3]>) -> Arc<Track> {
+    let Some(&color) = colors.get(&source.id) else { return source.clone(); };
+    let mut copy = source.as_ref().clone();
+    copy.props.line_color = color;
+    Arc::new(copy)
 }
 
 // Fixed, vivid HSV saturation/value keep every generated color away from
@@ -125,6 +145,22 @@ mod tests {
     }
 
     #[test]
+    fn rainbow_roundtrip_preserves_palette_and_original_properties() {
+        let tracks = vec![track(1, "20261201_Lisa1"), track(2, "20261201_Lisa2"),
+            track(3, "20261201_BPLA1"), track(4, "20261201_Kinolog1")];
+        let mode = Mode::Rainbow(u64::MAX - 123);
+        let before = mode.colors(&tracks);
+        let restored: Mode = serde_json::from_slice(&serde_json::to_vec(&mode).unwrap()).unwrap();
+        assert_eq!(restored, mode);
+        assert_eq!(restored.colors(&tracks), before);
+        assert_eq!(before.len(), 3);
+        assert_eq!(tracks[0].props.line_color, [15, 20, 25]);
+        let mut reversed = tracks.clone();
+        reversed.reverse();
+        assert_eq!(restored.colors(&reversed), before);
+    }
+
+    #[test]
     fn cycle_and_rainbow_preserve_reserved_tracks_and_properties() {
         let tracks = vec![track(1, "20261201_Lisa1"), track(2, "20261201_Bort1"),
             track(3, "20261201_BPLA1"), track(4, "Zadacha1_20261201"),
@@ -137,6 +173,19 @@ mod tests {
         assert_eq!(tracks[0].props.line_color, [15, 20, 25]);
         assert!(matches!(mode.next(), Mode::Chronology));
         assert!(mode.next().next().colors(&tracks).is_empty());
+    }
+
+    #[test]
+    fn render_only_colors_never_change_original_track() {
+        let source = track(1, "20261201_Lisa1");
+        let colors = HashMap::from([(1, [12, 34, 56])]);
+        let painted = render_track(&source, &colors);
+        assert_eq!(painted.props.line_color, [12, 34, 56]);
+        assert_eq!(source.props.line_color, [15, 20, 25]);
+        assert_eq!(painted.color, source.color);
+        assert_eq!(painted.id, source.id);
+        assert_eq!(painted.segments.identity(), source.segments.identity());
+        assert!(Arc::ptr_eq(&source, &render_track(&source, &HashMap::new())));
     }
 
     #[test]

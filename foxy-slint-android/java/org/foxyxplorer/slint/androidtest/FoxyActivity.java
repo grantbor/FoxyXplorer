@@ -51,7 +51,7 @@ import java.util.UUID;
 public final class FoxyActivity extends NativeActivity {
     private static final String TAG = "FoxyActivity";
     private static final int PICK_ROOT = 53, PICK_EXPORT = 55;
-    private static final int PENDING = -1, CANCELLED = -2, FAILED = -3, KIT = -4, ROOT = -5, GEODATA = -6, SESSION_SAVED = -7, CLEAR_SESSION = -8, REMOTE = -9, FTP_SAVED = -10, FTP_PROFILE = -11, FTP_CONFIRMED = -12, FTP_PUBLISHED = -13, DELETE_OBJECTS = -14, FTP_MISSING = -15;
+    private static final int PENDING = -1, CANCELLED = -2, FAILED = -3, KIT = -4, ROOT = -5, GEODATA = -6, SESSION_SAVED = -7, CLEAR_SESSION = -8, REMOTE = -9, FTP_SAVED = -10, FTP_PROFILE = -11, FTP_CONFIRMED = -12, FTP_PUBLISHED = -13, DELETE_OBJECTS = -14, FTP_MISSING = -15, WIKIMAPIA_SAVED = -16;
     private static final int ACCESS = Intent.FLAG_GRANT_READ_URI_PERMISSION
         | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
     private static final String WORKSPACE = "Foxyxplorer";
@@ -467,17 +467,19 @@ public final class FoxyActivity extends NativeActivity {
     }
 
     private static final String FTP_KEY = "FoxyXplorer.mobile.ftp.v1";
+    private static final String WIKIMAPIA_KEY = "FoxyXplorer.mobile.wikimapia.v1";
+    private static final String WIKIMAPIA_SLOT = "wikimapia";
     private static final String DOWNLOAD_PREFIX = ".foxy-download-";
 
-    private javax.crypto.SecretKey ftpKey(boolean create) throws Exception {
+    private javax.crypto.SecretKey credentialKey(String alias, boolean create) throws Exception {
         java.security.KeyStore store = java.security.KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
-        java.security.Key key = store.getKey(FTP_KEY, null);
+        java.security.Key key = store.getKey(alias, null);
         if (key instanceof javax.crypto.SecretKey) return (javax.crypto.SecretKey)key;
-        if (!create) throw new IOException("Нет ключа FTP");
+        if (!create) throw new IOException("Нет ключа хранилища");
         javax.crypto.KeyGenerator generator = javax.crypto.KeyGenerator.getInstance(
             android.security.keystore.KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
-        generator.init(new android.security.keystore.KeyGenParameterSpec.Builder(FTP_KEY,
+        generator.init(new android.security.keystore.KeyGenParameterSpec.Builder(alias,
             android.security.keystore.KeyProperties.PURPOSE_ENCRYPT | android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
             .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
@@ -493,29 +495,113 @@ public final class FoxyActivity extends NativeActivity {
         return ftpPrefs().contains("profile");
     }
 
-    private String readFtp() throws Exception {
-        String stored = ftpPrefs().getString("profile", "");
+    private String readCredential(String alias, String slot) throws Exception {
+        String stored = ftpPrefs().getString(slot, "");
         if (stored.isEmpty()) return "";
         byte[] all = android.util.Base64.decode(stored, android.util.Base64.NO_WRAP);
-        if (all.length < 29) throw new IOException("Некорректный FTP-профиль");
+        if (all.length < 29) throw new IOException("Некорректные данные хранилища");
         javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(javax.crypto.Cipher.DECRYPT_MODE, ftpKey(false),
+        cipher.init(javax.crypto.Cipher.DECRYPT_MODE, credentialKey(alias, false),
             new javax.crypto.spec.GCMParameterSpec(128, all, 0, 12));
         return new String(cipher.doFinal(all, 12, all.length - 12), StandardCharsets.UTF_8);
     }
 
-    private void saveFtp(String json) throws Exception {
+    private void saveCredential(String alias, String slot, String text) throws Exception {
         javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, ftpKey(true));
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, credentialKey(alias, true));
         byte[] iv = cipher.getIV();
         if (iv.length != 12) throw new IOException("Неверный IV");
-        byte[] encrypted = cipher.doFinal(json.getBytes(StandardCharsets.UTF_8));
+        byte[] encrypted = cipher.doFinal(text.getBytes(StandardCharsets.UTF_8));
         byte[] all = new byte[iv.length + encrypted.length];
         System.arraycopy(iv, 0, all, 0, iv.length);
         System.arraycopy(encrypted, 0, all, iv.length, encrypted.length);
-        if (!ftpPrefs().edit().putString("profile",
+        if (!ftpPrefs().edit().putString(slot,
             android.util.Base64.encodeToString(all, android.util.Base64.NO_WRAP)).commit())
-            throw new IOException("Не удалось сохранить FTP-профиль");
+            throw new IOException("Не удалось сохранить данные хранилища");
+    }
+
+    // Keep the existing FTP alias, preference slot and encrypted format.
+    private String readFtp() throws Exception {
+        return readCredential(FTP_KEY, "profile");
+    }
+
+    private void saveFtp(String json) throws Exception {
+        saveCredential(FTP_KEY, "profile", json);
+    }
+
+    /** Called only when the user enables Wikimapia or changes the key.
+        The prefix distinguishes a missing key from a Keystore error. */
+    public String readWikimapiaForMap() {
+        try {
+            return "ok:" + readCredential(WIKIMAPIA_KEY, WIKIMAPIA_SLOT);
+        } catch (Exception e) {
+            return "error";
+        }
+    }
+
+    public void editWikimapia() {
+        runOnUiThread(() -> {
+            try {
+                AlertDialog.Builder builder = themedDialog();
+                LinearLayout content = dialogFields(builder.getContext());
+                boolean existing = ftpPrefs().contains(WIKIMAPIA_SLOT);
+                boolean readable = !readWikimapiaForMap().equals("error");
+                EditText key = field(content, "Личный ключ Wikimapia", "",
+                    android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                TextView note = new TextView(content.getContext());
+                note.setText((!readable ? "Сохранённый ключ недоступен. Введите новый ключ или удалите прежний.\n" :
+                    existing ? "Ключ сохранён. Пустое поле оставляет его без изменений.\n" : "")
+                    + "Ключ хранится в зашифрованном виде с использованием Android Keystore. "
+                    + "При включении слоя границы видимой области карты передаются Wikimapia по HTTPS.");
+                content.addView(note);
+                android.widget.ScrollView scroll = new android.widget.ScrollView(content.getContext());
+                scroll.addView(content);
+                AlertDialog dialog = builder.setTitle("Wikimapia").setView(scroll)
+                    .setPositiveButton("Сохранить", null).setNeutralButton("Удалить", null)
+                    .setNegativeButton("Отмена", (d, w) -> cancelled())
+                    .setOnCancelListener(d -> cancelled()).create();
+                dialog.show();
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                    String value = key.getText().toString().trim();
+                    if (value.isEmpty()) {
+                        if (existing && readable) { cancelled(); dialog.dismiss(); }
+                        else Toast.makeText(this, "Введите личный ключ", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    try {
+                        saveCredential(WIKIMAPIA_KEY, WIKIMAPIA_SLOT, value);
+                        key.setText("");
+                        synchronized (this) { state = WIKIMAPIA_SAVED; label = "Ключ Wikimapia сохранён"; progress = ""; }
+                        dialog.dismiss();
+                    } catch (Exception e) {
+                        Toast.makeText(this, "Не удалось сохранить ключ Wikimapia", Toast.LENGTH_LONG).show();
+                    }
+                });
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+                    if (!ftpPrefs().edit().remove(WIKIMAPIA_SLOT).commit()) {
+                        Toast.makeText(this, "Не удалось удалить ключ Wikimapia", Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    key.setText("");
+                    synchronized (this) { state = WIKIMAPIA_SAVED; label = "Ключ Wikimapia удалён"; progress = ""; }
+                    dialog.dismiss();
+                });
+            } catch (RuntimeException e) { fail("Не удалось открыть настройки Wikimapia"); }
+        });
+    }
+
+    /** Only the public place URL, never the API key, goes to the browser. */
+    public String openWikimapiaUrl(String url) {
+        Uri uri = Uri.parse(url);
+        if (!"https".equals(uri.getScheme()) || !"wikimapia.org".equals(uri.getHost())) return "error";
+        runOnUiThread(() -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, uri));
+            } catch (RuntimeException e) {
+                Toast.makeText(this, "Не удалось открыть Wikimapia в браузере", Toast.LENGTH_LONG).show();
+            }
+        });
+        return "ok";
     }
 
     private LinearLayout dialogFields(Context context) {

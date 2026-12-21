@@ -1,5 +1,9 @@
 use crate::{invalid, unsupported, u16_at, u32_at};
-use std::{collections::{BTreeMap, HashSet}, fs::File, io::{self, Read, Seek, SeekFrom}, path::Path};
+use std::{collections::{BTreeMap, HashSet}, fs::File, io, path::Path};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom};
 
 const SECTOR: u64 = 512;
 const MAX_DIRECTORY: u64 = 32 * 1024 * 1024;
@@ -26,8 +30,16 @@ pub struct Img {
 }
 
 fn read_at(file: &mut File, offset: u64, buf: &mut [u8], xor: u8) -> io::Result<()> {
-    file.seek(SeekFrom::Start(offset))?;
-    file.read_exact(buf)?;
+    // On Unix (including Android), rendering and the index may use
+    // clones of the same opened document. Positional reads do not share
+    // or disturb its seek cursor, even while a fingerprint is being read.
+    #[cfg(unix)]
+    file.read_exact_at(buf, offset)?;
+    #[cfg(not(unix))]
+    {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)?;
+    }
     if xor != 0 { for byte in buf { *byte ^= xor; } }
     Ok(())
 }

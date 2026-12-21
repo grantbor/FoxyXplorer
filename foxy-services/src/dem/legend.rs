@@ -29,13 +29,25 @@ fn nice_tick_step(raw: f64) -> f64 {
 /// The two percentile endpoints always appear; intermediate values are rounded
 /// to convenient elevation intervals, with room for all labels.
 pub fn legend_ticks(lower: f32, upper: f32, bar_height: f32) -> Vec<(f32, f32)> {
+    ticks_with_gap(lower, upper, bar_height, MIN_LABEL_GAP)
+}
+
+/// Horizontal scale uses wider spacing for multi-digit labels; low is left.
+pub fn horizontal_ticks(lower: f32, upper: f32, bar_width: f32) -> Vec<(f32, f32)> {
+    let mut ticks = ticks_with_gap(lower, upper, bar_width, 60.0);
+    for (_, fraction) in &mut ticks { *fraction = 1.0 - *fraction; }
+    ticks.reverse();
+    ticks
+}
+
+fn ticks_with_gap(lower: f32, upper: f32, bar_height: f32, min_gap: f32) -> Vec<(f32, f32)> {
     if !lower.is_finite() || !upper.is_finite() || upper <= lower || bar_height <= 0.0 {
         return Vec::new();
     }
     let low = lower as f64;
     let high = upper as f64;
     let span = high - low;
-    let desired_intervals = (bar_height / 52.0).max(1.0) as f64;
+    let desired_intervals = (bar_height / (2.0 * min_gap)).max(1.0) as f64;
     let step = nice_tick_step(span / desired_intervals);
     let first = (low / step).ceil() as i64;
     let last = (high / step).floor() as i64;
@@ -47,7 +59,7 @@ pub fn legend_ticks(lower: f32, upper: f32, bar_height: f32) -> Vec<(f32, f32)> 
             let elevation = index as f64 * step;
             let fraction = ((high - elevation) / span) as f32;
             let distance = fraction * bar_height;
-            if distance >= MIN_LABEL_GAP && bar_height - distance >= MIN_LABEL_GAP {
+            if distance >= min_gap && bar_height - distance >= min_gap {
                 ticks.push((elevation as f32, fraction));
             }
         }
@@ -62,7 +74,7 @@ pub fn elevation_label(value: f32, span: f32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{elevation_label, legend_height, legend_ticks, nice_tick_step};
+    use super::{elevation_label, horizontal_ticks, legend_height, legend_ticks, nice_tick_step};
 
     #[test]
     fn legend_grows_with_viewport_instead_of_stopping_at_260_pixels() {
@@ -87,6 +99,19 @@ mod tests {
         assert_eq!(large.last(), Some(&(590.0, 1.0)));
         assert!(large.windows(2).all(|pair| pair[0].1 < pair[1].1));
         assert_eq!(nice_tick_step(112.0), 200.0);
+    }
+
+    #[test]
+    fn mobile_legend_low_to_high_and_no_crowded_labels() {
+        for width in [80.0, 220.0, 680.0] {
+            let ticks = horizontal_ticks(590.0, 2750.0, width);
+            assert_eq!(ticks.first(), Some(&(590.0, 0.0)));
+            assert_eq!(ticks.last(), Some(&(2750.0, 1.0)));
+            assert!(ticks.windows(2).all(|pair| {
+                pair[0].0 < pair[1].0 &&
+                    (pair[1].1 - pair[0].1) * width >= 59.9
+            }));
+        }
     }
 
     #[test]

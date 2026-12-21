@@ -67,9 +67,17 @@ impl Source {
     fn open_inner(path: &Path, cancel: Option<&AtomicBool>) -> io::Result<Self> {
         check_cancelled(cancel)?;
         if !fs::metadata(path)?.is_file() { return Err(invalid("IMG path is not a regular file")); }
-        let mut file = File::open(path)?;
+        Self::from_file_inner(File::open(path)?, sidecar_path(path), cancel)
+    }
+    /// SAF and other document providers give an open file, not a local
+    /// path. The caller chooses a private cache location; its contents
+    /// are still validated against the exact opened IMG fingerprint.
+    pub fn from_file_cancellable(file: File, sidecar: PathBuf, cancel: &AtomicBool) -> io::Result<Self> {
+        Self::from_file_inner(file, sidecar, Some(cancel))
+    }
+    fn from_file_inner(mut file: File, sidecar: PathBuf, cancel: Option<&AtomicBool>) -> io::Result<Self> {
         let stamp = stamp(&mut file, cancel)?;
-        Ok(Self { file, stamp, sidecar: sidecar_path(path) })
+        Ok(Self { file, stamp, sidecar })
     }
     pub fn size(&self) -> u64 { self.stamp.size }
     /// Identity of the source used by the index, for subsequent geometry reads.

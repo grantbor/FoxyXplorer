@@ -7,8 +7,10 @@ use crate::{
     geometry::{self, DrawStats, Geometry, MarkerKey, MarkerSprites, Raster},
     geometry_tiles::{Id, background::Background},
     map::{Camera, Viewport},
+    mobile_area_labels,
 };
 use foxy_render::layers::WaypointAnchor;
+use foxy_services::track_display::{self, Mode as TrackDisplay};
 use slint::{Color, Image, Model, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use std::{
     collections::HashMap,
@@ -33,6 +35,9 @@ fn color([r, g, b]: [u8; 3]) -> Color {
 
 pub struct GeoLayer {
     data: Dataset,
+    search_revision: u64,
+    track_display: TrackDisplay,
+    display_colors: HashMap<u64, [u8; 3]>,
     geometry: Arc<Geometry>,
     background: Option<Background>,
     preparing: Option<Receiver<Result<Arc<Geometry>, String>>>,
@@ -47,6 +52,7 @@ pub struct GeoLayer {
     raster: bool,
     fallback_sprites: MarkerSprites,
     labels: Vec<Label>,
+    area_labels: mobile_area_labels::Layer,
 }
 
 impl GeoLayer {
@@ -55,8 +61,12 @@ impl GeoLayer {
         let markers = Rc::new(VecModel::default());
         ui.set_geo_tiles(tiles.clone().into());
         ui.set_geo_markers(markers.clone().into());
+        ui.set_track_display_mode(0);
         Self {
             data: Dataset::default(),
+            search_revision: 0,
+            track_display: TrackDisplay::default(),
+            display_colors: HashMap::new(),
             geometry: Arc::new(Geometry::default()),
             background: None,
             preparing: None,
@@ -71,6 +81,7 @@ impl GeoLayer {
             raster: false,
             fallback_sprites: MarkerSprites::default(),
             labels: Vec::new(),
+            area_labels: mobile_area_labels::Layer::new(ui),
         }
     }
 
@@ -78,23 +89,90 @@ impl GeoLayer {
         &self.data
     }
 
-    pub fn data_mut(&mut self) -> &mut Dataset {
-        &mut self.data
+    pub fn search_revision(&self) -> u64 { self.search_revision }
+
+    pub fn track_display(&self) -> TrackDisplay {
+        self.track_display
+    }
+
+    pub fn display_colors(&self) -> &HashMap<u64, [u8; 3]> {
+        &self.display_colors
+    }
+
+    // List gestures can change visibility but never the display palette.
+    pub fn list_data_mut(&mut self) -> (&mut Dataset, &HashMap<u64, [u8; 3]>) {
+        (&mut self.data, &self.display_colors)
+    }
+
+    fn refresh_display_colors(&mut self, ui: &AndroidWindow) -> bool {
+        ui.set_track_display_mode(match &self.track_display {
+            TrackDisplay::Properties => 0,
+            TrackDisplay::Rainbow(_) => 1,
+            TrackDisplay::Chronology => 2,
+        });
+        let colors = if matches!(&self.track_display, TrackDisplay::Properties) {
+            HashMap::new()
+        } else {
+            // Include even hidden and geometry-edited tracks; the palette is
+            // calculated from the original dataset, not the current view.
+            let tracks = self.data.tracks().cloned().map(Arc::new).collect::<Vec<_>>();
+            self.track_display.colors(&tracks)
+        };
+        let changed = self.display_colors != colors;
+        self.display_colors = colors;
+        changed
+    }
+
+    pub fn set_track_display(&mut self, ui: &AndroidWindow, mode: TrackDisplay) -> bool {
+        if self.track_display == mode {
+            return false;
+        }
+        self.track_display = mode;
+        if self.refresh_display_colors(ui) {
+            self.invalidate_track_geometry(ui);
+        }
+        true
+    }
+
+    pub fn cycle_track_display(&mut self, ui: &AndroidWindow) {
+        let mode = self.track_display.next();
+        self.set_track_display(ui, mode);
     }
 
     pub fn clear(&mut self, ui: &AndroidWindow) {
+        let revision = self.search_revision.wrapping_add(1);
         *self = Self::new(ui);
+        self.search_revision = revision;
         ui.set_geo_labels(Rc::new(VecModel::<GeoLabel>::default()).into());
         ui.set_geo_raster_active(false);
         ui.set_geo_raster(Image::default());
     }
 
     pub fn replace(&mut self, ui: &AndroidWindow, prepared: Prepared) {
+        // Imports/edits in the same session keep the display mode and the
+        // rainbow seed. The new source data may change the palette.
+        let mode = std::mem::take(&mut self.track_display);
+        self.replace_with_display(ui, prepared, mode);
+    }
+
+    pub fn replace_session(&mut self, ui: &AndroidWindow, prepared: Prepared, mode: TrackDisplay) {
+        self.replace_with_display(ui, prepared, mode);
+    }
+
+    fn replace_with_display(&mut self, ui: &AndroidWindow, prepared: Prepared, mode: TrackDisplay) {
         self.clear(ui);
         self.data = prepared.data;
-        self.geometry = prepared.geometry;
+        self.track_display = mode;
+        self.refresh_display_colors(ui);
         self.refresh_labels();
-        self.start_tiles();
+        if self.display_colors.is_empty() {
+            self.geometry = prepared.geometry;
+            self.start_tiles();
+        } else {
+            // Prepared is always in the original colors. Do not publish it
+            // under an active override: rebuild the display-only geometry.
+            self.geometry_stale = true;
+        }
     }
 
     fn refresh_labels(&mut self) {
@@ -126,6 +204,7 @@ impl GeoLayer {
     /// invalidate the expensive line geometry; waypoint eyes are native
     /// labels. Dropping the old worker also discards its late tile results.
     pub fn visibility_changed(&mut self, ui: &AndroidWindow, tracks: bool) {
+        self.search_revision = self.search_revision.wrapping_add(1);
         self.previous = None;
         if !tracks {
             self.refresh_labels();
@@ -134,6 +213,14 @@ impl GeoLayer {
             }
             return;
         }
+        self.area_labels.invalidate();
+        self.invalidate_track_geometry(ui);
+    }
+
+    // Palette changes retire only render geometry, not area measurements or
+    // session data. The existing worker coalesces rapid mode switches.
+    fn invalidate_track_geometry(&mut self, ui: &AndroidWindow) {
+        self.previous = None;
         self.background = None;
         self.geometry = Arc::new(Geometry::default());
         self.tile_ids.clear();
@@ -194,6 +281,9 @@ impl GeoLayer {
             if tracks.is_empty() {
                 return;
             }
+            if !self.display_colors.is_empty() {
+                tracks = tracks.iter().map(|t| track_display::render_track(t, &self.display_colors)).collect();
+            }
             let (tx, rx) = mpsc::channel();
             match thread::Builder::new()
                 .name("foxy-visible-tracks".into())
@@ -240,6 +330,9 @@ impl GeoLayer {
     }
 
     pub fn update(&mut self, ui: &AndroidWindow, v: Viewport, c: Camera) {
+        // Visibility of plaques is independent of geometry/tile updates;
+        // it must work even when the camera and tile worker are idle.
+        self.area_labels.update(ui, self.data.tracks(), self.edit_excluded, v, c);
         self.update_geometry(ui);
         let changed = self.previous != Some((v, c));
         if !changed

@@ -1,6 +1,9 @@
+import { SearchCategoryIcon } from "search-icons.slint";
 // D5.3a: desktop shell. The S1/S2/S3 benchmark windows remain separate.
 import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, Slider, TabWidget, TextEdit } from "std-widgets.slint";
 import { ListScrollBar } from "list-scrollbar.slint";
+import { AreaInfo, DesktopAreaInfo } from "area-info.slint";
+export { DesktopAreaInfo }
 
 export struct DesktopTile {
     left: float,
@@ -22,30 +25,6 @@ export struct DesktopDraftLabel {
     label-height: float,
     text: string,
     total: bool,
-}
-
-export struct DesktopAreaInfo {
-    left: float,
-    top: float,
-    label-width: float,
-    name: string,
-    first: string,
-    second: string,
-}
-
-// A measurement plaque uses the same dimensions for a saved or draft Area.
-component AreaInfo inherits Rectangle {
-    in property <DesktopAreaInfo> info;
-    x: root.info.left * 1px; y: root.info.top * 1px;
-    width: root.info.label-width * 1px; height: 62px;
-    background: #000000d1;
-    Text { x: 3px; width: max(0px,parent.width - 6px); y: 1px; height: 22px; text: root.info.name;
-        color: white; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
-    Rectangle { x: 8px; y: 22px; width: max(0px,parent.width - 16px); height: 1px; background: #ffffff59; }
-    Text { x: 3px; width: max(0px,parent.width - 6px); y: 24px; height: 18px; text: root.info.first;
-        color: white; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
-    Text { x: 3px; width: max(0px,parent.width - 6px); y: 42px; height: 18px; text: root.info.second;
-        color: white; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
 }
 
 export struct DesktopGridLabel {
@@ -114,47 +93,6 @@ export struct DesktopSearchRow {
     expanded: bool,
     navigable: bool,
     can-fit: bool,
-}
-
-// The category is a session kind or Garmin ObjectClass::id(), independent of the UI language.
-component SearchCategoryIcon inherits Image {
-    in property <string> category;
-    source: {
-        if (root.category == "waypoint") { return @image-url("icons/layout-grid-circles.svg"); }
-        if (root.category == "track") { return @image-url("icons/audio-waveform.svg"); }
-        if (root.category == "circle") { return @image-url("icons/radius.svg"); }
-        if (root.category == "polygon") { return @image-url("icons/pentagon.svg"); }
-        if (root.category == "settlement" || root.category == "neighbourhood") { return @image-url("icons/house.svg"); }
-        if (root.category == "road") { return @image-url("icons/route.svg"); }
-        if (root.category == "trail") { return @image-url("icons/footprints.svg"); }
-        if (root.category == "watercourse" || root.category == "waterbody" || root.category == "wetland") {
-            return @image-url("icons/waves-horizontal.svg");
-        }
-        if (root.category == "water_feature" || root.category == "spring" || root.category == "drinking_water") {
-            return @image-url("icons/droplet.svg");
-        }
-        if (root.category == "railway" || root.category == "railway_station"
-            || root.category == "metro_station" || root.category == "metro_entrance") {
-            return @image-url("icons/train-front.svg");
-        }
-        if (root.category == "transit_stop" || root.category == "transport") { return @image-url("icons/bus.svg"); }
-        if (root.category == "airport") { return @image-url("icons/plane.svg"); }
-        if (root.category == "ferry") { return @image-url("icons/ship.svg"); }
-        if (root.category == "forest" || root.category == "park") { return @image-url("icons/trees.svg"); }
-        if (root.category == "locality" || root.category == "terrain") { return @image-url("icons/mountain.svg"); }
-        if (root.category == "bridge" || root.category == "infrastructure") { return @image-url("icons/construction.svg"); }
-        if (root.category == "culvert" || root.category == "pipeline") { return @image-url("icons/wrench.svg"); }
-        if (root.category == "power_line") { return @image-url("icons/zap.svg"); }
-        if (root.category == "building") { return @image-url("icons/building.svg"); }
-        if (root.category == "medical" || root.category == "emergency") { return @image-url("icons/cross.svg"); }
-        if (root.category == "fuel") { return @image-url("icons/fuel.svg"); }
-        if (root.category == "service") { return @image-url("icons/store.svg"); }
-        if (root.category == "religious") { return @image-url("icons/church.svg"); }
-        if (root.category == "monument") { return @image-url("icons/landmark.svg"); }
-        if (root.category == "boundary" || root.category == "map_background") { return @image-url("icons/map.svg"); }
-        // Coordinates, addresses, cemeteries, POIs and unknown classes.
-        return @image-url("icons/map-pin.svg");
-    }
 }
 
 // Slint's native shortcuts handle Latin keys. For a standard Russian

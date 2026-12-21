@@ -8,6 +8,12 @@ mod desktop_ozf;
 #[allow(dead_code)]
 #[path = "../../foxy-slint/src/desktop_tiles.rs"]
 mod desktop_tiles;
+#[path = "../../foxy-slint/src/desktop_dem.rs"]
+mod desktop_dem;
+#[path = "../../foxy-slint/src/desktop_utm.rs"]
+mod desktop_utm;
+#[path = "../../foxy-slint/src/desktop_wikimapia.rs"]
+mod desktop_wikimapia;
 #[allow(dead_code)]
 #[path = "../../foxy-slint/src/desktop_view.rs"]
 mod desktop_view;
@@ -29,6 +35,8 @@ mod geometry_tiles;
 
 mod document;
 mod geo_layer;
+mod mobile_area_labels;
+mod mobile_history;
 mod geodata;
 mod img_view;
 mod kit;
@@ -43,6 +51,9 @@ mod mobile_cleanup;
 mod mobile_drawing;
 mod mobile_geometry_edit;
 mod mobile_gestures;
+mod mobile_search;
+#[path = "../../foxy-slint/src/search_presentation.rs"]
+mod search_presentation;
 #[allow(dead_code)]
 #[path = "../../foxy-slint/src/desktop_cleanup.rs"]
 mod desktop_cleanup;
@@ -76,12 +87,32 @@ slint::slint! {
     import { MobileTheme } from "ui/theme.slint";
     import { MobilePropertyForm, MobilePropertyState, MobileSwatch } from "ui/properties.slint";
     export { MobilePropertyState, MobileSwatch }
+    import { AreaInfo, DesktopAreaInfo } from "../foxy-slint/ui/area-info.slint";
+    export { DesktopAreaInfo }
+    import { SearchCategoryIcon } from "../foxy-slint/ui/search-icons.slint";
 
     export struct TileView {
         left: float, top: float, tile-width: float, tile-height: float, picture: image,
     }
+    export struct DesktopDemTick { fraction: float, text: string, }
     export struct GridLabel {
         left: float, top: float, label-width: float, label-height: float, text: string,
+    }
+    export struct DesktopSearchRow {
+        title: string,
+        detail: string,
+        distance: string,
+        distance-light: color,
+        distance-dark: color,
+        description: string,
+        category: string,
+        revision: string,
+        row: int,
+        member: string,
+        expandable: bool,
+        expanded: bool,
+        navigable: bool,
+        can-fit: bool,
     }
     export struct WikiLabel {
         anchor-x: float, anchor-y: float, name: string,
@@ -634,9 +665,11 @@ slint::slint! {
         in property <bool> overlay: false;
         in property <image> glyph;
         in property <string> label;
+        in property <string> mode-caption;
+        in property <length> button-width: 36px;
         in property <bool> enabled: true;
         callback clicked();
-        width: 36px; height: 36px;
+        width: root.button-width; height: 36px;
         border-radius: 5px;
         border-width: 1px;
         border-color: root.selected ? MobileTheme.active-border : MobileTheme.control;
@@ -648,9 +681,15 @@ slint::slint! {
         accessible-enabled: root.enabled;
         accessible-action-default => { if (root.enabled) { root.clicked(); } }
         Image {
-            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            width: 20px; height: 20px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2 - (root.mode-caption == "" ? 0px : 3px);
+            width: min(20px, max(0px,parent.width - 6px)); height: self.width;
             source: root.glyph; colorize: root.enabled ? MobileTheme.ink : MobileTheme.toolbar-disabled-ink;
+        }
+        if root.mode-caption != "" : Text {
+            x: 1px; y: 25px; width: parent.width - 2px; height: 10px;
+            text: root.mode-caption; font-size: 8px; color: MobileTheme.ink; overflow: elide;
+            horizontal-alignment: center; vertical-alignment: center;
         }
         touch := TouchArea {
             enabled: root.enabled;
@@ -681,7 +720,7 @@ slint::slint! {
     }
 
     export component AndroidWindow inherits Window {
-        title: "FoxyXplorer - Android A5.25";
+        title: "FoxyXplorer - Android A5.34";
         background: MobileTheme.surface;
         in property <bool> dark-mode: true;
         in-out property <int> theme-mode;
@@ -707,6 +746,8 @@ slint::slint! {
         in property <[TileView]> geo-tiles;
         in property <[TileView]> geo-markers;
         in property <[GeoLabel]> geo-labels;
+        in property <[DesktopAreaInfo]> area-labels;
+        in-out property <bool> show-area-labels: true;
         in property <[GeoLabel]> draft-waypoint-labels;
         in property <[GeoListRow]> track-rows;
         in property <[GeoListRow]> point-rows;
@@ -788,7 +829,14 @@ slint::slint! {
         changed sync-open => { self.object-menu = 0; }
         changed drop-open => { self.object-menu = 0; }
         changed img-busy => { if (self.img-busy) { self.object-menu = 0; } }
-        property <bool> main-menu-open;
+        // 0 closed, 1 files/services, 2 visibility, 3 edit/history.
+        property <int> command-menu: 0;
+        in property <int> selected-count: 0;
+        in property <bool> can-undo;
+        in property <bool> can-redo;
+        property <bool> edit-commands-available: root.kit-available && !root.img-busy &&
+            !root.edit-active && root.draw-count == 0;
+        in property <int> track-display-mode: 0;
         in-out property <bool> tools-open;
         // Keep the tool selection independent of the expanded/collapsed
         // tool palette. 0 pan, 1 track, 2 polygon, 3 circle, 4 geometry edit, 5 waypoint.
@@ -815,9 +863,16 @@ slint::slint! {
             !root.sync-open && !root.prop-open && !root.upload-open && root.point-dialog == 0;
         in property <bool> grid-available;
         in property <bool> wiki-available;
-        property <bool> show-grid: true;
-        property <bool> show-grid-labels: true;
-        property <bool> show-wiki: true;
+        in-out property <bool> show-dem: false;
+        in property <bool> dem-ready;
+        in property <image> dem-image;
+        in property <image> dem-palette;
+        in property <[DesktopDemTick]> dem-ticks;
+        in property <string> dem-status;
+        in-out property <bool> show-grid: true;
+        in-out property <bool> show-grid-labels: true;
+        in-out property <bool> show-utm-grid: false;
+        in-out property <bool> show-wiki: true;
         in property <bool> tracks-all-visible;
         in property <bool> tracks-any-visible;
         in property <bool> points-all-visible;
@@ -838,19 +893,46 @@ slint::slint! {
         in property <string> grid-lines;
         in property <string> grid-nodes;
         in property <color> grid-color: #ff0000;
+        in property <color> utm-color: #ff0000d9;
+        in property <string> utm-lines;
+        in property <string> utm-boundaries;
+        in property <[GridLabel]> utm-labels;
+        in-out property <bool> show-wikimapia: false;
+        in property <[string]> wm-polygons;
+        in property <color> wm-stroke: #ff0000f2;
+        in property <color> wm-fill: #ff000012;
+        in property <string> wm-hover-text;
+        in property <string> wm-status;
+        in-out property <bool> search-open: false;
+        in-out property <string> search-query;
+        in property <[DesktopSearchRow]> search-rows;
+        in property <int> search-status;
+        in property <int> search-total;
+        in property <string> search-img-status;
+        in-out property <int> search-active-row: -1;
+        in property <bool> search-marker-visible;
+        in property <float> search-marker-x;
+        in property <float> search-marker-y;
+        changed command-menu => { if (self.command-menu != 0) { self.search-open = false; } }
+        in property <bool> wm-selected;
+        in property <bool> wm-detail-active;
+        in property <string> wm-title;
+        in property <string> wm-detail-text;
+        out property <bool> wm-map-moving: gesture.active || drag.pressed;
         in property <[MapChoice]> map-rows;
         in-out property <int> map-index;
         in property <string> operation-status;
         // A message shares the menu row. Collapse the strip only when a
         // new message arrives (not when another panel opens or a job begins).
-        changed operation-status => { if (self.operation-status != "") { self.main-menu-open = false; } }
+        changed operation-status => { if (self.operation-status != "") { self.command-menu = 0; } }
         in property <string> operation-line;
         in-out property <string> error-notice;
-        changed error-notice => { if (self.error-notice != "") { self.main-menu-open = false; } }
+        changed error-notice => { if (self.error-notice != "") { self.command-menu = 0; } }
         // Keep cancellation accessible from the first moment of a transfer.
-        changed download-active => { if (self.download-active) { self.main-menu-open = false; } }
+        changed download-active => { if (self.download-active) { self.command-menu = 0; } }
         in property <bool> xyz-active: true;
         in property <string> online-credit;
+        in property <bool> online-paused;
         in-out property <bool> settings-open;
         in-out property <bool> sync-open;
         in-out property <int> sync-role;
@@ -931,6 +1013,12 @@ slint::slint! {
         callback choose-kit();
         callback choose-remote();
         callback edit-ftp();
+        callback edit-wikimapia();
+        callback wm-map-tap(float,float);
+        callback search-map-dismiss();
+        callback search-navigate(string,int,string,bool);
+        callback wm-close();
+        callback wm-open();
         callback cancel-download();
         callback choose-geodata();
         callback open-session();
@@ -978,6 +1066,10 @@ slint::slint! {
         callback select-map(int);
         callback dismiss-message();
         callback fit-map();
+        callback cycle-track-display();
+        callback select-all-or-clear(bool);
+        callback delete-selected();
+        callback history-action(bool);
 
         VerticalLayout {
             padding-top: root.safe-area-insets.top;
@@ -991,6 +1083,9 @@ slint::slint! {
                 min-height: 48px; min-width: 48px;
                 horizontal-stretch: 1; vertical-stretch: 1;
                 clip: true;
+                property <length> bottom-overlays: attribution.height
+                    + dem-footer.height + (dem-footer.visible ? 4px : 0px)
+                    + wm-footer.height + (wm-footer.visible ? 4px : 0px);
                 if root.img-active : Image {
                     x: root.img-tile.left * 1px; y: root.img-tile.top * 1px;
                     width: root.img-tile.tile-width * 1px; height: root.img-tile.tile-height * 1px;
@@ -1000,6 +1095,18 @@ slint::slint! {
                     x: tile.left * 1px; y: tile.top * 1px;
                     width: tile.tile-width * 1px; height: tile.tile-height * 1px;
                     image-fit: fill; source: tile.picture;
+                }
+                if root.show-dem && root.dem-ready : Image {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    image-fit: fill; source: root.dem-image;
+                }
+                for polygon in root.wm-polygons : Path {
+                    visible: root.show-wikimapia;
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill;
+                    commands: polygon;
+                    fill: root.wm-fill; stroke: root.wm-stroke; stroke-width: 1.2px;
                 }
                 for tile in root.geo-tiles : Image {
                     x: tile.left * 1px; y: tile.top * 1px;
@@ -1052,7 +1159,33 @@ slint::slint! {
                     Text { x: 3px; width: parent.width - 6px; height: parent.height;
                         text: label.text; color: white; font-size: 13px; vertical-alignment: center; }
                 }
+                if root.show-utm-grid && root.utm-lines != "" : Path {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill;
+                    commands: root.utm-lines; stroke: root.utm-color; stroke-width: 1px;
+                }
+                if root.show-utm-grid && root.utm-boundaries != "" : Path {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                    fit: fill;
+                    commands: root.utm-boundaries; stroke: root.utm-color; stroke-width: 2px;
+                }
+                for label in root.utm-labels : Rectangle {
+                    visible: root.show-utm-grid;
+                    x: label.left * 1px; y: label.top * 1px;
+                    width: label.label-width * 1px; height: label.label-height * 1px;
+                    background: #000000c7;
+                    Text {
+                        width: parent.width; height: parent.height;
+                        text: label.text; color: white; font-size: 12px; font-family: "monospace";
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                }
                 for label in root.geo-labels : MapWaypointLabel { waypoint: label; }
+                for label in root.area-labels : AreaInfo {
+                    info: label; visible: root.show-area-labels;
+                }
                 for label in root.draft-waypoint-labels : MapWaypointLabel { waypoint: label; }
                 // Geographic drafts are rendered above the committed
                 // geometry without touching the map tile or object caches.
@@ -1111,6 +1244,16 @@ slint::slint! {
                         color: white; wrap: no-wrap; overflow: elide;
                         horizontal-alignment: center; vertical-alignment: center;
                     }
+                }
+                if root.search-marker-visible : Rectangle {
+                    x: root.search-marker-x * 1px - 24px; y: root.search-marker-y * 1px - 24px;
+                    width: 48px; height: 48px; background: transparent;
+                    Rectangle { x: 7px; y: 7px; width: 34px; height: 34px; border-radius: 17px; border-width: 3px; border-color: white; background: transparent; }
+                    Rectangle { x: 8px; y: 8px; width: 32px; height: 32px; border-radius: 16px; border-width: 2px; border-color: #ff3333; background: transparent; }
+                    Rectangle { x: 22.5px; y: 0px; width: 3px; height: 48px; background: white; }
+                    Rectangle { x: 0px; y: 22.5px; width: 48px; height: 3px; background: white; }
+                    Rectangle { x: 23.25px; y: 0px; width: 1.5px; height: 48px; background: #ff3333; }
+                    Rectangle { x: 0px; y: 23.25px; width: 48px; height: 1.5px; background: #ff3333; }
                 }
                 gesture := ScaleRotateGestureHandler {
                     x: 0px;
@@ -1189,6 +1332,14 @@ slint::slint! {
                                     self.mouse-x >= 0px && self.mouse-x < self.width &&
                                     self.mouse-y >= 0px && self.mouse-y < self.height) {
                                     root.draw-tap(self.mouse-x / 1px, self.mouse-y / 1px, self.press-tool);
+                                } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left &&
+                                    clean-contact && self.ready && !self.panned && !gesture.active &&
+                                    !root.img-busy && root.map-chrome-visible && (root.show-wikimapia || root.search-open) &&
+                                    self.press-tool == 0 && root.active-tool == 0 && !self.moved-too-far() &&
+                                    self.mouse-x >= 0px && self.mouse-x < self.width &&
+                                    self.mouse-y >= 0px && self.mouse-y < self.height) {
+                                    if (root.search-open) { root.search-map-dismiss(); }
+                                    else { root.wm-map-tap(self.mouse-x / 1px, self.mouse-y / 1px); }
                                 }
                                 self.ready = false;
                             }
@@ -1210,7 +1361,8 @@ slint::slint! {
                                         self.panned = true;
                                         root.geometry-move(self.mouse-x / 1px,self.mouse-y / 1px);
                                     }
-                                } else if (self.press-tool == 0 || self.panned || self.moved-too-far()) {
+                                } else if ((self.press-tool == 0 && !((root.show-wikimapia || root.search-open) && root.active-tool == 0 &&
+                                    root.point-dialog == 0)) || self.panned || self.moved-too-far()) {
                                     self.panned = true;
                                     root.pan-by(self.mouse-x / 1px - self.last-x, self.mouse-y / 1px - self.last-y);
                                     self.last-x = self.mouse-x / 1px;
@@ -1224,10 +1376,12 @@ slint::slint! {
                 // not resize the viewport. Maps stay accessible without a kit.
                 if root.map-rows.length > 0 && root.point-dialog != 3 : Rectangle {
                     width: min(min(316px, max(0px, viewport.width - 16px)), max(240px, viewport.width * 0.86));
-                    property <length> top-limit: viewport.width < 528px ? 62px : 48px;
+                    property <length> top-limit: max(4px, min(root.command-menu == 0 ? 48px :
+                        (root.command-menu * 44px + 4px),
+                        viewport.height - self.headers - 44px - viewport.bottom-overlays - 8px));
                     property <length> headers: root.kit-available ? 126px : 42px;
                     property <length> bottom-reserve: min(max(8px, viewport.height - self.top-limit - self.headers - (root.open-list == 0 ? 0px : self.row-height)),
-                        attribution.visible ? attribution.height + 8px : 8px);
+                        viewport.bottom-overlays + 8px);
                     property <length> limit-height: max(self.headers, viewport.height - self.top-limit - self.bottom-reserve);
                     property <length> row-height: root.open-list == 3 ? 42px : root.open-list == 1 ? 48px : 60px;
                     property <int> row-count: root.open-list == 3 ? root.map-rows.length :
@@ -1324,15 +1478,68 @@ slint::slint! {
                     }
                 }
                 attribution := Rectangle {
-                    visible: root.xyz-active || (root.img-active && root.img-osm);
+                    property <string> base-credit: root.xyz-active ? root.online-credit :
+                        root.img-active && root.img-osm ? "© OpenStreetMap contributors · openstreetmap.org/copyright" : "";
+                    property <string> full-credit: self.base-credit + (root.show-dem && root.dem-ready ?
+                        (self.base-credit == "" ? "" : " · ") + "Copernicus DEM GLO-30 © DLR / Airbus — EU / ESA" : "")
+                        + (root.show-wikimapia ?
+                            (self.base-credit != "" || (root.show-dem && root.dem-ready) ? " · " : "")
+                            + "© Wikimapia.org · CC BY-SA 3.0" : "");
+                    visible: self.full-credit != "";
                     x: 6px; y: parent.height - self.height - 4px;
                     width: parent.width - 12px;
-                    height: credit.preferred-height + 6px;
+                    height: self.visible ? credit.preferred-height + 6px : 0px;
                     background: #ffffffcc;
                     credit := Text {
                         x: 3px; y: 3px; width: parent.width - 6px;
-                        text: root.xyz-active ? root.online-credit : "© OpenStreetMap contributors · openstreetmap.org/copyright";
+                        text: attribution.full-credit;
                         color: #333; font-size: 10px; wrap: word-wrap;
+                    }
+                }
+                wm-footer := Rectangle {
+                    visible: root.show-wikimapia;
+                    x: 6px; width: max(0px, parent.width - 12px);
+                    height: self.visible ? 24px : 0px;
+                    y: dem-footer.y - self.height - (dem-footer.visible ? 4px : 0px);
+                    background: #0d0f14c7; border-radius: 4px;
+                    Text {
+                        x: 5px; width: max(0px, parent.width - 10px); height: parent.height;
+                        text: root.wm-status; color: white; font-size: 12px;
+                        vertical-alignment: center; overflow: elide;
+                    }
+                }
+                // Horizontal DEM legend: the same sampled palette and percentile
+                // labels as the desktop, with wider spacing for horizontal text.
+                dem-footer := Rectangle {
+                    property <bool> scale-visible: root.show-dem && root.dem-ready && self.width >= 150px;
+                    visible: self.scale-visible || (root.show-dem && root.dem-status != "");
+                    x: 6px; width: max(0px, parent.width - 12px);
+                    height: self.scale-visible ? 36px : self.visible ? 24px : 0px;
+                    y: parent.height - self.height - attribution.height - (attribution.visible ? 8px : 4px);
+                    background: #0d0f14c7; border-radius: 4px;
+                    if dem-footer.scale-visible : Image {
+                        x: 34px; y: 4px; width: parent.width - 68px; height: 10px;
+                        image-fit: fill; source: root.dem-palette;
+                    }
+                    if dem-footer.scale-visible : Text {
+                        x: 3px; y: 3px; width: 28px; height: 13px;
+                        text: "м"; color: white; font-size: 11px; horizontal-alignment: center;
+                    }
+                    for tick in root.dem-ticks : Rectangle {
+                        visible: dem-footer.scale-visible;
+                        x: 34px + tick.fraction * (parent.width - 68px) - 32px;
+                        y: 14px; width: 64px; height: 20px;
+                        Rectangle { x: 32px; y: 0px; width: 1px; height: 4px; background: white; }
+                        Text {
+                            x: 0px; y: 4px; width: parent.width; height: 16px;
+                            text: tick.text; color: white; font-size: 11px;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                    }
+                    if !dem-footer.scale-visible && root.dem-status != "" : Text {
+                        x: 5px; width: parent.width - 10px; height: parent.height;
+                        text: root.dem-status; color: white; font-size: 12px;
+                        vertical-alignment: center; overflow: elide;
                     }
                 }
                 // The two service badges are independent of every menu and
@@ -1340,7 +1547,7 @@ slint::slint! {
                 service-badges := Rectangle {
                     visible: root.map-chrome-visible && (root.sync-active || root.drop-phase != 0);
                     x: 8px;
-                    y: parent.height - self.height - (attribution.visible ? attribution.height + 8px : 8px);
+                    y: parent.height - self.height - viewport.bottom-overlays - 8px;
                     width: (root.sync-active ? 40px : 0px) + (root.drop-phase != 0 ? 40px : 0px) +
                         (root.sync-active && root.drop-phase != 0 ? 6px : 0px);
                     height: self.visible ? 40px : 0px;
@@ -1367,29 +1574,28 @@ slint::slint! {
                 }
                 if !root.img-busy && root.operation-status == "" &&
                     ((root.img-active && root.img-problem != "") ||
-                     (root.local-active && (root.tile-failed > 0 || root.local-limited))) : Text {
+                     (root.local-active && (root.tile-failed > 0 || root.local-limited)) ||
+                     (root.xyz-active && (root.online-paused || root.tile-failed > 0))) : Text {
                     x: 8px; y: service-badges.y - 74px; width: parent.width - 16px;
                     height: 22px; color: #a00000; font-size: 13px;
-                    overflow: elide; text: root.img-active ? root.img-problem :
+                    overflow: elide; text: root.xyz-active ?
+                        (root.online-paused ? "OpenTopoMap: пауза сервера" :
+                         root.tile-ready == 0 ? "Тайлы недоступны" : "Часть тайлов недоступна") :
+                        root.img-active ? root.img-problem :
                         root.local-limited ? "Слишком много блоков · увеличьте масштаб" : "Ошибка чтения OZF2";
                 }
 
-                // Persistent vertical editing palette. Picking a tool does not
-                // collapse this palette, and opening another menu does not
-                // discard the current tool.
+                // Independent vertical tools, with draft actions in column two.
                 if root.map-chrome-visible : ToolbarButton {
-                    x: 4px; y: 48px;
+                    x: 4px; y: 136px;
                     enabled: !root.img-busy; overlay: true;
                     selected: root.tools-open || root.active-tool != 0 || root.draw-count > 0 || root.edit-active;
                     label: "Инструменты"; glyph: @image-url("ui/icons/pencil-sparkles.svg");
                     clicked => { root.tools-open = !root.tools-open; root.object-menu = 0; }
                 }
                 if root.map-chrome-visible && root.tools-open : tool-strip := Rectangle {
-                    x: 2px; y: 88px;
-                    property <bool> draft-actions: !root.edit-active &&
-                        ((root.active-tool > 0 && root.active-tool < 4) || root.draw-count > 0);
-                    property <length> strip-height: root.edit-active ? 246px : self.draft-actions ? 326px : 200px;
-                    // Smaller landscape screens can scroll the toolbar.
+                    x: 2px; y: 176px;
+                    property <length> strip-height: root.edit-active ? 80px : 200px;
                     height: max(0px, min(self.strip-height, service-badges.y - self.y - 6px));
                     width: self.height < self.strip-height ? 56px : 40px;
                     border-radius: 6px; background: MobileTheme.notice; clip: true;
@@ -1446,9 +1652,28 @@ slint::slint! {
                                 glyph: @image-url("ui/icons/spline-pointer.svg");
                                 clicked => { root.choose-draw-tool(4); }
                             }
-                            if root.edit-active || tool-strip.draft-actions : Rectangle {
-                                height: 2px; background: MobileTheme.separator;
-                            }
+                        }
+                    }
+                }
+                if root.map-chrome-visible && root.tools-open && (root.edit-active ||
+                    (root.active-tool > 0 && root.active-tool < 4) || root.draw-count > 0) : tool-actions := Rectangle {
+                    x: (service-badges.y - 182px < (root.edit-active ? 80px : 200px)) ? 62px : 46px;
+                    y: 176px;
+                    property <length> strip-height: root.edit-active ? 160px : 120px;
+                    height: max(0px, min(self.strip-height, service-badges.y - self.y - 6px));
+                    width: self.height < self.strip-height ? 56px : 40px;
+                    border-radius: 6px; background: MobileTheme.notice; clip: true;
+                    TouchArea { }
+                    ScrollView {
+                        width: parent.width; height: parent.height;
+                        horizontal-scrollbar-policy: always-off;
+                        vertical-scrollbar-policy: as-needed;
+                        content-width: self.visible-width;
+                        content-height: tool-actions.strip-height;
+                        changed content-x => { if (self.content-x != 0px) { self.content-x = 0px; } }
+                        VerticalLayout {
+                            x: 0px; y: 0px; width: 40px; height: tool-actions.strip-height;
+                            padding: 2px; spacing: 4px;
                             if root.edit-active : ToolbarButton {
                                 enabled: !root.img-busy && root.edit-can-undo;
                                 label: "Отменить последнее изменение геометрии";
@@ -1473,19 +1698,19 @@ slint::slint! {
                                 glyph: @image-url("../foxy-slint/ui/icons/x.svg");
                                 clicked => { root.cancel-geometry(); }
                             }
-                            if tool-strip.draft-actions : ToolbarButton {
+                            if !root.edit-active : ToolbarButton {
                                 enabled: !root.img-busy && root.draw-count > 0;
                                 label: "Отменить последнюю точку";
                                 glyph: @image-url("../foxy-slint/ui/icons/undo-2.svg");
                                 clicked => { root.undo-draw(); }
                             }
-                            if tool-strip.draft-actions : ToolbarButton {
+                            if !root.edit-active : ToolbarButton {
                                 enabled: !root.img-busy && root.draw-can-finish;
                                 label: "Завершить рисование";
                                 glyph: @image-url("ui/icons/check.svg");
                                 clicked => { root.finish-draw(); }
                             }
-                            if tool-strip.draft-actions : ToolbarButton {
+                            if !root.edit-active : ToolbarButton {
                                 enabled: !root.img-busy;
                                 label: "Отменить черновик";
                                 glyph: @image-url("../foxy-slint/ui/icons/x.svg");
@@ -1495,15 +1720,27 @@ slint::slint! {
                     }
                 }
 
-                // Main-menu button and one-line notice share the top row.
-                // Neither changes the camera viewport or the list height.
+                // Only one horizontal command panel is open at a time.
+                // The independent vertical tools stay open across commands.
                 if root.map-chrome-visible : ToolbarButton {
-                    x: 4px; y: 4px; enabled: !root.img-busy || root.main-menu-open; overlay: true;
-                    selected: root.main-menu-open;
-                    label: "Меню"; glyph: @image-url("ui/icons/text-align-justify.svg");
-                    clicked => { root.main-menu-open = !root.main-menu-open; root.object-menu = 0; }
+                    x: 4px; y: 4px; enabled: !root.img-busy || root.command-menu == 1; overlay: true;
+                    selected: root.command-menu == 1;
+                    label: "Главное меню"; glyph: @image-url("ui/icons/text-align-justify.svg");
+                    clicked => { root.command-menu = root.command-menu == 1 ? 0 : 1; root.object-menu = 0; }
                 }
-                if root.map-chrome-visible && !root.main-menu-open &&
+                if root.map-chrome-visible : ToolbarButton {
+                    x: 4px; y: 48px; enabled: !root.img-busy || root.command-menu == 2; overlay: true;
+                    selected: root.command-menu == 2;
+                    label: "Видимость"; glyph: @image-url("ui/icons/eye-dashed.svg");
+                    clicked => { root.command-menu = root.command-menu == 2 ? 0 : 2; root.object-menu = 0; }
+                }
+                if root.map-chrome-visible : ToolbarButton {
+                    x: 4px; y: 92px; enabled: !root.img-busy || root.command-menu == 3; overlay: true;
+                    selected: root.command-menu == 3;
+                    label: "Редактирование"; glyph: @image-url("ui/icons/square-dashed.svg");
+                    clicked => { root.command-menu = root.command-menu == 3 ? 0 : 3; root.object-menu = 0; }
+                }
+                if root.map-chrome-visible && root.command-menu != 1 &&
                     (root.operation-line != "" || root.download-active) : Rectangle {
                     x: 44px; y: 4px; width: max(0px, parent.width - 48px); height: 36px;
                     border-radius: 5px; background: MobileTheme.notice; clip: true;
@@ -1522,87 +1759,185 @@ slint::slint! {
                         text: "Отмена"; clicked => { root.cancel-download(); }
                     }
                 }
-                if root.main-menu-open : Rectangle {
-                    visible: root.map-chrome-visible;
-                    x: 44px; y: 2px; width: max(0px, min(parent.width - 48px, 480px));
-                    height: self.width < 480px ? 56px : 40px;
+                if root.map-chrome-visible && root.command-menu == 1 : file-strip := Rectangle {
+                    x: 44px; y: 2px; width: max(0px, min(parent.width - 48px, 370px)); height: 40px;
+                    property <length> compact-width: max(0px, min(36px, (self.width - 46px) / 9));
                     background: MobileTheme.notice; border-radius: 6px; clip: true;
                     TouchArea { }
-                    ScrollView {
-                        width: parent.width; height: parent.height;
-                        horizontal-scrollbar-policy: as-needed;
-                        vertical-scrollbar-policy: always-off;
-                        content-width: 480px;
-                        content-height: 40px;
-                        changed content-y => { if (self.content-y != 0px) { self.content-y = 0px; } }
-                        HorizontalLayout {
-                            x: 0px; y: 0px; width: 480px; height: 40px;
-                            padding: 2px; spacing: 4px;
-                            ToolbarButton {
-                                enabled: !root.img-busy;
-                                label: "Скачать комплект"; glyph: @image-url("../foxy-slint/ui/icons/cloud-download.svg");
-                                clicked => { root.choose-remote(); }
-                            }
-                            ToolbarButton {
-                                enabled: !root.img-busy;
-                                label: "Открыть комплект"; glyph: @image-url("../foxy-slint/ui/icons/map.svg");
-                                clicked => { root.choose-kit(); }
-                            }
-                            ToolbarButton {
-                                enabled: root.kit-available && !root.img-busy;
-                                label: "Геоданные"; glyph: @image-url("../foxy-slint/ui/icons/file-input.svg");
-                                clicked => { root.choose-geodata(); }
-                            }
-                            ToolbarButton {
-                                enabled: root.grid-available && !root.img-busy;
-                                selected: root.grid-available && root.show-grid;
-                                label: "Сетка привязки"; glyph: @image-url("../foxy-slint/ui/icons/grid-3x3.svg");
-                                clicked => { root.show-grid = !root.show-grid; }
-                            }
-                            ToolbarButton {
-                                enabled: root.grid-available && root.show-grid && !root.img-busy;
-                                selected: root.grid-available && root.show-grid && root.show-grid-labels;
-                                label: "Подписи сетки"; glyph: @image-url("../foxy-slint/ui/icons/grip.svg");
-                                clicked => { root.show-grid-labels = !root.show-grid-labels; }
-                            }
-                            ToolbarButton {
-                                enabled: root.wiki-available && !root.img-busy;
-                                selected: root.wiki-available && root.show-wiki;
-                                label: "Точки Wiki"; glyph: @image-url("../foxy-slint/ui/icons/map-pin.svg");
-                                clicked => { root.show-wiki = !root.show-wiki; }
-                            }
-                            ToolbarButton {
-                                enabled: !root.img-busy;
-                                label: "Открыть сессию"; glyph: @image-url("../foxy-slint/ui/icons/folder-open.svg");
-                                clicked => { root.open-session(); }
-                            }
-                            ToolbarButton {
-                                enabled: !root.img-busy;
-                                label: "Сохранить сессию"; glyph: @image-url("../foxy-slint/ui/icons/save.svg");
-                                clicked => { root.save-session(); }
-                            }
-                            ToolbarButton {
-                                enabled: !root.img-busy;
-                                label: "Очистить сессию"; glyph: @image-url("../foxy-slint/ui/icons/eraser.svg");
-                                clicked => { root.clear-session(); }
-                            }
-                            ToolbarButton {
-                                enabled: root.kit-available && !root.img-busy;
-                                running: root.sync-active;
-                                label: "FoxySync"; glyph: @image-url("../foxy-slint/ui/icons/folder-sync.svg");
-                                clicked => { root.sync-show(); }
-                            }
-                            ToolbarButton {
-                                enabled: root.kit-available && !root.img-busy && !root.sync-blocked;
-                                running: root.drop-phase != 0;
-                                label: "FoxyDrop"; glyph: @image-url("../foxy-slint/ui/icons/download.svg");
-                                clicked => { root.drop-show(); }
-                            }
-                            ToolbarButton {
-                                enabled: !root.img-busy;
-                                label: "Настройки"; glyph: @image-url("../foxy-slint/ui/icons/settings.svg");
-                                clicked => { root.settings-open = true; root.dismiss-message(); }
-                            }
+                    HorizontalLayout {
+                        padding: 2px; spacing: 4px;
+                        ToolbarButton {
+                            button-width: file-strip.compact-width;
+                            enabled: !root.img-busy;
+                            label: "Скачать комплект"; glyph: @image-url("../foxy-slint/ui/icons/cloud-download.svg");
+                            clicked => { root.choose-remote(); }
+                        }
+                        ToolbarButton {
+                            button-width: file-strip.compact-width;
+                            enabled: !root.img-busy;
+                            label: "Открыть комплект"; glyph: @image-url("../foxy-slint/ui/icons/map.svg");
+                            clicked => { root.choose-kit(); }
+                        }
+                        ToolbarButton {
+                            button-width: file-strip.compact-width;
+                            enabled: root.kit-available && !root.img-busy;
+                            label: "Геоданные"; glyph: @image-url("../foxy-slint/ui/icons/file-input.svg");
+                            clicked => { root.choose-geodata(); }
+                        }
+                        Rectangle { width: 6px; }
+                        ToolbarButton {
+                            button-width: file-strip.compact-width;
+                            enabled: !root.img-busy;
+                            label: "Открыть сессию"; glyph: @image-url("../foxy-slint/ui/icons/folder-open.svg");
+                            clicked => { root.open-session(); }
+                        }
+                        ToolbarButton {
+                            button-width: file-strip.compact-width;
+                            enabled: !root.img-busy;
+                            label: "Сохранить сессию"; glyph: @image-url("../foxy-slint/ui/icons/save.svg");
+                            clicked => { root.save-session(); }
+                        }
+                        ToolbarButton {
+                            button-width: file-strip.compact-width;
+                            enabled: !root.img-busy;
+                            label: "Очистить сессию"; glyph: @image-url("../foxy-slint/ui/icons/eraser.svg");
+                            clicked => { root.clear-session(); }
+                        }
+                        ToolbarButton {
+                            button-width: file-strip.compact-width;
+                            enabled: root.kit-available && !root.img-busy;
+                            running: root.sync-active;
+                            label: "FoxySync"; glyph: @image-url("../foxy-slint/ui/icons/folder-sync.svg");
+                            clicked => { root.sync-show(); }
+                        }
+                        ToolbarButton {
+                            button-width: file-strip.compact-width;
+                            enabled: root.kit-available && !root.img-busy && !root.sync-blocked;
+                            running: root.drop-phase != 0;
+                            label: "FoxyDrop"; glyph: @image-url("../foxy-slint/ui/icons/download.svg");
+                            clicked => { root.drop-show(); }
+                        }
+                        ToolbarButton {
+                            button-width: file-strip.compact-width;
+                            enabled: !root.img-busy;
+                            label: "Настройки"; glyph: @image-url("../foxy-slint/ui/icons/settings.svg");
+                            clicked => { root.settings-open = true; root.dismiss-message(); }
+                        }
+                    }
+                }
+                if root.map-chrome-visible && root.command-menu == 2 : visibility-strip := Rectangle {
+                    x: 44px; y: 46px; width: max(0px, min(parent.width - 48px, 360px)); height: 40px;
+                    property <length> compact-width: max(0px, min(36px, (self.width - 36px) / 9));
+                    background: MobileTheme.notice; border-radius: 6px; clip: true;
+                    TouchArea { }
+                    HorizontalLayout {
+                        padding: 2px; spacing: 4px;
+                        ToolbarButton {
+                            button-width: visibility-strip.compact-width;
+                            enabled: root.grid-available && !root.img-busy;
+                            selected: root.grid-available && root.show-grid;
+                            label: "Сетка привязки"; glyph: @image-url("../foxy-slint/ui/icons/grid-3x3.svg");
+                            clicked => { root.show-grid = !root.show-grid; }
+                        }
+                        ToolbarButton {
+                            button-width: visibility-strip.compact-width;
+                            enabled: root.grid-available && root.show-grid && !root.img-busy;
+                            selected: root.grid-available && root.show-grid && root.show-grid-labels;
+                            label: "Подписи сетки"; glyph: @image-url("../foxy-slint/ui/icons/grip.svg");
+                            clicked => { root.show-grid-labels = !root.show-grid-labels; }
+                        }
+                        ToolbarButton {
+                            button-width: visibility-strip.compact-width;
+                            enabled: !root.img-busy;
+                            selected: root.show-utm-grid;
+                            label: "Сетка UTM"; glyph: @image-url("../foxy-slint/ui/icons/grid-2x2.svg");
+                            clicked => { root.show-utm-grid = !root.show-utm-grid; }
+                        }
+                        ToolbarButton {
+                            button-width: visibility-strip.compact-width;
+                            enabled: root.wiki-available && !root.img-busy;
+                            selected: root.wiki-available && root.show-wiki;
+                            label: "Точки Wiki"; glyph: @image-url("../foxy-slint/ui/icons/map-pin.svg");
+                            clicked => { root.show-wiki = !root.show-wiki; }
+                        }
+                        ToolbarButton {
+                            button-width: visibility-strip.compact-width;
+                            enabled: !root.img-busy;
+                            selected: root.show-area-labels;
+                            label: "Плашки областей"; glyph: @image-url("../foxy-slint/ui/icons/ruler.svg");
+                            clicked => { root.show-area-labels = !root.show-area-labels; }
+                        }
+                        ToolbarButton {
+                            button-width: visibility-strip.compact-width;
+                            enabled: !root.img-busy;
+                            selected: root.show-dem;
+                            label: "Copernicus DEM"; glyph: @image-url("../foxy-slint/ui/icons/mountain.svg");
+                            clicked => { root.show-dem = !root.show-dem; }
+                        }
+                        ToolbarButton {
+                            button-width: visibility-strip.compact-width;
+                            enabled: !root.img-busy;
+                            selected: root.track-display-mode != 0;
+                            glyph: @image-url("../foxy-slint/ui/icons/palette.svg");
+                            label: root.track-display-mode == 0 ? "Цвета треков: по свойствам → радуга" :
+                                root.track-display-mode == 1 ? "Цвета треков: радуга → по датам" :
+                                "Цвета треков: по датам → по свойствам";
+                            mode-caption: root.track-display-mode == 1 ? "Радуга" :
+                                root.track-display-mode == 2 ? "Даты" : "";
+                            clicked => { root.cycle-track-display(); }
+                        }
+                        ToolbarButton {
+                            button-width: visibility-strip.compact-width;
+                            enabled: !root.img-busy;
+                            selected: root.show-wikimapia;
+                            label: "Wikimapia"; glyph: @image-url("../foxy-slint/ui/icons/map-pinned.svg");
+                            clicked => { root.show-wikimapia = !root.show-wikimapia; }
+                        }
+                        ToolbarButton {
+                            button-width: visibility-strip.compact-width;
+                            enabled: !root.img-busy && root.active-tool == 0;
+                            selected: root.search-open;
+                            label: "Глобальный поиск"; glyph: @image-url("ui/icons/search.svg");
+                            clicked => { root.command-menu = 0; root.object-menu = 0; root.search-open = true; }
+                        }
+                    }
+                }
+                if root.map-chrome-visible && root.command-menu == 3 : edit-strip := Rectangle {
+                    x: 44px; y: 90px; width: max(0px, min(parent.width - 48px, 200px)); height: 40px;
+                    property <length> compact-width: max(0px, min(36px, (self.width - 20px) / 5));
+                    background: MobileTheme.notice; border-radius: 6px; clip: true;
+                    TouchArea { }
+                    HorizontalLayout {
+                        padding: 2px; spacing: 4px;
+                        ToolbarButton {
+                            button-width: edit-strip.compact-width;
+                            enabled: root.edit-commands-available && root.can-undo;
+                            label: "Отменить действие"; glyph: @image-url("../foxy-slint/ui/icons/undo-2.svg");
+                            clicked => { root.history-action(false); }
+                        }
+                        ToolbarButton {
+                            button-width: edit-strip.compact-width;
+                            enabled: root.edit-commands-available && root.can-redo;
+                            label: "Повторить действие"; glyph: @image-url("../foxy-slint/ui/icons/redo-2.svg");
+                            clicked => { root.history-action(true); }
+                        }
+                        ToolbarButton {
+                            button-width: edit-strip.compact-width;
+                            enabled: root.edit-commands-available && (root.tracks-any-visible || root.points-any-visible);
+                            label: "Выделить все видимые объекты"; glyph: @image-url("../foxy-slint/ui/icons/square-dashed-plus.svg");
+                            clicked => { root.select-all-or-clear(true); }
+                        }
+                        ToolbarButton {
+                            button-width: edit-strip.compact-width;
+                            enabled: root.edit-commands-available && root.selected-count > 0;
+                            label: "Снять выделение"; glyph: @image-url("../foxy-slint/ui/icons/square-dashed-x.svg");
+                            clicked => { root.select-all-or-clear(false); }
+                        }
+                        ToolbarButton {
+                            button-width: edit-strip.compact-width;
+                            enabled: root.edit-commands-available && root.selected-count > 0;
+                            label: "Удалить выделенные объекты"; glyph: @image-url("../foxy-slint/ui/icons/trash-2.svg");
+                            clicked => { root.delete-selected(); }
                         }
                     }
                 }
@@ -1955,6 +2290,178 @@ slint::slint! {
                         }
                     }
                 }
+                // The rest of the map stays interactive; only this overlay consumes taps.
+                if root.search-open && root.map-chrome-visible && root.active-tool == 0 && !root.img-busy && !root.settings-open && !root.drop-open && !root.sync-open && !root.prop-open && !root.upload-open && root.point-dialog == 0 : Rectangle {
+                    x: 44px; y: 4px;
+                    width: min(280px, max(0px, parent.width - self.x - 4px));
+                    property <length> header-height: 65px + (root.search-img-status == "" ? 0px : 35px);
+                    height: min(max(0px,parent.height - self.y - 4px),
+                        min(self.header-height + 6px + root.search-rows.length * 52px,
+                            max(self.header-height + 6px,parent.height * (parent.width > parent.height ? 0.65 : 0.45))));
+                    background: MobileTheme.surface;
+                    border-width: 1px; border-color: MobileTheme.panel-border; border-radius: 5px;
+                    clip: true;
+                    TouchArea { scroll-event(event) => { return accept; } }
+                    search-focus := FocusScope { width: 0px; height: 0px; }
+                    VerticalLayout {
+                        padding: 3px; spacing: 2px;
+                        HorizontalLayout {
+                            height: 36px; spacing: 3px;
+                            search-input := LineEdit {
+                                text <=> root.search-query;
+                                placeholder-text: "Глобальный поиск";
+                                min-width: 0px; horizontal-stretch: 1;
+                            }
+                            ToolbarButton {
+                                button-width: 34px;
+                                label: "Закрыть поиск"; glyph: @image-url("../foxy-slint/ui/icons/x.svg");
+                                clicked => { root.search-open = false; }
+                            }
+                        }
+                        Text {
+                            height: 24px; color: MobileTheme.secondary; font-size: 12px;
+                            vertical-alignment: center; overflow: elide;
+                            text: root.search-status == 0 ? "Введите не менее двух символов" :
+                                root.search-status == 1 ? "Поиск…" :
+                                root.search-status == 3 ? "Ошибка поиска" :
+                                root.search-total == 0 ? "Ничего не найдено" : "Результатов: " + root.search-total;
+                        }
+                        if root.search-img-status != "" : Text {
+                            height: 33px; color: MobileTheme.secondary; font-size: 11px;
+                            wrap: word-wrap; overflow: elide; text: root.search-img-status;
+                        }
+                        search-results := ListView {
+                            min-height: 0px; vertical-stretch: 1;
+                            vertical-scrollbar-policy: as-needed;
+                            mouse-drag-pan-enabled: true;
+                            for hit[index] in root.search-rows : Rectangle {
+                                height: 52px;
+                                row-card := Rectangle {
+                                    property <bool> has-action: hit.expandable || hit.can-fit;
+                                    property <length> inset: hit.member == "" ? 0px : 8px;
+                                    width: max(0px,parent.width - 10px); height: parent.height - 1px;
+                                    border-radius: 3px; background: MobileTheme.page;
+                                    border-width: 1px;
+                                    border-color: index == root.search-active-row && hit.navigable ?
+                                        MobileTheme.active-border : MobileTheme.row-divider;
+                                    SearchCategoryIcon {
+                                        category: hit.category; colorize: MobileTheme.ink;
+                                        width: 20px; height: 20px; x: 4px + row-card.inset;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                    VerticalLayout {
+                                        x: 28px + row-card.inset; y: 3px;
+                                        width: max(0px,parent.width - self.x - (row-card.has-action ? 38px : 4px));
+                                        height: parent.height - 6px; spacing: 0px;
+                                        Text {
+                                            text: hit.title; color: MobileTheme.ink;
+                                            font-size: 13px; overflow: elide; vertical-alignment: center;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 3px;
+                                            Text {
+                                                text: hit.distance; font-size: 11px;
+                                                color: MobileTheme.dark ? hit.distance-dark : hit.distance-light;
+                                                horizontal-stretch: 0;
+                                            }
+                                            Text {
+                                                text: hit.detail; color: MobileTheme.secondary;
+                                                font-size: 11px; overflow: elide; min-width: 0px; horizontal-stretch: 1;
+                                            }
+                                        }
+                                        if hit.description != "" : Text {
+                                            text: hit.description; color: MobileTheme.secondary;
+                                            font-size: 10px; overflow: elide;
+                                        }
+                                    }
+                                    if row-card.has-action : Rectangle {
+                                        x: parent.width - 35px; y: (parent.height - 30px) / 2;
+                                        width: 32px; height: 30px; border-radius: 4px;
+                                        background: MobileTheme.control;
+                                        Image {
+                                            width: 20px; height: 20px;
+                                            source: hit.expandable ?
+                                                (hit.expanded ? @image-url("../foxy-slint/ui/icons/circle-chevron-up.svg") :
+                                                    @image-url("../foxy-slint/ui/icons/circle-chevron-down.svg")) :
+                                                @image-url("../foxy-slint/ui/icons/scan-eye.svg");
+                                            colorize: MobileTheme.ink;
+                                        }
+                                    }
+                                    TouchArea {
+                                        enabled: hit.navigable;
+                                        property <string> pressed-revision;
+                                        property <int> pressed-row: -1;
+                                        property <string> pressed-member;
+                                        property <bool> pressed-fit;
+                                        property <length> down-x;
+                                        property <length> down-y;
+                                        property <bool> moved-away;
+                                        pointer-event(event) => {
+                                            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                                self.pressed-revision = hit.revision;
+                                                self.pressed-row = hit.row;
+                                                self.pressed-member = hit.member;
+                                                self.pressed-fit = hit.can-fit && !hit.expandable && self.mouse-x >= self.width - 36px;
+                                                self.down-x = self.mouse-x; self.down-y = self.mouse-y; self.moved-away = false;
+                                            }
+                                            if (event.kind == PointerEventKind.cancel) { self.moved-away = true; }
+                                        }
+                                        moved => {
+                                            if (self.pressed && (self.mouse-x - self.down-x > 6px || self.down-x - self.mouse-x > 6px ||
+                                                self.mouse-y - self.down-y > 6px || self.down-y - self.mouse-y > 6px)) { self.moved-away = true; }
+                                        }
+                                        clicked => {
+                                            if (!self.moved-away && self.mouse-x - self.down-x <= 6px && self.down-x - self.mouse-x <= 6px &&
+                                                self.mouse-y - self.down-y <= 6px && self.down-y - self.mouse-y <= 6px &&
+                                                self.pressed-revision == hit.revision && self.pressed-row == hit.row &&
+                                                self.pressed-member == hit.member) {
+                                                root.search-active-row = index;
+                                                search-focus.focus();
+                                                root.search-navigate(hit.revision,hit.row,hit.member,self.pressed-fit);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.show-wikimapia && root.wm-selected && root.map-chrome-visible && root.active-tool == 0 && !root.img-busy : Rectangle {
+                    width: min(400px, max(0px, parent.width - 16px));
+                    height: min(288px, max(0px, parent.height - 16px));
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    background: MobileTheme.surface; border-width: 1px;
+                    border-color: MobileTheme.separator; border-radius: 6px; clip: true;
+                    TouchArea { }
+                    VerticalLayout {
+                        padding: 10px; spacing: 8px;
+                        Text {
+                            text: root.wm-title == "" ? "Wikimapia" : root.wm-title;
+                            color: MobileTheme.ink; font-size: 18px; font-weight: 600;
+                            wrap: word-wrap; overflow: elide; max-height: 54px;
+                            vertical-stretch: 0;
+                        }
+                        Rectangle { height: 1px; background: MobileTheme.separator; }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            content-width: max(0px, self.width - 10px);
+                            VerticalLayout {
+                                padding: 2px;
+                                Text {
+                                    text: root.wm-detail-text;
+                                    color: MobileTheme.ink; font-size: 15px; wrap: word-wrap;
+                                    vertical-stretch: 0;
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Button { text: "На сайте"; min-height: 40px; clicked => { root.wm-open(); } }
+                            Button { text: "Закрыть"; min-height: 40px; clicked => { root.wm-close(); } }
+                        }
+                    }
+                }
                 if root.settings-open : Rectangle {
                     width: parent.width; height: parent.height;
                     background: MobileTheme.page;
@@ -2047,6 +2554,17 @@ slint::slint! {
                                         vertical-alignment: center; horizontal-alignment: right;
                                         font-size: 17px; color: MobileTheme.ink;
                                     }
+                                }
+                                Rectangle { height: 1px; background: MobileTheme.separator; }
+                                Text { vertical-stretch: 0; text: "Wikimapia"; color: MobileTheme.ink; font-size: 17px; }
+                                Button { min-height: 44px; vertical-stretch: 0;
+                                    text: "Личный ключ Wikimapia…";
+                                    enabled: !root.img-busy;
+                                    clicked => { root.edit-wikimapia(); }
+                                }
+                                Text { vertical-stretch: 0;
+                                    text: "При включении слоя границы видимой области карты передаются Wikimapia по HTTPS.";
+                                    color: MobileTheme.muted; font-size: 13px; wrap: word-wrap;
                                 }
                                 Rectangle { height: 1px; background: MobileTheme.separator; }
                                 Text { vertical-stretch: 0; text: "FTP · геоданные"; color: MobileTheme.ink; font-size: 17px; }
@@ -2643,6 +3161,36 @@ fn android_main(app: slint::android::AndroidApp) {
     let a = action.clone();
     ui.on_edit_ftp(move || a.borrow_mut().push_back(Action::EditFtp));
     let a = action.clone();
+    ui.on_edit_wikimapia(move || a.borrow_mut().push_back(Action::EditWikimapia));
+    let a = action.clone();
+    ui.on_wm_close(move || a.borrow_mut().push_back(Action::WikimapiaClose));
+    let a = action.clone();
+    ui.on_wm_open(move || a.borrow_mut().push_back(Action::WikimapiaOpen));
+    let search_gestures = gestures.clone();
+    ui.on_search_map_dismiss(move || {
+        search_gestures.borrow_mut().defer(Instant::now(), MapEdit::SearchDismiss);
+    });
+    let a = action.clone();
+    ui.on_search_navigate(move |revision, row, member, fit| {
+        let Ok(revision) = revision.as_str().parse::<u64>() else { return; };
+        let Ok(row) = usize::try_from(row) else { return; };
+        let member = if member.is_empty() { None } else {
+            let Ok(member) = member.as_str().parse::<usize>() else { return; };
+            Some(member)
+        };
+        a.borrow_mut().push_back(Action::SearchNavigate(revision, row, member, fit));
+    });
+    let wm_gestures = gestures.clone();
+    let wm_camera = camera.clone();
+    let wm_ui = ui.as_weak();
+    ui.on_wm_map_tap(move |x, y| {
+        let Some(ui) = wm_ui.upgrade() else { return; };
+        let Some(viewport) = current_viewport(&ui) else { return; };
+        wm_gestures.borrow_mut().defer(Instant::now(), MapEdit::Wikimapia {
+            viewport, camera: wm_camera.get(), point: (f64::from(x), f64::from(y)),
+        });
+    });
+    let a = action.clone();
     ui.on_cancel_download(move || a.borrow_mut().push_back(Action::CancelDownload));
     let a = action.clone();
     ui.on_choose_geodata(move || a.borrow_mut().push_back(Action::ChooseGeodata));
@@ -2658,6 +3206,14 @@ fn android_main(app: slint::android::AndroidApp) {
     ui.on_dismiss_message(move || a.borrow_mut().push_back(Action::Dismiss));
     let a = action.clone();
     ui.on_fit_map(move || a.borrow_mut().push_back(Action::Fit));
+    let a = action.clone();
+    ui.on_cycle_track_display(move || a.borrow_mut().push_back(Action::CycleTrackDisplay));
+    let a = action.clone();
+    ui.on_select_all_or_clear(move |all| a.borrow_mut().push_back(Action::SelectAllOrClear(all)));
+    let a = action.clone();
+    ui.on_delete_selected(move || a.borrow_mut().push_back(Action::DeleteSelected));
+    let a = action.clone();
+    ui.on_history_action(move |redo| a.borrow_mut().push_back(Action::History(redo)));
     let a = action.clone();
     ui.on_list_query(move |tracks, query| {
         a.borrow_mut()
@@ -2774,7 +3330,13 @@ fn android_main(app: slint::android::AndroidApp) {
         let edits = gestures.borrow_mut().take_ready(Instant::now(), !pending.is_empty());
         for edit in edits {
             match edit {
+                MapEdit::SearchDismiss => mobile.dismiss_search(&ui),
                 MapEdit::Tap(tool, point) => mobile.action(&ui, &activity, Action::DrawTap(tool, point)),
+                MapEdit::Wikimapia {viewport, camera: original_camera, point} => {
+                    if viewport == v && original_camera == camera.get() {
+                        mobile.wikimapia_tap(&ui, v, original_camera, point);
+                    }
+                }
                 MapEdit::Release {viewport, camera: original_camera, point} => {
                     if viewport == v && original_camera == camera.get() && ui.get_active_tool() == 4 && !ui.get_img_busy() {
                         mobile.geometry_release(&ui, v, point, false);

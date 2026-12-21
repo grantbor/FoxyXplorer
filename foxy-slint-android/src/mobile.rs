@@ -3,6 +3,9 @@
 use crate::{
     AndroidWindow, MapChoice, TileView,
     desktop_tiles::DesktopCache,
+    desktop_dem::DemDisplay,
+    desktop_utm::UtmDisplay,
+    desktop_wikimapia::WikimapiaDisplay,
     document::{self, Request, Selection},
     geo_layer::GeoLayer,
     geodata::{self, Dataset, Prepared, Stage},
@@ -10,12 +13,13 @@ use crate::{
     kit::{Candidate, Kit},
     map::{self, Camera, Viewport},
     mobile_lists::{Change, ListAction, Lists},
+    mobile_history::History,
     mobile_export::ObjectId,
     mobile_upload::{Draft as UploadDraft, Batch as UploadBatch},
     mobile_cleanup::{self, Review, ResultView},
     mobile_drawing::Drawing,
     mobile_geometry_edit::Editor as GeometryEditor,
-    session::{self, KitSource, Layer, NamedSession, NamedView, Session},
+    session::{self, DisplayState, KitSource, Layer, NamedSession, NamedView, Session},
     settings::{DocumentRef, Settings, ThemeMode},
 };
 use foxy_services::{ftp, kit_download, online_tiles::BasemapSource};
@@ -36,6 +40,10 @@ pub enum Action {
     ChooseKit,
     ChooseRemote,
     EditFtp,
+    EditWikimapia,
+    WikimapiaClose,
+    WikimapiaOpen,
+    SearchNavigate(u64, usize, Option<usize>, bool),
     SyncOpen,
     SyncStart,
     SyncStop,
@@ -53,6 +61,10 @@ pub enum Action {
     SaveSession,
     ClearSession,
     SelectMap(i32),
+    CycleTrackDisplay,
+    SelectAllOrClear(bool),
+    DeleteSelected,
+    History(bool),
     Fit,
     ChooseDrawTool(i32),
     DrawTap(i32, (f64, f64)),
@@ -220,6 +232,7 @@ enum Work {
     },
     PropertyCommit { saved: bool, result: Receiver<Result<Prepared,String>> },
     Cleanup { result: Receiver<Result<ResultView, String>> },
+    History { redo: bool, label: String, result: Receiver<Result<Prepared,String>> },
     ExportEncoding {
         property: bool,
         save: bool,
@@ -303,6 +316,7 @@ pub struct Mobile {
     upload_draft: Option<UploadDraft>,
     upload_batch: Option<UploadBatch>,
     geodata: GeoLayer,
+    history: History,
     drawing: Drawing,
     geometry_editor: Option<GeometryEditor>,
     lists: Lists,
@@ -323,7 +337,11 @@ pub struct Mobile {
     old_kits: Vec<PathBuf>,
     rows: Rc<VecModel<TileView>>,
     xyz: DesktopCache,
-    xyz_view: Option<(Camera, Viewport)>,
+    dem: DemDisplay,
+    utm: UtmDisplay,
+    wikimapia: WikimapiaDisplay,
+    search: crate::mobile_search::Search,
+    xyz_view: Option<(BasemapSource, Camera, Viewport)>,
 }
 
 impl Mobile {
@@ -360,6 +378,10 @@ impl Mobile {
             camera.set(c);
         }
         let xyz = DesktopCache::new(files.join("foxy"), files.join("foxy-slint"))?;
+        let dem = DemDisplay::new(ui, files.join("foxy").join("dem").join("glo30"))?;
+        let utm = UtmDisplay::default();
+        utm.attach(ui);
+        let wikimapia = WikimapiaDisplay::new(ui, Some(files.join("foxy").join("wikimapia").join("v1")))?;
         let rows = Rc::new(VecModel::default());
         ui.set_tiles(rows.clone().into());
         ui.set_operation_status(warning.clone().into());
@@ -410,6 +432,7 @@ impl Mobile {
             upload_draft: None,
             upload_batch: None,
             geodata,
+            history: History::default(),
             drawing: Drawing::default(),
             geometry_editor: None,
             lists,
@@ -430,6 +453,10 @@ impl Mobile {
             old_kits: Vec::new(),
             rows,
             xyz,
+            dem,
+            utm,
+            wikimapia,
+            search: crate::mobile_search::Search::new(files.join("foxy").join("img-search").join("regional.idx")),
             xyz_view: None,
         };
         crate::mobile_properties::install(ui);
@@ -458,11 +485,14 @@ impl Mobile {
                 });
             }
         }
-        choices.push(Layer::Xyz);
-        maps.push(MapChoice {
-            name: BasemapSource::Esri.menu_name().into(),
-            kind: 2,
-        });
+        // The shared desktop menu determines provider names and order.
+        for source in BasemapSource::MENU {
+            choices.push(Layer::from_basemap(source));
+            maps.push(MapChoice {
+                name: source.menu_name().into(),
+                kind: 2,
+            });
+        }
         self.choices = choices;
         let index = self
             .choices
@@ -474,8 +504,12 @@ impl Mobile {
     }
 
     fn select(&mut self, ui: &AndroidWindow, layer: Layer) {
+        let source = layer.basemap_source();
         if self.active != layer {
-            self.xyz.suspend(BasemapSource::Esri);
+            // Cancel old-provider jobs and invalidate their image rows before
+            // any tile for the new provider is shown. Disk caches are distinct.
+            let previous_source = self.active.basemap_source();
+            self.xyz.suspend(source.or(previous_source).unwrap_or(BasemapSource::Esri));
             self.xyz_view = None;
             self.rows.set_vec(Vec::new());
             if let Some(cache) = self.kit.as_mut().and_then(|k| k.cache.as_mut()) {
@@ -483,9 +517,17 @@ impl Mobile {
             }
             self.img.suspend();
             self.active = layer;
-            ui.set_img_active(layer == Layer::Img);
-            ui.set_xyz_active(layer == Layer::Xyz);
-            ui.set_local_active(matches!(layer, Layer::Kit(_)));
+            ui.set_online_paused(false);
+            ui.set_tile_ready(0);
+            ui.set_tile_total(0);
+            ui.set_tile_pending(0);
+            ui.set_tile_failed(0);
+        }
+        ui.set_img_active(layer == Layer::Img);
+        ui.set_xyz_active(source.is_some());
+        ui.set_local_active(matches!(layer, Layer::Kit(_)));
+        if let Some(source) = source {
+            ui.set_online_credit(crate::desktop_tiles::attribution(source).into());
         }
         self.update_choices(ui);
     }
@@ -520,7 +562,37 @@ impl Mobile {
         ui.set_operation_status(message.into());
     }
 
+    fn display_state(&self, ui: &AndroidWindow) -> DisplayState {
+        DisplayState {
+            grid: ui.get_show_grid(),
+            grid_labels: ui.get_show_grid_labels(),
+            utm: ui.get_show_utm_grid(),
+            wiki: ui.get_show_wiki(),
+            area_labels: ui.get_show_area_labels(),
+            dem: ui.get_show_dem(),
+            wikimapia: ui.get_show_wikimapia(),
+            track_display: self.geodata.track_display(),
+        }
+    }
+
+    fn apply_display_state(&mut self, ui: &AndroidWindow, display: DisplayState) {
+        // Restore only after the new camera and basemap have been chosen:
+        // online overlays must not request the startup/default viewport.
+        self.wikimapia.close(ui);
+        ui.set_show_grid(display.grid);
+        ui.set_show_grid_labels(display.grid_labels);
+        ui.set_show_utm_grid(display.utm);
+        ui.set_show_wiki(display.wiki);
+        ui.set_show_area_labels(display.area_labels);
+        ui.set_show_dem(display.dem);
+        ui.set_show_wikimapia(display.wikimapia);
+        if self.geodata.set_track_display(ui, display.track_display) {
+            self.lists.update(ui, self.geodata.data(), self.geodata.display_colors());
+        }
+    }
+
     fn save(&mut self, ui: &AndroidWindow, _app: &slint::android::AndroidApp) {
+        self.session.display = self.display_state(ui);
         self.session.layer = self.active;
         self.session.set_camera(self.camera.get());
         self.last_save = Instant::now();
@@ -548,9 +620,11 @@ impl Mobile {
 
     fn finish_restore(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp) {
         if let Some(saved) = self.restore.take() {
-            let desired = if self.kit.is_none() && saved.name.is_none() {
-                // In the absence of a restored kit the configured IMG is
-                // always the default, with the online layer as fallback.
+            let desired = if !self.resume_camera ||
+                (self.kit.is_none() && saved.kit.is_some() && saved.name.is_none()) {
+                // First startup or missing restored kit: keep the original
+                // local IMG / Esri fallback. Otherwise remember the actual
+                // user-selected layer, even in a session without a kit.
                 self.fallback()
             } else if self.choices.contains(&saved.layer) {
                 saved.layer
@@ -563,6 +637,7 @@ impl Mobile {
                     self.camera.set(c);
                 }
             }
+            self.apply_display_state(ui, saved.display);
         }
         ui.set_img_busy(false);
         if !self.warning.is_empty() {
@@ -683,6 +758,7 @@ impl Mobile {
         if changed {
             self.session.name = None;
             self.img.clear(ui);
+            self.search.set_img(ui, None, false);
             if self.active == Layer::Img {
                 self.select(ui, self.fallback());
             }
@@ -722,6 +798,7 @@ impl Mobile {
         }
         self.settings = candidate;
         self.img.clear(ui);
+        self.search.set_img(ui, None, false);
         if self.active == Layer::Img {
             self.select(ui, self.fallback());
         }
@@ -1178,6 +1255,7 @@ impl Mobile {
             layer: self.active,
             map_name,
             position: [lat, lon, camera.zoom],
+            display: self.display_state(ui),
         };
         let session = NamedSession::new(view, self.geodata.data().clone());
         let dir = self.named_root.clone();
@@ -1294,6 +1372,7 @@ impl Mobile {
     }
 
     fn apply_named_view(&mut self, ui: &AndroidWindow, context: NamedContext) -> String {
+        self.search.reset_session(ui);
         let NamedContext { name, view } = context;
         self.session.name = Some(name.clone());
         let desired = match view.layer {
@@ -1312,6 +1391,7 @@ impl Mobile {
         if let Some(camera) = view.camera() {
             self.camera.set(camera);
         }
+        self.apply_display_state(ui, view.display);
         let title = session::display_name(&name);
         if fallback {
             format!("Сессия открыта: {title} · Сохранённая подложка недоступна")
@@ -1330,12 +1410,15 @@ impl Mobile {
             self.old_kits.push(old);
         }
         self.kit = None;
+        self.search.reset_session(ui);
+        self.wikimapia.close(ui);
         self.drawing.cancel(ui);
         ui.set_grid_available(false);
         ui.set_wiki_available(false);
+        self.history.clear(ui);
         self.geodata.clear(ui);
         self.lists.reset(ui);
-        self.lists.update(ui, self.geodata.data());
+        self.lists.update(ui, self.geodata.data(), self.geodata.display_colors());
         ui.set_kit_available(false);
         ui.set_grid_lines("".into());
         ui.set_grid_nodes("".into());
@@ -1343,8 +1426,9 @@ impl Mobile {
         ui.set_wiki_labels(Default::default());
         self.rows.set_vec(Vec::new());
         self.xyz_view = None;
-        self.xyz.suspend(BasemapSource::Esri);
+        self.xyz.suspend(self.active.basemap_source().unwrap_or(BasemapSource::Esri));
         self.img.suspend();
+        ui.set_online_paused(false);
         self.fit_requested = false;
         let camera = Camera::from_lat_lon(crate::START_LAT, crate::START_LON, crate::START_ZOOM)
             .expect("valid default camera");
@@ -1384,6 +1468,49 @@ impl Mobile {
             Self::show_error(ui, error);
             self.work = Work::Idle;
         }
+    }
+
+    fn confirm_delete_objects(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp, ids: Vec<ObjectId>) {
+        if self.kit.is_none() || ids.is_empty() { return; }
+        let mut message = format!("Удалить из сессии объектов: {}? Исходные файлы останутся на диске.", ids.len());
+        if self.geodata.data().has_managed_objects(&ids) {
+            message.push_str(" Отмена удаления не восстановит управляемые объекты FoxySync.");
+        }
+        ui.set_object_menu(0);
+        self.request_with(ui, app, Request::ConfirmDeleteObjects(&message),
+            "", PickPurpose::DeleteObjects(ids));
+    }
+
+    fn start_history(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp, redo: bool) {
+        if self.drawing.has_points() || self.geometry_editor.is_some() { return; }
+        let Some(relative) = self.session.kit.as_ref() else { return; };
+        let Some((target,label)) = self.history.target(redo) else { return; };
+        let current = self.geodata.data().clone();
+        let path = self.root.join(relative);
+        let (tx,rx) = mpsc::channel();
+        match thread::Builder::new().name("foxy-history".into()).spawn(move || {
+            let result = current.restore_history(target).and_then(Prepared::new).and_then(|prepared| {
+                prepared.data.save(&path)?;
+                Ok(prepared)
+            });
+            let _ = tx.send(result);
+        }) {
+            Ok(_) => {
+                ui.set_object_menu(0);
+                ui.set_img_busy(true);
+                ui.set_operation_status(if redo { "Повтор действия…" } else { "Отмена действия…" }.into());
+                self.work = Work::History { redo, label, result: rx };
+            }
+            Err(e) => self.fail(ui, app, e.to_string()),
+        }
+    }
+
+    // Only successful local edits enter history. Selection, visibility,
+    // map layers, export and external FoxySync updates never create steps.
+    fn record_history(&mut self, ui: &AndroidWindow, after: &Dataset, label: &str) {
+        self.history.record(self.geodata.data(), after,
+            if label.is_empty() { "изменение геоданных" } else { label });
+        self.history.publish(ui);
     }
 
     fn remove_objects(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp, ids: Vec<ObjectId>) {
@@ -1681,6 +1808,18 @@ impl Mobile {
         ui.set_upload_open(false);
     }
 
+    pub fn wikimapia_tap(&mut self, ui: &AndroidWindow, v: Viewport, c: Camera, point: (f64, f64)) {
+        if ui.get_img_busy() || !ui.get_show_wikimapia() || ui.get_active_tool() != 0
+            || ui.get_settings_open() || ui.get_drop_open() || ui.get_sync_open()
+            || ui.get_prop_open() || ui.get_point_dialog() != 0 || ui.get_upload_open()
+            || self.geometry_editor.is_some() || self.drawing.has_points() { return; }
+        if let Some((id, name)) = self.wikimapia.place_at(ui, v, c, point, false) {
+            self.wikimapia.select_place(ui, id, name, false);
+        } else {
+            self.wikimapia.close(ui);
+        }
+    }
+
     pub fn action(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp, action: Action) {
         if matches!(&action, Action::CancelUpload) {
             if let Work::UploadTransfer { job, .. } = &self.work {
@@ -1726,7 +1865,7 @@ impl Mobile {
             Action::Dismiss | Action::SyncOpen | Action::SyncStart | Action::SyncStop |
             Action::SyncRefresh | Action::SyncConfirm(_) | Action::SyncForget | Action::DropOpen |
             Action::DropStart | Action::DropStop | Action::DropRefresh | Action::DropIp(_) |
-            Action::SetTheme(_)) {
+            Action::SetTheme(_) | Action::CycleTrackDisplay) {
             ui.set_operation_status("Сначала завершите или отмените редактирование геометрии".into());
             return;
         }
@@ -1784,6 +1923,15 @@ impl Mobile {
             Action::DropIp(i) => self.foxydrop.select(i),
             Action::CancelDownload => {}
             Action::EditFtp => self.request(ui, app, Request::EditFtp, ""),
+            Action::EditWikimapia => self.request(ui, app, Request::EditWikimapia, ""),
+            Action::WikimapiaClose => self.wikimapia.close(ui),
+            Action::WikimapiaOpen => {
+                if let Some(url) = self.wikimapia.selected_url() {
+                    if let Err(e) = document::open_wikimapia_url(app, &url) {
+                        ui.set_operation_status(e.into());
+                    }
+                }
+            },
             Action::ChooseRemote => {
                 if let Some(root) = self.settings.root.clone() {
                     self.request(ui, app, Request::ChooseRemote(&root.uri), "");
@@ -1852,6 +2000,10 @@ impl Mobile {
                         self.save(ui, app);
                     }
                 }
+            }
+            Action::CycleTrackDisplay => {
+                self.geodata.cycle_track_display(ui);
+                self.lists.update(ui, self.geodata.data(), self.geodata.display_colors());
             }
             Action::Fit => {
                 // Fitting is performed on the next valid viewport.
@@ -1972,14 +2124,20 @@ impl Mobile {
                     ui.set_operation_status("Нет координат для центрирования".into());
                 }
             }
+            Action::SelectAllOrClear(all) => {
+                if self.drawing.has_points() { return; }
+                self.lists.select_all_or_clear(ui, self.geodata.data(), self.geodata.display_colors(), all);
+            }
+            Action::DeleteSelected => {
+                if self.drawing.has_points() { return; }
+                let ids = self.lists.selected().to_vec();
+                self.confirm_delete_objects(ui, app, ids);
+            }
+            Action::History(redo) => self.start_history(ui, app, redo),
             Action::DeleteContext => {
-                if ui.get_object_menu() != 1 || self.kit.is_none() { return; }
+                if ui.get_object_menu() != 1 { return; }
                 let ids = self.lists.context().to_vec();
-                if ids.is_empty() { return; }
-                let message = format!("Удалить из сессии объектов: {}? Исходные файлы останутся на диске.", ids.len());
-                ui.set_object_menu(0);
-                self.request_with(ui, app, Request::ConfirmDeleteObjects(&message),
-                    "", PickPurpose::DeleteObjects(ids));
+                self.confirm_delete_objects(ui, app, ids);
             }
             Action::SetTheme(index) => {
                 if let Some(mode) = ThemeMode::from_index(index) {
@@ -2268,6 +2426,24 @@ impl Mobile {
                 };
                 self.start_export_plan(ui,plan,save,false);
             }
+            Action::SearchNavigate(revision, row, member, fit) => {
+                let Some(v) = crate::current_viewport(ui) else { return; };
+                let grid = self.kit.as_ref().and_then(Kit::source_grid);
+                if let Some(nav) = self.search.navigate(ui, &self.geodata, grid, self.camera.get(), v,
+                    revision, row, member, fit) {
+                    if let Some(id) = nav.object {
+                        let (data, colors) = self.geodata.list_data_mut();
+                        let Some(change) = self.lists.select_search(ui, data, colors, id) else { return; };
+                        if change != Change::None {
+                            self.geodata.visibility_changed(ui, change == Change::Tracks);
+                            self.session.geo_hidden = Some(self.geodata.data().hidden_ids());
+                        }
+                    }
+                    self.camera.set(nav.camera);
+                    self.fit_requested = false;
+                    self.save(ui, app);
+                }
+            }
             Action::List(action) => {
                 if self.kit.is_none() || ui.get_settings_open() || ui.get_sync_open() || ui.get_drop_open() {
                     return;
@@ -2275,7 +2451,8 @@ impl Mobile {
                 if matches!(&action, ListAction::Gesture(_, _, true, _, _)) {
                     document::list_haptic(app);
                 }
-                let changed = self.lists.action(ui, self.geodata.data_mut(), action);
+                let (data, colors) = self.geodata.list_data_mut();
+                let changed = self.lists.action(ui, data, colors, action);
                 if changed != Change::None {
                     self.geodata
                         .visibility_changed(ui, changed == Change::Tracks);
@@ -2285,6 +2462,10 @@ impl Mobile {
                 }
             }
         }
+    }
+
+    pub fn dismiss_search(&mut self, ui: &AndroidWindow) {
+        self.search.close(ui);
     }
 
     pub fn tick(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp, v: Viewport) {
@@ -2341,8 +2522,12 @@ impl Mobile {
                     ui.set_prop_notice(if saved {format!("Файл сохранён, но свойства не применены: {e}")} else {e}.into());
                 }
                 Ok(Ok(prepared)) => {
+                    let label = if self.editor.as_ref().is_some_and(|e| e.is_new_point()) {
+                        "создание точки"
+                    } else { "свойства объекта" };
+                    self.record_history(ui, &prepared.data, label);
                     self.geodata.replace(ui,prepared);
-                    self.lists.update(ui,self.geodata.data());
+                    self.lists.update(ui, self.geodata.data(), self.geodata.display_colors());
                     self.session.geo_hidden=Some(self.geodata.data().hidden_ids());
                     ui.set_img_busy(false);
                     let created=self.editor.as_ref().is_some_and(|editor|editor.is_new_point());
@@ -2510,6 +2695,13 @@ impl Mobile {
                                 );
                             }
                         }
+                        (Selection::WikimapiaSaved(message), PickPurpose::Default) => {
+                            if ui.get_show_wikimapia() {
+                                self.wikimapia.set_key(ui, document::wikimapia_key(app));
+                            }
+                            ui.set_img_busy(false);
+                            ui.set_operation_status(message.into());
+                        }
                         (Selection::FtpSaved(message), PickPurpose::Default) => {
                             ui.set_img_busy(false);
                             ui.set_operation_status(message.into());
@@ -2625,10 +2817,11 @@ impl Mobile {
                 }
                 Ok(Err(e)) => self.fail(ui, app, format!("Не удалось восстановить геоданные: {e}")),
                 Ok(Ok(prepared)) => {
-                    self.geodata.replace(ui, prepared);
+                    self.history.clear(ui);
+                    self.geodata.replace_session(ui, prepared, context.view.display.track_display);
                     self.session.geo_hidden = Some(self.geodata.data().hidden_ids());
                     self.lists.reset(ui);
-                    self.lists.update(ui, self.geodata.data());
+                    self.lists.update(ui, self.geodata.data(), self.geodata.display_colors());
                     let message = self.apply_named_view(ui, context);
                     ui.set_img_busy(false);
                     ui.set_operation_status(message.into());
@@ -2839,6 +3032,8 @@ impl Mobile {
                             && source.is_some()
                             && self.session.kit_source == source;
                         if !same {
+                            self.search.reset_session(ui);
+                            self.history.clear(ui);
                             self.lists.reset(ui);
                             if fresh {
                                 self.session.name = None;
@@ -2861,10 +3056,20 @@ impl Mobile {
                         }
                         match prepared {
                             Ok(prepared) => {
-                                self.geodata.replace(ui, prepared);
+                                if same {
+                                    self.geodata.replace(ui, prepared);
+                                } else {
+                                    // Named/automatic restore owns its palette. A genuinely
+                                    // new kit keeps the original reset-to-properties rule.
+                                    let mode = named.as_ref().map(|context| context.view.display.track_display)
+                                        .or_else(|| self.restore.as_ref().map(|saved| saved.display.track_display))
+                                        .unwrap_or_default();
+                                    self.geodata.replace_session(ui, prepared, mode);
+                                }
                                 self.session.geo_hidden = Some(self.geodata.data().hidden_ids());
                             }
                             Err(e) => {
+                                self.history.clear(ui);
                                 self.geodata.clear(ui);
                                 if !warning.is_empty() {
                                     warning.push_str(" · ");
@@ -2874,7 +3079,7 @@ impl Mobile {
                             }
                         }
                         self.session.kit_source = source;
-                        self.lists.update(ui, self.geodata.data());
+                        self.lists.update(ui, self.geodata.data(), self.geodata.display_colors());
                         ui.set_kit_available(true);
                         ui.set_grid_available(kit.has_grid());
                         ui.set_wiki_available(kit.has_wiki());
@@ -2952,7 +3157,7 @@ impl Mobile {
                 }
                 Ok(Ok(Some((prepared, message)))) => {
                     self.geodata.replace(ui, prepared);
-                    self.lists.update(ui, self.geodata.data());
+                    self.lists.update(ui, self.geodata.data(), self.geodata.display_colors());
                     self.session.geo_hidden = Some(self.geodata.data().hidden_ids());
                     ui.set_img_busy(false);
                     ui.set_operation_status(message.into());
@@ -2973,8 +3178,9 @@ impl Mobile {
                 }
                 Ok(Ok(result)) => {
                     if let Some(prepared) = result.prepared {
+                        self.record_history(ui, &prepared.data, &result.status);
                         self.geodata.replace(ui, prepared);
-                        self.lists.update(ui, self.geodata.data());
+                        self.lists.update(ui, self.geodata.data(), self.geodata.display_colors());
                         self.session.geo_hidden = Some(self.geodata.data().hidden_ids());
                         self.save(ui, app);
                     }
@@ -2997,16 +3203,32 @@ impl Mobile {
                 }
                 Ok(Err(e)) => self.fail(ui, app, e),
                 Ok(Ok((prepared, message))) => {
+                    self.record_history(ui, &prepared.data, &message);
                     if commit == GeoCommit::Drawing { self.drawing.committed(ui); }
                     if commit == GeoCommit::GeometryEdit {
                         self.geometry_editor = None;
                         GeometryEditor::clear_ui(ui);
                     }
                     self.geodata.replace(ui, prepared);
-                    self.lists.update(ui, self.geodata.data());
+                    self.lists.update(ui, self.geodata.data(), self.geodata.display_colors());
                     self.session.geo_hidden = Some(self.geodata.data().hidden_ids());
                     ui.set_img_busy(false);
                     ui.set_operation_status(message.into());
+                    self.save(ui, app);
+                }
+            },
+            Work::History { redo, label, result } => match result.try_recv() {
+                Err(TryRecvError::Empty) => self.work = Work::History { redo, label, result },
+                Err(TryRecvError::Disconnected) => self.fail(ui, app, "Восстановление истории прервано".into()),
+                Ok(Err(e)) => self.fail(ui, app, format!("Не удалось восстановить историю: {e}")),
+                Ok(Ok(prepared)) => {
+                    self.history.complete(redo, self.geodata.data(), &prepared.data);
+                    self.history.publish(ui);
+                    self.geodata.replace(ui, prepared);
+                    self.lists.update(ui, self.geodata.data(), self.geodata.display_colors());
+                    self.session.geo_hidden = Some(self.geodata.data().hidden_ids());
+                    ui.set_img_busy(false);
+                    ui.set_operation_status(format!("{}: {label}", if redo {"Повтор"} else {"Отмена"}).into());
                     self.save(ui, app);
                 }
             },
@@ -3020,6 +3242,7 @@ impl Mobile {
             if let Work::Img { doc } = std::mem::replace(&mut self.work, Work::Idle) {
                 match result {
                     Ok(()) => {
+                        self.search.set_img(ui, self.img.index_source(), true);
                         let mut warning = String::new();
                         if self.restore.is_none() || self.settings.img.as_ref() != Some(&doc) {
                             self.settings.img = Some(doc);
@@ -3056,7 +3279,8 @@ impl Mobile {
                     .kit
                     .as_ref()
                     .and_then(|k| k.cache.as_ref()?.fit_camera(i, v)),
-                Layer::Xyz => self.kit.as_ref().and_then(|k| k.fit(v)),
+                Layer::Xyz | Layer::Osm | Layer::OpenTopoMap | Layer::Sentinel2 =>
+                    self.kit.as_ref().and_then(|k| k.fit(v)),
             };
             if let Some(c) = fit {
                 self.camera.set(c);
@@ -3071,14 +3295,31 @@ impl Mobile {
                 }
             }
             Layer::Img => {}
-            Layer::Xyz if self.restore.is_none() => {
-                let (_, placements) = map::visible(c, v, 0, 19);
-                let ids: Vec<_> = placements.iter().map(|p| p.id).collect();
-                // Production worker releases slots and retries transient
-                // network errors even while the viewport is stationary.
-                let changed = self.xyz.update_basemap(BasemapSource::Esri, &ids);
-                if self.xyz_view != Some((c, v)) || changed {
-                    self.xyz_view = Some((c, v));
+            layer @ (Layer::Xyz | Layer::Osm | Layer::OpenTopoMap | Layer::Sentinel2)
+                if self.restore.is_none() => {
+                let source = layer.basemap_source().expect("online layer");
+                let (min_z, max_z) = source.zoom_bounds();
+                let (_, placements) = map::visible(c, v, min_z, max_z);
+                // Same priority as desktop: center of the current view first,
+                // no neighboring-area or higher-zoom prefetch.
+                let mut prioritized: Vec<_> = placements.iter().collect();
+                prioritized.sort_by(|a,b| {
+                    let distance = |p: &foxy_core::map::xyz::Placement| {
+                        (f64::from(p.x + p.w / 2.0) - v.w / 2.0).powi(2)
+                            + (f64::from(p.y + p.h / 2.0) - v.h / 2.0).powi(2)
+                    };
+                    distance(a).total_cmp(&distance(b))
+                });
+                let ids: Vec<_> = prioritized.iter().map(|p| p.id).collect();
+                // The shared production worker applies each source's pacing,
+                // freshness, retry delays, and OpenTopoMap provider cooldown.
+                let changed = self.xyz.update_basemap(source, &ids);
+                ui.set_tile_total(placements.len() as i32);
+                ui.set_tile_pending(self.xyz.pending() as i32);
+                ui.set_tile_failed(self.xyz.failed() as i32);
+                ui.set_online_paused(self.xyz.cooling_down());
+                if self.xyz_view != Some((source, c, v)) || changed {
+                    self.xyz_view = Some((source, c, v));
                     // The shared placement snaps adjoining edges in physical
                     // pixels relative to the viewport. A fractional absolute
                     // viewport origin or renderer edge antialiasing can still
@@ -3087,23 +3328,20 @@ impl Mobile {
                     // right and bottom; keep the camera/overlay projection
                     // and the IMG/OZF2 raster paths unchanged.
                     let overlap = (1.0 / v.dpi) as f32;
-                    self.rows.set_vec(
-                        placements
-                            .into_iter()
-                            .filter_map(|p| {
-                                self.xyz.image(p.id).map(|picture| TileView {
-                                    left: p.x,
-                                    top: p.y,
-                                    tile_width: p.w + overlap,
-                                    tile_height: p.h + overlap,
-                                    picture,
-                                })
-                            })
-                            .collect::<Vec<TileView>>(),
-                    );
+                    let rows = placements.into_iter().filter_map(|p| {
+                        self.xyz.image(p.id).map(|picture| TileView {
+                            left: p.x,
+                            top: p.y,
+                            tile_width: p.w + overlap,
+                            tile_height: p.h + overlap,
+                            picture,
+                        })
+                    }).collect::<Vec<TileView>>();
+                    ui.set_tile_ready(rows.len() as i32);
+                    self.rows.set_vec(rows);
                 }
             }
-            Layer::Xyz => {}
+            Layer::Xyz | Layer::Osm | Layer::OpenTopoMap | Layer::Sentinel2 => {}
         }
         if let Some(kit) = self.kit.as_mut() {
             let local = match self.active {
@@ -3112,6 +3350,29 @@ impl Mobile {
             };
             kit.update_overlays(ui, v, c, local);
         }
+        // UTM is independent of the kit and the reference grid. Apply the
+        // desktop automatic color policy to every active basemap.
+        let local_name = match self.active {
+            Layer::Kit(i) => self.kit.as_ref()
+                .and_then(|kit| kit.cache.as_ref()?.grid_name(i as i32)),
+            _ => None,
+        };
+        let utm_color = foxy_services::grid_style::effective_grid_color(
+            false, [255, 0, 0], self.active.basemap_source(), local_name,
+        );
+        self.utm.update(ui, v, c, false, utm_color, Some((176.0, 82.0)));
+        let satellite = foxy_services::grid_style::is_satellite_basemap(self.active.basemap_source(), local_name);
+        // Changing to a drawing/editing tool or a dialog must not leave the
+        // details scheduler parked on an invisible selected place.
+        if ui.get_wm_selected() && (ui.get_search_open() || ui.get_img_busy() || ui.get_active_tool() != 0 || ui.get_settings_open()
+            || ui.get_drop_open() || ui.get_sync_open() || ui.get_prop_open()
+            || ui.get_point_dialog() != 0 || ui.get_upload_open()) {
+            self.wikimapia.close(ui);
+        }
+        self.wikimapia.update_for(ui, v, c, false, None, ui.get_wm_map_moving(),
+            satellite, || document::wikimapia_key(app));
+        self.search.tick(ui, &self.geodata, self.kit.as_ref().and_then(Kit::source_grid), c, v);
+        self.dem.update(ui, v, c, false);
         self.geodata.update(ui, v, c);
         self.drawing.update(ui, v, c);
         if let Some(editor)=self.geometry_editor.as_mut(){editor.update(ui,v,c);}
@@ -3125,10 +3386,14 @@ impl Mobile {
                 ui.set_review_marker_visible(x >= 0.0 && x <= v.w && y >= 0.0 && y <= v.h);
             } else { ui.set_review_marker_visible(false); }
         } else { ui.set_review_marker_visible(false); }
+        // Visibility buttons need not move the camera or edit geodata.
+        // Save changed display preferences on the next idle tick, while
+        // ordinary camera-only autosave retains its existing throttle.
         if self.restore.is_none()
             && !ui.get_img_busy()
-            && self.last_save.elapsed() >= Duration::from_millis(750)
-            && (self.dirty || self.last_saved != Some(c))
+            && (self.session.display != self.display_state(ui)
+                || (self.last_save.elapsed() >= Duration::from_millis(750)
+                    && (self.dirty || self.last_saved != Some(c))))
         {
             self.save(ui, app);
         }
@@ -3137,7 +3402,8 @@ impl Mobile {
     pub fn shutdown(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp) {
         self.foxysync.shutdown();
         self.foxydrop.shutdown();
-        if self.restore.is_none() && (self.dirty || self.last_saved != Some(self.camera.get())) {
+        if self.restore.is_none() && (self.dirty || self.last_saved != Some(self.camera.get())
+            || self.session.display != self.display_state(ui)) {
             self.save(ui, app);
         }
     }

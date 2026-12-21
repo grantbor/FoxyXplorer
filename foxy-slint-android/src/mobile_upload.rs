@@ -3,7 +3,7 @@
 use crate::{document::FtpStorage, geodata::Dataset, mobile_export::ObjectId};
 use foxy_core::domain::{Track, Waypoint};
 use foxy_services::{calendar, ftp, geodata, kit_download};
-use std::{collections::HashSet, fs, io::Read, path::{Path, PathBuf}};
+use std::{collections::HashSet, fs, io::Read, path::Path};
 
 const MAX_FILES: usize = 10_000;
 const GRID_LIMIT: u64 = 32 * 1024 * 1024;

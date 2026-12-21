@@ -3,11 +3,11 @@
 //! Windowed HTTP Range access to Copernicus COG blocks, with a bounded
 //! whole-file fallback for uncommon TIFF layouts. The separate cache stores
 //! original compressed DEM blocks (or legacy complete GeoTIFFs), not colours.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 // Copernicus COGs use floating-point TIFF predictor 3 (not decoded by the
@@ -36,7 +36,8 @@ const STALE_PART_AGE: Duration = Duration::from_secs(24 * 3600);
 const CACHE_DEBOUNCE: Duration = Duration::from_millis(300);
 const NETWORK_DEBOUNCE: Duration = Duration::from_secs(1);
 static PART_ID: AtomicU64 = AtomicU64::new(0);
-static INITIAL_CACHE_PRUNE: AtomicBool = AtomicBool::new(false);
+static INITIAL_CACHE_PRUNE: std::sync::LazyLock<Mutex<HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 
 // Equal points on a continuous palette; the ruler uses exactly this function.
 const PALETTE: [[u8; 3]; 7] = [
@@ -381,11 +382,11 @@ fn prune_disk_cache(dir: &std::path::Path) {
 }
 
 // Run maintenance also for a session using only existing cached data. It is
-// asynchronous and once per process, so the 300 ms cache render is not held
+// asynchronous and once per cache directory, so the 300 ms cache render is not held
 // up by a full-directory scan. New writes continue to prune after commit.
-fn start_initial_cache_prune() {
-    if !INITIAL_CACHE_PRUNE.swap(true, Ordering::Relaxed) {
-        let dir = cache_dir();
+fn start_initial_cache_prune(dir: &Path) {
+    if INITIAL_CACHE_PRUNE.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_owned()) {
+        let dir = dir.to_owned();
         let _ = tokio::spawn(async move {
             let _ = tokio::task::spawn_blocking(move || prune_disk_cache(&dir)).await;
         });
@@ -744,23 +745,22 @@ async fn read_full_cached_tile(path: &std::path::Path) -> Result<Option<Tile>, S
     }
 }
 
-async fn decode_full_fallback(client: &reqwest::Client, lat: i32, lon: i32,
+async fn decode_full_fallback(dir: &Path, client: &reqwest::Client, lat: i32, lon: i32,
     cancel: &watch::Receiver<bool>)
     -> Result<Tile, String>
 {
-    let path = cache_dir().join(format!("{}.tif", tile_name(lat, lon)));
+    let path = dir.join(format!("{}.tif", tile_name(lat, lon)));
     let bytes = cancellable_http(cancel, download_full_tile(client, lat, lon)).await?;
     check_cancelled(cancel)?;
     decode_and_cache_full(&path, bytes).await
 }
 
-async fn get_window_tile(client: Option<&reqwest::Client>, lat: i32, lon: i32, view: View,
+async fn get_window_tile(dir: &Path, client: Option<&reqwest::Client>, lat: i32, lon: i32, view: View,
     cancel: &watch::Receiver<bool>)
     -> Result<Option<Tile>, String>
 {
     check_cancelled(cancel)?;
     let name = tile_name(lat, lon);
-    let dir = cache_dir();
     let full_path = dir.join(format!("{name}.tif"));
     // Pre-existing pilot cache remains valid, offline, and requires no migration.
     if let Some(tile) = read_full_cached_tile(&full_path).await? {
@@ -783,11 +783,11 @@ async fn get_window_tile(client: Option<&reqwest::Client>, lat: i32, lon: i32, v
         None => {
             let Some(client) = client else { return Ok(None); };
             let Some(header) = cancellable_http(cancel, get_range(client, &name, 0, COG_HEADER_BYTES)).await? else {
-                return decode_full_fallback(client, lat, lon, cancel).await.map(Some);
+                return decode_full_fallback(dir, client, lat, lon, cancel).await.map(Some);
             };
             let Some(index) = parse_cog_index(&header) else {
                 // BigTIFF, non-tiled or another compression: bounded pilot.
-                return decode_full_fallback(client, lat, lon, cancel).await.map(Some);
+                return decode_full_fallback(dir, client, lat, lon, cancel).await.map(Some);
             };
             store_cache(&header_path, &header).await;
             index
@@ -827,7 +827,7 @@ async fn get_window_tile(client: Option<&reqwest::Client>, lat: i32, lon: i32, v
             },
         ).await? else {
             return match client {
-                Some(client) => decode_full_fallback(client, lat, lon, cancel).await.map(Some),
+                Some(client) => decode_full_fallback(dir, client, lat, lon, cancel).await.map(Some),
                 None => Ok(None),
             };
         };
@@ -942,16 +942,16 @@ fn render_tiles(view: View, tiles: HashMap<(i32, i32), Tile>) -> Result<Rendered
     Ok(Rendered { view, width, height, rgba, samples: sampled.into(), lower, upper })
 }
 
-async fn load_and_render_mode(view: View, client: Option<&reqwest::Client>,
+async fn load_and_render_mode(dir: &Path, view: View, client: Option<&reqwest::Client>,
     cancel: &watch::Receiver<bool>)
     -> Result<Option<Arc<Rendered>>, String>
 {
     check_cancelled(cancel)?;
     let needed = required_tiles(view)?;
-    start_initial_cache_prune();
+    start_initial_cache_prune(dir);
     let mut tiles = HashMap::with_capacity(needed.len());
     for (lat, lon) in needed {
-        let Some(tile) = get_window_tile(client, lat, lon, view, cancel).await? else {
+        let Some(tile) = get_window_tile(dir, client, lat, lon, view, cancel).await? else {
             return Ok(None);
         };
         tiles.insert((lat, lon), tile);
@@ -965,11 +965,20 @@ async fn load_and_render_mode(view: View, client: Option<&reqwest::Client>,
 // Cache-only means cache-only: this function cannot issue any HTTP request.
 // A miss is reported to State, which waits for the original 1 s deadline.
 pub async fn load_and_render_cached(view: View, cancel: watch::Receiver<bool>) -> Result<Option<Arc<Rendered>>, String> {
-    load_and_render_mode(view, None, &cancel).await
+    load_and_render_cached_in(&cache_dir(), view, cancel).await
 }
 
 pub async fn load_and_render(view: View, client: reqwest::Client, cancel: watch::Receiver<bool>) -> Result<Arc<Rendered>, String> {
-    load_and_render_mode(view, Some(&client), &cancel).await?
+    load_and_render_in(&cache_dir(), view, client, cancel).await
+}
+
+// Explicit private cache roots for sandboxed clients; desktop keeps its default path.
+pub async fn load_and_render_cached_in(dir: &Path, view: View, cancel: watch::Receiver<bool>) -> Result<Option<Arc<Rendered>>, String> {
+    load_and_render_mode(dir, view, None, &cancel).await
+}
+
+pub async fn load_and_render_in(dir: &Path, view: View, client: reqwest::Client, cancel: watch::Receiver<bool>) -> Result<Arc<Rendered>, String> {
+    load_and_render_mode(dir, view, Some(&client), &cancel).await?
         .ok_or_else(|| "Copernicus DEM: unexpected online cache miss".into())
 }
 
