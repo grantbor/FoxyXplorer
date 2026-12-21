@@ -418,6 +418,58 @@ impl FtpStorage {
     }
 }
 
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct WptDestination {
+    pub directory: String,
+    pub parent_id: String,
+    pub name: String,
+    pub file_id: String,
+}
+
+impl WptDestination {
+    pub fn relative(&self) -> String {
+        if self.directory.is_empty() { self.name.clone() }
+        else { format!("{}/{}", self.directory, self.name) }
+    }
+}
+
+impl FtpStorage {
+    pub fn begin_wpt_choice(&self, stage: &std::path::Path, mode: &str, daily: &str) -> Result<(), String> {
+        let source = &self.source;
+        let result = self.bridge.call("beginWptChoice", &[
+            &source.root, &source.document.uri, &source.document.name,
+            stage.to_str().ok_or("Некорректная подготовка WPT")?, mode, daily,
+        ])?;
+        if result.is_empty() { Ok(()) } else { Err(result) }
+    }
+
+    pub fn publish_wpt(&self, stage: &std::path::Path, destination: &WptDestination,
+        changed: bool) -> Result<String, String> {
+        let source = &self.source;
+        let target = serde_json::to_string(destination).map_err(|e| e.to_string())?;
+        let result = self.bridge.call("publishWpt", &[
+            &source.root, &source.document.uri, &source.document.name,
+            stage.to_str().ok_or("Некорректная подготовка WPT")?, &target,
+            if changed { "write" } else { "verify" },
+        ])?;
+        if let Some(warning) = result.strip_prefix("ok:") { Ok(warning.to_owned()) }
+        else { Err(result.strip_prefix("error:").unwrap_or(&result).to_owned()) }
+    }
+}
+
+pub enum WptSelection { Pending, Cancelled, Destination(WptDestination) }
+
+pub fn poll_wpt_choice(app: &AndroidApp) -> Result<WptSelection, String> {
+    let status = ActivityBridge::new(app).map_err(|e| e.to_string())?.call("pollWptChoice", &[])?;
+    match status.as_str() {
+        "pending" => Ok(WptSelection::Pending),
+        "cancelled" => Ok(WptSelection::Cancelled),
+        _ if status.starts_with("error:") => Err(status[6..].to_owned()),
+        _ => serde_json::from_str(&status).map(WptSelection::Destination)
+            .map_err(|_| "Некорректный выбор WPT".into()),
+    }
+}
+
 /// Native delivery receives only a completed private export file.
 pub fn begin_export(app: &AndroidApp, path: &std::path::Path, save: bool,
     source: Option<&crate::session::KitSource>) -> Result<(), String> {

@@ -9,12 +9,12 @@ use std::{path::{Path, PathBuf}, time::{Duration, SystemTime}};
 pub enum ObjectId { Track(u64), Waypoint(u64) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format { Plt, Wpt, Gpx, Ms, Kml, Fit }
+pub enum Format { Plt, Wpt, Append, Gpx, Ms, Kml, Fit }
 
 impl Format {
-    pub const ALL: [Self; 6] = [Self::Plt, Self::Wpt, Self::Gpx, Self::Ms, Self::Kml, Self::Fit];
+    pub const ALL: [Self; 7] = [Self::Plt, Self::Wpt, Self::Append, Self::Gpx, Self::Ms, Self::Kml, Self::Fit];
     pub fn extension(self) -> &'static str {
-        match self { Self::Plt => "plt", Self::Wpt => "wpt", Self::Gpx => "gpx",
+        match self { Self::Plt => "plt", Self::Wpt => "wpt", Self::Append => "wpt+", Self::Gpx => "gpx",
             Self::Ms => "ms", Self::Kml => "kml", Self::Fit => "fit" }
     }
     pub fn parse(ext: &str) -> Option<Self> {
@@ -24,7 +24,7 @@ impl Format {
         if tracks == 0 && points == 0 { return false; }
         match self {
             Self::Plt => tracks == 1 && points == 0,
-            Self::Wpt => tracks == 0 && points > 0,
+            Self::Wpt | Self::Append => tracks == 0 && points > 0,
             Self::Fit => tracks <= 1,
             _ => true,
         }
@@ -76,7 +76,29 @@ impl Plan {
         format!("{}.{}", name, self.format.extension())
     }
 
+    pub fn write_append(self, root: &Path, storage: crate::document::FtpStorage,
+        target: crate::mobile_wpt::Target, share: bool) -> Result<AppendOutcome, String> {
+        if self.format != Format::Append || !self.tracks.is_empty() {
+            return Err("WPT+ доступен только для точек".into());
+        }
+        let refs: Vec<_> = self.points.iter().collect();
+        let encoded = target.encode(&refs)?;
+        // Prepare the granted read-only copy first; if that fails the original
+        // is not changed. The completed public file is identical to this copy.
+        let delivery = if share {
+            std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+            cleanup(root);
+            let dir = tempfile::Builder::new().prefix("export-").tempdir_in(root).map_err(|e| e.to_string())?;
+            let path = encoded.copy_to(dir.path(), target.name())?;
+            Some((dir, path))
+        } else { None };
+        let message = target.publish(&storage, &encoded)?;
+        let path = delivery.map(|(dir, path)| { let _ = dir.keep(); path });
+        Ok(AppendOutcome { message, path })
+    }
+
     pub fn write(self, root: &Path) -> Result<PathBuf, String> {
+        if self.format == Format::Append { return Err("Выберите существующий WPT".into()); }
         std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
         cleanup(root);
         let dir = tempfile::Builder::new().prefix("export-").tempdir_in(root).map_err(|e| e.to_string())?;
@@ -89,6 +111,11 @@ impl Plan {
         let _ = dir.keep();
         Ok(path)
     }
+}
+
+pub struct AppendOutcome {
+    pub message: String,
+    pub path: Option<PathBuf>,
 }
 
 fn cleanup(root: &Path) {

@@ -218,6 +218,13 @@ impl Dataset {
         Ok(snapshot)
     }
 
+    pub(crate) fn protected_wpt_destination(&self, relative: &str) -> bool {
+        let same = |name: &str| name.to_lowercase() == relative.to_lowercase();
+        self.files.iter().any(|f| f.sync_stamp.is_some() && same(&f.name)) ||
+            self.dismissed.tracks.keys().chain(self.dismissed.waypoints.keys())
+                .any(|path| path.to_str().is_some_and(|name| same(name)))
+    }
+
     pub(crate) fn has_managed_objects(&self, ids: &[ObjectId]) -> bool {
         let ids: HashSet<_> = ids.iter().copied().collect();
         self.files.iter().filter(|f| f.sync_stamp.is_some()).any(|f|

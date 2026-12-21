@@ -42,6 +42,7 @@ mod img_view;
 mod kit;
 mod mobile;
 mod mobile_export;
+mod mobile_wpt;
 mod mobile_upload;
 mod mobile_foxydrop;
 mod mobile_foxysync;
@@ -720,7 +721,7 @@ slint::slint! {
     }
 
     export component AndroidWindow inherits Window {
-        title: "FoxyXplorer - Android A5.34";
+        title: "FoxyXplorer - Android A6.1";
         background: MobileTheme.surface;
         in property <bool> dark-mode: true;
         in-out property <int> theme-mode;
@@ -1029,7 +1030,7 @@ slint::slint! {
         callback list-row(bool,string,bool);
         callback list-gesture(bool,string,bool,float,float);
         callback open-upload();
-        callback prepare-upload(string, string);
+        callback prepare-upload(string, bool);
         callback send-upload();
         callback cancel-upload();
         callback close-upload();
@@ -2849,12 +2850,14 @@ slint::slint! {
                                         LineEdit { text <=> root.upload-folder; min-height: 40px;
                                             accessible-label: "Папка на FTP-сервере"; }
                                         if root.upload-has-points : Text {
-                                            text: "Имя файла точек (WPT)"; color: MobileTheme.label; font-size: 14px;
+                                            text: "WPT: " + root.upload-wpt; color: MobileTheme.label; font-size: 14px;
+                                            wrap: word-wrap;
                                         }
-                                        if root.upload-has-points : LineEdit {
-                                            text <=> root.upload-wpt; min-height: 40px; accessible-label: "Имя WPT";
+                                        if root.upload-has-points : Text {
+                                            text: "WPT — новый файл с сегодняшней датой. WPT+ — дополнить существующий WPT.";
+                                            color: MobileTheme.label; font-size: 14px; wrap: word-wrap;
                                         }
-                                        Text { text: "Подготовленные файлы сохраняются в 10-Tracks. При совпадении локальных имён добавляется суффикс, исходные файлы не перезаписываются.";
+                                        Text { text: "Файлы сохраняются в 10-Tracks. Совпадающие имена PLT получают суффикс. WPT перезаписывается только после подтверждения или выбора WPT+.";
                                             color: MobileTheme.label; wrap: word-wrap; font-size: 13px; }
                                     }
                                     if root.upload-phase == 4 : Text { text: root.upload-status;
@@ -2866,13 +2869,17 @@ slint::slint! {
                                 }
                             }
                             if root.upload-phase == 2 || (root.upload-phase == 4 && root.upload-remaining) : Text {
-                                text: "FTP не шифруется. Одноимённые PLT/WPT на сервере могут быть заменены; существующая сетка GPX не заменяется.";
+                                text: "FTP не шифруется. Перед отправкой PLT/WPT одноимённый файл на сервере удаляется. Существующая сетка GPX не заменяется.";
                                 color: MobileTheme.warning; wrap: word-wrap; font-size: 13px;
                             }
                             if root.upload-phase == 0 : HorizontalLayout {
                                 spacing: 6px;
-                                Button { text: "Подготовить"; min-height: 42px;
-                                    clicked => { root.prepare-upload(root.upload-folder, root.upload-wpt); } }
+                                if !root.upload-has-points : Button { text: "Подготовить"; min-height: 42px;
+                                    clicked => { root.prepare-upload(root.upload-folder, false); } }
+                                if root.upload-has-points : Button { text: "WPT"; min-height: 42px;
+                                    clicked => { root.prepare-upload(root.upload-folder, false); } }
+                                if root.upload-has-points : Button { text: "WPT+"; min-height: 42px;
+                                    clicked => { root.prepare-upload(root.upload-folder, true); } }
                                 Button { text: "Отмена"; min-height: 42px; clicked => { root.close-upload(); } }
                             }
                             if root.upload-phase == 1 : Text {
@@ -3237,7 +3244,7 @@ fn android_main(app: slint::android::AndroidApp) {
     let a = action.clone();
     ui.on_open_upload(move || a.borrow_mut().push_back(Action::OpenUpload));
     let a = action.clone();
-    ui.on_prepare_upload(move |folder, wpt| a.borrow_mut().push_back(Action::PrepareUpload(folder.to_string(), wpt.to_string())));
+    ui.on_prepare_upload(move |folder, append| a.borrow_mut().push_back(Action::PrepareUpload(folder.to_string(), append)));
     let a = action.clone();
     ui.on_send_upload(move || a.borrow_mut().push_back(Action::SendUpload));
     let a = action.clone();

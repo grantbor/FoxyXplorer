@@ -80,7 +80,7 @@ pub enum Action {
     List(ListAction),
     Export(String, bool),
     OpenUpload,
-    PrepareUpload(String, String),
+    PrepareUpload(String, bool),
     SendUpload,
     CancelUpload,
     CloseUpload,
@@ -223,6 +223,11 @@ struct NamedContext {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GeoCommit { Ordinary, Drawing, GeometryEdit }
 
+enum WptPurpose {
+    Export { plan: crate::mobile_export::Plan, save: bool },
+    Upload { folder: String },
+}
+
 enum Work {
     Idle,
     Restore,
@@ -240,6 +245,15 @@ enum Work {
         result: Receiver<Result<PathBuf, String>>,
     },
     ExportAndroid { next: Instant, property: bool },
+    WptPick {
+        next: Instant,
+        stage: tempfile::TempDir,
+        source: KitSource,
+        append: bool,
+        purpose: WptPurpose,
+    },
+    AppendExport { result: Receiver<Result<crate::mobile_export::AppendOutcome, String>> },
+    AppendShare { next: Instant, message: String },
     UploadPrepare { result: Receiver<Result<UploadBatch, String>> },
     UploadTransfer { job: ftp::Job, next: Instant },
     SaveNamed {
@@ -313,6 +327,7 @@ pub struct Mobile {
     named_root: PathBuf,
     export_root: PathBuf,
     upload_root: PathBuf,
+    wpt_root: PathBuf,
     upload_draft: Option<UploadDraft>,
     upload_batch: Option<UploadBatch>,
     geodata: GeoLayer,
@@ -398,6 +413,9 @@ impl Mobile {
             let _ = std::fs::remove_dir_all(&ftp_stage);
         }
         let upload_root = files.join("mobile-upload");
+        let wpt_root = files.join("mobile-wpt");
+        // Only abandoned private WPT snapshots are removed on startup.
+        if wpt_root.is_dir() { let _ = std::fs::remove_dir_all(&wpt_root); }
         // Only private staging; public 10-Tracks copies are never removed.
         if upload_root.is_dir() { let _ = std::fs::remove_dir_all(&upload_root); }
         let geo_root = files.join("mobile-geodata-imports");
@@ -429,6 +447,7 @@ impl Mobile {
             named_root,
             export_root: files.join("mobile-exports"),
             upload_root,
+            wpt_root,
             upload_draft: None,
             upload_batch: None,
             geodata,
@@ -1724,6 +1743,80 @@ impl Mobile {
         }
     }
 
+    fn start_wpt_pick(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp,
+        source: KitSource, append: bool, purpose: WptPurpose) -> Result<(), String> {
+        std::fs::create_dir_all(&self.wpt_root).map_err(|e| e.to_string())?;
+        let stage = tempfile::Builder::new().prefix("wpt-").tempdir_in(&self.wpt_root)
+            .map_err(|e| e.to_string())?;
+        let storage = document::FtpStorage::new(app, source.clone())?;
+        let mode = match &purpose {
+            WptPurpose::Export { .. } => "append",
+            WptPurpose::Upload { .. } if append => "ftp",
+            WptPurpose::Upload { .. } => "new",
+        };
+        storage.begin_wpt_choice(stage.path(), mode, &UploadDraft::default_wpt())?;
+        ui.set_img_busy(true);
+        if matches!(&purpose, WptPurpose::Upload { .. }) {
+            ui.set_upload_error("".into());
+            ui.set_upload_status("Выбор файла WPT…".into());
+            ui.set_upload_phase(1);
+        } else {
+            ui.set_operation_status("".into());
+        }
+        self.work = Work::WptPick { next: Instant::now(), stage, source, append, purpose };
+        Ok(())
+    }
+
+    fn wpt_pick_finished(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp,
+        source: KitSource, stage: tempfile::TempDir, append: bool, purpose: WptPurpose,
+        destination: document::WptDestination) {
+        let target = crate::mobile_wpt::Target::new(stage, destination, append);
+        let target = target.and_then(|target| {
+            if self.current_ftp_source().as_ref() != Some(&source) {
+                return Err("Исходный комплект изменился; повторите выбор".into());
+            }
+            if self.geodata.data().protected_wpt_destination(&target.relative()) {
+                return Err("Это принятый файл FoxySync. Выберите другой WPT.".into());
+            }
+            Ok(target)
+        });
+        match (target, purpose) {
+            (Err(error), purpose) => self.wpt_pick_failed(ui, &purpose, Some(error)),
+            (Ok(target), WptPurpose::Export { plan, save }) => {
+                let storage = match document::FtpStorage::new(app, source) {
+                    Ok(storage) => storage,
+                    Err(error) => { self.export_message(ui, false, error); return; }
+                };
+                let root = self.export_root.clone();
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new().name("mobile-wpt-append".into()).spawn(move || {
+                    let _ = tx.send(plan.write_append(&root, storage, target, !save));
+                }) {
+                    Ok(_) => {
+                        ui.set_operation_status("Дополнение WPT…".into());
+                        self.work = Work::AppendExport { result: rx };
+                    }
+                    Err(e) => self.export_message(ui, false, e.to_string()),
+                }
+            }
+            (Ok(target), WptPurpose::Upload { folder }) => {
+                self.start_upload_prepare(ui, app, folder, Some(target));
+            }
+        }
+    }
+
+    fn wpt_pick_failed(&self, ui: &AndroidWindow, purpose: &WptPurpose, error: Option<String>) {
+        ui.set_img_busy(false);
+        match purpose {
+            WptPurpose::Export { .. } => self.export_message(ui, false, error.unwrap_or_default()),
+            WptPurpose::Upload { .. } => {
+                ui.set_upload_phase(0);
+                ui.set_upload_status("".into());
+                ui.set_upload_error(error.unwrap_or_default().into());
+            }
+        }
+    }
+
     fn open_upload(&mut self, ui: &AndroidWindow) {
         if ui.get_object_menu() != 1 || self.foxysync.locked() || self.foxysync.active() { return; }
         let Some(source) = self.current_ftp_source() else {
@@ -1751,17 +1844,40 @@ impl Mobile {
     }
 
     fn prepare_upload(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp,
-        folder: String, wpt: String) {
+        folder: String, append: bool) {
         if !ui.get_upload_open() || ui.get_upload_phase() != 0 { return; }
         if self.foxysync.active() || self.foxysync.locked() {
             ui.set_upload_error("Остановите FoxySync перед отправкой на FTP.".into()); return;
         }
+        let folder = match ftp::validate_folder(&folder, ftp_translation) {
+            Ok(folder) => folder.to_owned(),
+            Err(e) => { ui.set_upload_error(e.into()); return; }
+        };
+        let (Some(draft), Some(source)) = (self.upload_draft.as_ref(), self.current_ftp_source()) else {
+            ui.set_upload_error("Комплект недоступен".into()); return;
+        };
+        if draft.has_points() {
+            ui.set_upload_wpt(UploadDraft::default_wpt().into());
+            if let Err(e) = self.start_wpt_pick(ui, app, source, append, WptPurpose::Upload { folder }) {
+                ui.set_upload_error(e.into());
+            }
+        } else { self.start_upload_prepare(ui, app, folder, None); }
+    }
+
+    fn start_upload_prepare(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp,
+        folder: String, target: Option<crate::mobile_wpt::Target>) {
+        if self.foxysync.active() || self.foxysync.locked() {
+            ui.set_img_busy(false); ui.set_upload_phase(0);
+            ui.set_upload_error("Остановите FoxySync перед отправкой на FTP.".into()); return;
+        }
         let (Some(draft), Some(source), Some(kit), Some(relative)) = (
             self.upload_draft.clone(), self.current_ftp_source(), self.kit.as_ref(), self.session.kit.as_ref()
-        ) else { ui.set_upload_error("Комплект недоступен".into()); return; };
+        ) else {
+            ui.set_img_busy(false); ui.set_upload_phase(0); ui.set_upload_error("Комплект недоступен".into()); return;
+        };
         let storage = match document::FtpStorage::new(app, source) {
             Ok(storage) => storage,
-            Err(e) => { ui.set_upload_error(e.into()); return; }
+            Err(e) => { ui.set_img_busy(false); ui.set_upload_phase(0); ui.set_upload_error(e.into()); return; }
         };
         let path = self.root.join(relative);
         let root = self.upload_root.clone();
@@ -1770,7 +1886,7 @@ impl Mobile {
         let (tx, rx) = mpsc::channel();
         match thread::Builder::new().name("mobile-ftp-prepare".into()).spawn(move || {
             let result = draft.prepare(storage, &root, &path, grid.as_ref(), grid_source.as_deref(),
-                &folder, &wpt, ftp_translation);
+                &folder, target, ftp_translation);
             let _ = tx.send(result);
         }) {
             Ok(_) => {
@@ -1780,7 +1896,11 @@ impl Mobile {
                 ui.set_img_busy(true);
                 self.work = Work::UploadPrepare { result: rx };
             }
-            Err(e) => ui.set_upload_error(e.to_string().into()),
+            Err(e) => {
+                ui.set_img_busy(false);
+                ui.set_upload_phase(0);
+                ui.set_upload_error(e.to_string().into());
+            }
         }
     }
 
@@ -2409,7 +2529,7 @@ impl Mobile {
                 }
             }
             Action::OpenUpload => self.open_upload(ui),
-            Action::PrepareUpload(folder, wpt) => self.prepare_upload(ui, app, folder, wpt),
+            Action::PrepareUpload(folder, append) => self.prepare_upload(ui, app, folder, append),
             Action::SendUpload => self.send_upload(ui),
             Action::CancelUpload => {},
             Action::CloseUpload => self.close_upload(ui),
@@ -2424,7 +2544,14 @@ impl Mobile {
                     Ok(plan) => plan,
                     Err(e) => { ui.set_operation_status(e.into()); return; }
                 };
-                self.start_export_plan(ui,plan,save,false);
+                if format == crate::mobile_export::Format::Append {
+                    let Some(source) = self.current_ftp_source() else {
+                        Self::show_error(ui, "Откройте комплект из рабочей папки".into()); return;
+                    };
+                    if let Err(e) = self.start_wpt_pick(ui, app, source, true, WptPurpose::Export { plan, save }) {
+                        self.export_message(ui, false, e);
+                    }
+                } else { self.start_export_plan(ui,plan,save,false); }
             }
             Action::SearchNavigate(revision, row, member, fit) => {
                 let Some(v) = crate::current_viewport(ui) else { return; };
@@ -2536,6 +2663,59 @@ impl Mobile {
                     self.save(ui,app);
                 }
             },
+            Work::WptPick { next, stage, source, append, purpose } => {
+                if now < next {
+                    self.work = Work::WptPick { next, stage, source, append, purpose };
+                } else {
+                    match document::poll_wpt_choice(app) {
+                        Ok(document::WptSelection::Pending) => {
+                            self.work = Work::WptPick { next: now + Duration::from_millis(100), stage, source, append, purpose };
+                        }
+                        Ok(document::WptSelection::Destination(destination)) => {
+                            self.wpt_pick_finished(ui, app, source, stage, append, purpose, destination);
+                        }
+                        Ok(document::WptSelection::Cancelled) => self.wpt_pick_failed(ui, &purpose, None),
+                        Err(error) => self.wpt_pick_failed(ui, &purpose, Some(error)),
+                    }
+                }
+            }
+            Work::AppendExport { result } => match result.try_recv() {
+                Err(TryRecvError::Empty) => self.work = Work::AppendExport { result },
+                Err(TryRecvError::Disconnected) => self.export_message(ui, false, "Подготовка WPT прервана".into()),
+                Ok(Err(e)) => self.export_message(ui, false, e),
+                Ok(Ok(outcome)) => {
+                    if let Some(path) = outcome.path {
+                        match document::begin_export(app, &path, false, None) {
+                            Ok(()) => self.work = Work::AppendShare { next: now, message: outcome.message },
+                            Err(error) => self.export_message(ui, false, format!("{} · Не удалось поделиться: {error}", outcome.message)),
+                        }
+                    } else {
+                        ui.set_img_busy(false);
+                        ui.set_operation_status(outcome.message.into());
+                    }
+                }
+            },
+            Work::AppendShare { next, message } => {
+                if now < next { self.work = Work::AppendShare { next, message }; }
+                else {
+                    match document::poll_export(app) {
+                        Ok(status) if status == "pending" => {
+                            self.work = Work::AppendShare { next: now + Duration::from_millis(100), message };
+                        }
+                        Ok(status) if status == "shared" || status == "cancelled" => {
+                            ui.set_img_busy(false);
+                            ui.set_operation_status(message.into());
+                        }
+                        result => {
+                            let error = match result {
+                                Ok(s) => s.strip_prefix("error:").unwrap_or(&s).to_owned(),
+                                Err(e) => e,
+                            };
+                            self.export_message(ui, false, format!("{message} · Не удалось поделиться: {error}"));
+                        }
+                    }
+                }
+            }
             Work::UploadPrepare { result } => match result.try_recv() {
                 Err(TryRecvError::Empty) => self.work = Work::UploadPrepare { result },
                 outcome => {

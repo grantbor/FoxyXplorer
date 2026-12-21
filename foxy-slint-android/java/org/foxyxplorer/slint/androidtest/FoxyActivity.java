@@ -1177,6 +1177,279 @@ public final class FoxyActivity extends NativeActivity {
         return new Entry(DocumentsContract.getDocumentId(created), "10-Tracks", true);
     }
 
+
+    // WPT+ uses a stable SAF destination and a private snapshot. Rust owns
+    // the merge policy. No original document is truncated or edited in place.
+    private static final long WPT_MAX = 64L * 1024 * 1024;
+    private volatile String wptChoiceStatus = "cancelled";
+
+    private File wptStage(String path) throws IOException {
+        File root = new File(getFilesDir(), "mobile-wpt").getCanonicalFile();
+        File dir = new File(path).getCanonicalFile();
+        if (!dir.isDirectory() || !root.equals(dir.getParentFile()) ||
+            !dir.getName().startsWith("wpt-"))
+            throw new IOException("Некорректная подготовка WPT");
+        return dir;
+    }
+
+    private static boolean wptFile(Entry e) {
+        return !e.directory && safeName(e.name) && !e.name.startsWith(".")
+            && e.name.toLowerCase(Locale.ROOT).endsWith(".wpt");
+    }
+
+    private Entry wptNamed(Uri tree, Entry parent, String name) throws IOException {
+        Entry found = null;
+        for (Entry e : children(tree, parent.id)) {
+            if (!e.name.equalsIgnoreCase(name)) continue;
+            if (found != null || !wptFile(e))
+                throw new IOException("Имя занято или неоднозначно: " + name);
+            found = e;
+        }
+        return found;
+    }
+
+    // Re-resolve the exact original path in the current kit at every step.
+    private Entry wptParent(Uri tree, Entry kit, String relative, boolean create) throws IOException {
+        Entry parent = currentTracks(tree, kit, create);
+        if (parent == null) throw new IOException("Папка 10-Tracks отсутствует");
+        if (relative.isEmpty()) return parent;
+        String[] parts = relative.split("/", -1);
+        if (parts.length > MAX_GEO_DEPTH) throw new IOException("Слишком глубокий путь WPT");
+        for (String part : parts) {
+            if (!safeName(part) || part.startsWith(".")) throw new IOException("Недопустимый путь WPT");
+            parent = syncChild(tree, parent, part, true, false);
+            if (parent == null) throw new IOException("Папка WPT изменилась");
+        }
+        return parent;
+    }
+
+    private void wptChoiceError(Exception e) {
+        wptChoiceStatus = "error:" + (e.getMessage() == null ? e.toString() : e.getMessage());
+    }
+
+    public String pollWptChoice() { return wptChoiceStatus; }
+
+    /** mode: new = today's name (confirm overwrite); ftp = append directly
+     * within 10-Tracks; append = also allow nested folders for Save/Share. */
+    public synchronized String beginWptChoice(String ref, String kitRef, String kitName,
+                                               String stage, String mode, String daily) {
+        if (destroyed) return "Приложение закрыто";
+        if ("pending".equals(wptChoiceStatus)) return "Выбор WPT уже выполняется";
+        if (!mode.equals("new") && !mode.equals("ftp") && !mode.equals("append"))
+            return "Неизвестный режим WPT";
+        wptChoiceStatus = "pending";
+        if (mode.equals("new")) {
+            new Thread(() -> {
+                try {
+                    if (!daily.matches("Waypoints_[0-9]{8}\\.wpt"))
+                        throw new IOException("Некорректное имя WPT");
+                    pickWptTarget(ref, kitRef, kitName, stage, "", daily, null, true);
+                } catch (IOException | RuntimeException e) { wptChoiceError(e); }
+            }, "foxy-wpt-new").start();
+        } else {
+            browseWpt(ref, kitRef, kitName, stage, "", mode.equals("append"));
+        }
+        return "";
+    }
+
+    private void browseWpt(String ref, String kitRef, String kitName, String stage,
+                           String relative, boolean nested) {
+        new Thread(() -> {
+            try {
+                Uri tree = workspace(ref);
+                Entry kit = currentKit(tree, kitRef, kitName);
+                Entry parent = wptParent(tree, kit, relative, false);
+                ArrayList<Entry> list = new ArrayList<>();
+                for (Entry e : children(tree, parent.id)) {
+                    if (wptFile(e) || (nested && e.directory && safeName(e.name) && !e.name.startsWith(".")))
+                        list.add(e);
+                }
+                list.sort(Comparator.comparing((Entry e) -> !e.directory)
+                    .thenComparing(e -> e.name.toLowerCase(Locale.ROOT)).thenComparing(e -> e.name));
+                ArrayList<String> labels = new ArrayList<>();
+                if (!relative.isEmpty()) labels.add("На уровень выше");
+                for (Entry e : list) labels.add(e.directory ? e.name + "/" : e.name);
+                runOnUiThread(() -> {
+                    if (destroyed || isFinishing()) { wptChoiceStatus = "cancelled"; return; }
+                    try {
+                        AlertDialog.Builder builder = themedDialog()
+                            .setTitle("WPT+ · 10-Tracks" + (relative.isEmpty() ? "" : "/" + relative))
+                            .setNegativeButton("Отмена", (d,w) -> wptChoiceStatus = "cancelled")
+                            .setOnCancelListener(d -> wptChoiceStatus = "cancelled");
+                        if (labels.isEmpty()) builder.setMessage("В этой папке нет файлов WPT");
+                        else builder.setItems(labels.toArray(new String[0]), (d,i) -> {
+                            if (!relative.isEmpty() && i == 0) {
+                                int slash = relative.lastIndexOf('/');
+                                browseWpt(ref, kitRef, kitName, stage,
+                                    slash < 0 ? "" : relative.substring(0, slash), nested);
+                                return;
+                            }
+                            Entry entry = list.get(i - (relative.isEmpty() ? 0 : 1));
+                            if (entry.directory) {
+                                browseWpt(ref, kitRef, kitName, stage,
+                                    relative.isEmpty() ? entry.name : relative + "/" + entry.name, nested);
+                            } else new Thread(() -> {
+                                try {
+                                    pickWptTarget(ref, kitRef, kitName, stage, relative, entry.name, entry.id, false);
+                                } catch (IOException | RuntimeException e) { wptChoiceError(e); }
+                            }, "foxy-wpt-select").start();
+                        });
+                        builder.show();
+                    } catch (RuntimeException e) { wptChoiceError(e); }
+                });
+            } catch (IOException | RuntimeException e) { wptChoiceError(e); }
+        }, "foxy-wpt-list").start();
+    }
+
+    private boolean sameWptDocument(Uri uri, File local) throws IOException {
+        if (!local.isFile()) return false;
+        try (InputStream a = getContentResolver().openInputStream(uri);
+             InputStream b = new FileInputStream(local)) {
+            return a != null && sameBytes(a, b, false);
+        }
+    }
+
+    private void snapshotWpt(Uri uri, File file) throws IOException {
+        if (!file.createNewFile()) throw new IOException("Повторная подготовка WPT");
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             FileOutputStream out = new FileOutputStream(file)) {
+            if (in == null) throw new IOException("Файл WPT недоступен");
+            byte[] buf = new byte[128 * 1024]; long length = 0; int n;
+            while ((n = in.read(buf)) != -1) {
+                if (destroyed || (length += n) > WPT_MAX)
+                    throw new IOException("WPT слишком большой или чтение прервано");
+                out.write(buf, 0, n);
+            }
+            out.getFD().sync();
+        }
+        if (!sameWptDocument(uri, file)) throw new IOException("Файл WPT изменился; выберите его заново");
+    }
+
+    private void pickWptTarget(String ref, String kitRef, String kitName, String stage,
+                               String relative, String name, String expectedId, boolean create)
+                               throws IOException {
+        final String receipt;
+        final boolean overwrite;
+        final String actualName;
+        synchronized (geoWriteLock) {
+            if (destroyed) throw new IOException("Приложение закрыто");
+            File dir = wptStage(stage);
+            Uri tree = workspace(ref);
+            Entry kit = currentKit(tree, kitRef, kitName);
+            Entry parent = wptParent(tree, kit, relative, create);
+            Entry old = wptNamed(tree, parent, name);
+            if (!create && (old == null || !old.id.equals(expectedId) || !old.name.equals(name)))
+                throw new IOException("Файл WPT изменился; выберите его заново");
+            actualName = old == null ? name : old.name;
+            overwrite = create && old != null;
+            if (old != null)
+                snapshotWpt(DocumentsContract.buildDocumentUriUsingTree(tree, old.id), new File(dir, "original.wpt"));
+            try {
+                org.json.JSONObject data = new org.json.JSONObject();
+                data.put("directory", relative);
+                data.put("parent_id", parent.id);
+                data.put("name", actualName);
+                data.put("file_id", old == null ? "" : old.id);
+                receipt = data.toString();
+            } catch (org.json.JSONException e) { throw new IOException(e); }
+        }
+        if (!overwrite) { wptChoiceStatus = receipt; return; }
+        runOnUiThread(() -> {
+            if (destroyed || isFinishing()) { wptChoiceStatus = "cancelled"; return; }
+            try {
+                themedDialog().setTitle("Перезаписать?")
+                    .setMessage("В 10-Tracks уже есть " + actualName + ". Его содержимое будет заменено выбранными точками.")
+                    .setPositiveButton("Перезаписать", (d,w) -> wptChoiceStatus = receipt)
+                    .setNegativeButton("Отмена", (d,w) -> wptChoiceStatus = "cancelled")
+                    .setOnCancelListener(d -> wptChoiceStatus = "cancelled").show();
+            } catch (RuntimeException e) { wptChoiceError(e); }
+        });
+    }
+
+    private Entry checkWptTarget(Uri tree, Entry parent, String name, String fileId,
+                                 File original) throws IOException {
+        Entry old = wptNamed(tree, parent, name);
+        if (fileId.isEmpty()) {
+            if (old != null) throw new IOException("Файл WPT уже появился; повторите выбор");
+        } else if (old == null || !old.id.equals(fileId) || !old.name.equals(name) ||
+                !sameWptDocument(DocumentsContract.buildDocumentUriUsingTree(tree, old.id), original)) {
+            throw new IOException("Исходный WPT изменился; повторите выбор");
+        }
+        return old;
+    }
+
+    /** Publish only after a complete merge. Keep a recoverable old WPT until
+     * the replacement has been renamed, located, and verified byte for byte.
+     * A no-op WPT+ just revalidates the original, preserving its exact bytes. */
+    public String publishWpt(String ref, String kitRef, String kitName, String stage,
+                             String target, String mode) {
+        synchronized (geoWriteLock) {
+            Uri temporary = null, backup = null;
+            String backupName = "", name = "";
+            boolean committed = false;
+            Uri tree = null;
+            Entry parent = null;
+            try {
+                if (destroyed) throw new IOException("Приложение закрыто");
+                File dir = wptStage(stage);
+                File original = new File(dir, "original.wpt"), merged = new File(dir, "merged.wpt");
+                if (!merged.isFile() || merged.length() > WPT_MAX)
+                    throw new IOException("Некорректный результат WPT");
+                org.json.JSONObject choice = new org.json.JSONObject(target);
+                String relative = choice.getString("directory");
+                name = choice.getString("name");
+                String id = choice.getString("file_id");
+                if (!wptFile(new Entry("", name, false))) throw new IOException("Недопустимое имя WPT");
+                tree = workspace(ref);
+                parent = wptParent(tree, currentKit(tree, kitRef, kitName), relative, false);
+                if (!parent.id.equals(choice.getString("parent_id"))) throw new IOException("Папка WPT изменилась");
+                Entry old = checkWptTarget(tree, parent, name, id, original);
+                if ("verify".equals(mode)) {
+                    if (old == null || !sameWptDocument(DocumentsContract.buildDocumentUriUsingTree(tree, old.id), merged))
+                        throw new IOException("Не удалось проверить исходный WPT");
+                    return "ok:";
+                }
+                if (!"write".equals(mode)) throw new IOException("Неизвестная операция WPT");
+                Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(tree, parent.id);
+                temporary = newDocument(parentUri, "application/octet-stream", "foxy-wpt-" + UUID.randomUUID() + ".tmp");
+                writeFtpFile(merged, temporary, new long[]{0}, false);
+                Entry checked = wptParent(tree, currentKit(tree, kitRef, kitName), relative, false);
+                if (!checked.id.equals(parent.id)) throw new IOException("Каталог WPT изменился");
+                old = checkWptTarget(tree, checked, name, id, original);
+                if (old != null) {
+                    backupName = "foxy-wpt-backup-" + UUID.randomUUID() + ".wpt";
+                    backup = renameSessionDocument(DocumentsContract.buildDocumentUriUsingTree(tree, old.id), backupName);
+                    if (!backupName.equals(documentName(backup))) {
+                        backupName = documentName(backup);
+                        throw new IOException("Не удалось создать резервное имя");
+                    }
+                    if (!sameWptDocument(backup, original)) throw new IOException("Исходный WPT изменился при сохранении");
+                }
+                temporary = renameSessionDocument(temporary, name);
+                if (!name.equals(documentName(temporary))) throw new IOException("Хранилище изменило имя WPT");
+                requireMember(children(tree, checked.id),
+                    new Entry(DocumentsContract.getDocumentId(temporary), name, false));
+                if (!sameWptDocument(temporary, merged)) throw new IOException("Сохранённый WPT не совпадает с подготовленным");
+                committed = true;
+                temporary = null;
+                if (backup != null && !DocumentsContract.deleteDocument(getContentResolver(), backup))
+                    return "ok:Резервная копия осталась: " + backupName;
+                return "ok:";
+            } catch (Exception e) {
+                if (committed) return "ok:Резервная копия осталась: " + backupName;
+                if (temporary != null) try { DocumentsContract.deleteDocument(getContentResolver(), temporary); }
+                catch (Exception ignored) {}
+                String recovery = "";
+                if (backup != null) try {
+                    if (wptNamed(tree, parent, name) != null) throw new IOException("Имя занято");
+                    Uri restored = renameSessionDocument(backup, name);
+                    if (!name.equals(documentName(restored))) throw new IOException("Имя не восстановлено");
+                } catch (Exception ignored) { recovery = " · Старый WPT сохранён под резервным именем " + backupName; }
+                return "error:Не удалось сохранить WPT: " + e.getMessage() + recovery;
+            }
+        }
+    }
+
     public void chooseGeoSource(String ref, String kitRef, String kitName, String excluded) {
         new Thread(() -> {
             try {
@@ -1526,9 +1799,14 @@ public final class FoxyActivity extends NativeActivity {
     }
 
     private boolean sameBytes(InputStream left, InputStream right) throws IOException {
+        return sameBytes(left, right, true);
+    }
+
+    private boolean sameBytes(InputStream left, InputStream right, boolean sync) throws IOException {
         byte[] a = new byte[128 * 1024], b = new byte[128 * 1024];
         while (true) {
-            if (destroyed || syncCancelled) throw new IOException("FoxySync остановлен");
+            if (destroyed || (sync && syncCancelled))
+                throw new IOException(sync ? "FoxySync остановлен" : "Чтение WPT прервано");
             int n = left.read(a);
             if (n < 0) return right.read() < 0;
             int offset = 0;
@@ -1838,8 +2116,8 @@ public final class FoxyActivity extends NativeActivity {
         }
     }
 
-    // Both FTP directions save complete, new SAF documents. Never replace
-    // existing 10-Tracks files, including FoxySync files or manual edits.
+    // FTP downloads and PLT upload preparation save complete new SAF
+    // documents. Explicit WPT replacements use publishWpt instead.
     // Caller holds geoWriteLock.
     private FtpPublication publishGeoBatch(String ref, String kitRef, String kitName,
                                             String localPath, String stagingRoot,

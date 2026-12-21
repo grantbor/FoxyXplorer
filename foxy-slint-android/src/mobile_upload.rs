@@ -30,7 +30,7 @@ fn safe_basename(name: &str) -> bool {
 fn wpt_name(input: &str) -> Result<String, String> {
     let name = input.trim();
     let name = if name.to_ascii_lowercase().ends_with(".wpt") { name.to_owned() } else { format!("{name}.wpt") };
-    if !safe_basename(&name) || name.len() <= 4 || name.starts_with('.') || name.len() > 204 {
+    if !safe_basename(&name) || name.len() <= 4 || name.starts_with('.') {
         return Err("Укажите допустимое имя файла WPT без пути".into());
     }
     Ok(name)
@@ -75,23 +75,35 @@ impl Draft {
 
     pub fn prepare(self, storage: FtpStorage, staging_root: &Path,
         kit: &Path, grid: Option<&grid::Grid>, grid_source: Option<&Path>,
-        folder: &str, wpt: &str, translate: ftp::Translate) -> Result<Batch, String> {
+        folder: &str, target: Option<crate::mobile_wpt::Target>, translate: ftp::Translate) -> Result<Batch, String> {
         let folder = ftp::validate_folder(folder, translate)?.to_owned();
-        let names = self.names(wpt)?;
+        if self.has_points() != target.is_some() {
+            return Err("Выберите WPT или WPT+".into());
+        }
+        if let Some(target) = &target {
+            if target.relative() != target.name() || wpt_name(target.name())? != target.name() {
+                return Err("Для FTP выберите WPT непосредственно в 10-Tracks с допустимым именем".into());
+            }
+        }
+        let names = self.names(target.as_ref().map_or("", |t| t.name()))?;
         let profile = storage.profile()?;
         profile.validate(translate)?;
         fs::create_dir_all(staging_root).map_err(|e| e.to_string())?;
         let stage = tempfile::Builder::new().prefix("upload-").tempdir_in(staging_root).map_err(|e| e.to_string())?;
         let directory = stage.path().join("10-Tracks");
         fs::create_dir(&directory).map_err(|e| e.to_string())?;
-        let files: Vec<_> = names.iter().map(|name| directory.join(name)).collect();
+        let mut files: Vec<_> = names.iter().take(self.tracks.len()).map(|name| directory.join(name)).collect();
         for (track, path) in self.tracks.iter().zip(&files) {
             geodata::save_plt(track, path).map_err(|e| e.to_string())?;
         }
-        if self.has_points() {
+        let point_file = if let Some(target) = target {
             let refs: Vec<_> = self.points.iter().collect();
-            geodata::save_wpt(&refs, files.last().ok_or("Нет файла WPT")?).map_err(|e| e.to_string())?;
-        }
+            let encoded = target.encode(&refs)?;
+            let wpt_dir = stage.path().join("wpt");
+            fs::create_dir(&wpt_dir).map_err(|e| e.to_string())?;
+            files.push(encoded.copy_to(&wpt_dir, target.name())?);
+            Some((target, encoded))
+        } else { None };
         let grid = match grid {
             Some(expected) => {
                 let (name, bytes) = grid_bytes(kit, expected, grid_source)?;
@@ -103,7 +115,18 @@ impl Draft {
         };
         // Local files are published once, before asking for network
         // confirmation. Their private, immutable copies keep remote names.
-        let local = storage.publish(&directory)?;
+        // The WPT target was explicitly selected (or overwrite approved).
+        // PLT keeps the existing collision-suffix policy. Never publish a
+        // second WPT with a suffix nor send a filename different from the chosen one.
+        let wpt_details = if let Some((target, encoded)) = &point_file {
+            Some(target.publish(&storage, encoded)?)
+        } else { None };
+        let mut local = if self.tracks.is_empty() { Vec::new() } else {
+            storage.publish(&directory).map_err(|e| if let Some(detail) = &wpt_details {
+                format!("{detail}\nТреки не сохранены полностью: {e}. FTP не запущен.")
+            } else { e })?
+        };
+        if let Some(detail) = wpt_details { local.push(detail); }
         if local.len() != files.len() { return Err("Неполное подтверждение сохранения; проверьте 10-Tracks. FTP не запущен.".into()); }
         let total = files.len() + grid.is_some() as usize;
         let details = format!("Папка на FTP: {folder}\nФайлы для отправки:\n{}{}\n\nСохранено в 10-Tracks:\n{}",
