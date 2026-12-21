@@ -214,6 +214,12 @@ impl Lists {
         long: bool, x: f32, y: f32) {
         let Ok(id) = key.parse::<u64>() else { return; };
         let id = if tracks { ObjectId::Track(id) } else { ObjectId::Waypoint(id) };
+        self.object_gesture(ui, data, colors, id, long, x, y);
+    }
+
+    /// The map menu uses the very same selection and contextual commands.
+    pub fn object_gesture(&mut self, ui: &AndroidWindow, data: &Dataset,
+        colors: &HashMap<u64, [u8; 3]>, id: ObjectId, long: bool, x: f32, y: f32) {
         let exists = match id {
             ObjectId::Track(id) => data.tracks().any(|t| t.id == id),
             ObjectId::Waypoint(id) => data.waypoints().any(|w| w.id == id),

@@ -17,6 +17,18 @@ pub enum Mode {
     Chronology,
 }
 
+impl From<foxy_core::session::SessionPalette> for Mode {
+    fn from(value: foxy_core::session::SessionPalette) -> Self {
+        use foxy_core::session::SessionPalette as P;
+        match value { P::Properties => Self::Properties, P::Rainbow(seed) => Self::Rainbow(seed), P::Chronology => Self::Chronology }
+    }
+}
+impl From<Mode> for foxy_core::session::SessionPalette {
+    fn from(value: Mode) -> Self {
+        match value { Mode::Properties => Self::Properties, Mode::Rainbow(seed) => Self::Rainbow(seed), Mode::Chronology => Self::Chronology }
+    }
+}
+
 impl Mode {
     pub fn next(&self) -> Self {
         match self {

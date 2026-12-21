@@ -10,7 +10,7 @@ pub enum MapEdit {
     SearchDismiss,
     Tap(i32, (f64, f64)),
     Release { viewport: Viewport, camera: Camera, point: (f64, f64) },
-    Wikimapia { viewport: Viewport, camera: Camera, point: (f64, f64) },
+    Pick { viewport: Viewport, camera: Camera, point: (f64, f64) },
 }
 
 #[derive(Default)]
@@ -34,6 +34,12 @@ impl MapGestureGate {
         } else {
             true
         }
+    }
+
+    /// A fresh contact supersedes an unconfirmed map menu. Do not remove
+    /// drawing taps or geometry releases from the ordered edit queue.
+    pub fn cancel_pick(&mut self) {
+        self.pending.retain(|(_, edit)| !matches!(edit, MapEdit::Pick { .. }));
     }
 
     pub fn start(&mut self, now: Instant) {
@@ -78,12 +84,12 @@ mod tests {
     fn tap(x: f64) -> MapEdit { MapEdit::Tap(1, (x, 0.0)) }
 
     #[test]
-    fn pinch_cancels_pending_wikimapia_tap() {
+    fn pinch_cancels_pending_map_pick() {
         let t = Instant::now();
         let mut g = MapGestureGate::default();
         let viewport = Viewport::new(360., 640., 2.).unwrap();
         let camera = Camera::from_lat_lon(55., 83., 14.).unwrap();
-        assert!(g.defer(t, MapEdit::Wikimapia {viewport, camera, point: (10., 20.)}));
+        assert!(g.defer(t, MapEdit::Pick {viewport, camera, point: (10., 20.)}));
         g.start(t + Duration::from_millis(30));
         g.end(t + Duration::from_millis(500));
         assert!(g.take_ready(t + Duration::from_secs(1), false).is_empty());

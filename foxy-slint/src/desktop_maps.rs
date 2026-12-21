@@ -1,11 +1,11 @@
-//! Desktop map resources and profile-local preferences. Portable v3 files
-//! retain the Iced kit slot; the global IMG path and XYZ provider are not
-//! encoded into that slot. No network permissions are persisted here.
+//! Desktop map resources and profile-local preferences. Portable v4 files
+//! store basemap names independently of platform-local raster paths.
+//! No network permissions are persisted here.
 use crate::{DesktopWindow, PreviewState, desktop_grid::GridDisplay,
     desktop_ozf::LocalCache, desktop_garmin::GarminCache};
 use foxy_core::{map::{self, xyz::{Camera, Viewport}}, session::{GridData, WikiPoint}};
 use foxy_services::{local_kit, online_tiles::BasemapSource};
-use slint::VecModel;
+use slint::{Model, VecModel};
 use std::{io::{self, Write}, path::{Path, PathBuf}, rc::Rc};
 
 const FILE: &str = "desktop-maps.json";
@@ -218,6 +218,45 @@ pub(crate) fn restore_session_kit(ui: &DesktopWindow, state: &PreviewState, loca
         }
     }
     clear_kit(ui, local, grids);
+    if let Some(name) = state.session_metadata.as_ref()
+        .and_then(|s| s.portable.as_ref()).and_then(|p| p.kit_name.as_deref()) {
+        ui.set_kit_error(name.into());
+    }
+}
+
+/// Apply the portable map identity after the local kit and the regional IMG
+/// have been resolved. A missing raster never substitutes an unrelated slot.
+pub(crate) fn restore_portable_layer(ui: &DesktopWindow, state: &PreviewState, cache: Option<&LocalCache>) {
+    use foxy_core::session::SessionLayer;
+    let Some(view) = state.session_metadata.as_ref().and_then(|s| s.portable.as_ref()) else { return; };
+    let online = match &view.layer {
+        SessionLayer::Osm => Some(BasemapSource::Osm), SessionLayer::OpenTopoMap => Some(BasemapSource::OpenTopoMap),
+        SessionLayer::Esri => Some(BasemapSource::Esri), SessionLayer::Sentinel2 => Some(BasemapSource::Sentinel2),
+        SessionLayer::Img => {
+            if !ui.get_garmin_name().is_empty() || ui.get_garmin_opening() {
+                ui.set_local_active(false); ui.set_garmin_active(true); return;
+            }
+            ui.set_status_notice((if ui.get_english() { "Saved IMG unavailable" } else { "Сохранённая подложка IMG недоступна" }).into());
+            Some(BasemapSource::Osm)
+        }
+        SessionLayer::Kit { name, slot } => {
+            let maps = ui.get_local_maps();
+            let candidates: Vec<_> = (0..maps.row_count()).filter(|&i| maps.row_data(i).is_some_and(|n| n.as_str() == name.as_str())).collect();
+            let index = match candidates.as_slice() {
+                [index] => Some(*index),
+                _ => cache.and_then(|cache| cache.index_for_session_layer(*slot))
+                    .filter(|i| candidates.contains(i)),
+            };
+            if let Some(index) = index {
+                ui.set_local_index(index as i32); ui.set_local_active(true); ui.set_garmin_active(false); return;
+            }
+            ui.set_status_notice((if ui.get_english() { "Saved kit map unavailable" } else { "Сохранённая карта комплекта недоступна" }).into());
+            Some(BasemapSource::Osm)
+        }
+    };
+    if let Some(source) = online {
+        ui.set_local_active(false); ui.set_garmin_active(false); ui.set_basemap_index(source.index() as i32);
+    }
 }
 
 #[cfg(test)]

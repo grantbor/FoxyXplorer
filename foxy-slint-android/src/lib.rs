@@ -47,6 +47,7 @@ mod mobile_upload;
 mod mobile_foxydrop;
 mod mobile_foxysync;
 mod mobile_lists;
+mod mobile_map_pick;
 mod mobile_properties;
 mod mobile_cleanup;
 mod mobile_drawing;
@@ -160,6 +161,7 @@ slint::slint! {
         marker: color, shown: bool, partial: bool, folder: bool, expanded: bool, selected: bool,
     }
 
+    export struct MapPickRow { name: string, kind: int, marker: color, selected: bool }
     export struct ExportFormatView { code: string, label: string }
     export struct ReviewRow {
         source-row: int, number: string, coordinates: string, datetime: string,
@@ -721,7 +723,7 @@ slint::slint! {
     }
 
     export component AndroidWindow inherits Window {
-        title: "FoxyXplorer - Android A6.1";
+        title: "FoxyXplorer - Android A6.3c";
         background: MobileTheme.surface;
         in property <bool> dark-mode: true;
         in-out property <int> theme-mode;
@@ -795,7 +797,7 @@ slint::slint! {
         in property <string> point-measure-to;
         in property <string> point-measure-distance;
         in property <string> point-measure-bearing;
-        changed point-dialog => { self.object-menu = 0; }
+        changed point-dialog => { self.object-menu = 0; self.close-map-picker(); }
         in-out property <bool> prop-open;
         in property <MobilePropertyState> prop-data;
         in property <[MobileSwatch]> prop-track-colors;
@@ -804,7 +806,7 @@ slint::slint! {
         in property <[MobileSwatch]> prop-text-colors;
         in property <[string]> prop-categories;
         in property <string> prop-notice;
-        changed prop-open => { self.object-menu = 0; }
+        changed prop-open => { self.object-menu = 0; self.close-map-picker(); }
         in property <float> context-x;
         in property <float> context-y;
         in property <bool> upload-open;
@@ -820,16 +822,41 @@ slint::slint! {
         in property <float> upload-percent;
         in property <bool> upload-remaining;
         in property <bool> upload-cancelling;
-        changed upload-open => { self.object-menu = 0; }
+        changed upload-open => { self.object-menu = 0; self.close-map-picker(); }
         in property <[ExportFormatView]> export-formats;
+        in property <[MapPickRow]> map-pick-rows;
+        in property <int> map-pick-token;
+        in property <float> map-pick-x;
+        in property <float> map-pick-y;
+        in-out property <bool> map-pick-open;
+        in-out property <bool> map-reference-open;
+        in property <string> map-reference-text;
+        function close-map-picker() {
+            if (root.map-pick-open) { root.object-menu = 0; }
+            root.map-pick-open = false;
+            root.map-reference-open = false;
+        }
+        changed object-menu => { if (self.object-menu > 0) { self.map-reference-open = false; } }
+        changed active-tool => { self.close-map-picker(); }
+        changed show-grid => { self.close-map-picker(); }
+        changed show-grid-labels => { self.close-map-picker(); }
+        changed show-wiki => { self.close-map-picker(); }
+        changed show-wikimapia => { self.close-map-picker(); }
+        callback map-pick-row(int,int,bool,float,float);
+        callback map-reference-action(int);
+        callback measure-map-label(string) -> float;
+        measure-map-label(name) => {
+            map-label-measure.text = name;
+            return map-label-measure.width / 1px;
+        }
         // 0 closed, 1 icon strip, 2 export, 3 coordinate formats.
         in-out property <int> object-menu;
         property <bool> export-to-file;
-        changed open-list => { self.object-menu = 0; }
-        changed settings-open => { self.object-menu = 0; }
-        changed sync-open => { self.object-menu = 0; }
-        changed drop-open => { self.object-menu = 0; }
-        changed img-busy => { if (self.img-busy) { self.object-menu = 0; } }
+        changed open-list => { self.object-menu = 0; self.close-map-picker(); }
+        changed settings-open => { self.object-menu = 0; self.close-map-picker(); }
+        changed sync-open => { self.object-menu = 0; self.close-map-picker(); }
+        changed drop-open => { self.object-menu = 0; self.close-map-picker(); }
+        changed img-busy => { if (self.img-busy) { self.object-menu = 0; self.close-map-picker(); } }
         // 0 closed, 1 files/services, 2 visibility, 3 edit/history.
         property <int> command-menu: 0;
         in property <int> selected-count: 0;
@@ -1015,7 +1042,8 @@ slint::slint! {
         callback choose-remote();
         callback edit-ftp();
         callback edit-wikimapia();
-        callback wm-map-tap(float,float);
+        callback map-pick-tap(float,float);
+        callback cancel-map-pick();
         callback search-map-dismiss();
         callback search-navigate(string,int,string,bool);
         callback wm-close();
@@ -1072,6 +1100,10 @@ slint::slint! {
         callback delete-selected();
         callback history-action(bool);
 
+        Rectangle {
+            x: -10000px; y: -10000px; width: 0px; height: 0px; clip: true;
+            map-label-measure := Text { x: 0px; y: 0px; height: 24px; font-size: 13px; }
+        }
         VerticalLayout {
             padding-top: root.safe-area-insets.top;
             padding-bottom: root.safe-area-insets.bottom;
@@ -1079,11 +1111,58 @@ slint::slint! {
             padding-right: root.safe-area-insets.right;
             spacing: 0px;
 
+
             viewport := Rectangle {
                 background: #d7d9d7;
                 min-height: 48px; min-width: 48px;
                 horizontal-stretch: 1; vertical-stretch: 1;
                 clip: true;
+                // The floating lists need to yield only when an open
+                // horizontal toolbar actually reaches them.
+                property <length> command-strip-width: max(0px, min(self.width - 48px,
+                    root.command-menu == 1 ? 370px : root.command-menu == 2 ? 360px :
+                    root.command-menu == 3 ? 200px : 0px));
+                property <length> command-strip-right: 44px + self.command-strip-width;
+                property <length> picker-width: max(0px, min(320px, self.width - 12px));
+                property <length> picker-reserve: root.map-reference-open ? 84px :
+                    root.object-menu == 3 ? 180px : root.object-menu == 2 ? 100px : 56px;
+                property <length> picker-row-height: 38px;
+                property <length> picker-height: max(0px, min(8px + root.map-pick-rows.length * self.picker-row-height,
+                    min(self.height * 0.70, max(46px, self.height - self.picker-reserve - 12px))));
+                property <length> picker-left: max(6px, min(root.map-pick-x * 1px - self.picker-width / 2,
+                    self.width - self.picker-width - 6px));
+                property <length> picker-preferred-top: max(6px, min(
+                    root.map-pick-y * 1px + 14px + self.picker-height <= self.height - 6px ?
+                        root.map-pick-y * 1px + 14px : root.map-pick-y * 1px - self.picker-height - 14px,
+                    self.height - self.picker-height - 6px));
+                property <length> picker-top: self.picker-preferred-top >= self.picker-reserve + 6px ?
+                    self.picker-preferred-top : max(6px, min(self.picker-preferred-top,
+                        self.height - self.picker-height - self.picker-reserve - 6px));
+                // Keep the list available while the action strip is visible.
+                // Prefer a free side on tablets; otherwise put it above/below.
+                pure function adjacent-x(w: length, finger-x: length) -> length {
+                    if (root.map-pick-open) {
+                        if (self.picker-left + self.picker-width + 8px + w <= self.width - 6px) {
+                            return self.picker-left + self.picker-width + 8px;
+                        }
+                        if (self.picker-left - 8px - w >= 6px) {
+                            return self.picker-left - 8px - w;
+                        }
+                    }
+                    return max(6px, min(finger-x - w / 2, self.width - w - 6px));
+                }
+                pure function adjacent-y(w: length, h: length, finger-y: length) -> length {
+                    if (root.map-pick-open &&
+                        self.picker-left + self.picker-width + 8px + w > self.width - 6px &&
+                        self.picker-left - 8px - w < 6px) {
+                        if (self.picker-top + self.picker-height + 8px + h <= self.height - 6px) {
+                            return self.picker-top + self.picker-height + 8px;
+                        }
+                        return max(6px, self.picker-top - h - 8px);
+                    }
+                    return max(6px, min(finger-y + 14px + h <= self.height - 6px ?
+                        finger-y + 14px : finger-y - h - 14px, self.height - h - 6px));
+                }
                 property <length> bottom-overlays: attribution.height
                     + dem-footer.height + (dem-footer.visible ? 4px : 0px)
                     + wm-footer.height + (wm-footer.visible ? 4px : 0px);
@@ -1262,6 +1341,8 @@ slint::slint! {
                     width: parent.width;
                     height: parent.height;
                     started => {
+                        root.close-map-picker();
+                        root.object-menu = 0;
                         if (drag.edit-grabbed) { root.geometry-abort(); drag.edit-grabbed = false; }
                         drag.ready = false;
                         if (!root.img-busy && !root.settings-open && !root.drop-open && !root.sync-open && !root.prop-open && (root.point-dialog == 0 || (root.point-dialog == 3 && root.review-map-only))) { root.pinch-start(self.center.x / 1px, self.center.y / 1px, self.scale); }
@@ -1291,15 +1372,32 @@ slint::slint! {
                         property <float> start-x;
                         property <float> start-y;
                         property <bool> panned;
+                        property <bool> long-contact;
+                        property <bool> hold-armed;
                         property <bool> edit-grabbed;
                         property <int> press-tool;
                         function moved-too-far() -> bool {
                             let dx = self.mouse-x / 1px - self.start-x;
                             let dy = self.mouse-y / 1px - self.start-y;
-                            return dx * dx + dy * dy >= 36;
+                            // A slightly wider dead zone for finger jitter
+                            // while holding the map, unchanged for drawing.
+                            return dx * dx + dy * dy >= (self.press-tool == 0 && root.active-tool == 0 && root.map-chrome-visible ? 144 : 36);
+                        }
+                        Timer {
+                            interval: 500ms;
+                            running: drag.hold-armed && drag.pressed && drag.ready &&
+                                !drag.panned && !gesture.active;
+                            triggered => {
+                                // Commit only on a clean release; a following
+                                // pan or pinch must never open the picker.
+                                drag.long-contact = !drag.moved-too-far();
+                                drag.hold-armed = false;
+                            }
                         }
                         pointer-event(event) => {
                             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                root.cancel-map-pick();
+                                root.close-map-picker();
                                 root.object-menu = 0;
                                 let clean-contact = root.map-contact();
                                 self.ready = (clean-contact || root.active-tool == 0) && !gesture.active && !root.img-busy && !root.settings-open && !root.drop-open && !root.sync-open && !root.prop-open && (root.point-dialog == 0 || (root.point-dialog == 3 && root.review-map-only));
@@ -1309,6 +1407,9 @@ slint::slint! {
                                 self.start-y = self.last-y;
                                 self.press-tool = root.point-dialog == 0 ? root.active-tool : 0;
                                 self.panned = false;
+                                self.long-contact = false;
+                                self.hold-armed = clean-contact && self.ready && self.press-tool == 0 &&
+                                    root.active-tool == 0 && root.map-chrome-visible && !root.search-open;
                                 self.edit-grabbed = false;
                                 if (self.ready && root.map-chrome-visible && self.press-tool == 4 && root.edit-active) {
                                     self.edit-grabbed = root.geometry-press(self.start-x,self.start-y);
@@ -1335,35 +1436,37 @@ slint::slint! {
                                     root.draw-tap(self.mouse-x / 1px, self.mouse-y / 1px, self.press-tool);
                                 } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left &&
                                     clean-contact && self.ready && !self.panned && !gesture.active &&
-                                    !root.img-busy && root.map-chrome-visible && (root.show-wikimapia || root.search-open) &&
+                                    !root.img-busy && root.map-chrome-visible &&
                                     self.press-tool == 0 && root.active-tool == 0 && !self.moved-too-far() &&
                                     self.mouse-x >= 0px && self.mouse-x < self.width &&
                                     self.mouse-y >= 0px && self.mouse-y < self.height) {
                                     if (root.search-open) { root.search-map-dismiss(); }
-                                    else { root.wm-map-tap(self.mouse-x / 1px, self.mouse-y / 1px); }
+                                    else if (self.long-contact) { root.map-pick-tap(self.start-x, self.start-y); }
                                 }
+                                self.hold-armed = false;
+                                self.long-contact = false;
                                 self.ready = false;
                             }
                         }
                         moved => {
                             if (self.pressed) {
                                 let clean-contact = root.map-contact();
+                                if (!clean-contact) { self.hold-armed = false; self.long-contact = false; }
                                 if (!clean-contact && self.press-tool > 0) {
                                     if (self.edit-grabbed) { root.geometry-abort(); self.edit-grabbed = false; }
                                     self.ready = false;
                                 }
                             }
                             if (self.pressed && self.ready && !gesture.active && !root.img-busy && !root.settings-open && !root.drop-open && !root.sync-open && !root.prop-open && (root.point-dialog == 0 || (root.point-dialog == 3 && root.review-map-only))) {
-                                // The original pan tool retains immediate dragging.
-                                // In drawing modes small finger jitter is a tap;
-                                // a real drag pans and cannot also add a vertex.
+                                // Small finger jitter must not count as a pan or
+                                // generate a menu / vertex after a real drag.
                                 if (self.edit-grabbed) {
                                     if (self.moved-too-far() || self.panned) {
                                         self.panned = true;
                                         root.geometry-move(self.mouse-x / 1px,self.mouse-y / 1px);
                                     }
-                                } else if ((self.press-tool == 0 && !((root.show-wikimapia || root.search-open) && root.active-tool == 0 &&
-                                    root.point-dialog == 0)) || self.panned || self.moved-too-far()) {
+                                } else if ((self.press-tool == 0 && !root.map-chrome-visible) ||
+                                    self.panned || self.moved-too-far()) {
                                     self.panned = true;
                                     root.pan-by(self.mouse-x / 1px - self.last-x, self.mouse-y / 1px - self.last-y);
                                     self.last-x = self.mouse-x / 1px;
@@ -1377,8 +1480,13 @@ slint::slint! {
                 // not resize the viewport. Maps stay accessible without a kit.
                 if root.map-rows.length > 0 && root.point-dialog != 3 : Rectangle {
                     width: min(min(316px, max(0px, viewport.width - 16px)), max(240px, viewport.width * 0.86));
-                    property <length> top-limit: max(4px, min(root.command-menu == 0 ? 48px :
-                        (root.command-menu * 44px + 4px),
+                    // x is the current interpolated left edge (including
+                    // the docked/peek state), not the assumed panel width.
+                    property <bool> overlaps-command: root.map-chrome-visible && root.command-menu != 0 &&
+                        viewport.command-strip-width > 0px &&
+                        self.x < viewport.command-strip-right + 4px && self.x + self.width > 40px;
+                    property <length> top-limit: max(4px, min(self.overlaps-command ?
+                        (root.command-menu * 44px + 4px) : 48px,
                         viewport.height - self.headers - 44px - viewport.bottom-overlays - 8px));
                     property <length> headers: root.kit-available ? 126px : 42px;
                     property <length> bottom-reserve: min(max(8px, viewport.height - self.top-limit - self.headers - (root.open-list == 0 ? 0px : self.row-height)),
@@ -1458,7 +1566,7 @@ slint::slint! {
                         group(mode) => { root.list-group(true,mode); }
                         row-action(key,eye) => { root.list-row(true,key,eye); }
                         row-gesture(key,long,x,y) => { root.list-gesture(true,key,long,x,y); }
-                        dismiss-context => { root.object-menu = 0; }
+                        dismiss-context => { root.object-menu = 0; root.close-map-picker(); }
                     }
                     if root.kit-available : MobileObjectList {
                         x: 0px; y: 84px + (root.open-list == 3 ? parent.body-height : 0px) +
@@ -1475,7 +1583,7 @@ slint::slint! {
                         group(mode) => { root.list-group(false,mode); }
                         row-action(key,eye) => { root.list-row(false,key,eye); }
                         row-gesture(key,long,x,y) => { root.list-gesture(false,key,long,x,y); }
-                        dismiss-context => { root.object-menu = 0; }
+                        dismiss-context => { root.object-menu = 0; root.close-map-picker(); }
                     }
                 }
                 attribution := Rectangle {
@@ -1592,7 +1700,7 @@ slint::slint! {
                     enabled: !root.img-busy; overlay: true;
                     selected: root.tools-open || root.active-tool != 0 || root.draw-count > 0 || root.edit-active;
                     label: "Инструменты"; glyph: @image-url("ui/icons/pencil-sparkles.svg");
-                    clicked => { root.tools-open = !root.tools-open; root.object-menu = 0; }
+                    clicked => { root.tools-open = !root.tools-open; root.object-menu = 0; root.close-map-picker(); }
                 }
                 if root.map-chrome-visible && root.tools-open : tool-strip := Rectangle {
                     x: 2px; y: 176px;
@@ -1727,19 +1835,19 @@ slint::slint! {
                     x: 4px; y: 4px; enabled: !root.img-busy || root.command-menu == 1; overlay: true;
                     selected: root.command-menu == 1;
                     label: "Главное меню"; glyph: @image-url("ui/icons/text-align-justify.svg");
-                    clicked => { root.command-menu = root.command-menu == 1 ? 0 : 1; root.object-menu = 0; }
+                    clicked => { root.command-menu = root.command-menu == 1 ? 0 : 1; root.object-menu = 0; root.close-map-picker(); }
                 }
                 if root.map-chrome-visible : ToolbarButton {
                     x: 4px; y: 48px; enabled: !root.img-busy || root.command-menu == 2; overlay: true;
                     selected: root.command-menu == 2;
                     label: "Видимость"; glyph: @image-url("ui/icons/eye-dashed.svg");
-                    clicked => { root.command-menu = root.command-menu == 2 ? 0 : 2; root.object-menu = 0; }
+                    clicked => { root.command-menu = root.command-menu == 2 ? 0 : 2; root.object-menu = 0; root.close-map-picker(); }
                 }
                 if root.map-chrome-visible : ToolbarButton {
                     x: 4px; y: 92px; enabled: !root.img-busy || root.command-menu == 3; overlay: true;
                     selected: root.command-menu == 3;
                     label: "Редактирование"; glyph: @image-url("ui/icons/square-dashed.svg");
-                    clicked => { root.command-menu = root.command-menu == 3 ? 0 : 3; root.object-menu = 0; }
+                    clicked => { root.command-menu = root.command-menu == 3 ? 0 : 3; root.object-menu = 0; root.close-map-picker(); }
                 }
                 if root.map-chrome-visible && root.command-menu != 1 &&
                     (root.operation-line != "" || root.download-active) : Rectangle {
@@ -1761,7 +1869,7 @@ slint::slint! {
                     }
                 }
                 if root.map-chrome-visible && root.command-menu == 1 : file-strip := Rectangle {
-                    x: 44px; y: 2px; width: max(0px, min(parent.width - 48px, 370px)); height: 40px;
+                    x: 44px; y: 2px; width: viewport.command-strip-width; height: 40px;
                     property <length> compact-width: max(0px, min(36px, (self.width - 46px) / 9));
                     background: MobileTheme.notice; border-radius: 6px; clip: true;
                     TouchArea { }
@@ -1827,7 +1935,7 @@ slint::slint! {
                     }
                 }
                 if root.map-chrome-visible && root.command-menu == 2 : visibility-strip := Rectangle {
-                    x: 44px; y: 46px; width: max(0px, min(parent.width - 48px, 360px)); height: 40px;
+                    x: 44px; y: 46px; width: viewport.command-strip-width; height: 40px;
                     property <length> compact-width: max(0px, min(36px, (self.width - 36px) / 9));
                     background: MobileTheme.notice; border-radius: 6px; clip: true;
                     TouchArea { }
@@ -1899,12 +2007,12 @@ slint::slint! {
                             enabled: !root.img-busy && root.active-tool == 0;
                             selected: root.search-open;
                             label: "Глобальный поиск"; glyph: @image-url("ui/icons/search.svg");
-                            clicked => { root.command-menu = 0; root.object-menu = 0; root.search-open = true; }
+                            clicked => { root.command-menu = 0; root.object-menu = 0; root.close-map-picker(); root.search-open = true; }
                         }
                     }
                 }
                 if root.map-chrome-visible && root.command-menu == 3 : edit-strip := Rectangle {
-                    x: 44px; y: 90px; width: max(0px, min(parent.width - 48px, 200px)); height: 40px;
+                    x: 44px; y: 90px; width: viewport.command-strip-width; height: 40px;
                     property <length> compact-width: max(0px, min(36px, (self.width - 20px) / 5));
                     background: MobileTheme.notice; border-radius: 6px; clip: true;
                     TouchArea { }
@@ -1943,6 +2051,95 @@ slint::slint! {
                     }
                 }
 
+                // The picker is confined to its own scrollable bounds.
+                // Long taps use the same RowGesture as the floating lists.
+                if root.map-pick-open && root.map-chrome-visible && !root.img-busy : pick-panel := Rectangle {
+                    width: viewport.picker-width; height: viewport.picker-height;
+                    x: viewport.picker-left; y: viewport.picker-top;
+                    background: MobileTheme.surface; border-color: MobileTheme.panel-border;
+                    border-width: 1px; border-radius: 6px; clip: true;
+                    drop-shadow-blur: 7px; drop-shadow-offset-y: 2px; drop-shadow-color: #000000aa;
+                    TouchArea { }
+                    picker-rows := ListView {
+                        x: 4px; y: 4px;
+                        width: max(0px, parent.width - 8px - picker-scroll-lane.width);
+                        height: max(0px, parent.height - 8px);
+                        mouse-drag-pan-enabled: true;
+                        vertical-scrollbar-policy: always-off;
+                        horizontal-scrollbar-policy: always-off;
+                        for item[index] in root.map-pick-rows : Rectangle {
+                            height: viewport.picker-row-height;
+                            background: item.selected ? MobileTheme.selected : row-touch.pressed ? MobileTheme.pressed : transparent;
+                            border-radius: 3px;
+                            Image {
+                                x: 8px; y: 9px; width: 20px; height: 20px;
+                                source: item.kind == 0 ? @image-url("icons/copy.svg") :
+                                    item.kind == 1 ? @image-url("../foxy-slint/ui/icons/circle-plus.svg") :
+                                    item.kind == 2 ? @image-url("../foxy-slint/ui/icons/route.svg") :
+                                    item.kind == 3 ? @image-url("../foxy-slint/ui/icons/map-pin.svg") :
+                                    item.kind == 5 ? @image-url("../foxy-slint/ui/icons/grid-3x3.svg") :
+                                    @image-url("../foxy-slint/ui/icons/map-pinned.svg");
+                                colorize: item.kind == 2 || item.kind == 3 ? item.marker : MobileTheme.ink;
+                            }
+                            Text {
+                                x: 36px; width: max(0px,parent.width - 48px); height: parent.height;
+                                text: item.name; font-size: 15px; color: MobileTheme.ink;
+                                vertical-alignment: center; overflow: elide;
+                            }
+                            Rectangle { y: parent.height - 1px; width: parent.width - 8px; height: 1px; background: MobileTheme.border; }
+                            row-touch := RowGesture {
+                                width: parent.width; height: parent.height;
+                                tap(x,y) => { root.map-pick-row(root.map-pick-token,index,false,x,y); }
+                                hold(x,y) => { root.map-pick-row(root.map-pick-token,index,true,x,y); }
+                            }
+                        }
+                    }
+                    // Same reserved lane and persistent thumb as the floating
+                    // object/map lists; make offscreen candidates discoverable.
+                    picker-scroll-lane := Rectangle {
+                        x: parent.width - self.width - 4px; y: 4px;
+                        width: 10px; height: picker-rows.height;
+                        property <length> content-size: root.map-pick-rows.length * viewport.picker-row-height;
+                        property <length> limit: max(0px, self.content-size - self.height);
+                        property <length> thumb-size: max(min(20px,self.height / 2),
+                            self.height * min(1,self.height / max(1px,self.content-size)));
+                        visible: self.limit > 0px && self.height > 0px;
+                        Rectangle {
+                            x: 2px; width: 6px; height: parent.height;
+                            border-radius: 3px; background: MobileTheme.scroll-track;
+                        }
+                        Rectangle {
+                            x: 2px; width: 6px; height: parent.thumb-size;
+                            y: parent.limit > 0px ? (parent.height - self.height) *
+                                (max(0px,min(-picker-rows.content-y,parent.limit)) / parent.limit) : 0px;
+                            border-radius: 3px; background: MobileTheme.scroll-thumb;
+                        }
+                    }
+                }
+                if root.map-reference-open && root.map-chrome-visible && !root.img-busy : ref-strip := Rectangle {
+                    width: max(0px, min(260px, viewport.width - 12px)); height: 76px;
+                    property <length> finger-x: root.context-x * 1px - viewport.absolute-position.x;
+                    property <length> finger-y: root.context-y * 1px - viewport.absolute-position.y;
+                    x: viewport.adjacent-x(self.width, self.finger-x);
+                    y: viewport.adjacent-y(self.width, self.height, self.finger-y);
+                    background: MobileTheme.surface; border-color: MobileTheme.panel-border;
+                    border-width: 1px; border-radius: 6px;
+                    TouchArea { }
+                    VerticalLayout {
+                        padding: 4px; spacing: 2px;
+                        Text { height: 22px; text: root.map-reference-text; color: MobileTheme.ink;
+                            font-size: 13px; overflow: elide; horizontal-alignment: center; vertical-alignment: center; }
+                        HorizontalLayout {
+                            alignment: center; spacing: 5px;
+                            ListIcon { width: 40px; glyph: @image-url("icons/copy.svg");
+                                label: "Копировать координаты"; clicked => { root.map-reference-action(0); } }
+                            ListIcon { width: 40px; glyph: @image-url("../foxy-slint/ui/icons/scan-eye.svg");
+                                label: "В центр"; clicked => { root.map-reference-action(1); } }
+                            ListIcon { width: 40px; glyph: @image-url("../foxy-slint/ui/icons/circle-plus.svg");
+                                label: "Создать WPT здесь"; clicked => { root.map-reference-action(2); } }
+                        }
+                    }
+                }
                 if root.object-menu > 0 && !root.img-busy && !root.settings-open &&
                         !root.sync-open && !root.drop-open && !root.prop-open && !root.upload-open && root.point-dialog == 0 : context-strip := Rectangle {
                     property <bool> single-point: root.context-count == 1 && !root.context-has-tracks;
@@ -1955,7 +2152,7 @@ slint::slint! {
                     property <bool> show-upload: !root.sync-active && !root.sync-blocked;
                     property <int> icon-count: 3 + (self.show-upload ? 1 : 0) + (root.context-count == 1 ? 2 : 0)
                         + (self.single-point || self.pair ? 1 : 0)
-                        + (root.context-has-tracks ? 1 : 0) + (self.single-track ? 1 : 0)
+                        + (root.context-simplify ? 1 : 0) + (self.single-track ? 1 : 0)
                         + (self.extra-track-actions ? 2 : 0) + (root.context-merge ? 1 : 0)
                         + (root.context-convert ? 1 : 0) + (self.single-track ? 1 : 0);
                     property <length> count-width: root.context-count > 1 ?
@@ -1971,10 +2168,8 @@ slint::slint! {
                     height: root.object-menu == 1 ? 48px : root.object-menu == 2 ? 92px : 172px;
                     property <length> finger-x: root.context-x * 1px - viewport.absolute-position.x;
                     property <length> finger-y: root.context-y * 1px - viewport.absolute-position.y;
-                    x: max(6px, min(self.finger-x - self.width / 2, viewport.width - self.width - 6px));
-                    y: max(6px, min(self.finger-y + 14px + self.height <= viewport.height - 6px ?
-                        self.finger-y + 14px : self.finger-y - self.height - 14px,
-                        viewport.height - self.height - 6px));
+                    x: viewport.adjacent-x(self.width, self.finger-x);
+                    y: viewport.adjacent-y(self.width, self.height, self.finger-y);
                     background: MobileTheme.surface; border-color: MobileTheme.panel-border; border-width: 1px; border-radius: 6px;
                     drop-shadow-blur: 7px; drop-shadow-offset-y: 2px; drop-shadow-color: #000000aa;
                     // Isolate only the strip, not the surrounding list/map.
@@ -2012,10 +2207,10 @@ slint::slint! {
                             label: "Измерение между точками";
                             clicked => { root.measure-points(); }
                         }
-                        if root.context-has-tracks : ListIcon {
+                        if root.context-simplify : ListIcon {
                             width: context-strip.icon-side;
                             glyph: @image-url("../foxy-slint/ui/icons/funnel.svg");
-                            label: "Упростить треки"; enabled: root.context-simplify;
+                            label: "Упростить треки";
                             clicked => { root.simplify-tracks(); }
                         }
                         if root.context-has-tracks && root.context-count == 1 : ListIcon {
@@ -2996,6 +3191,8 @@ fn android_main(app: slint::android::AndroidApp) {
     let gestures = Rc::new(RefCell::new(MapGestureGate::default()));
     let contacts = gestures.clone();
     ui.on_map_contact(move || contacts.borrow_mut().contact(Instant::now()));
+    let pick_cancel = gestures.clone();
+    ui.on_cancel_map_pick(move || pick_cancel.borrow_mut().cancel_pick());
     let pan_camera = camera.clone();
     let pan_pinch = pinch.clone();
     let pan_ui = ui.as_weak();
@@ -3190,13 +3387,17 @@ fn android_main(app: slint::android::AndroidApp) {
     let wm_gestures = gestures.clone();
     let wm_camera = camera.clone();
     let wm_ui = ui.as_weak();
-    ui.on_wm_map_tap(move |x, y| {
+    ui.on_map_pick_tap(move |x, y| {
         let Some(ui) = wm_ui.upgrade() else { return; };
         let Some(viewport) = current_viewport(&ui) else { return; };
-        wm_gestures.borrow_mut().defer(Instant::now(), MapEdit::Wikimapia {
+        wm_gestures.borrow_mut().defer(Instant::now(), MapEdit::Pick {
             viewport, camera: wm_camera.get(), point: (f64::from(x), f64::from(y)),
         });
     });
+    let a = action.clone();
+    ui.on_map_pick_row(move |token,row,long,x,y| a.borrow_mut().push_back(Action::MapPickRow(token,row,long,x,y)));
+    let a = action.clone();
+    ui.on_map_reference_action(move |command| a.borrow_mut().push_back(Action::MapReference(command)));
     let a = action.clone();
     ui.on_cancel_download(move || a.borrow_mut().push_back(Action::CancelDownload));
     let a = action.clone();
@@ -3339,9 +3540,9 @@ fn android_main(app: slint::android::AndroidApp) {
             match edit {
                 MapEdit::SearchDismiss => mobile.dismiss_search(&ui),
                 MapEdit::Tap(tool, point) => mobile.action(&ui, &activity, Action::DrawTap(tool, point)),
-                MapEdit::Wikimapia {viewport, camera: original_camera, point} => {
+                MapEdit::Pick {viewport, camera: original_camera, point} => {
                     if viewport == v && original_camera == camera.get() {
-                        mobile.wikimapia_tap(&ui, v, original_camera, point);
+                        mobile.map_tap(&ui, v, original_camera, point);
                     }
                 }
                 MapEdit::Release {viewport, camera: original_camera, point} => {

@@ -841,17 +841,22 @@ public final class FoxyActivity extends NativeActivity {
         }, "foxy-publish-kit").start();
     }
 
-    private static final String SESSION_SUFFIX = ".foxy-mobile";
+    private static final String SESSION_SUFFIX = ".foxy";
+    private static final String LEGACY_SESSION_SUFFIX = ".foxy-mobile";
     private static final long SESSION_MAX_BYTES = 512L * 1024L * 1024L;
 
     private static boolean sessionFile(Entry entry) {
-        return !entry.directory && entry.name.length() > SESSION_SUFFIX.length()
-            && entry.name.toLowerCase(Locale.ROOT).endsWith(SESSION_SUFFIX);
+        String lower = entry.name.toLowerCase(Locale.ROOT);
+        return !entry.directory && ((lower.endsWith(SESSION_SUFFIX) && lower.length() > SESSION_SUFFIX.length())
+            || (lower.endsWith(LEGACY_SESSION_SUFFIX) && lower.length() > LEGACY_SESSION_SUFFIX.length()));
     }
 
     private static String sessionDisplayName(String name) {
-        return name.toLowerCase(Locale.ROOT).endsWith(SESSION_SUFFIX)
-            ? name.substring(0, name.length() - SESSION_SUFFIX.length()) : name;
+        String lower = name.toLowerCase(Locale.ROOT);
+        for (String suffix : new String[]{LEGACY_SESSION_SUFFIX, SESSION_SUFFIX}) {
+            if (lower.endsWith(suffix)) return name.substring(0, name.length() - suffix.length());
+        }
+        return name;
     }
 
     private static String sessionFilename(String entered) {
@@ -873,7 +878,12 @@ public final class FoxyActivity extends NativeActivity {
                 entries.sort(Comparator.comparing(e -> e.name, String.CASE_INSENSITIVE_ORDER));
                 if (entries.isEmpty()) { fail("В папке Foxyxplorer нет сохранённых сессий"); return; }
                 String[] names = new String[entries.size()];
-                for (int i = 0; i < names.length; i++) names[i] = sessionDisplayName(entries.get(i).name);
+                for (int i = 0; i < names.length; i++) {
+                    String filename = entries.get(i).name;
+                    names[i] = sessionDisplayName(filename);
+                    if (filename.toLowerCase(Locale.ROOT).endsWith(LEGACY_SESSION_SUFFIX))
+                        names[i] += " (" + LEGACY_SESSION_SUFFIX + ")";
+                }
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) { fail("Диалог недоступен"); return; }
                     try {
@@ -1087,7 +1097,7 @@ public final class FoxyActivity extends NativeActivity {
                 throw new IOException("Файл сессии изменился; повторите сохранение");
 
             if (current != null) {
-                // Keep a recognizable, openable .foxy-mobile backup if the
+                // Keep a recognizable, openable .foxy backup if the
                 // process is killed between the two rename operations.
                 backupName = sessionDisplayName(filename) + " (backup-" + UUID.randomUUID() + ")" + SESSION_SUFFIX;
                 backup = renameSessionDocument(DocumentsContract.buildDocumentUriUsingTree(tree, current.id), backupName);

@@ -2,6 +2,7 @@
 //! The persistent IMG and workspace are settings, not part of this session.
 use crate::{geodata::Dataset, map::Camera, settings::DocumentRef};
 use foxy_services::{online_tiles::BasemapSource, track_display::Mode as TrackDisplay};
+use foxy_core::session::{self as common, KitOverlays, PortableView, SessionLayer, SessionView};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -90,6 +91,8 @@ pub struct Session {
     pub kit: Option<PathBuf>,
     #[serde(default)]
     pub kit_source: Option<KitSource>,
+    #[serde(default)]
+    pub kit_hint: Option<String>,
     /// None means an A5.4 snapshot with embedded visibility; Some(empty)
     /// explicitly shows every retained object. IDs belong to this kit only.
     #[serde(default)]
@@ -108,6 +111,7 @@ impl Session {
             name: None,
             kit: None,
             kit_source: None,
+            kit_hint: None,
             geo_hidden: None,
             layer: Layer::Xyz,
             position: [lat, lon, camera.zoom],
@@ -154,15 +158,15 @@ impl Session {
 }
 
 // Unlike private autosave, an exported session owns its decoded geodata.
-// The original kit is referenced by its folder name inside the selected
-// workspace, not a private cache path or a device-specific SAF URI.
-pub const NAMED_SUFFIX: &str = ".foxy-mobile";
+// Common .foxy contains decoded geodata, overlays and the original kit name.
+// No private cache path or device-specific SAF URI is exported.
+pub const NAMED_SUFFIX: &str = ".foxy";
+const LEGACY_SUFFIX: &str = ".foxy-mobile";
 pub fn display_name(name: &str) -> &str {
-    if name.to_ascii_lowercase().ends_with(NAMED_SUFFIX) {
-        &name[..name.len() - NAMED_SUFFIX.len()]
-    } else {
-        name
+    for suffix in [LEGACY_SUFFIX, NAMED_SUFFIX] {
+        if name.to_ascii_lowercase().ends_with(suffix) { return &name[..name.len() - suffix.len()]; }
     }
+    name
 }
 const NAMED_FORMAT: &str = "FoxyXplorer mobile session";
 const MAX_NAMED_BYTES: u64 = 512 * 1024 * 1024;
@@ -175,6 +179,8 @@ pub struct NamedView {
     pub position: [f64; 3],
     #[serde(default)]
     pub display: DisplayState,
+    #[serde(default)]
+    pub overlays: Option<KitOverlays>,
 }
 
 impl NamedView {
@@ -214,8 +220,6 @@ impl NamedSession {
             || self.version != 1
             || self.view.camera().is_none()
             || self.view.kit.as_deref().is_some_and(|s| !safe_folder(s))
-            || (self.view.kit.is_none()
-                && (self.data.counts().0 != 0 || matches!(self.view.layer, Layer::Kit(_))))
             || (matches!(self.view.layer, Layer::Kit(_)) && self.view.map_name.is_none())
         {
             return Err("Некорректная или неподдерживаемая мобильная сессия".into());
@@ -231,7 +235,7 @@ impl NamedSession {
             .map_err(|e| e.to_string())?;
         {
             let mut writer = BufWriter::new(file.as_file_mut());
-            rmp_serde::encode::write_named(&mut writer, self).map_err(|e| e.to_string())?;
+            common::write_session_stream(&self.to_common()?, &mut writer).map_err(|e| e.to_string())?;
             writer.flush().map_err(|e| e.to_string())?;
         }
         let length = file.as_file().metadata().map_err(|e| e.to_string())?.len();
@@ -242,22 +246,78 @@ impl NamedSession {
         Ok(file)
     }
 
-    pub fn read(file: fs::File) -> Result<Self, String> {
-        if file.metadata().is_ok_and(|m| m.len() > MAX_NAMED_BYTES) {
-            return Err("Мобильная сессия слишком большая".into());
-        }
-        // Providers may return a stream rather than a seekable file.
-        let mut reader = BufReader::new(file.take(MAX_NAMED_BYTES + 1));
-        let mut result: Self = rmp_serde::from_read(&mut reader).map_err(|e| e.to_string())?;
-        if reader.read(&mut [0u8; 1]).map_err(|e| e.to_string())? != 0
-            || reader.into_inner().limit() == 0
-        {
-            return Err("Некорректный размер мобильной сессии".into());
-        }
+    fn to_common(&self) -> Result<common::Session, String> {
+        let view = self.view.camera().and_then(|c| c.to_mercator()).ok_or("Некорректная камера")?;
+        let d = self.view.display;
+        let layer = match self.view.layer {
+            Layer::Xyz => SessionLayer::Esri, Layer::Osm => SessionLayer::Osm,
+            Layer::OpenTopoMap => SessionLayer::OpenTopoMap, Layer::Sentinel2 => SessionLayer::Sentinel2,
+            Layer::Img => SessionLayer::Img,
+            Layer::Kit(slot) => SessionLayer::Kit { slot, name: self.view.map_name.clone().unwrap_or_default() },
+        };
+        let mut session = common::Session {
+            version: common::SESSION_VERSION, last_kit: None, last_session_file: None,
+            view: SessionView { cx: view.cx, cy: view.cy, scale: view.scale,
+                active: match self.view.layer { Layer::Kit(i) => i, _ => usize::MAX },
+                show_grid: d.grid, show_utm_grid: d.utm, show_labels: d.grid_labels,
+                show_wiki: d.wiki, show_area_labels: d.area_labels, show_dem: d.dem,
+                format_str: "Decimal".into(), window_size: None, window_pos: None },
+            theme: None, tracks: Vec::new(), waypoints: Vec::new(), next_id: 0,
+            sync_dismissed: Default::default(), sync_track_slots: Default::default(),
+            sync_waypoint_slots: Default::default(), last_open_dir: None, last_save_dir: None,
+            ftp_remote_folder: String::new(), foxydrop_folder: String::new(),
+            kit_overlays: self.view.overlays.clone(),
+            portable: Some(PortableView { kit_name: self.view.kit.clone(), layer,
+                wikimapia: d.wikimapia, palette: d.track_display.into() }),
+        };
+        self.data.export_session(&mut session)?;
+        Ok(session)
+    }
+
+    fn from_common(session: common::Session) -> Result<Self, String> {
+        let v = &session.view;
+        let camera = Camera::from_mercator(foxy_core::map::MercatorView { cx: v.cx, cy: v.cy, scale: v.scale })
+            .ok_or("Некорректная камера")?;
+        let (lat, lon) = camera.lat_lon();
+        let kit = session.portable.as_ref().and_then(|p| p.kit_name.clone()).or_else(|| {
+            session.last_kit.as_deref().and_then(|p| p.to_str()).and_then(|p| p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next()).map(str::to_owned)
+        }).filter(|n| common::safe_kit_name(n));
+        let (layer, map_name) = match session.portable.as_ref().map(|p| &p.layer) {
+            Some(SessionLayer::Osm) => (Layer::Osm, None), Some(SessionLayer::Esri) => (Layer::Xyz, None),
+            Some(SessionLayer::OpenTopoMap) => (Layer::OpenTopoMap, None), Some(SessionLayer::Sentinel2) => (Layer::Sentinel2, None),
+            Some(SessionLayer::Img) => (Layer::Img, None), Some(SessionLayer::Kit { slot, name }) => (Layer::Kit(*slot), Some(name.clone())),
+            None => (Layer::Img, None), // legacy desktop file did not identify online/IMG sources
+        };
+        let display = DisplayState { grid: v.show_grid, grid_labels: v.show_labels, utm: v.show_utm_grid,
+            wiki: v.show_wiki, area_labels: v.show_area_labels, dem: v.show_dem,
+            wikimapia: session.portable.as_ref().is_some_and(|p| p.wikimapia),
+            track_display: session.portable.as_ref().map(|p| p.palette.into()).unwrap_or_default() };
+        let data = Dataset::import_session(&session)?;
+        let result = Self::new(NamedView { kit, layer, map_name, position: [lat, lon, camera.zoom], display,
+            overlays: session.kit_overlays }, data);
         result.validate()?;
-        result.data.refresh_restored();
         Ok(result)
     }
+
+    pub fn read(file: fs::File) -> Result<Self, String> {
+        if file.metadata().is_ok_and(|m| m.len() > MAX_NAMED_BYTES) { return Err("Мобильная сессия слишком большая".into()); }
+        // A SAF provider may return a stream. Peek without seeking and
+        // retain the byte limit across both common and legacy decoders.
+        let mut reader = BufReader::new(file.take(MAX_NAMED_BYTES + 1));
+        let mut header = [0u8; 8]; reader.read_exact(&mut header).map_err(|e| e.to_string())?;
+        let mut input = io::Cursor::new(header).chain(&mut reader);
+        let result = if header.starts_with(b"FOXYSES") || header.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{') {
+            Self::from_common(common::read_session_stream(&mut input).map_err(|e| e.to_string())?)?
+        } else {
+            let mut old: Self = rmp_serde::from_read(&mut input).map_err(|e| e.to_string())?;
+            old.validate()?; old.data.refresh_restored(); old
+        };
+        if input.read(&mut [0u8; 1]).map_err(|e| e.to_string())? != 0 || reader.into_inner().limit() == 0 {
+            return Err("Некорректный размер мобильной сессии".into());
+        }
+        Ok(result)
+    }
+
 }
 
 pub fn valid_kit(path: &Path) -> bool {
@@ -339,7 +399,7 @@ mod tests {
             assert_eq!(restored.layer,layer);
             let named=NamedSession::new(NamedView {
                 kit:None, layer, map_name:None, position:session.position,
-                display: session.display,
+                display: session.display, overlays: None,
             }, Dataset::default());
             let bytes=rmp_serde::to_vec_named(&named).unwrap();
             let restored:NamedSession=rmp_serde::from_slice(&bytes).unwrap();
@@ -362,13 +422,41 @@ mod tests {
             let restored:Session=serde_json::from_slice(&stored).unwrap();
             assert_eq!(restored.display,display);
             let named=NamedSession::new(NamedView {
-                kit:None, layer:Layer::Osm, map_name:None, position:session.position, display,
+                kit:None, layer:Layer::Osm, map_name:None, position:session.position, display, overlays: None,
             }, Dataset::default());
             let bytes=rmp_serde::to_vec_named(&named).unwrap();
             let restored:NamedSession=rmp_serde::from_slice(&bytes).unwrap();
             restored.validate().unwrap();
             assert_eq!(restored.view.display,display);
         }
+    }
+
+    #[test]
+    fn named_file_uses_common_desktop_codec_in_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = Dataset::default();
+        let point = data.new_waypoint_draft(83.1, 55.1).unwrap();
+        // Keep a real hidden object through the shared codec.
+        let mut point = point;
+        point.visible = false;
+        let view = NamedView { kit: Some("2026-12-20_Test".into()), layer: Layer::Sentinel2,
+            map_name: None, position: [55.0, 83.0, 14.0],
+            display: DisplayState { wikimapia: true, track_display: TrackDisplay::Rainbow(17), ..Default::default() },
+            overlays: Some(KitOverlays::capture(None, &[], &[])) };
+        let mut desktop = NamedSession::new(view.clone(), data).to_common().unwrap();
+        desktop.waypoints.push(std::sync::Arc::new(point));
+        let path = dir.path().join("desktop.foxy");
+        common::write_session_to(&desktop, &path).unwrap();
+        let mobile = NamedSession::read(fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(mobile.view.layer, view.layer);
+        assert_eq!(mobile.view.display, view.display);
+        assert_eq!(mobile.view.overlays, view.overlays);
+        let file = mobile.write(dir.path()).unwrap();
+        let decoded = common::load_session_from(file.path()).unwrap();
+        assert_eq!(decoded.portable, desktop.portable);
+        assert_eq!(decoded.waypoints.len(), 1);
+        assert!(!decoded.waypoints[0].visible);
+        assert_eq!(decoded.waypoints[0].id, desktop.waypoints[0].id);
     }
 
     #[test]
@@ -381,7 +469,7 @@ mod tests {
         assert_eq!(restored.display,DisplayState::default());
         let named=NamedSession::new(NamedView {
             kit:None, layer:Layer::Xyz, map_name:None, position:session.position,
-            display: DisplayState::default(),
+            display: DisplayState::default(), overlays: None,
         }, Dataset::default());
         // Old portable v1 files use named MessagePack fields, just without
         // the display entry in the nested view.

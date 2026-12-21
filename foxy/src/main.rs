@@ -846,7 +846,7 @@ pub(crate) fn build_session(app: &App) -> session::Session {
         sync_dismissed: app.sync_dismissed.clone(),
         sync_track_slots: app.sync_track_slots.clone(),
         sync_waypoint_slots: app.sync_waypoint_slots.clone(),
-        kit_overlays: Some(session::KitOverlays::capture(app.grid.as_ref(), &app.lines, &app.wiki_points)),
+        kit_overlays: Some(session::KitOverlays::capture(app.grid.as_ref(), &app.lines, &app.wiki_points)), portable: None,
     }
 }
 

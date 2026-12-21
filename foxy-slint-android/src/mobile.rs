@@ -13,6 +13,7 @@ use crate::{
     kit::{Candidate, Kit},
     map::{self, Camera, Viewport},
     mobile_lists::{Change, ListAction, Lists},
+    mobile_map_pick::{Picker, Target as PickTarget},
     mobile_history::History,
     mobile_export::ObjectId,
     mobile_upload::{Draft as UploadDraft, Batch as UploadBatch},
@@ -78,6 +79,8 @@ pub enum Action {
     CancelGeometry,
     Dismiss,
     List(ListAction),
+    MapPickRow(i32, i32, bool, f32, f32),
+    MapReference(i32),
     Export(String, bool),
     OpenUpload,
     PrepareUpload(String, bool),
@@ -335,6 +338,7 @@ pub struct Mobile {
     drawing: Drawing,
     geometry_editor: Option<GeometryEditor>,
     lists: Lists,
+    map_picker: Picker,
     editor: Option<crate::mobile_properties::Editor>,
     projection: Option<(u64, f64)>,
     review: Option<Rc<Review>>,
@@ -455,6 +459,7 @@ impl Mobile {
             drawing: Drawing::default(),
             geometry_editor: None,
             lists,
+            map_picker: Picker::default(),
             editor: None,
             projection: None,
             review: None,
@@ -695,7 +700,13 @@ impl Mobile {
                     purpose,
                 }
             }
-            Selection::Failed(e) => self.fail(ui, app, e),
+            Selection::Failed(e) => match purpose {
+                PickPurpose::OpenNamedKit { name, session } => {
+                    eprintln!("[android-session] kit unavailable: {e}");
+                    self.open_detached_named(ui, app, name, session);
+                }
+                _ => self.fail(ui, app, e),
+            },
             _ => self.fail(ui, app, "Неожиданный ответ Android".into()),
         }
     }
@@ -929,6 +940,7 @@ impl Mobile {
             Some((context, data)) => (Some(context), Some(data)),
             None => (None, None),
         };
+        let saved_overlays = named.as_ref().map(|c| c.view.overlays.clone());
         let carry = (named.is_none()
             && fresh
             && source.is_some()
@@ -940,7 +952,12 @@ impl Mobile {
         match thread::Builder::new()
             .name("foxy-local-kit".into())
             .spawn(move || {
-                let result = Candidate::read(&root).and_then(|candidate| {
+                let result = (|| {
+                    if let Some(overlays) = saved_overlays {
+                        Candidate::save_overlays(&root, overlays.as_ref())?;
+                    }
+                    Candidate::read(&root)
+                })().and_then(|candidate| {
                     let geodata = if let Some(data) = named_data {
                         let prepared = Prepared::new(data)?;
                         prepared.data.save(&root)?;
@@ -1239,23 +1256,14 @@ impl Mobile {
             ui.set_operation_status("Сначала укажите рабочую папку".into());
             return;
         };
-        let kit_name = if self.kit.is_some() {
-            let Some(source) = self
-                .session
-                .kit_source
-                .as_ref()
-                .filter(|s| s.root == root.uri)
-            else {
-                self.fail(
-                    ui,
-                    app,
-                    "Повторно выберите текущий комплект в рабочей папке".into(),
-                );
+        let kit_name = if let Some(source) = self.session.kit_source.as_ref() {
+            if source.root != root.uri {
+                self.fail(ui, app, "Повторно выберите текущий комплект в рабочей папке".into());
                 return;
-            };
+            }
             Some(source.document.name.clone())
         } else {
-            None
+            self.session.kit_hint.clone()
         };
         let map_name = match self.active {
             Layer::Kit(i) => self.kit.as_ref().and_then(|k| k.names.get(i)).cloned(),
@@ -1269,12 +1277,18 @@ impl Mobile {
             .clone()
             .or_else(|| kit_name.clone())
             .unwrap_or_else(|| "Сессия".into());
+        let layer = match self.active {
+            Layer::Kit(index) => self.kit.as_ref().and_then(|k| k.cache.as_ref())
+                .map_or(self.active, |c| Layer::Kit(c.session_layer(index as i32))),
+            layer => layer,
+        };
         let view = NamedView {
             kit: kit_name,
-            layer: self.active,
+            layer,
             map_name,
             position: [lat, lon, camera.zoom],
             display: self.display_state(ui),
+            overlays: self.kit.as_ref().map(Kit::capture_overlays),
         };
         let session = NamedSession::new(view, self.geodata.data().clone());
         let dir = self.named_root.clone();
@@ -1326,24 +1340,18 @@ impl Mobile {
         named: NamedSession,
     ) {
         let Some(kit_name) = named.view.kit.clone() else {
-            let context = NamedContext {
-                name,
-                view: named.view,
-            };
-            self.clear_current(ui, app, Some(context));
+            self.open_detached_named(ui, app, name, named);
             return;
         };
         let Some(root) = self.settings.root.clone() else {
-            self.fail(ui, app, "Рабочая папка не подключена".into());
+            self.open_detached_named(ui, app, name, named);
             return;
         };
-        // Reuse the already imported map copy of the exact current kit.
-        // Named data replaces, rather than merges with, the live dataset.
-        let same = self.kit.is_some()
-            && self
-                .session
-                .kit_source
-                .as_ref()
+        // Reuse a current identical kit/overlay snapshot; otherwise prepare
+        // a new private copy before replacing the live session.
+        let same = self.kit.as_ref().is_some_and(|kit|
+            named.view.overlays.as_ref().is_none_or(|o| *o == kit.capture_overlays()))
+            && self.session.kit_source.as_ref()
                 .is_some_and(|s| s.root == root.uri && s.document.name == kit_name);
         if same {
             if let Some(relative) = self.session.kit.as_ref() {
@@ -1390,17 +1398,45 @@ impl Mobile {
         );
     }
 
+    fn open_detached_named(
+        &mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp,
+        name: String, named: NamedSession,
+    ) {
+        // A private mapless working copy supports edits and autosave without
+        // granting access to a similarly named public folder.
+        let result = (|| -> Result<PathBuf, String> {
+            std::fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
+            let dir = tempfile::Builder::new().prefix("kit-")
+                .tempdir_in(&self.root).map_err(|e| e.to_string())?;
+            let path = dir.path().join("session");
+            std::fs::create_dir_all(path.join("10-Tracks")).map_err(|e| e.to_string())?;
+            let relative = session::relative_kit(&self.root, &path).map_err(|e| e.to_string())?;
+            let _ = dir.keep();
+            Ok(relative)
+        })();
+        match result {
+            Ok(path) => self.start_kit(ui, app, path, true, None,
+                Some((NamedContext { name, view: named.view }, named.data)), None),
+            Err(e) => self.fail(ui, app, e),
+        }
+    }
+
     fn apply_named_view(&mut self, ui: &AndroidWindow, context: NamedContext) -> String {
         self.search.reset_session(ui);
         let NamedContext { name, view } = context;
         self.session.name = Some(name.clone());
+        self.session.kit_hint = view.kit.clone();
+        let detached = view.kit.is_some() && self.session.kit_source.is_none();
         let desired = match view.layer {
             Layer::Kit(index) => view.map_name.as_ref().and_then(|name| {
-                let names = &self.kit.as_ref()?.names;
-                if names.get(index) == Some(name) {
-                    Some(Layer::Kit(index))
+                let kit = self.kit.as_ref()?;
+                let mut matching = kit.names.iter().enumerate().filter(|(_, n)| *n == name);
+                let first = matching.next()?.0;
+                if matching.next().is_none() {
+                    Some(Layer::Kit(first))
                 } else {
-                    names.iter().position(|n| n == name).map(Layer::Kit)
+                    kit.cache.as_ref()?.index_for_session_layer(index)
+                        .filter(|&i| kit.names.get(i) == Some(name)).map(Layer::Kit)
                 }
             }),
             layer => Some(layer).filter(|l| self.choices.contains(l)),
@@ -1412,18 +1448,16 @@ impl Mobile {
         }
         self.apply_display_state(ui, view.display);
         let title = session::display_name(&name);
-        if fallback {
-            format!("Сессия открыта: {title} · Сохранённая подложка недоступна")
-        } else {
-            format!("Сессия открыта: {title}")
-        }
+        let mut message = format!("Сессия открыта: {title}");
+        if detached { message.push_str(" · Комплект недоступен, геоданные восстановлены"); }
+        if fallback { message.push_str(" · Сохранённая подложка недоступна"); }
+        message
     }
 
     fn clear_current(
         &mut self,
         ui: &AndroidWindow,
         app: &slint::android::AndroidApp,
-        named: Option<NamedContext>,
     ) {
         if let Some(old) = self.session.kit.take() {
             self.old_kits.push(old);
@@ -1454,12 +1488,8 @@ impl Mobile {
         self.camera.set(camera);
         self.session = Session::new(camera);
         self.update_choices(ui);
-        let message = if let Some(context) = named {
-            self.apply_named_view(ui, context)
-        } else {
-            self.select(ui, self.fallback());
-            "Сессия очищена".into()
-        };
+        self.select(ui, self.fallback());
+        let message = "Сессия очищена";
         ui.set_img_busy(false);
         self.work = Work::Idle;
         ui.set_operation_status(message.into());
@@ -1661,16 +1691,23 @@ impl Mobile {
         ui.set_prop_notice("".into());
     }
 
-    fn open_new_waypoint(&mut self, ui:&AndroidWindow, point:(f64,f64)) {
+    fn open_new_waypoint(&mut self, ui:&AndroidWindow, point:(f64,f64), from_map:bool,
+        source_name:Option<&str>) {
         if self.kit.is_none() || self.session.kit.is_none() || self.editor.is_some()
             || self.geometry_editor.is_some() || self.drawing.has_points()
-            || ui.get_active_tool()!=5 || ui.get_prop_open() || ui.get_settings_open()
+            || ui.get_active_tool() != (if from_map { 0 } else { 5 }) || ui.get_prop_open() || ui.get_settings_open()
             || ui.get_sync_open() || ui.get_drop_open() || ui.get_upload_open()
             || ui.get_point_dialog()!=0 { return; }
-        let waypoint=match self.geodata.data().new_waypoint_draft(point.0,point.1) {
+        let mut waypoint=match self.geodata.data().new_waypoint_draft(point.0,point.1) {
             Ok(w)=>w,
             Err(e)=>{ui.set_operation_status(e.into());return;}
         };
+        // A reference point has an authoritative name and geographic
+        // position. Keep the original f64 pair; never snap to the tap or
+        // round-trip through the coordinate field's display string.
+        if let Some(name) = source_name.filter(|name| !name.trim().is_empty()) {
+            waypoint.name = name.to_owned();
+        }
         let editor=crate::mobile_properties::Editor::new_waypoint(
             waypoint,self.current_declination().unwrap_or(f64::NAN));
         editor.publish(ui);
@@ -1928,15 +1965,83 @@ impl Mobile {
         ui.set_upload_open(false);
     }
 
-    pub fn wikimapia_tap(&mut self, ui: &AndroidWindow, v: Viewport, c: Camera, point: (f64, f64)) {
-        if ui.get_img_busy() || !ui.get_show_wikimapia() || ui.get_active_tool() != 0
+    pub fn map_tap(&mut self, ui: &AndroidWindow, v: Viewport, c: Camera, point: (f64, f64)) {
+        if ui.get_img_busy() || ui.get_active_tool() != 0
             || ui.get_settings_open() || ui.get_drop_open() || ui.get_sync_open()
             || ui.get_prop_open() || ui.get_point_dialog() != 0 || ui.get_upload_open()
-            || self.geometry_editor.is_some() || self.drawing.has_points() { return; }
-        if let Some((id, name)) = self.wikimapia.place_at(ui, v, c, point, false) {
-            self.wikimapia.select_place(ui, id, name, false);
-        } else {
-            self.wikimapia.close(ui);
+            || ui.get_search_open() || self.geometry_editor.is_some() || self.drawing.has_points() { return; }
+        // Only a completed long touch reaches here. A new long touch
+        // replaces the candidate list at its own position.
+        ui.set_object_menu(0);
+        let place = self.wikimapia.place_at(ui, v, c, point, false);
+        self.wikimapia.close(ui);
+        self.map_picker.open(ui, self.geodata.data(), self.geodata.display_colors(),
+            self.kit.as_ref(), v, c, point, self.lists.selected(), self.geodata.search_revision(), place);
+    }
+
+    fn copy_map_coordinates(&self, ui: &AndroidWindow, app: &slint::android::AndroidApp, point: (f64,f64)) {
+        let text = foxy_core::coordinates::format_decimal_pair(point.1, point.0);
+        match document::copy_coordinate_text(app, &text) {
+            Ok(()) => ui.set_operation_status("Координаты скопированы".into()),
+            Err(e) => ui.set_operation_status(e.into()),
+        }
+    }
+
+    fn create_map_waypoint(&mut self, ui: &AndroidWindow, point: (f64,f64), source_name: Option<&str>) {
+        if self.kit.is_none() {
+            ui.set_operation_status("Для создания точки откройте комплект".into());
+            return;
+        }
+        self.open_new_waypoint(ui, point, true, source_name);
+    }
+
+    fn map_pick_row(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp,
+        token: i32, row: i32, long: bool, x: f32, y: f32) {
+        let Some(target) = self.map_picker.target(ui, token, row, self.geodata.search_revision()) else { return; };
+        // Changing rows dismisses the previous action strip, not the
+        // candidate list or its shared selection.
+        ui.set_object_menu(0);
+        ui.set_map_reference_open(false);
+        match target {
+            PickTarget::Copy(point) if !long => {
+                self.map_picker.invalidate(ui);
+                self.copy_map_coordinates(ui, app, point);
+            }
+            PickTarget::Create(point) if !long => {
+                self.map_picker.invalidate(ui);
+                self.create_map_waypoint(ui, point, None);
+            }
+            PickTarget::Object(id) => {
+                if long { document::list_haptic(app); }
+                self.lists.object_gesture(ui, self.geodata.data(), self.geodata.display_colors(), id, long, x, y);
+                self.map_picker.refresh_selection(self.lists.selected());
+            }
+            PickTarget::Reference(_) | PickTarget::Wikimapia(..) if !long && !self.lists.selected().is_empty() => {
+                self.lists.select_all_or_clear(ui, self.geodata.data(), self.geodata.display_colors(), false);
+                self.map_picker.refresh_selection(self.lists.selected());
+            }
+            PickTarget::Reference(point) if !long => self.map_picker.show_reference(ui, point, x, y),
+            PickTarget::Wikimapia(id,name) if !long => {
+                self.map_picker.invalidate(ui);
+                self.wikimapia.select_place(ui, id, name, false);
+            }
+            _ => {}
+        }
+    }
+
+    fn map_reference(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp, command: i32) {
+        let Some(reference) = self.map_picker.reference(ui, self.geodata.search_revision()).cloned() else { return; };
+        self.map_picker.invalidate(ui);
+        let point = (reference.lon, reference.lat);
+        match command {
+            0 => self.copy_map_coordinates(ui, app, point),
+            1 => {
+                if let Some(camera) = Camera::from_lat_lon(reference.lat, reference.lon, self.camera.get().zoom) {
+                    self.camera.set(camera);
+                }
+            }
+            2 => self.create_map_waypoint(ui, point, Some(reference.name.as_str())),
+            _ => {}
         }
     }
 
@@ -2156,7 +2261,7 @@ impl Mobile {
             }
             Action::DrawTap(tool, point) => {
                 if tool == 5 {
-                    self.open_new_waypoint(ui,point);
+                    self.open_new_waypoint(ui,point,false,None);
                 } else if self.kit.is_some() {
                     if let Err(e) = self.drawing.tap(ui, tool, point) {
                         ui.set_operation_status(e.into());
@@ -2345,7 +2450,7 @@ impl Mobile {
             Action::ReviewOutsideGrid => {
                 let Some(review) = self.review.as_ref() else { return; };
                 if review.cleanup() || !review.matches(self.geodata.data()) { return; }
-                let Some(grid) = self.kit.as_ref().and_then(|k| k.source_grid()).cloned() else {
+                let Some(grid) = self.kit.as_ref().and_then(Kit::display_grid).cloned() else {
                     ui.set_review_notice("В комплекте нет сетки привязки".into()); return;
                 };
                 let id = review.id();
@@ -2571,7 +2676,10 @@ impl Mobile {
                     self.save(ui, app);
                 }
             }
+            Action::MapPickRow(token, row, long, x, y) => self.map_pick_row(ui, app, token, row, long, x, y),
+            Action::MapReference(command) => self.map_reference(ui, app, command),
             Action::List(action) => {
+                self.map_picker.invalidate(ui);
                 if self.kit.is_none() || ui.get_settings_open() || ui.get_sync_open() || ui.get_drop_open() {
                     return;
                 }
@@ -2596,6 +2704,7 @@ impl Mobile {
     }
 
     pub fn tick(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp, v: Viewport) {
+        self.map_picker.prune(ui, self.geodata.search_revision(), v, self.camera.get());
         if self.settings.theme == ThemeMode::System && self.last_theme_check.elapsed() >= Duration::from_secs(1) {
             self.refresh_theme(ui, app);
         }
@@ -2837,6 +2946,10 @@ impl Mobile {
                                 ui.set_operation_status("".into());
                             }
                         }
+                        (Selection::Failed(e), PickPurpose::OpenNamedKit { name, session }) => {
+                            eprintln!("[android-session] kit unavailable: {e}");
+                            self.open_detached_named(ui, app, name, session);
+                        }
                         (Selection::Failed(e), _) => self.fail(ui, app, e),
                         (
                             Selection::SessionSaved { name, warning },
@@ -2897,7 +3010,7 @@ impl Mobile {
                             self.start_download(ui, app, input, extended, ftp);
                         }
                         (Selection::ClearSession, PickPurpose::ClearSession) => {
-                            self.clear_current(ui, app, None);
+                            self.clear_current(ui, app);
                         }
                         (Selection::DeleteObjects, PickPurpose::DeleteObjects(ids)) => {
                             self.remove_objects(ui, app, ids);
@@ -3257,6 +3370,10 @@ impl Mobile {
                                 warning
                                     .push_str(&format!("Не удалось восстановить геоданные: {e}"));
                             }
+                        }
+                        if fresh {
+                            self.session.kit_hint = named.as_ref().and_then(|c| c.view.kit.clone())
+                                .or_else(|| source.as_ref().map(|s| s.document.name.clone()));
                         }
                         self.session.kit_source = source;
                         self.lists.update(ui, self.geodata.data(), self.geodata.display_colors());

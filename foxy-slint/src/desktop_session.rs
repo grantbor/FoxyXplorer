@@ -36,7 +36,7 @@ pub(crate) fn empty_session() -> Session {
         sync_dismissed: Default::default(), sync_track_slots: Default::default(),
         sync_waypoint_slots: Default::default(), last_open_dir: None,
         last_save_dir: None, ftp_remote_folder: String::new(),
-        foxydrop_folder: String::new(), kit_overlays: None,
+        foxydrop_folder: String::new(), kit_overlays: None, portable: None,
     }
 }
 
@@ -86,6 +86,67 @@ pub(crate) fn local_snapshot(state: &PreviewState, camera: Camera, flags: ViewFl
     Ok(result)
 }
 
+/// Resolve the portable kit name against local candidates. Never scan an
+/// arbitrary tree or follow a foreign absolute path just because it exists.
+pub(crate) fn resolve_portable_kit(session: &mut Session, file: &Path, current: Option<&Path>) {
+    let Some(portable) = session.portable.as_ref() else { return; };
+    let Some(name) = portable.kit_name.as_deref().filter(|n| session::safe_kit_name(n)) else { return; };
+    let matches = |p: &Path| p.file_name().and_then(|n| n.to_str()) == Some(name)
+        && foxy_services::local_kit::looks_like_map_kit(p);
+    let sibling = file.parent().map(|p| p.join(name));
+    let candidate = current.filter(|p| matches(p)).map(Path::to_path_buf)
+        .or_else(|| sibling.filter(|p| matches(p)))
+        .or_else(|| session.last_kit.as_deref().filter(|p| p.is_absolute() && matches(p)).map(Path::to_path_buf));
+    // The old path is only a same-device hint. No unrelated kit becomes an
+    // FTP/export destination when the referenced kit is unavailable.
+    let relocated = candidate != session.last_kit;
+    session.last_kit = candidate;
+    if relocated {
+        // A foreign/custom receive directory and file-dialog paths are not
+        // permissions for the new device or a different copy of the kit.
+        session.foxydrop_folder.clear();
+        session.last_open_dir = None;
+        session.last_save_dir = None;
+    }
+    if let Some(kit) = &session.last_kit {
+        use foxy_core::domain::FileSource;
+        let rebase = |p: &Path| -> Option<PathBuf> {
+            let text = p.to_str()?.replace('\\', "/");
+            if !text.split('/').any(|p| p.eq_ignore_ascii_case("10-Tracks")) { return None; }
+            Some(kit.join("10-Tracks").join(session::relative_source(p)?))
+        };
+        let source = |s: &mut FileSource| match s {
+            FileSource::File { path, read_only } => {
+                if relocated { *read_only = true; }
+                if let Some(new) = rebase(path) { if *path != new { *read_only = true; *path = new; } }
+            }
+            FileSource::Synced { path } => { if let Some(new) = rebase(path) { *path = new; } }
+            FileSource::New => {},
+        };
+        for t in &mut session.tracks { source(&mut std::sync::Arc::make_mut(t).source); }
+        for w in &mut session.waypoints { source(&mut std::sync::Arc::make_mut(w).source); }
+        for map in [&mut session.sync_dismissed.tracks, &mut session.sync_dismissed.waypoints] {
+            let old = std::mem::take(map);
+            for (p, ids) in old {
+                let p = rebase(&p).or_else(|| session::relative_source(&p).map(|name| kit.join("10-Tracks").join(name))).unwrap_or(p);
+                map.entry(p).or_default().extend(ids);
+            }
+        }
+    } else if relocated {
+        use foxy_core::domain::FileSource;
+        for t in &mut session.tracks {
+            if let FileSource::File { read_only, .. } = &mut std::sync::Arc::make_mut(t).source {
+                *read_only = true;
+            }
+        }
+        for w in &mut session.waypoints {
+            if let FileSource::File { read_only, .. } = &mut std::sync::Arc::make_mut(w).source {
+                *read_only = true;
+            }
+        }
+    }
+}
+
 fn destination(mut path: PathBuf) -> io::Result<PathBuf> {
     if path.extension().is_none() { path.set_extension("foxy"); }
     if !path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("foxy")) {
@@ -131,6 +192,33 @@ mod tests {
 
     fn flags() -> ViewFlags {
         ViewFlags { grid: true, utm: true, labels: false, wiki: false, area_labels: false, dem: true, dark: true }
+    }
+
+    #[test]
+    fn mobile_kit_is_resolved_locally_and_source_remains_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let kit = dir.path().join("2026-12-20_Test");
+        std::fs::create_dir_all(kit.join("10-Tracks")).unwrap();
+        let mut saved = empty_session();
+        saved.portable = Some(session::PortableView {
+            kit_name: Some("2026-12-20_Test".into()),
+            layer: session::SessionLayer::Esri, wikimapia: false,
+            palette: session::SessionPalette::Properties,
+        });
+        let mut point = foxy_core::domain::new_user_waypoint(9, "test".into(), 83.0, 55.0);
+        point.source = foxy_core::domain::FileSource::File {
+            path: "10-Tracks/2OK/test.wpt".into(), read_only: true,
+        };
+        saved.waypoints.push(std::sync::Arc::new(point));
+        resolve_portable_kit(&mut saved, &dir.path().join("mobile.foxy"), None);
+        assert_eq!(saved.last_kit.as_deref(), Some(kit.as_path()));
+        assert_eq!(saved.waypoints[0].source, foxy_core::domain::FileSource::File {
+            path: kit.join("10-Tracks/2OK/test.wpt"), read_only: true,
+        });
+        std::fs::remove_dir_all(&kit).unwrap();
+        resolve_portable_kit(&mut saved, &dir.path().join("mobile.foxy"), None);
+        assert!(saved.last_kit.is_none());
+        assert_eq!(saved.waypoints.len(), 1);
     }
 
     #[test]

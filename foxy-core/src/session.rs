@@ -1,7 +1,7 @@
 //! Portable session model, codec and profile-bound autosave, independent of GUI.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,10 +12,11 @@ use crate::domain::{Track, Waypoint};
 // The seven-byte signature identifies Foxy binary sessions; the last byte
 // is the encoding/schema version. Compact MessagePack structs are positional:
 // bump this version and provide a decoder or reject files if their layout changes.
-const BINARY_MAGIC: &[u8; 8] = b"FOXYSES\x03";
+const BINARY_MAGIC: &[u8; 8] = b"FOXYSES\x04";
+const V3_BINARY_MAGIC: &[u8; 8] = b"FOXYSES\x03";
 const V2_BINARY_MAGIC: &[u8; 8] = b"FOXYSES\x02";
 const LEGACY_BINARY_MAGIC: &[u8; 8] = b"FOXYSES\x01";
-pub const SESSION_VERSION: u32 = 3;
+pub const SESSION_VERSION: u32 = 4;
 const IO_BUFFER_SIZE: usize = 64 * 1024;
 
 fn default_show_wiki() -> bool { true }
@@ -116,6 +117,46 @@ pub fn replace_kit_overlays(grid: &mut Option<grid::Grid>, lines: &mut Vec<Vec<(
     if !incoming_wiki.is_empty() { *wiki_points = incoming_wiki; }
 }
 
+/// Portable basemap identity, not a platform-specific index or file handle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLayer {
+    Osm, OpenTopoMap, Esri, Sentinel2, Img,
+    Kit { name: String, slot: usize },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionPalette { #[default] Properties, Rainbow(u64), Chronology }
+
+/// The same presentation semantics on all platforms. Actual file paths and
+/// SAF grants remain local; a name is a hint, not a path or a permission.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortableView {
+    pub kit_name: Option<String>,
+    pub layer: SessionLayer,
+    pub wikimapia: bool,
+    pub palette: SessionPalette,
+}
+
+pub fn safe_kit_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 255 && name != "." && name != ".."
+        && !name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+}
+
+/// Portable provenance: preserve the hierarchy below 10-Tracks; otherwise
+/// preserve the basename. Backslashes are interpreted on every OS.
+pub fn relative_source(path: &Path) -> Option<String> {
+    let text = path.to_str()?.replace('\\', "/");
+    let parts: Vec<_> = text.split('/').collect();
+    let start = parts.iter().rposition(|p| p.eq_ignore_ascii_case("10-Tracks"))
+        .map_or(parts.len().saturating_sub(1), |i| i + 1);
+    let tail = &parts[start..];
+    if tail.is_empty() || tail.len() > 33 || !tail.iter().all(|p| safe_kit_name(p)) { return None; }
+    let name = tail.join("/");
+    (name.len() <= 3072).then_some(name)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     pub version: u32,
@@ -151,6 +192,9 @@ pub struct Session {
     // None means legacy/unknown; Some(empty) means explicitly no overlays.
     #[serde(default)]
     pub kit_overlays: Option<KitOverlays>,
+    /// Added in v4, after all v3 positional fields.
+    #[serde(default)]
+    pub portable: Option<PortableView>,
 }
 
 /// Paths for one application profile. The UI chooses the root directory;
@@ -279,7 +323,7 @@ impl SessionStamp {
         let Session { version, last_kit, last_session_file, view, theme,
             tracks, waypoints, next_id, sync_dismissed, sync_track_slots,
             sync_waypoint_slots, last_open_dir, last_save_dir,
-            ftp_remote_folder, foxydrop_folder, kit_overlays } = session;
+            ftp_remote_folder, foxydrop_folder, kit_overlays, portable } = session;
         let m = &self.metadata;
         m.version == *version && m.last_kit == *last_kit
             && m.last_session_file == *last_session_file && m.view == *view
@@ -290,7 +334,7 @@ impl SessionStamp {
             && m.last_open_dir == *last_open_dir && m.last_save_dir == *last_save_dir
             && m.ftp_remote_folder == *ftp_remote_folder
             && m.foxydrop_folder == *foxydrop_folder
-            && m.kit_overlays == *kit_overlays
+            && m.kit_overlays == *kit_overlays && m.portable == *portable
             && self.tracks.len() == tracks.len()
             && self.waypoints.len() == waypoints.len()
             && self.tracks.iter().zip(tracks).all(|(a, b)| a.as_ptr() == Arc::as_ptr(b))
@@ -410,8 +454,7 @@ pub fn write_session_to(session: &Session, path: &Path) -> io::Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     {
         let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, tmp.as_file_mut());
-        writer.write_all(BINARY_MAGIC)?;
-        rmp_serde::encode::write(&mut writer, session).map_err(io::Error::other)?;
+        write_session_stream(session, &mut writer)?;
         writer.flush()?;
     }
     tmp.as_file().sync_all()?;
@@ -419,12 +462,20 @@ pub fn write_session_to(session: &Session, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn read_session(file: File) -> io::Result<Session> {
-    let mut reader = BufReader::with_capacity(IO_BUFFER_SIZE, file);
+pub fn write_session_stream(session: &Session, mut writer: impl Write) -> io::Result<()> {
+    if session.version != SESSION_VERSION { return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported session version")); }
+    writer.write_all(BINARY_MAGIC)?;
+    rmp_serde::encode::write(&mut writer, session).map_err(io::Error::other)
+}
+
+fn read_session(file: File) -> io::Result<Session> { read_session_stream(file) }
+
+pub fn read_session_stream(input: impl Read) -> io::Result<Session> {
+    let mut reader = BufReader::with_capacity(IO_BUFFER_SIZE, input);
     // Peek at the format without loading the complete file into memory.
     let mut header = [0u8; BINARY_MAGIC.len()];
     reader.read_exact(&mut header)?;
-    let mut session: Session = if &header == BINARY_MAGIC || &header == V2_BINARY_MAGIC || &header == LEGACY_BINARY_MAGIC {
+    let mut session: Session = if &header == BINARY_MAGIC || &header == V3_BINARY_MAGIC || &header == V2_BINARY_MAGIC || &header == LEGACY_BINARY_MAGIC {
         let session: Session = rmp_serde::decode::from_read(&mut reader).map_err(io::Error::other)?;
         if session.version != u32::from(header[7]) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "session header/version mismatch"));
@@ -437,14 +488,13 @@ fn read_session(file: File) -> io::Result<Session> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported binary session version"));
     } else {
         // Existing .json and JSON-encoded .foxy files remain readable.
-        reader.rewind()?;
-        serde_json::from_reader(reader).map_err(io::Error::other)?
+        serde_json::from_reader(std::io::Cursor::new(header).chain(reader)).map_err(io::Error::other)?
     };
-    if !matches!(session.version, 1 | 2 | SESSION_VERSION) {
+    if !matches!(session.version, 1 | 2 | 3 | SESSION_VERSION) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported session version"));
     }
     if session.version == 1 { session.kit_overlays = None; }
-    if session.version < SESSION_VERSION {
+    if session.version < 3 {
         // Older files did not record whether the user had run the filter.
         // Conservatively mark imported non-PLT tracks, but not local areas.
         for track in &mut session.tracks {
@@ -659,6 +709,22 @@ mod binary_session_tests {
         Arc::make_mut(&mut restored.tracks[0]).needs_simplification = false;
         write_session_to(&restored, &path).unwrap();
         assert!(!load_session_from(&path).unwrap().tracks[0].needs_simplification);
+    }
+
+    #[test]
+    fn v4_portable_identity_and_palette_roundtrip() {
+        let mut s = sample();
+        s.portable = Some(PortableView { kit_name: Some("2026-12-20_Test".into()),
+            layer: SessionLayer::Kit { name: "Topo".into(), slot: 2 },
+            wikimapia: true, palette: SessionPalette::Rainbow(18446744073709551614) });
+        let mut bytes = Vec::new();
+        write_session_stream(&s, &mut bytes).unwrap();
+        assert_eq!(&bytes[..8], BINARY_MAGIC);
+        let restored = read_session_stream(bytes.as_slice()).unwrap();
+        assert_eq!(restored.portable, s.portable);
+        assert_eq!(restored.kit_overlays, s.kit_overlays);
+        assert_eq!(relative_source(Path::new(r"C:\maps\kit\10-Tracks\2OK\track.plt")).as_deref(), Some("2OK/track.plt"));
+        assert!(relative_source(Path::new("10-Tracks/../track.plt")).is_none());
     }
 
     #[test]
@@ -1003,10 +1069,10 @@ mod binary_session_tests {
         rmp_serde::encode::write(&mut bytes, &expected).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v3.foxy");
-        write_session_to(&s, &path).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::write(&path, bytes).unwrap();
         let restored = load_session_from(&path).unwrap();
-        assert_eq!(restored.version, 3);
+        assert_eq!(restored.version, SESSION_VERSION);
+        assert!(restored.portable.is_none());
         assert!(restored.view == s.view);
         assert!(restored.sync_dismissed.waypoint_hidden(Path::new("kit/10-Tracks/synced.wpt"), 4));
         assert_eq!(restored.kit_overlays, s.kit_overlays);

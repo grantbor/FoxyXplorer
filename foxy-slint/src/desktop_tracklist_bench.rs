@@ -68,7 +68,7 @@ fn write_fixture(dir: &Path, track: Arc<Track>, grid: &grid::Grid) -> io::Result
         sync_dismissed: Default::default(), sync_track_slots: Default::default(),
         sync_waypoint_slots: Default::default(), last_open_dir: None, last_save_dir: None,
         ftp_remote_folder: String::new(), foxydrop_folder: String::new(),
-        kit_overlays: Some(KitOverlays::capture(Some(grid), &[], &[])),
+        kit_overlays: Some(KitOverlays::capture(Some(grid), &[], &[])), portable: None,
     };
     std::fs::create_dir(dir)?;
     let path = dir.join("tracklist.foxy");

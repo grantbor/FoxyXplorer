@@ -97,6 +97,130 @@ fn supported_relative(name: &str) -> bool {
 }
 
 impl Dataset {
+    /// Common file owns the actual domain objects, not mobile import groups
+    /// or SAF receipts. Preserve logical source ordinals and dismissals.
+    pub(crate) fn export_session(&self, out: &mut foxy_core::session::Session) -> Result<(), String> {
+        self.validate()?;
+        out.next_id = self.next_id()?;
+        for file in &self.files {
+            let path = Path::new(&file.name);
+            let mut slot = 0;
+            for track in &file.tracks {
+                if file.sync_stamp.is_some() {
+                    while self.dismissed.track_hidden(path, slot) { slot += 1; }
+                    out.sync_track_slots.insert(track.id, slot); slot += 1;
+                }
+                out.tracks.push(Arc::new(track.clone()));
+            }
+            let mut slot = 0;
+            for point in &file.waypoints {
+                if file.sync_stamp.is_some() {
+                    while self.dismissed.waypoint_hidden(path, slot) { slot += 1; }
+                    out.sync_waypoint_slots.insert(point.id, slot); slot += 1;
+                }
+                out.waypoints.push(Arc::new(point.clone()));
+            }
+        }
+        for (path, slots) in &self.dismissed.tracks {
+            out.sync_dismissed.tracks.insert(Path::new("10-Tracks").join(path), slots.clone());
+        }
+        for (path, slots) in &self.dismissed.waypoints {
+            out.sync_dismissed.waypoints.insert(Path::new("10-Tracks").join(path), slots.clone());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn import_session(s: &foxy_core::session::Session) -> Result<Self, String> {
+        use foxy_core::session::relative_source;
+        let mut data = Self::default();
+        let mut ids = HashSet::new();
+        let max = s.tracks.iter().map(|t| t.id).chain(s.waypoints.iter().map(|w| w.id)).max().unwrap_or(0);
+        let mut next = max.checked_add(1).ok_or("Исчерпан диапазон идентификаторов")?.max(s.next_id).max(1);
+        if next >= u64::MAX - MAX_POINTS as u64 { return Err("Исчерпан диапазон идентификаторов".into()); }
+        let mut claim = |id: u64| -> Result<u64, String> {
+            if !ids.insert(id) { return Err("Повторяющийся идентификатор объекта".into()); }
+            if id != 0 { return Ok(id); }
+            let assigned = next; next += 1; Ok(assigned)
+        };
+        // A receipt stamp is private. A restored managed group must be
+        // checked again against the actual local receipt before refreshing.
+        for (p, slots) in &s.sync_dismissed.tracks {
+            if let Some(name) = relative_source(p).filter(|n| supported_relative(n)) {
+                data.dismissed.tracks.entry(name.into()).or_default().extend(slots);
+            }
+        }
+        for (p, slots) in &s.sync_dismissed.waypoints {
+            if let Some(name) = relative_source(p).filter(|n| supported_relative(n)) {
+                data.dismissed.waypoints.entry(name.into()).or_default().extend(slots);
+            }
+        }
+        fn group(source: &FileSource, has_slot: bool, fallback: &str) -> (String, bool) {
+            let path = match source { FileSource::New => return (fallback.into(), false),
+                FileSource::File { path, .. } | FileSource::Synced { path } => path };
+            let name = relative_source(path).filter(|n| supported_relative(n));
+            let managed = name.is_some() && has_slot && matches!(source, FileSource::Synced { .. });
+            (name.unwrap_or_else(|| fallback.into()), managed)
+        }
+        let mut by_group = std::collections::HashMap::<(String, bool), usize>::new();
+        let mut track_slots = std::collections::HashMap::new();
+        let mut point_slots = std::collections::HashMap::new();
+        let mut slot_for = |name: String, managed: bool, files: &mut Vec<Imported>| -> Result<usize, String> {
+            if let Some(i) = by_group.get(&(name.clone(), managed)) { return Ok(*i); }
+            if files.len() >= MAX_FILES { return Err("Слишком много исходных файлов в сессии".into()); }
+            let i = files.len(); by_group.insert((name.clone(), managed), i);
+            files.push(Imported { name, tracks: Vec::new(), waypoints: Vec::new(),
+                sync_stamp: managed.then(|| "restored".into()) }); Ok(i)
+        };
+        for t in &s.tracks {
+            let slot = s.sync_track_slots.get(&t.id).copied();
+            let (name, managed) = group(&t.source, slot.is_some(), "session.plt");
+            let i = slot_for(name, managed, &mut data.files)?;
+            let mut t = t.as_ref().clone(); t.id = claim(t.id)?;
+            if managed { track_slots.insert(t.id, slot.unwrap()); }
+            else if matches!(&t.source, FileSource::Synced { .. }) { t.source = FileSource::File { path: data.files[i].name.clone().into(), read_only: true }; }
+            data.files[i].tracks.push(t);
+        }
+        for w in &s.waypoints {
+            let slot = s.sync_waypoint_slots.get(&w.id).copied();
+            let (name, managed) = group(&w.source, slot.is_some(), "session.wpt");
+            let i = slot_for(name, managed, &mut data.files)?;
+            let mut w = w.as_ref().clone(); w.id = claim(w.id)?;
+            if managed { point_slots.insert(w.id, slot.unwrap()); }
+            else if matches!(&w.source, FileSource::Synced { .. }) { w.source = FileSource::File { path: data.files[i].name.clone().into(), read_only: true }; }
+            data.files[i].waypoints.push(w);
+        }
+        // Mobile represents slots by order + dismissals. If a desktop
+        // receipt has holes not represented by dismissals, keep its objects
+        // as ordinary read-only imports, never match them to the wrong receipt.
+        for file in &mut data.files {
+            if file.sync_stamp.is_none() { continue; }
+            file.tracks.sort_by_key(|t| track_slots[&t.id]);
+            file.waypoints.sort_by_key(|w| point_slots[&w.id]);
+            let path = Path::new(&file.name);
+            let ordinals_match = |slots: Vec<usize>, hidden: &dyn Fn(usize) -> bool| {
+                let mut ordinal = 0;
+                for slot in slots {
+                    while hidden(ordinal) { ordinal += 1; }
+                    if slot != ordinal { return false; }
+                    ordinal += 1;
+                }
+                true
+            };
+            let complete = ordinals_match(file.tracks.iter().map(|t| track_slots[&t.id]).collect(),
+                &|i| data.dismissed.track_hidden(path, i))
+                && ordinals_match(file.waypoints.iter().map(|w| point_slots[&w.id]).collect(),
+                    &|i| data.dismissed.waypoint_hidden(path, i));
+            if !complete {
+                eprintln!("[android-session] detached ambiguous FoxySync group: {}", file.name);
+                file.sync_stamp = None;
+            }
+        }
+        data.next_id_floor = next;
+        data.validate()?;
+        data.refresh_restored();
+        Ok(data)
+    }
+
     pub fn counts(&self) -> (usize, usize, usize) {
         (
             self.files.len(),

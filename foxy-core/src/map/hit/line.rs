@@ -211,59 +211,88 @@ impl TrackLineIndex {
         if !pointer.0.is_finite() || !pointer.1.is_finite() {
             return LineQueryResult { hit: None, stats };
         }
-        let transform = |p| projection.world_to_screen(p);
-        let rect = QueryRect::around(pointer, TRACK_LINE_HIT_RADIUS_PX);
         let mut nearest = NearestHit::new(TRACK_LINE_HIT_RADIUS_PX);
         for track in tracks {
             if !track.visible { continue; }
-            let indexed = self.get(track, &mut stats);
-            for run in &indexed.runs {
-                if run.points.len() == 1 {
-                    run.spatial.visit_candidates(&run.points, false,
-                        |b| rect.overlaps_precise(b, &transform), |_, points| {
-                            stats.candidate_singletons += 1;
-                            let world = points[0];
-                            let screen = transform(world);
-                            let distance = (pointer.0-screen.0).hypot(pointer.1-screen.1);
-                            nearest.consider(distance, TrackLineHit {
-                                track_id: track.id, segment: run.segment,
-                                element: LineElement::Singleton { point: run.first }, distance_px: distance,
-                                screen_position: screen, world_position: world,
-                            });
-                            false
-                        });
-                    continue;
-                }
-                let mut visit_edge = |a: Point, b: Point, start: usize, end: Option<usize>| {
-                    stats.candidate_edges += 1;
-                    let Some(q) = nearest_on_segment(pointer, transform(a), transform(b)) else { return; };
-                    let element = match end {
-                        Some(end) => LineElement::ClosingEdge { start, end, t: q.t },
-                        None => LineElement::Edge { start, t: q.t },
-                    };
-                    nearest.consider(q.distance_px, TrackLineHit {
-                        track_id: track.id, segment: run.segment, element, distance_px: q.distance_px,
-                        screen_position: q.position, world_position: interpolate_edge(a,b,q.t),
-                    });
-                };
-                run.spatial.visit_candidates(&run.points, true,
-                    |b| rect.overlaps_precise(b, &transform), |start, points| {
-                        for (i, edge) in points.windows(2).enumerate() {
-                            visit_edge(edge[0],edge[1],run.first+start+i,None);
-                        }
-                        false
-                    });
-                if closes(track,run) {
-                    let a = *run.points.last().unwrap();
-                    let b = run.points[0];
-                    // An explicit closing vertex already contributes its saved edge.
-                    if a != b && ProjectedBounds::of(&[a,b]).is_some_and(|bounds| rect.overlaps_precise(bounds,&transform)) {
-                        visit_edge(a,b,run.first+run.points.len()-1,Some(run.first));
-                    }
-                }
+            if let Some(hit) = self.query_track_line(track, projection, pointer, &mut stats) {
+                nearest.consider(hit.distance_px, hit);
             }
         }
         LineQueryResult { hit: nearest.finish(), stats }
+    }
+
+    fn query_track_line(&mut self, track: &Track, projection: Projection, pointer: Point,
+        stats: &mut LineQueryStats) -> Option<TrackLineHit> {
+        let indexed = self.get(track, stats);
+        let transform = |p| projection.world_to_screen(p);
+        let rect = QueryRect::around(pointer, TRACK_LINE_HIT_RADIUS_PX);
+        let mut nearest = NearestHit::new(TRACK_LINE_HIT_RADIUS_PX);
+        for run in &indexed.runs {
+            if run.points.len() == 1 {
+                run.spatial.visit_candidates(&run.points, false,
+                    |b| rect.overlaps_precise(b, &transform), |_, points| {
+                        stats.candidate_singletons += 1;
+                        let world = points[0];
+                        let screen = transform(world);
+                        let distance = (pointer.0-screen.0).hypot(pointer.1-screen.1);
+                        nearest.consider(distance, TrackLineHit {
+                            track_id: track.id, segment: run.segment,
+                            element: LineElement::Singleton { point: run.first }, distance_px: distance,
+                            screen_position: screen, world_position: world,
+                        });
+                        false
+                    });
+                continue;
+            }
+            let mut visit_edge = |a: Point, b: Point, start: usize, end: Option<usize>| {
+                stats.candidate_edges += 1;
+                let Some(q) = nearest_on_segment(pointer, transform(a), transform(b)) else { return; };
+                let element = match end {
+                    Some(end) => LineElement::ClosingEdge { start, end, t: q.t },
+                    None => LineElement::Edge { start, t: q.t },
+                };
+                nearest.consider(q.distance_px, TrackLineHit {
+                    track_id: track.id, segment: run.segment, element, distance_px: q.distance_px,
+                    screen_position: q.position, world_position: interpolate_edge(a,b,q.t),
+                });
+            };
+            run.spatial.visit_candidates(&run.points, true,
+                |b| rect.overlaps_precise(b, &transform), |start, points| {
+                    for (i, edge) in points.windows(2).enumerate() {
+                        visit_edge(edge[0],edge[1],run.first+start+i,None);
+                    }
+                    false
+                });
+            if closes(track,run) {
+                let a = *run.points.last().unwrap();
+                let b = run.points[0];
+                // An explicit closing vertex already contributes its saved edge.
+                if a != b && ProjectedBounds::of(&[a,b]).is_some_and(|bounds| rect.overlaps_precise(bounds,&transform)) {
+                    visit_edge(a,b,run.first+run.points.len()-1,Some(run.first));
+                }
+            }
+        }
+        nearest.finish()
+    }
+
+    /// All visible source tracks/areas at this pointer, once per ID.
+    /// Use the same spatial index, hit radius and ring semantics as desktop
+    /// nearest picking. Lines precede interiors and each keeps session order.
+    pub fn hits_at(&mut self, tracks: &[Arc<Track>], projection: Projection, pointer: Point) -> Vec<u64> {
+        self.retain_current(tracks);
+        if !pointer.0.is_finite() || !pointer.1.is_finite() { return Vec::new(); }
+        let mut stats = LineQueryStats::default();
+        let mut lines = Vec::new();
+        let mut interiors = Vec::new();
+        for t in tracks.iter().filter(|t| t.visible) {
+            if self.query_track_line(t, projection, pointer, &mut stats).is_some() {
+                lines.push(t.id);
+            } else if t.area.is_some() && self.query_track_interior(t, projection, pointer, &mut stats) {
+                interiors.push(t.id);
+            }
+        }
+        lines.extend(interiors);
+        lines
     }
 
     /// Capture the source identity atomically with a read-only hit query.
@@ -413,15 +442,18 @@ impl TrackLineIndex {
 
     fn query_area_interior(&mut self, tracks: &[Arc<Track>], projection: Projection, pointer: Point) -> Option<u64> {
         if !pointer.0.is_finite() || !pointer.1.is_finite() { return None; }
+        let mut stats = LineQueryStats::default();
+        area_by_contains(tracks, |track| self.query_track_interior(track, projection, pointer, &mut stats))
+    }
+
+    fn query_track_interior(&mut self, track: &Track, projection: Projection, pointer: Point,
+        stats: &mut LineQueryStats) -> bool {
         let transform = |p| projection.world_to_screen(p);
         let rect = QueryRect::around(pointer,0.0);
-        let mut stats = LineQueryStats::default();
-        area_by_contains(tracks, |track| {
-            let indexed = self.get(track, &mut stats);
-            indexed.runs.iter().any(|run| run.segment == 0 && run.can_close
-                && run.spatial.bounds.is_some_and(|b| rect.overlaps_precise(b,&transform))
-                && ring_contains_by(run.points.len(), |i| transform(run.points[i]), pointer))
-        })
+        let indexed = self.get(track, stats);
+        indexed.runs.iter().any(|run| run.segment == 0 && run.can_close
+            && run.spatial.bounds.is_some_and(|b| rect.overlaps_precise(b,&transform))
+            && ring_contains_by(run.points.len(), |i| transform(run.points[i]), pointer))
     }
 
     /// Object picking: an outline (including another track) always wins over
@@ -768,6 +800,21 @@ mod tests {
         let mut t = track(id,true,vec![vec![(-half,-half),(-half,half),(half,half),(half,-half)]]);
         Arc::make_mut(&mut t).area = Some(crate::domain::AreaKind::Polygon);
         t
+    }
+
+    #[test]
+    fn all_hits_include_overlapping_lines_and_area_interiors_but_not_hidden_tracks() {
+        let tracks = vec![
+            area_track(90,0.04), area_track(2,0.03),
+            track(3,true,vec![vec![(0.0,-0.01),(0.0,0.01)],vec![(0.0,0.0)]]),
+            track(4,true,vec![vec![(-0.01,0.0),(0.01,0.0)]]),
+            track(5,false,vec![vec![(0.0,-0.01),(0.0,0.01)]]),
+        ];
+        let p = projection(0.0,0.0,13.0,1.25);
+        let mut index = TrackLineIndex::default();
+        assert_eq!(index.hits_at(&tracks,p,(400.0,300.0)),vec![3,4,90,2]);
+        assert!(index.hits_at(&tracks,p,(f64::NAN,300.0)).is_empty());
+        assert!(matches!(index.hit_track(&tracks,p,(400.0,300.0)), Some(TrackHit::Line(h)) if h.track_id == 3));
     }
 
     #[test]

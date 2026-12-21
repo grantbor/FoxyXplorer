@@ -2484,10 +2484,14 @@ fn history_label(label: &str, english: bool) -> &str {
     }
 }
 
-fn read_preview(path: &Path) -> io::Result<SessionPreview> {
+fn read_preview(path: &Path) -> io::Result<SessionPreview> { read_preview_with_kit(path, None) }
+
+fn read_preview_with_kit(path: &Path, current: Option<&Path>) -> io::Result<SessionPreview> {
     if !path.is_file() { return Err(io::Error::other("not a regular file")); }
-    let session = load_session_from(path).ok_or_else(|| io::Error::other("cannot read session (unsupported or damaged file)"))?;
-    Ok(preview_from_session(&std::path::absolute(path)?, session))
+    let mut session = load_session_from(path).ok_or_else(|| io::Error::other("cannot read session (unsupported or damaged file)"))?;
+    let path = std::path::absolute(path)?;
+    desktop_session::resolve_portable_kit(&mut session, &path, current);
+    Ok(preview_from_session(&path, session))
 }
 
 fn preview_from_session(path: &Path, mut session: Session) -> SessionPreview {
@@ -2613,17 +2617,19 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
     }
     state.last_open_dir = preview.metadata.last_open_dir.clone();
     state.last_save_dir = preview.metadata.last_save_dir.clone();
+    let portable = preview.metadata.portable.clone();
+    ui.set_show_wikimapia(portable.as_ref().is_some_and(|p| p.wikimapia));
     state.session_metadata = Some(preview.metadata);
     state.ftp_remote_folder_override = None;
     state.session_path = Some(preview.source_path);
     ui.set_session_save_status("".into());
     state.clear_history();
     state.next_id = preview.next_id;
-    state.track_display = TrackDisplay::default();
+    state.track_display = portable.as_ref().map(|p| TrackDisplay::from(p.palette)).unwrap_or_default();
     state.track_groups = TrackGroups::default();
     state.waypoint_groups = WaypointGroups::default();
     state.display_colors.clear();
-    ui.set_track_display_mode(0);
+    ui.set_track_display_mode(match state.track_display { TrackDisplay::Properties => 0, TrackDisplay::Rainbow(_) => 1, TrackDisplay::Chronology => 2 });
     state.tracks = preview.tracks;
     state.waypoints = preview.waypoints;
     state.selection = Selection::default();
@@ -2648,6 +2654,7 @@ fn install_preview(ui: &DesktopWindow, preview: SessionPreview, state: &mut Prev
     state.publish_list(ui, true);
     state.publish_list(ui, false);
     state.replace_overlay(ui, preview.geometry);
+    if !matches!(state.track_display, TrackDisplay::Properties) { state.invalidate_geometry(ui); }
     preview.camera.unwrap_or_else(|| start_camera(ui))
 }
 
@@ -2769,7 +2776,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if preview_state.borrow().session_path.is_none() {
             ui.set_session_name((if ui.get_english() { "Local session" } else { "Локальная сессия" }).into());
         }
-        // The v3 codec has no dirty bit. Conservatively require confirmation
+        // The session codec has no dirty bit. Conservatively require confirmation
         // before discarding recovered objects; never mark a portable file saved.
         ui.set_import_dirty(dirty);
         ui.set_autosave_status((if ui.get_english() { "Local autosave restored" } else { "Локальная копия восстановлена" }).into());
@@ -2793,6 +2800,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut grids.borrow_mut(), &mut export_kit.borrow_mut());
     if restore_global_selection { ui.set_basemap_index(map_preferences.xyz_index); }
     map_preferences.reopen_garmin(&ui, &mut garmin_cache.borrow_mut());
+    desktop_maps::restore_portable_layer(&ui, &preview_state.borrow(), local_cache.borrow().as_ref());
     let dem = Rc::new(RefCell::new(DemDisplay::new(&ui)?));
     let wikimapia = Rc::new(RefCell::new(WikimapiaDisplay::new(&ui, Some(system_cache.join("foxy/wikimapia/v1")))?));
     let foxysync = desktop_foxysync::SyncDisplay::install(&ui, &profile, &export_kit, &grids, &foxydrop)?;
@@ -2826,6 +2834,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 desktop_session::snapshot(&state, camera.get(), flags, overlays, kit)
             }?;
             drop_display.borrow().capture_folder(&mut session);
+            use foxy_core::session::{PortableView, SessionLayer};
+            let layer = if ui.get_local_active() && !ui.get_garmin_active() {
+                let i = ui.get_local_index();
+                let name = usize::try_from(i).ok().and_then(|i| ui.get_local_maps().row_data(i)).unwrap_or_default();
+                SessionLayer::Kit { name: name.to_string(), slot: active }
+            } else if ui.get_garmin_active() { SessionLayer::Img } else {
+                match BasemapSource::from_index(ui.get_basemap_index().max(0) as usize).unwrap_or(BasemapSource::Osm) {
+                    BasemapSource::Osm => SessionLayer::Osm, BasemapSource::OpenTopoMap => SessionLayer::OpenTopoMap,
+                    BasemapSource::Esri => SessionLayer::Esri, BasemapSource::Sentinel2 => SessionLayer::Sentinel2,
+                }
+            };
+            let kit_name = kit_path.as_deref().or(session.last_kit.as_deref())
+                .and_then(Path::file_name).and_then(|n| n.to_str()).map(str::to_owned)
+                .or_else(|| session.portable.as_ref().and_then(|p| p.kit_name.clone()));
+            session.portable = Some(PortableView { kit_name, layer,
+                wikimapia: ui.get_show_wikimapia(), palette: state.track_display.into() });
             Ok(session)
         })
     };
@@ -2960,7 +2984,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_session_error((if ui.get_english() { "Internal autosave; restored on startup" } else { "Служебная копия; восстанавливается при запуске" }).into());
                 return;
             }
-            match read_preview(&path) {
+            let current = export_kit.borrow().clone();
+            match read_preview_with_kit(&path, current.as_deref()) {
                 Ok(preview) => {
                     let drop_display = drop_display.clone();
                     let search = search.clone();
@@ -2984,6 +3009,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         restore_session_kit(&ui, &preview_state.borrow(), &mut local_cache.borrow_mut(),
                             &mut grids.borrow_mut(), &mut export_kit.borrow_mut());
                         ui.set_basemap_index(BasemapSource::Osm.index() as i32);
+                        desktop_maps::restore_portable_layer(ui, &preview_state.borrow(), local_cache.borrow().as_ref());
                         initial.set(next);
                         camera.set(next);
                         *last_dir.borrow_mut() = path.parent().map(Path::to_path_buf);
@@ -8291,7 +8317,7 @@ mod tests {
             next_id: 3, sync_dismissed: Default::default(),
             sync_track_slots: Default::default(), sync_waypoint_slots: Default::default(),
             last_open_dir: None, last_save_dir: None, ftp_remote_folder: String::new(),
-            foxydrop_folder: String::new(), kit_overlays: None,
+            foxydrop_folder: String::new(), kit_overlays: None, portable: None,
         };
         let mut visible_track = (*session.tracks[0]).clone();
         visible_track.id = 3;

@@ -57,7 +57,7 @@ min_sdk_version = 24
 target_sdk_version = 36
 
 [package.metadata.android.application]
-label = "FoxyXplorer Slint A6.1"
+label = "FoxyXplorer Slint A6.3c"
 debuggable = true
 
 [[package.metadata.android.application.activity]]
