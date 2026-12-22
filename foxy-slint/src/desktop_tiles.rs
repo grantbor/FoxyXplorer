@@ -69,11 +69,19 @@ impl Job {
     }
 }
 
+#[derive(Default)]
+struct ViewDiagnostics {
+    visible_since: HashMap<TileId, Instant>,
+    view_started: Option<Instant>,
+    last_complete: Option<(usize, usize)>,
+}
+
 pub struct DesktopCache {
     root: PathBuf,
     extra: PathBuf,
     runtime: Runtime,
     client: reqwest::Client,
+    otm_client: reqwest::Client,
     pause: OtmPause,
     source: BasemapSource,
     online: bool,
@@ -82,16 +90,24 @@ pub struct DesktopCache {
     jobs: Vec<Job>,
     clock: u64,
     hot_pacer: HotPacer,
+    diagnostics: Option<ViewDiagnostics>,
 }
 
 impl DesktopCache {
     pub fn new(root: PathBuf, extra: PathBuf) -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2)
             .enable_all().thread_name("foxy-desktop-tiles").build()?;
-        let client = service::client(option_env!("FOXY_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")));
-        Ok(Self { root, extra, runtime, client, pause: OtmPause::default(),
+        let version = option_env!("FOXY_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+        let client = service::client(version);
+        let otm_client = service::otm_client(version);
+        let diagnostics = (cfg!(not(target_os = "android"))
+            && std::env::var("FOXY_TILE_DIAGNOSTICS").ok().as_deref() == Some("1")).then(ViewDiagnostics::default);
+        if diagnostics.is_some() {
+            eprintln!("[xyz] diagnostics enabled (FOXY_TILE_DIAGNOSTICS=1); times in milliseconds");
+        }
+        Ok(Self { root, extra, runtime, client, otm_client, pause: OtmPause::default(),
             source: BasemapSource::Osm, online: false, entries: HashMap::new(),
-            visible: HashSet::new(), jobs: Vec::new(), clock: 0, hot_pacer: HotPacer::default() })
+            visible: HashSet::new(), jobs: Vec::new(), clock: 0, hot_pacer: HotPacer::default(), diagnostics })
     }
 
     pub fn image(&self, id: TileId) -> Option<Image> {
@@ -130,6 +146,7 @@ impl DesktopCache {
             for job in &mut self.jobs { job.cancel(); }
             self.entries.clear();
             self.visible.clear();
+            if let Some(d) = self.diagnostics.as_mut() { *d = ViewDiagnostics::default(); }
             self.source = source;
             self.online = online;
             changed = true;
@@ -138,6 +155,20 @@ impl DesktopCache {
         let now_unix = service::unix_now();
         let previous = &self.visible;
         self.entries.retain(|id, entry| reusable(entry, current.contains(id) && previous.contains(id), now_unix));
+        if let Some(d) = self.diagnostics.as_mut() {
+            if online && current != *previous {
+                let now = Instant::now();
+                d.visible_since.retain(|id, _| current.contains(id));
+                for &id in &current { d.visible_since.entry(id).or_insert(now); }
+                d.view_started = Some(now);
+                d.last_complete = None;
+                let memory_hits = current.iter().filter(|id|
+                    self.entries.get(*id).is_some_and(|entry| entry.image.is_some())).count();
+                eprintln!("[xyz-view] source={source:?} tiles={} memory_hits={memory_hits} limit={} pooling={}",
+                    current.len(), source.request_limit(),
+                    if source == BasemapSource::OpenTopoMap { "off" } else { "on" });
+            }
+        }
         self.visible = current;
         for job in &mut self.jobs {
             if !self.visible.contains(&job.id) { job.cancel(); }
@@ -153,9 +184,16 @@ impl DesktopCache {
             self.clock += 1;
             let entry = match result {
                 Ok(Ok(tile)) => {
+                    let started = self.diagnostics.as_ref().filter(|_| self.online).map(|_| Instant::now());
                     let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(tile.width, tile.height);
                     pixels.make_mut_bytes().copy_from_slice(tile.pixels.as_slice());
-                    Entry { image: Some(Image::from_rgba8(pixels)), bytes: tile.estimated_bytes,
+                    let image = Image::from_rgba8(pixels);
+                    if let Some(started) = started {
+                        eprintln!("[xyz-image] source={:?} z={} x={} y={} ui_image_ms={:.1}",
+                            self.source, job.id.z, job.id.x, job.id.y,
+                            started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    Entry { image: Some(image), bytes: tile.estimated_bytes,
                         reusable_until: tile.reusable_until, retry_at: None, touched: self.clock }
                 }
                 failed => {
@@ -187,18 +225,45 @@ impl DesktopCache {
             if self.entries.get(&id).is_some_and(|e| e.retry_at.is_none_or(|at| at > now)) { continue; }
             let root = self.root.clone();
             let extra = self.extra.clone();
-            let client = self.client.clone();
+            let client = if source == BasemapSource::OpenTopoMap {
+                self.otm_client.clone()
+            } else { self.client.clone() };
             let pause = self.pause.clone();
             let hot_pacer = self.hot_pacer.clone();
+            let context = self.diagnostics.as_ref().filter(|_| online).map(|d| {
+                let scheduled_at = Instant::now();
+                service::TileTraceContext {
+                    id: (id.z, id.x, id.y),
+                    visible_since: d.visible_since.get(&id).copied().unwrap_or(scheduled_at),
+                    scheduled_at,
+                }
+            });
             let task = self.runtime.spawn(async move {
                 if online {
-                    service::load_http_tile_paced(&disk_path(&root, source, id), &client,
+                    service::load_http_tile_traced(&disk_path(&root, source, id), &client,
                         &source.tile_url((id.z, id.x, id.y)), source,
                         (source == BasemapSource::OpenTopoMap).then_some(&pause),
-                        (source == BasemapSource::Osm).then_some(&hot_pacer)).await
+                        (source == BasemapSource::Osm).then_some(&hot_pacer), context).await
                 } else { local_tile(&root, &extra, source, id) }
             });
             self.jobs.push(Job { id, task, cancelled: false });
+        }
+        if online && self.diagnostics.is_some() && self.jobs.is_empty() && !self.visible.is_empty() {
+            let ready = self.visible.iter().filter(|id|
+                self.entries.get(*id).is_some_and(|entry| entry.image.is_some())).count();
+            let failed = self.failed();
+            if ready + failed == self.visible.len() {
+                if let Some(d) = self.diagnostics.as_mut() {
+                    if d.last_complete != Some((ready, failed)) {
+                        d.last_complete = Some((ready, failed));
+                        if let Some(started) = d.view_started {
+                            eprintln!("[xyz-view-done] source={source:?} tiles={} ready={ready} failed={failed} elapsed_ms={:.1} cooldown={}",
+                                ready + failed, started.elapsed().as_secs_f64() * 1000.0,
+                                source == BasemapSource::OpenTopoMap && self.pause.deadline(Instant::now()).is_some());
+                        }
+                    }
+                }
+            }
         }
         changed
     }

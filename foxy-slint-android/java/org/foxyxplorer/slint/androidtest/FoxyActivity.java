@@ -98,10 +98,47 @@ public final class FoxyActivity extends NativeActivity {
         barsDark = dark;
     }
 
+    // Hide only the system navigation bar. The status bar remains visible;
+    // Slint's existing safe-area-insets reserve its actual height and any
+    // display cutouts. A swipe at the edge can transiently reveal navigation.
+    @SuppressWarnings("deprecation")
+    private void applyImmersiveNavigation() {
+        if (isFinishing() || isDestroyed()) return;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        View decor = getWindow().getDecorView();
+        if (Build.VERSION.SDK_INT >= 30 && getWindow().getInsetsController() != null) {
+            android.view.WindowInsetsController controller = getWindow().getInsetsController();
+            controller.setSystemBarsBehavior(
+                android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            controller.show(android.view.WindowInsets.Type.statusBars());
+            controller.hide(android.view.WindowInsets.Type.navigationBars());
+        } else {
+            // Preserve the theme/light-bar appearance and other existing flags.
+            int flags = decor.getSystemUiVisibility();
+            flags &= ~View.SYSTEM_UI_FLAG_FULLSCREEN;
+            flags |= View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+            decor.setSystemUiVisibility(flags);
+        }
+    }
+
     @Override public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
         barsDark = null;
+        applyImmersiveNavigation();
         applyBarAppearance(darkTheme());
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            // SAF, Share, permission dialogs and the notification shade can
+            // restore system bars. Do not change their own window policies.
+            applyImmersiveNavigation();
+            barsDark = null;
+            applyBarAppearance(darkTheme());
+        }
     }
 
     private Context dialogContext() {
@@ -145,6 +182,7 @@ public final class FoxyActivity extends NativeActivity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        applyImmersiveNavigation();
         logLifecycle("create");
     }
 
@@ -158,6 +196,7 @@ public final class FoxyActivity extends NativeActivity {
         super.onResume();
         logLifecycle("resume");
         barsDark = null;
+        applyImmersiveNavigation();
         applyBarAppearance(darkTheme());
     }
 

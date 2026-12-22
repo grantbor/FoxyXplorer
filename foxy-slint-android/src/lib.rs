@@ -17,6 +17,10 @@ mod desktop_wikimapia;
 #[allow(dead_code)]
 #[path = "../../foxy-slint/src/desktop_view.rs"]
 mod desktop_view;
+// Shared native image adapter, including worker-facing image caching.
+// The DesktopTile/DesktopWindow aliases below are its Android row/window.
+#[path = "../../foxy-slint/src/desktop_selection_layer.rs"]
+mod desktop_selection_layer;
 #[allow(dead_code, unused_imports)]
 #[path = "../../foxy-slint/src/map.rs"]
 mod map;
@@ -121,13 +125,17 @@ slint::slint! {
     }
 
     export struct GeoLabel {
-        anchor-x: float, anchor-y: float, name: string, background: color, foreground: color,
+        anchor-x: float, anchor-y: float, name: string, background: color, foreground: color, selected: bool,
     }
 
     component MapWaypointLabel inherits Rectangle {
         in property <GeoLabel> waypoint;
         x: root.waypoint.anchor-x * 1px; y: root.waypoint.anchor-y * 1px;
         width: 0px; height: 0px;
+        if root.waypoint.selected : Rectangle {
+            x: -8px; y: -8px; width: 16px; height: 16px;
+            border-radius: 8px; background: white;
+        }
         Rectangle {
             x: -5px; y: -5px; width: 10px; height: 10px;
             border-radius: 5px; border-width: 1px; border-color: #333;
@@ -142,6 +150,10 @@ slint::slint! {
             height: 24px;
             border-radius: 3px; border-color: #555; border-width: 1px;
             background: root.waypoint.background;
+            if root.waypoint.selected : Rectangle {
+                x: -3px; y: -3px; width: parent.width + 6px; height: parent.height + 6px;
+                background: transparent; border-width: 3px; border-color: white; border-radius: 5px;
+            }
             geo-text := Text {
                 x: 8px; width: parent.width - 16px; height: parent.height;
                 text: root.waypoint.name; font-size: 13px; overflow: elide;
@@ -723,7 +735,7 @@ slint::slint! {
     }
 
     export component AndroidWindow inherits Window {
-        title: "FoxyXplorer - Android A6.3c";
+        title: "FoxyXplorer - Android A6.6d";
         background: MobileTheme.surface;
         in property <bool> dark-mode: true;
         in-out property <int> theme-mode;
@@ -747,6 +759,7 @@ slint::slint! {
         in property <[TileView]> tiles;
         in property <bool> kit-available;
         in property <[TileView]> geo-tiles;
+        in property <[TileView]> selection-tiles;
         in property <[TileView]> geo-markers;
         in property <[GeoLabel]> geo-labels;
         in property <[DesktopAreaInfo]> area-labels;
@@ -1196,6 +1209,13 @@ slint::slint! {
                 if root.geo-raster-active : Image {
                     width: parent.width; height: parent.height;
                     image-fit: fill; source: root.geo-raster;
+                }
+                // Independent desktop selection pass above the base geometry,
+                // also when the base geometry uses the full-raster fallback.
+                for tile in root.selection-tiles : Image {
+                    x: tile.left * 1px; y: tile.top * 1px;
+                    width: tile.tile-width * 1px; height: tile.tile-height * 1px;
+                    image-fit: fill; source: tile.picture;
                 }
                 for marker in root.geo-markers : Image {
                     x: marker.left * 1px; y: marker.top * 1px;
@@ -1727,6 +1747,13 @@ slint::slint! {
                                 clicked => { root.choose-draw-tool(0); }
                             }
                             if !root.edit-active : ToolbarButton {
+                                enabled: !root.img-busy && root.kit-available;
+                                selected: root.active-tool == 1;
+                                label: "Рисование трека";
+                                glyph: @image-url("../foxy-slint/ui/icons/pen-tool.svg");
+                                clicked => { root.choose-draw-tool(1); }
+                            }
+                            if !root.edit-active : ToolbarButton {
                                 enabled: !root.img-busy && root.kit-available && root.draw-count == 0;
                                 selected: root.active-tool == 5;
                                 label: "Создать путевую точку";
@@ -1735,10 +1762,10 @@ slint::slint! {
                             }
                             if !root.edit-active : ToolbarButton {
                                 enabled: !root.img-busy && root.kit-available;
-                                selected: root.active-tool == 1;
-                                label: "Рисование трека";
-                                glyph: @image-url("../foxy-slint/ui/icons/pen-tool.svg");
-                                clicked => { root.choose-draw-tool(1); }
+                                selected: root.active-tool == 3;
+                                label: "Рисование окружности";
+                                glyph: @image-url("../foxy-slint/ui/icons/radius.svg");
+                                clicked => { root.choose-draw-tool(3); }
                             }
                             if !root.edit-active : ToolbarButton {
                                 enabled: !root.img-busy && root.kit-available;
@@ -1746,13 +1773,6 @@ slint::slint! {
                                 label: "Рисование многоугольника";
                                 glyph: @image-url("../foxy-slint/ui/icons/pentagon.svg");
                                 clicked => { root.choose-draw-tool(2); }
-                            }
-                            if !root.edit-active : ToolbarButton {
-                                enabled: !root.img-busy && root.kit-available;
-                                selected: root.active-tool == 3;
-                                label: "Рисование окружности";
-                                glyph: @image-url("../foxy-slint/ui/icons/radius.svg");
-                                clicked => { root.choose-draw-tool(3); }
                             }
                             if root.edit-active : ToolbarButton {
                                 enabled: !root.img-busy && !root.edit-dragging;
@@ -2073,7 +2093,7 @@ slint::slint! {
                             border-radius: 3px;
                             Image {
                                 x: 8px; y: 9px; width: 20px; height: 20px;
-                                source: item.kind == 0 ? @image-url("icons/copy.svg") :
+                                source: item.kind == 0 ? @image-url("../foxy-slint/ui/icons/square-stack.svg") :
                                     item.kind == 1 ? @image-url("../foxy-slint/ui/icons/circle-plus.svg") :
                                     item.kind == 2 ? @image-url("../foxy-slint/ui/icons/route.svg") :
                                     item.kind == 3 ? @image-url("../foxy-slint/ui/icons/map-pin.svg") :
@@ -2131,7 +2151,7 @@ slint::slint! {
                             font-size: 13px; overflow: elide; horizontal-alignment: center; vertical-alignment: center; }
                         HorizontalLayout {
                             alignment: center; spacing: 5px;
-                            ListIcon { width: 40px; glyph: @image-url("icons/copy.svg");
+                            ListIcon { width: 40px; glyph: @image-url("../foxy-slint/ui/icons/square-stack.svg");
                                 label: "Копировать координаты"; clicked => { root.map-reference-action(0); } }
                             ListIcon { width: 40px; glyph: @image-url("../foxy-slint/ui/icons/scan-eye.svg");
                                 label: "В центр"; clicked => { root.map-reference-action(1); } }
@@ -2189,35 +2209,12 @@ slint::slint! {
                             label: "В центр";
                             clicked => { root.center-context(); }
                         }
-                        if root.context-count == 1 : ListIcon {
+                        if context-strip.single-track : ListIcon {
                             width: context-strip.icon-side;
-                            glyph: @image-url("icons/copy.svg");
-                            label: context-strip.single-point ? "Копировать координаты" : "Копировать трек";
-                            clicked => { if (context-strip.single-point) { root.object-menu = 3; } else { root.copy-track(); } }
-                        }
-                        if context-strip.single-point : ListIcon {
-                            width: context-strip.icon-side;
-                            glyph: @image-url("../foxy-slint/ui/icons/circle-arrow-up-right-exit.svg");
-                            label: "Проекция WPT";
-                            clicked => { root.open-projection(); }
-                        }
-                        if context-strip.pair : ListIcon {
-                            width: context-strip.icon-side;
-                            glyph: @image-url("../foxy-slint/ui/icons/ruler.svg");
-                            label: "Измерение между точками";
-                            clicked => { root.measure-points(); }
-                        }
-                        if root.context-simplify : ListIcon {
-                            width: context-strip.icon-side;
-                            glyph: @image-url("../foxy-slint/ui/icons/funnel.svg");
-                            label: "Упростить треки";
-                            clicked => { root.simplify-tracks(); }
-                        }
-                        if root.context-has-tracks && root.context-count == 1 : ListIcon {
-                            width: context-strip.icon-side;
-                            glyph: @image-url("../foxy-slint/ui/icons/broom-sparkles.svg");
-                            label: "Очистить трек"; enabled: root.context-cleanup;
-                            clicked => { root.cleanup-track(); }
+                            glyph: @image-url("ui/icons/spline-pointer.svg");
+                            label: "Редактировать геометрию";
+                            enabled: root.context-geometry && !root.edit-active && root.draw-count == 0;
+                            clicked => { root.edit-geometry(); }
                         }
                         if context-strip.extra-track-actions : ListIcon {
                             width: context-strip.icon-side;
@@ -2237,17 +2234,46 @@ slint::slint! {
                             enabled: root.context-split;
                             clicked => { root.split-segments(); }
                         }
-                        if context-strip.single-track : ListIcon {
+                        if root.context-simplify : ListIcon {
                             width: context-strip.icon-side;
-                            glyph: @image-url("ui/icons/spline-pointer.svg");
-                            label: "Редактировать геометрию";
-                            enabled: root.context-geometry && !root.edit-active && root.draw-count == 0;
-                            clicked => { root.edit-geometry(); }
+                            glyph: @image-url("../foxy-slint/ui/icons/funnel.svg");
+                            label: "Упростить треки";
+                            clicked => { root.simplify-tracks(); }
+                        }
+                        if root.context-has-tracks && root.context-count == 1 : ListIcon {
+                            width: context-strip.icon-side;
+                            glyph: @image-url("../foxy-slint/ui/icons/broom-sparkles.svg");
+                            label: "Очистить трек"; enabled: root.context-cleanup;
+                            clicked => { root.cleanup-track(); }
                         }
                         if root.context-convert : ListIcon {
                             width: context-strip.icon-side;
                             glyph: @image-url("../foxy-slint/ui/icons/route.svg"); label: "В трек";
                             clicked => { root.convert-area(); }
+                        }
+                        if context-strip.single-track : ListIcon {
+                            width: context-strip.icon-side;
+                            glyph: @image-url("icons/copy.svg");
+                            label: "Копировать трек";
+                            clicked => { root.copy-track(); }
+                        }
+                        if context-strip.single-point : ListIcon {
+                            width: context-strip.icon-side;
+                            glyph: @image-url("../foxy-slint/ui/icons/circle-arrow-up-right-exit.svg");
+                            label: "Проекция WPT";
+                            clicked => { root.open-projection(); }
+                        }
+                        if context-strip.pair : ListIcon {
+                            width: context-strip.icon-side;
+                            glyph: @image-url("../foxy-slint/ui/icons/ruler.svg");
+                            label: "Измерение между точками";
+                            clicked => { root.measure-points(); }
+                        }
+                        if context-strip.single-point : ListIcon {
+                            width: context-strip.icon-side;
+                            glyph: @image-url("../foxy-slint/ui/icons/square-stack.svg");
+                            label: "Копировать координаты";
+                            clicked => { root.object-menu = 3; }
                         }
                         ListIcon { width: context-strip.icon-side;
                             glyph: @image-url("../foxy-slint/ui/icons/save.svg"); label: "Export";
@@ -2305,87 +2331,111 @@ slint::slint! {
                 }
                 if root.sync-open : Rectangle {
                     width: parent.width; height: parent.height;
-                    background: MobileTheme.page;
+                    background: #00000066;
                     TouchArea { }
-                    VerticalLayout {
-                        padding: 14px; spacing: 10px;
-                        HorizontalLayout {
-                            Text { text: "FoxySync"; color: MobileTheme.ink; font-size: 22px;
-                                font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                            Button { min-height: 44px; text: "Закрыть";
-                                clicked => { root.sync-forget-armed = false; root.sync-open = false; } }
-                        }
-                        Rectangle { height: 1px; background: MobileTheme.separator; }
-                        ScrollView {
-                            vertical-stretch: 1;
-                            content-width: max(0px, self.width - 10px);
-                            VerticalLayout {
-                                padding: 4px; spacing: 10px;
-                                Text { text: root.sync-folder; color: MobileTheme.label; wrap: word-wrap; }
-                                Text { text: "Роль"; color: MobileTheme.ink; font-size: 17px; }
-                                ComboBox {
-                                    min-height: 44px;
-                                    model: ["Оперативный картограф", "Координатор поиска"];
-                                    current-index: root.sync-role;
-                                    enabled: !root.sync-active && !root.img-busy;
-                                    selected(s) => { root.sync-role = self.current-index; root.sync-forget-armed = false; }
-                                }
-                                if root.sync-role == 0 : VerticalLayout {
-                                    spacing: 5px;
-                                    Text { text: "IP координатора"; color: MobileTheme.ink; }
-                                    LineEdit {
+                    sync-panel := Rectangle {
+                        width: min(410px, max(0px, parent.width - 16px));
+                        height: min(max(380px, sync-layout.preferred-height), min(520px, max(0px, parent.height - 16px)));
+                        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                        background: MobileTheme.surface; border-color: MobileTheme.panel-border;
+                        border-width: 1px; border-radius: 6px;
+                        TouchArea { }
+                        sync-layout := VerticalLayout {
+                            padding: 14px; spacing: 10px;
+                            HorizontalLayout {
+                                height: 36px;
+                                Text { text: "FoxySync"; color: MobileTheme.ink; font-size: 22px;
+                                    font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                                Button { text: "×"; width: 36px; accessible-label: "Закрыть";
+                                    clicked => { root.sync-forget-armed = false; root.sync-open = false; } }
+                            }
+                            Rectangle { height: 1px; background: MobileTheme.separator; }
+                            ScrollView {
+                                vertical-stretch: 1; min-height: 36px; min-width: 0px;
+                                preferred-height: sync-content.preferred-height;
+                                horizontal-scrollbar-policy: always-off;
+                                content-width: max(0px, self.width - 10px);
+                                sync-content := VerticalLayout {
+                                    padding: 4px; spacing: 10px;
+                                    Text { text: root.sync-folder; color: MobileTheme.label; wrap: word-wrap; }
+                                    Text { text: "Роль"; color: MobileTheme.ink; font-size: 17px; }
+                                    ComboBox {
                                         min-height: 44px;
+                                        model: ["Оперативный картограф", "Координатор поиска"];
+                                        current-index: root.sync-role;
                                         enabled: !root.sync-active && !root.img-busy;
-                                        text <=> root.sync-peer-ip;
-                                        placeholder-text: "Автоматический поиск";
+                                        selected(s) => { root.sync-role = self.current-index; root.sync-forget-armed = false; }
                                     }
-                                    Text { text: "Пустое поле — автоматический поиск в локальной сети.";
-                                        color: MobileTheme.muted; font-size: 13px; wrap: word-wrap; }
-                                }
-                                if root.sync-role == 1 : VerticalLayout {
-                                    spacing: 5px;
-                                    Text { text: "Мой IP-адрес"; color: MobileTheme.ink; }
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        ComboBox {
-                                            min-height: 44px; horizontal-stretch: 1;
-                                            model: root.sync-ips;
-                                            current-index: root.sync-ip-index;
+                                    if root.sync-role == 0 : VerticalLayout {
+                                        spacing: 5px;
+                                        Text { text: "IP координатора"; color: MobileTheme.ink; }
+                                        LineEdit {
+                                            min-height: 44px;
                                             enabled: !root.sync-active && !root.img-busy;
-                                            selected(s) => { root.sync-ip-index = self.current-index; }
+                                            text <=> root.sync-peer-ip;
+                                            placeholder-text: "Автоматический поиск";
                                         }
-                                        Button { min-height: 44px; text: "Обновить";
-                                            enabled: !root.sync-active && !root.img-busy;
-                                            clicked => { root.sync-refresh(); } }
+                                        Text { text: "Пустое поле — автоматический поиск в локальной сети.";
+                                            color: MobileTheme.muted; font-size: 13px; wrap: word-wrap; }
                                     }
+                                    if root.sync-role == 1 : VerticalLayout {
+                                        spacing: 5px;
+                                        Text { text: "Мой IP-адрес"; color: MobileTheme.ink; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            ComboBox {
+                                                min-height: 44px; horizontal-stretch: 1;
+                                                model: root.sync-ips;
+                                                current-index: root.sync-ip-index;
+                                                enabled: !root.sync-active && !root.img-busy;
+                                                selected(s) => { root.sync-ip-index = self.current-index; }
+                                            }
+                                            Button { min-height: 44px; text: "Обновить";
+                                                enabled: !root.sync-active && !root.img-busy;
+                                                clicked => { root.sync-refresh(); } }
+                                        }
+                                    }
+                                    Text { text: root.sync-status; color: root.sync-phase == 3 ? MobileTheme.success : MobileTheme.label; wrap: word-wrap; }
+                                    if root.sync-code != "" : VerticalLayout {
+                                        spacing: 8px;
+                                        Text { text: "Сравните код на обоих устройствах"; color: MobileTheme.ink; wrap: word-wrap; }
+                                        Text { text: root.sync-code; color: MobileTheme.warning; font-size: 28px;
+                                            horizontal-alignment: center; font-weight: 600; }
+                                        Button { min-height: 44px; enabled: !root.sync-confirmed && !root.img-busy;
+                                            text: root.sync-confirmed ? "Код подтверждён" : "Код совпадает";
+                                            clicked => { root.sync-confirm(root.sync-code); } }
+                                    }
+                                    if root.sync-pinned && !root.sync-active : HorizontalLayout {
+                                        alignment: center;
+                                        Button {
+                                            min-height: 44px; horizontal-stretch: 0; enabled: !root.img-busy;
+                                            text: root.sync-forget-armed
+                                                ? "Подтвердить сброс сопряжения"
+                                                : "Забыть сопряжённое устройство";
+                                            clicked => {
+                                                if (root.sync-forget-armed) { root.sync-forget(); }
+                                                else { root.sync-forget-armed = true; }
+                                            }
+                                        }
+                                    }
+                                    if root.sync-details != "" : Text { text: root.sync-details; color: MobileTheme.warning; wrap: word-wrap; }
+                                    if root.sync-events != "" : Text { text: root.sync-events; color: MobileTheme.label; wrap: word-wrap; }
+                                    if root.operation-status != "" : Text { text: root.operation-status; color: MobileTheme.muted; wrap: word-wrap; }
+                                    Rectangle { vertical-stretch: 1; }
                                 }
-                                Button { min-height: 44px;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle { horizontal-stretch: 1; }
+                                Button { min-height: 44px; min-width: 82px; horizontal-stretch: 0;
                                     enabled: !root.sync-stopping && !root.img-busy;
                                     text: root.sync-stopping ? "Остановка…" : root.sync-active ? "Остановить" : "Старт";
                                     clicked => { if (root.sync-active) { root.sync-stop(); } else { root.sync-start(); } }
                                 }
-                                Text { text: root.sync-status; color: root.sync-phase == 3 ? MobileTheme.success : MobileTheme.label; wrap: word-wrap; }
-                                if root.sync-code != "" : VerticalLayout {
-                                    spacing: 8px;
-                                    Text { text: "Сравните код на обоих устройствах"; color: MobileTheme.ink; wrap: word-wrap; }
-                                    Text { text: root.sync-code; color: MobileTheme.warning; font-size: 28px;
-                                        horizontal-alignment: center; font-weight: 600; }
-                                    Button { min-height: 44px; enabled: !root.sync-confirmed && !root.img-busy;
-                                        text: root.sync-confirmed ? "Код подтверждён" : "Код совпадает";
-                                        clicked => { root.sync-confirm(root.sync-code); } }
+                                Button { min-height: 44px; min-width: 82px; horizontal-stretch: 0;
+                                    text: "Закрыть";
+                                    clicked => { root.sync-forget-armed = false; root.sync-open = false; }
                                 }
-                                if root.sync-pinned && !root.sync-active : Button {
-                                    min-height: 44px; enabled: !root.img-busy;
-                                    text: root.sync-forget-armed ? "Подтвердить сброс сопряжения" : "Забыть сопряжённое устройство";
-                                    clicked => {
-                                        if (root.sync-forget-armed) { root.sync-forget(); }
-                                        else { root.sync-forget-armed = true; }
-                                    }
-                                }
-                                if root.sync-details != "" : Text { text: root.sync-details; color: MobileTheme.warning; wrap: word-wrap; }
-                                if root.sync-events != "" : Text { text: root.sync-events; color: MobileTheme.label; wrap: word-wrap; }
-                                if root.operation-status != "" : Text { text: root.operation-status; color: MobileTheme.muted; wrap: word-wrap; }
-                                Rectangle { vertical-stretch: 1; }
                             }
                         }
                     }
@@ -2660,124 +2710,135 @@ slint::slint! {
                 }
                 if root.settings-open : Rectangle {
                     width: parent.width; height: parent.height;
-                    background: MobileTheme.page;
+                    background: #00000066;
                     TouchArea { }
-                    VerticalLayout {
-                        padding: 14px; spacing: 10px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "Настройки"; color: MobileTheme.ink; font-size: 22px;
-                                font-weight: 600; vertical-alignment: center;
-                                horizontal-stretch: 1;
+                    settings-panel := Rectangle {
+                        width: min(410px, max(0px, parent.width - 16px));
+                        height: min(540px, max(0px, parent.height - 16px));
+                        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                        background: MobileTheme.surface; border-color: MobileTheme.panel-border;
+                        border-width: 1px; border-radius: 6px;
+                        TouchArea { }
+                        VerticalLayout {
+                            padding: 14px; spacing: 10px;
+                            HorizontalLayout {
+                                height: 36px; spacing: 8px;
+                                Text {
+                                    text: "Настройки"; color: MobileTheme.ink; font-size: 22px;
+                                    font-weight: 600; vertical-alignment: center; horizontal-stretch: 1;
+                                }
+                                Button { text: "×"; width: 36px; enabled: !root.img-busy; accessible-label: "Закрыть";
+                                    clicked => { root.set-simplify-tolerance(root.simplify-tenths); root.settings-open = false; }
+                                }
+                            }
+                            Rectangle { height: 1px; background: MobileTheme.separator; }
+                            ScrollView {
+                                vertical-stretch: 1; min-height: 36px; min-width: 0px;
+                                horizontal-scrollbar-policy: always-off;
+                                content-width: max(0px, self.width - 10px);
+                                VerticalLayout {
+                                    padding: 4px; spacing: 10px;
+                                    HorizontalLayout {
+                                        vertical-stretch: 0; spacing: 10px;
+                                        Text { text: "Тема"; color: MobileTheme.ink; font-size: 17px;
+                                            vertical-alignment: center; }
+                                        ComboBox {
+                                            min-height: 44px; horizontal-stretch: 1;
+                                            model: ["Тёмная", "Светлая", "Системная"];
+                                            current-index: root.theme-mode;
+                                            enabled: !root.img-busy;
+                                            selected => { root.theme-mode = self.current-index; root.set-theme(self.current-index); }
+                                        }
+                                    }
+                                    Rectangle { height: 1px; background: MobileTheme.separator; }
+                                    Text { vertical-stretch: 0; text: "Рабочая папка"; color: MobileTheme.ink; font-size: 17px; }
+                                    Text { vertical-stretch: 0;
+                                        text: root.workspace-name; color: MobileTheme.label;
+                                        font-size: 15px; wrap: word-wrap;
+                                    }
+                                    Button { min-height: 44px; vertical-stretch: 0;
+                                        text: root.workspace-configured ? "Изменить папку…" : "Выбрать / создать папку…";
+                                        enabled: !root.img-busy;
+                                        clicked => { root.choose-root(); }
+                                    }
+                                    Text { vertical-stretch: 0;
+                                        text: "Выберите папку Foxyxplorer внутри Документов. Если её нет, выберите Документы для создания папки и подтвердите доступ к ней.";
+                                        color: MobileTheme.muted; font-size: 13px; wrap: word-wrap;
+                                    }
+                                    Rectangle { height: 1px; background: MobileTheme.separator; }
+                                    Text { vertical-stretch: 0; text: "Карта Garmin IMG"; color: MobileTheme.ink; font-size: 17px; }
+                                    Text { vertical-stretch: 0;
+                                        text: root.configured-img-name; color: MobileTheme.label;
+                                        font-size: 15px; wrap: word-wrap;
+                                    }
+                                    HorizontalLayout { vertical-stretch: 0;
+                                        spacing: 8px;
+                                        Button { min-height: 44px; vertical-stretch: 0;
+                                            text: "Выбрать IMG…";
+                                            enabled: root.workspace-configured && !root.img-busy;
+                                            clicked => { root.choose-img(); }
+                                        }
+                                        Button { min-height: 44px; vertical-stretch: 0;
+                                            text: "Отключить";
+                                            enabled: root.img-configured && !root.img-busy;
+                                            clicked => { root.clear-img(); }
+                                        }
+                                    }
+                                    Text { vertical-stretch: 0;
+                                        text: "IMG открывается автоматически при запуске. Без IMG используется ESRI World Imagery.";
+                                        color: MobileTheme.muted; font-size: 13px; wrap: word-wrap;
+                                    }
+                                    Rectangle { height: 1px; background: MobileTheme.separator; }
+                                    Text { vertical-stretch: 0; text: "Допуск упрощения"; color: MobileTheme.ink; font-size: 17px; }
+                                    HorizontalLayout {
+                                        vertical-stretch: 0; spacing: 10px;
+                                        Slider {
+                                            minimum: 1; maximum: 100; step: 1; height: 40px;
+                                            horizontal-stretch: 1;
+                                            value <=> root.simplify-tenths;
+                                            enabled: !root.img-busy;
+                                            released(value) => { root.set-simplify-tolerance(value); }
+                                        }
+                                        Text {
+                                            width: 82px; height: 40px;
+                                            text: "" + (round(root.simplify-tenths) / 10) + " м";
+                                            vertical-alignment: center; horizontal-alignment: right;
+                                            font-size: 17px; color: MobileTheme.ink;
+                                        }
+                                    }
+                                    Rectangle { height: 1px; background: MobileTheme.separator; }
+                                    Text { vertical-stretch: 0; text: "Wikimapia"; color: MobileTheme.ink; font-size: 17px; }
+                                    Button { min-height: 44px; vertical-stretch: 0;
+                                        text: "Личный ключ Wikimapia…";
+                                        enabled: !root.img-busy;
+                                        clicked => { root.edit-wikimapia(); }
+                                    }
+                                    Text { vertical-stretch: 0;
+                                        text: "При включении слоя границы видимой области карты передаются Wikimapia по HTTPS.";
+                                        color: MobileTheme.muted; font-size: 13px; wrap: word-wrap;
+                                    }
+                                    Rectangle { height: 1px; background: MobileTheme.separator; }
+                                    Text { vertical-stretch: 0; text: "FTP · геоданные"; color: MobileTheme.ink; font-size: 17px; }
+                                    Button { min-height: 44px; vertical-stretch: 0;
+                                        text: "FTP-профиль…";
+                                        enabled: !root.img-busy;
+                                        clicked => { root.edit-ftp(); }
+                                    }
+                                    Text { vertical-stretch: 0;
+                                        text: "FTP используется для загрузки и отправки геоданных. Комплект скачивается по HTTPS. Обычный FTP не шифруется.";
+                                        color: MobileTheme.muted; font-size: 13px; wrap: word-wrap;
+                                    }
+                                    if root.operation-status != "" : Text { vertical-stretch: 0;
+                                        text: root.operation-status; wrap: word-wrap;
+                                        color: MobileTheme.warning; font-size: 13px;
+                                    }
+                                    Rectangle { vertical-stretch: 1; }
+                                }
                             }
                             Button {
                                 min-height: 44px;
                                 text: "Закрыть"; enabled: !root.img-busy;
                                 clicked => { root.set-simplify-tolerance(root.simplify-tenths); root.settings-open = false; }
-                            }
-                        }
-                        Rectangle { height: 1px; background: MobileTheme.separator; }
-                        ScrollView {
-                            vertical-stretch: 1;
-                            content-width: max(0px, self.width - 10px);
-                            VerticalLayout {
-                                padding: 4px; spacing: 10px;
-                                HorizontalLayout {
-                                    vertical-stretch: 0; spacing: 10px;
-                                    Text { text: "Тема"; color: MobileTheme.ink; font-size: 17px;
-                                        vertical-alignment: center; }
-                                    ComboBox {
-                                        min-height: 44px; horizontal-stretch: 1;
-                                        model: ["Тёмная", "Светлая", "Системная"];
-                                        current-index: root.theme-mode;
-                                        enabled: !root.img-busy;
-                                        selected => { root.theme-mode = self.current-index; root.set-theme(self.current-index); }
-                                    }
-                                }
-                                Rectangle { height: 1px; background: MobileTheme.separator; }
-                                Text { vertical-stretch: 0; text: "Рабочая папка"; color: MobileTheme.ink; font-size: 17px; }
-                                Text { vertical-stretch: 0;
-                                    text: root.workspace-name; color: MobileTheme.label;
-                                    font-size: 15px; wrap: word-wrap;
-                                }
-                                Button { min-height: 44px; vertical-stretch: 0;
-                                    text: root.workspace-configured ? "Изменить папку…" : "Выбрать / создать папку…";
-                                    enabled: !root.img-busy;
-                                    clicked => { root.choose-root(); }
-                                }
-                                Text { vertical-stretch: 0;
-                                    text: "Выберите папку Foxyxplorer внутри Документов. Если её нет, выберите Документы для создания папки и подтвердите доступ к ней.";
-                                    color: MobileTheme.muted; font-size: 13px; wrap: word-wrap;
-                                }
-                                Rectangle { height: 1px; background: MobileTheme.separator; }
-                                Text { vertical-stretch: 0; text: "Карта Garmin IMG"; color: MobileTheme.ink; font-size: 17px; }
-                                Text { vertical-stretch: 0;
-                                    text: root.configured-img-name; color: MobileTheme.label;
-                                    font-size: 15px; wrap: word-wrap;
-                                }
-                                HorizontalLayout { vertical-stretch: 0;
-                                    spacing: 8px;
-                                    Button { min-height: 44px; vertical-stretch: 0;
-                                        text: "Выбрать IMG…";
-                                        enabled: root.workspace-configured && !root.img-busy;
-                                        clicked => { root.choose-img(); }
-                                    }
-                                    Button { min-height: 44px; vertical-stretch: 0;
-                                        text: "Отключить";
-                                        enabled: root.img-configured && !root.img-busy;
-                                        clicked => { root.clear-img(); }
-                                    }
-                                }
-                                Text { vertical-stretch: 0;
-                                    text: "IMG открывается автоматически при запуске. Без IMG используется ESRI World Imagery.";
-                                    color: MobileTheme.muted; font-size: 13px; wrap: word-wrap;
-                                }
-                                Rectangle { height: 1px; background: MobileTheme.separator; }
-                                Text { vertical-stretch: 0; text: "Допуск упрощения"; color: MobileTheme.ink; font-size: 17px; }
-                                HorizontalLayout {
-                                    vertical-stretch: 0; spacing: 10px;
-                                    Slider {
-                                        minimum: 1; maximum: 100; step: 1; height: 40px;
-                                        horizontal-stretch: 1;
-                                        value <=> root.simplify-tenths;
-                                        enabled: !root.img-busy;
-                                        released(value) => { root.set-simplify-tolerance(value); }
-                                    }
-                                    Text {
-                                        width: 82px; height: 40px;
-                                        text: "" + (round(root.simplify-tenths) / 10) + " м";
-                                        vertical-alignment: center; horizontal-alignment: right;
-                                        font-size: 17px; color: MobileTheme.ink;
-                                    }
-                                }
-                                Rectangle { height: 1px; background: MobileTheme.separator; }
-                                Text { vertical-stretch: 0; text: "Wikimapia"; color: MobileTheme.ink; font-size: 17px; }
-                                Button { min-height: 44px; vertical-stretch: 0;
-                                    text: "Личный ключ Wikimapia…";
-                                    enabled: !root.img-busy;
-                                    clicked => { root.edit-wikimapia(); }
-                                }
-                                Text { vertical-stretch: 0;
-                                    text: "При включении слоя границы видимой области карты передаются Wikimapia по HTTPS.";
-                                    color: MobileTheme.muted; font-size: 13px; wrap: word-wrap;
-                                }
-                                Rectangle { height: 1px; background: MobileTheme.separator; }
-                                Text { vertical-stretch: 0; text: "FTP · геоданные"; color: MobileTheme.ink; font-size: 17px; }
-                                Button { min-height: 44px; vertical-stretch: 0;
-                                    text: "FTP-профиль…";
-                                    enabled: !root.img-busy;
-                                    clicked => { root.edit-ftp(); }
-                                }
-                                Text { vertical-stretch: 0;
-                                    text: "FTP используется для загрузки и отправки геоданных. Комплект скачивается по HTTPS. Обычный FTP не шифруется.";
-                                    color: MobileTheme.muted; font-size: 13px; wrap: word-wrap;
-                                }
-                                if root.operation-status != "" : Text { vertical-stretch: 0;
-                                    text: root.operation-status; wrap: word-wrap;
-                                    color: MobileTheme.warning; font-size: 13px;
-                                }
-                                Rectangle { vertical-stretch: 1; }
                             }
                         }
                     }
@@ -2786,129 +2847,129 @@ slint::slint! {
                 // a second geodata editor; the controller owns the revision.
                 if root.point-dialog == 3 : Rectangle {
                     width: parent.width; height: parent.height;
-                    background: MobileTheme.page; visible: !root.review-map-only;
+                    background: #00000066; visible: !root.review-map-only;
                     TouchArea { }
-                    VerticalLayout {
-                        x: 0px; y: 0px; width: parent.width; height: parent.height;
-                        padding: 8px; spacing: 5px;
-                        HorizontalLayout {
-                            spacing: 6px;
-                            VerticalLayout {
-                                horizontal-stretch: 1; spacing: 2px;
-                                Text { text: root.review-kind; color: MobileTheme.ink; font-size: 18px; font-weight: 600; }
-                                Text { text: root.review-name; color: MobileTheme.label; font-size: 14px; overflow: elide; }
+                    review-panel := Rectangle {
+                        width: min(780px, max(0px, parent.width - 16px));
+                        height: min(500px, max(0px, parent.height - 16px));
+                        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                        background: MobileTheme.surface; border-color: MobileTheme.panel-border;
+                        border-width: 1px; border-radius: 6px;
+                        TouchArea { }
+                        VerticalLayout {
+                            padding: 10px; spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1; min-width: 0px; spacing: 2px;
+                                    Text { text: root.review-kind; color: MobileTheme.ink; font-size: 18px; font-weight: 600; overflow: elide; }
+                                    Text { text: root.review-name; color: MobileTheme.label; font-size: 14px; overflow: elide; }
+                                }
+                                ListIcon { glyph: @image-url("../foxy-slint/ui/icons/x.svg");
+                                    label: "Закрыть"; width: 36px; height: 36px;
+                                    enabled: !root.img-busy; clicked => { root.review-close(); } }
                             }
-                            ListIcon { glyph: @image-url("../foxy-slint/ui/icons/x.svg");
-                                label: "Закрыть"; enabled: !root.img-busy; clicked => { root.review-close(); } }
-                        }
-                        ScrollView {
-                            height: min(76px, max(36px, report.preferred-height + 8px));
-                            content-width: max(0px, self.width - 8px);
-                            content-height: max(self.height, report.preferred-height);
-                            horizontal-scrollbar-policy: always-off;
-                            report := Text { x: 2px; y: 0px; width: max(0px, parent.width - 4px);
-                                height: self.preferred-height; vertical-alignment: top; text: root.review-notice;
-                                color: MobileTheme.warning; font-size: 14px; wrap: word-wrap; }
-                        }
-                        HorizontalLayout {
-                            spacing: 4px;
-                            Text { text: "Выбрано " + root.review-selected + " / " + root.review-total +
-                                    (root.review-hidden-selected > 0 ? "\nСкрыто: " + root.review-hidden-selected : "");
-                                color: MobileTheme.ink; font-size: 14px; vertical-alignment: center; horizontal-stretch: 1;
-                                min-width: 0px; wrap: word-wrap; }
-                            ListIcon { width: 36px; height: 36px;
-                                glyph: @image-url("../foxy-slint/ui/icons/scan-eye.svg"); label: "В центр выделенных";
-                                enabled: root.review-selected > 0 && !root.img-busy;
-                                clicked => { root.review-center(); } }
-                            if root.review-suggested > 0 : Button { text: root.review-only-suggested ? "Все точки" : "Найденные";
-                                enabled: !root.img-busy;
-                                min-height: 36px; clicked => { root.review-filter(!root.review-only-suggested); } }
-                            ListIcon { width: 36px; height: 36px;
-                                glyph: @image-url("../foxy-slint/ui/icons/square-dashed-x.svg");
-                                label: "Снять выделение"; enabled: root.review-selected > 0 && !root.img-busy;
-                                clicked => { root.review-clear(); } }
-                        }
-                        Timer {
-                            interval: 35ms; running: review-list.scroll-pending;
-                            triggered => {
-                                review-list.scroll-pending = false;
-                                review-list.content-y = max(min(0px, review-list.height - review-list.content-height), -root.review-scroll-row * 68px);
+                            Rectangle { height: 1px; background: MobileTheme.separator; }
+                            if root.review-notice != "" : ScrollView {
+                                height: min(64px, max(24px, report.preferred-height + 6px));
+                                content-width: max(0px, self.width - 8px);
+                                content-height: max(self.height, report.preferred-height);
+                                horizontal-scrollbar-policy: always-off;
+                                report := Text { x: 2px; y: 0px; width: max(0px, parent.width - 4px);
+                                    height: self.preferred-height; vertical-alignment: top; text: root.review-notice;
+                                    color: MobileTheme.warning; font-size: 14px; wrap: word-wrap; }
                             }
-                        }
-                        review-list := ListView {
-                            vertical-stretch: 1; min-height: 70px;
-                            horizontal-scrollbar-policy: always-off;
-                            mouse-drag-pan-enabled: true;
-                            property <int> scroll-revision: root.review-scroll-revision;
-                            property <bool> scroll-pending;
-                            changed scroll-revision => { self.scroll-pending = true; }
-                            for item in root.review-rows : Rectangle {
-                                height: 68px;
-                                background: item.selected ? MobileTheme.selected : MobileTheme.surface;
-                                accessible-role: list-item;
-                                Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: item.suggested ? MobileTheme.review-mark : transparent; }
-                                Rectangle {
-                                    x: 8px; y: 0px; width: max(0px, parent.width - 64px); height: parent.height;
-                                    Text { x: 2px; y: 2px; width: parent.width - 4px; height: 18px;
-                                        text: "#" + item.number + "  ·  " + item.datetime;
-                                        color: MobileTheme.ink; font-size: 13px; overflow: elide; }
-                                    Text { x: 2px; y: 20px; width: parent.width - 4px; height: 18px;
-                                        text: item.coordinates; color: MobileTheme.ink; font-size: 14px; overflow: elide; }
-                                    Text { x: 2px; y: 38px; width: parent.width - 4px; height: 28px;
-                                        text: item.metrics; color: MobileTheme.label; font-size: 12px; wrap: word-wrap; overflow: elide; }
-                                    accessible-role: button; accessible-checkable: true; accessible-checked: item.selected;
-                                    accessible-label: "Точка " + item.number;
-                                    accessible-action-default => { if (!root.img-busy) { root.review-toggle(item.source-row); } }
-                                    RowGesture { enabled: !root.img-busy;
-                                        tap(x,y) => { root.review-toggle(item.source-row); }
-                                        hold(x,y) => { root.review-toggle(item.source-row); }
+                            Text {
+                                text: "Выбрано " + root.review-selected + " / " + root.review-total +
+                                    (root.review-hidden-selected > 0 ? " · Скрыто: " + root.review-hidden-selected : "");
+                                color: MobileTheme.ink; font-size: 14px; wrap: word-wrap;
+                            }
+                            Timer {
+                                interval: 35ms; running: review-list.scroll-pending;
+                                triggered => {
+                                    review-list.scroll-pending = false;
+                                    review-list.content-y = max(min(0px, review-list.height - review-list.content-height), -root.review-scroll-row * 68px);
+                                }
+                            }
+                            review-list := ListView {
+                                vertical-stretch: 1; min-height: 70px;
+                                horizontal-scrollbar-policy: always-off;
+                                mouse-drag-pan-enabled: true;
+                                property <int> scroll-revision: root.review-scroll-revision;
+                                property <bool> scroll-pending;
+                                changed scroll-revision => { self.scroll-pending = true; }
+                                for item in root.review-rows : Rectangle {
+                                    height: 68px;
+                                    background: item.selected ? MobileTheme.selected : MobileTheme.surface;
+                                    accessible-role: list-item;
+                                    Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: item.suggested ? MobileTheme.review-mark : transparent; }
+                                    Rectangle {
+                                        x: 8px; y: 0px; width: max(0px, parent.width - 64px); height: parent.height;
+                                        Text { x: 2px; y: 2px; width: parent.width - 4px; height: 18px;
+                                            text: "#" + item.number + "  ·  " + item.datetime;
+                                            color: MobileTheme.ink; font-size: 13px; overflow: elide; }
+                                        Text { x: 2px; y: 20px; width: parent.width - 4px; height: 18px;
+                                            text: item.coordinates; color: MobileTheme.ink; font-size: 14px; overflow: elide; }
+                                        Text { x: 2px; y: 38px; width: parent.width - 4px; height: 28px;
+                                            text: item.metrics; color: MobileTheme.label; font-size: 12px; wrap: word-wrap; overflow: elide; }
+                                        accessible-role: button; accessible-checkable: true; accessible-checked: item.selected;
+                                        accessible-label: "Точка " + item.number;
+                                        accessible-action-default => { if (!root.img-busy) { root.review-toggle(item.source-row); } }
+                                        RowGesture { enabled: !root.img-busy;
+                                            tap(x,y) => { root.review-toggle(item.source-row); }
+                                            hold(x,y) => { root.review-toggle(item.source-row); }
+                                        }
                                     }
+                                    ListIcon { x: parent.width - 52px; y: 15px; width: 38px; height: 38px;
+                                        glyph: @image-url("../foxy-slint/ui/icons/scan-eye.svg"); label: "Показать точку на карте";
+                                        enabled: !root.img-busy;
+                                        clicked => { root.review-locate(item.source-row); }
+                                    }
+                                    Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: MobileTheme.control; }
                                 }
-                                ListIcon { x: parent.width - 52px; y: 15px; width: 38px; height: 38px;
-                                    glyph: @image-url("../foxy-slint/ui/icons/scan-eye.svg"); label: "Показать точку на карте";
-                                    enabled: !root.img-busy;
-                                    clicked => { root.review-locate(item.source-row); }
-                                }
-                                Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: MobileTheme.control; }
                             }
-                        }
-                        if !root.review-cleanup : HorizontalLayout {
-                            spacing: 4px;
-                            Button { text: "Разделить"; min-height: 38px; enabled: root.review-can-split && !root.img-busy;
-                                clicked => { root.review-edit(4); } }
-                            Button { text: "Сшить"; min-height: 38px; enabled: root.review-can-stitch && !root.img-busy;
-                                clicked => { root.review-edit(5); } }
-                            Button { text: "Вне сетки"; min-height: 38px; enabled: !root.img-busy;
-                                clicked => { root.review-outside-grid(); } }
-                        }
-                        if viewport.width < 580px : HorizontalLayout {
-                            spacing: 4px;
-                            Button { text: "Разорвать"; min-height: 38px; enabled: root.review-can-break && !root.img-busy;
-                                clicked => { root.review-edit(0); } }
-                            Button { text: "Соединить"; min-height: 38px; enabled: root.review-can-join && !root.img-busy;
-                                clicked => { root.review-edit(1); } }
-                        }
-                        if viewport.width < 580px : HorizontalLayout {
-                            spacing: 4px;
-                            Button { text: "Удалить"; min-height: 38px; enabled: root.review-writable && root.review-selected > 0 && !root.img-busy;
-                                clicked => { root.review-edit(2); } }
-                            Button { text: "Удалить с разрывом"; min-height: 38px; enabled: root.review-writable && root.review-selected > 0 && !root.img-busy;
-                                clicked => { root.review-edit(3); } }
-                        }
-                        if viewport.width < 580px && root.review-cleanup : Button { text: "Повторить очистку"; enabled: !root.img-busy; min-height: 40px;
-                            clicked => { root.review-repeat(); } }
-                        if viewport.width >= 580px : HorizontalLayout {
-                            spacing: 4px;
-                            Button { text: "Разорвать"; min-height: 38px; enabled: root.review-can-break && !root.img-busy;
-                                clicked => { root.review-edit(0); } }
-                            Button { text: "Соединить"; min-height: 38px; enabled: root.review-can-join && !root.img-busy;
-                                clicked => { root.review-edit(1); } }
-                            Button { text: "Удалить"; min-height: 38px; enabled: root.review-writable && root.review-selected > 0 && !root.img-busy;
-                                clicked => { root.review-edit(2); } }
-                            Button { text: "Удалить с разрывом"; min-height: 38px; enabled: root.review-writable && root.review-selected > 0 && !root.img-busy;
-                                clicked => { root.review-edit(3); } }
-                            if root.review-cleanup : Button { text: "Повторить очистку"; enabled: !root.img-busy; min-height: 38px;
-                                clicked => { root.review-repeat(); } }
+                            review-buttons-scroll := ScrollView {
+                                min-width: 0px;
+                                height: review-buttons.preferred-width > self.width ? 54px : 40px;
+                                content-width: max(self.width, review-buttons.preferred-width);
+                                content-height: 40px;
+                                horizontal-scrollbar-policy: as-needed;
+                                vertical-scrollbar-policy: always-off;
+                                review-buttons := HorizontalLayout {
+                                    x: 0px; y: 0px;
+                                    width: max(review-buttons-scroll.width, self.preferred-width);
+                                    height: 40px; spacing: 4px;
+                                    ListIcon { width: 36px; height: 36px;
+                                        glyph: @image-url("../foxy-slint/ui/icons/scan-eye.svg"); label: "В центр выделенных";
+                                        enabled: root.review-selected > 0 && !root.img-busy;
+                                        clicked => { root.review-center(); } }
+                                    if !root.review-cleanup : Button { text: "Разделить"; min-height: 38px; horizontal-stretch: 0;
+                                        enabled: root.review-can-split && !root.img-busy; clicked => { root.review-edit(4); } }
+                                    if !root.review-cleanup : Button { text: "Сшить"; min-height: 38px; horizontal-stretch: 0;
+                                        enabled: root.review-can-stitch && !root.img-busy; clicked => { root.review-edit(5); } }
+                                    if !root.review-cleanup : Button { text: "Вне сетки"; min-height: 38px; horizontal-stretch: 0;
+                                        enabled: !root.img-busy; clicked => { root.review-outside-grid(); } }
+                                    Button { text: "Удалить"; min-height: 38px; horizontal-stretch: 0;
+                                        enabled: root.review-writable && root.review-selected > 0 && !root.img-busy;
+                                        clicked => { root.review-edit(2); } }
+                                    Button { text: "Удалить с разрывом"; min-height: 38px; horizontal-stretch: 0;
+                                        enabled: root.review-writable && root.review-selected > 0 && !root.img-busy;
+                                        clicked => { root.review-edit(3); } }
+                                    Button { text: "Разорвать"; min-height: 38px; horizontal-stretch: 0;
+                                        enabled: root.review-can-break && !root.img-busy; clicked => { root.review-edit(0); } }
+                                    Button { text: "Соединить"; min-height: 38px; horizontal-stretch: 0;
+                                        enabled: root.review-can-join && !root.img-busy; clicked => { root.review-edit(1); } }
+                                    if root.review-cleanup : Button { text: "Повторить очистку"; min-height: 38px; horizontal-stretch: 0;
+                                        enabled: !root.img-busy; clicked => { root.review-repeat(); } }
+                                    ListIcon { width: 36px; height: 36px;
+                                        glyph: @image-url("../foxy-slint/ui/icons/square-dashed-x.svg");
+                                        label: "Снять выделение"; enabled: root.review-selected > 0 && !root.img-busy;
+                                        clicked => { root.review-clear(); } }
+                                    if root.review-suggested > 0 : Button { text: root.review-only-suggested ? "Все точки" : "Найденные";
+                                        enabled: !root.img-busy; min-height: 38px; horizontal-stretch: 0;
+                                        clicked => { root.review-filter(!root.review-only-suggested); } }
+                                }
+                            }
                         }
                     }
                 }

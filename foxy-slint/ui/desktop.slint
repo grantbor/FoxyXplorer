@@ -158,6 +158,11 @@ component MapPointLabel inherits Rectangle {
         x: (parent.width - self.width) / 2; y: 24px;
         width: 1.5px; height: 16px; background: black;
     }
+    // Keep the original marker and its dark edge inside a white halo.
+    if root.point-label.selected : Rectangle {
+        x: (parent.width - self.width) / 2; y: 32px;
+        width: 16px; height: 16px; border-radius: 8px; background: white;
+    }
     Rectangle {
         x: (parent.width - self.width) / 2; y: 35px;
         width: 10px; height: 10px; border-radius: 5px;
@@ -167,8 +172,13 @@ component MapPointLabel inherits Rectangle {
     Rectangle {
         x: 0px; y: 0px; width: parent.width; height: 24px;
         background: root.point-label.background;
-        border-width: root.point-label.selected ? 2.5px : 1.5px;
-        border-color: root.point-label.selected ? #2a7fff : black;
+        border-width: 1.5px; border-color: black;
+        // Outside the original plaque so the dark inner border and the
+        // text/background colours still remain legible on a light map.
+        if root.point-label.selected : Rectangle {
+            x: -3px; y: -3px; width: parent.width + 6px; height: parent.height + 6px;
+            background: transparent; border-width: 3px; border-color: white; border-radius: 3px;
+        }
         label-text := Text {
             // No width constraint: Text takes its intrinsic width.
             x: (parent.width - self.width) / 2; height: parent.height;
@@ -509,6 +519,7 @@ component ObjectList inherits Rectangle {
     in property <bool> cleanup-diagnostics;
     callback tracklist-available(string) -> bool;
     callback cleanup-available(string) -> bool;
+    callback simplify-available(string) -> bool;
     callback track-edit-available(string) -> bool;
     callback area-edit-available(string) -> bool;
     callback area-conversion-available(string) -> bool;
@@ -516,6 +527,7 @@ component ObjectList inherits Rectangle {
     property <bool> menu-area-edit-available;
     property <bool> menu-area-conversion-available;
     property <bool> menu-cleanup-available;
+    property <bool> menu-simplify-available;
     property <bool> menu-tracklist-available;
     property <string> eye-hint: root.english ? "Toggle visibility; Alt+click: show only this object" : "Видимость; Alt+щелчок: показать только этот объект";
     callback edit-item(int);
@@ -537,6 +549,7 @@ component ObjectList inherits Rectangle {
         root.menu-name = name;
         root.menu-tracklist-available = root.track-list && root.tracklist-available(id);
         root.menu-cleanup-available = root.track-list && root.cleanup-available(id);
+        root.menu-simplify-available = root.track-list && root.simplify-available(id);
         root.menu-track-edit-available = root.track-list && root.track-edit-available(id);
         root.menu-area-edit-available = root.track-list && root.area-edit-available(id);
         root.menu-area-conversion-available = root.track-list && root.area-conversion-available(id);
@@ -553,7 +566,7 @@ component ObjectList inherits Rectangle {
     object-menu := PopupWindow {
         x: root.menu-x; y: root.menu-y;
         width: ContextMenuStyle.menu-width;
-        height: ContextMenuStyle.menu-height(7 + ((root.menu-track-edit-available || root.menu-area-edit-available) ? 1 : 0)
+        height: ContextMenuStyle.menu-height((root.track-list ? 6 : 7) + ((root.menu-track-edit-available || root.menu-area-edit-available) ? 1 : 0)
             + (root.menu-area-conversion-available ? 1 : 0));
         close-policy: close-on-click-outside;
         Rectangle {
@@ -568,32 +581,31 @@ component ObjectList inherits Rectangle {
                     clicked => { root.dispatch-context(root.menu-id, 0); }
                 }
                 ContextCommand {
-                    text: root.english ? "Center on map" : "Центрировать";
-                    clicked => { root.dispatch-context(root.menu-id, 1); }
+                    text: root.track-list ? (root.english ? "Fit to screen" : "Вместить в экран") : (root.english ? "Center on map" : "Центрировать");
+                    clicked => { root.dispatch-context(root.menu-id, root.track-list ? 2 : 1); }
                 }
                 ContextCommand {
-                    text: root.track-list ? (root.english ? "Fit to screen" : "Вместить в экран") : (root.english ? "Copy coordinates" : "Копировать координаты");
-                    clicked => { root.dispatch-context(root.menu-id, 2); }
-                }
-                // Keep the action in the same popup component as its siblings.
-                // A conditional item has a separate generated component.
-                ContextCommand {
-                    text: root.track-list ? (root.english ? "Copy track" : "Копировать трек") : (root.english ? "Project waypoint" : "Проекция WPT");
-                    clicked => { root.dispatch-context(root.menu-id, root.track-list ? 3 : 7); }
-                }
-                ContextCommand {
-                    text: root.track-list ? (root.english ? "TrackList" : "Список точек") : (root.english ? "Copy DM" : "Копировать градусы и минуты");
+                    text: root.track-list ? (root.english ? "TrackList" : "Список точек") : (root.english ? "Project waypoint" : "Проекция точки");
                     enabled: !root.track-list || root.menu-tracklist-available;
-                    clicked => { root.dispatch-context(root.menu-id, root.track-list ? 5 : 8); }
-                }
-                ContextCommand {
-                    text: root.track-list ? (root.cleanup-diagnostics ? (root.english ? "Inspect track" : "Инспекция трека") : (root.english ? "Clean" : "Очистить")) : (root.english ? "Copy DMS" : "Копировать градусы/мин/сек");
-                    enabled: !root.track-list || root.menu-cleanup-available;
-                    clicked => { root.dispatch-context(root.menu-id, root.track-list ? 6 : 9); }
+                    clicked => { root.dispatch-context(root.menu-id, root.track-list ? 5 : 7); }
                 }
                 if (root.menu-track-edit-available || root.menu-area-edit-available) : ContextCommand {
                     text: root.menu-area-edit-available ? (root.english ? "Edit area" : "Редактировать область") : (root.english ? "Edit track" : "Редактировать трек");
                     clicked => { root.dispatch-context(root.menu-id, root.menu-area-edit-available ? 11 : 10); }
+                }
+                ContextCommand {
+                    text: root.track-list ? (root.english ? "Simplify track" : "Фильтрация") : (root.english ? "Copy DD" : "Копировать DD");
+                    enabled: !root.track-list || (root.processing-allowed && root.menu-simplify-available);
+                    clicked => { root.dispatch-context(root.menu-id, root.track-list ? 13 : 2); }
+                }
+                ContextCommand {
+                    text: root.track-list ? (root.cleanup-diagnostics ? (root.english ? "Inspect track" : "Инспекция трека") : (root.english ? "Clean" : "Очистить")) : (root.english ? "Copy DM" : "Копировать DM");
+                    enabled: !root.track-list || root.menu-cleanup-available;
+                    clicked => { root.dispatch-context(root.menu-id, root.track-list ? 6 : 8); }
+                }
+                if !root.track-list : ContextCommand {
+                    text: root.english ? "Copy DMS" : "Копировать DMS";
+                    clicked => { root.dispatch-context(root.menu-id, 9); }
                 }
                 if root.menu-area-conversion-available : ContextCommand {
                     text: root.english ? "Convert to track" : "В трек";
@@ -643,7 +655,8 @@ component ObjectList inherits Rectangle {
     callback delete-selection();
     callback save-selection(int);
     callback fit-selection();
-    property <int> action-page: 0; // 0 tools, 1 formats, 2 FTP waypoint formats
+    property <int> action-page: 0; // 0 tools, 1 formats, 2 FTP waypoint formats, 3 copy coordinates
+    changed selected-id => { if (root.action-page == 3) { root.action-page = 0; } }
     changed has-selection => { if (!root.has-selection) { root.action-page = 0; } }
     changed upload-visible => { if (!root.upload-visible && root.action-page == 2) { root.action-page = 0; } }
     function choose-format(index: int) {
@@ -668,8 +681,9 @@ component ObjectList inherits Rectangle {
         : root.height < 160px ? root.filter-bottom + 1px
         : root.columns-top + root.columns-height + root.columns-gap;
     property <length> side: root.width >= 370px ? 32px : 27px;
-    property <length> tools-width: (root.side + 4px) * ((root.track-list ? 9 : 6) + (root.upload-visible ? 1 : 0)) - 4px;
+    property <length> tools-width: (root.side + 4px) * ((root.track-list ? 10 : 7) + (root.upload-visible ? 1 : 0));
     property <length> actions-width: root.action-page == 0 ? root.tools-width
+        : root.action-page == 3 ? 168px + root.side + 16px
         : root.action-page == 2 ? 158px : root.track-list ? 301px : 366px;
     property <length> footer-height: root.side + (root.actions-width > root.width ? 17px : 0px);
     clip: true;
@@ -947,17 +961,10 @@ component ObjectList inherits Rectangle {
             }
             if root.track-list : CommandButton {
                 side: root.side;
-                glyph: @image-url("icons/funnel.svg");
-                hint: root.english ? "Simplify selected tracks (Ctrl+F)" : "Упростить выбранные треки (Ctrl+F)";
-                enabled: root.processing-allowed && root.selected-simplify-available;
-                clicked => { root.reset-click(); root.simplify-selected(); }
-            }
-            if root.track-list : CommandButton {
-                side: root.side;
-                glyph: @image-url("icons/broom-sparkles.svg");
-                hint: root.cleanup-diagnostics ? (root.english ? "Inspect track" : "Инспекция трека") : (root.english ? "Clean track" : "Очистить трек");
-                enabled: root.selected-cleanup-available;
-                clicked => { root.reset-click(); root.context-action(root.selected-id, 6); }
+                glyph: @image-url("icons/scan-eye.svg");
+                hint: root.english ? "Fit selected tracks to screen" : "Вместить выбранные треки в экран";
+                enabled: root.structure-allowed && root.has-selection;
+                clicked => { root.reset-click(); root.fit-selection(); }
             }
             if root.track-list : CommandButton {
                 side: root.side;
@@ -982,10 +989,17 @@ component ObjectList inherits Rectangle {
             }
             if root.track-list : CommandButton {
                 side: root.side;
-                glyph: @image-url("icons/scan-eye.svg");
-                hint: root.english ? "Fit selected tracks to screen" : "Вместить выбранные треки в экран";
-                enabled: root.structure-allowed && root.has-selection;
-                clicked => { root.reset-click(); root.fit-selection(); }
+                glyph: @image-url("icons/funnel.svg");
+                hint: root.english ? "Simplify selected tracks (Ctrl+F)" : "Упростить выбранные треки (Ctrl+F)";
+                enabled: root.processing-allowed && root.selected-simplify-available;
+                clicked => { root.reset-click(); root.simplify-selected(); }
+            }
+            if root.track-list : CommandButton {
+                side: root.side;
+                glyph: @image-url("icons/broom-sparkles.svg");
+                hint: root.cleanup-diagnostics ? (root.english ? "Inspect track" : "Инспекция трека") : (root.english ? "Clean track" : "Очистить трек");
+                enabled: root.selected-cleanup-available;
+                clicked => { root.reset-click(); root.context-action(root.selected-id, 6); }
             }
             if !root.track-list : CommandButton {
                 side: root.side;
@@ -1007,6 +1021,20 @@ component ObjectList inherits Rectangle {
                 hint: root.english ? "Distance and magnetic bearing" : "Расстояние и магнитный азимут";
                 enabled: root.measure-available;
                 clicked => { root.reset-click(); root.measure-waypoints(); }
+            }
+            if root.track-list : CommandButton {
+                side: root.side;
+                glyph: @image-url("icons/copy.svg");
+                hint: root.english ? "Copy track" : "Копировать трек";
+                enabled: root.selected-index >= 0 && root.structure-allowed;
+                clicked => { root.reset-click(); root.context-action(root.selected-id, 3); }
+            }
+            if !root.track-list : CommandButton {
+                side: root.side;
+                glyph: @image-url("icons/square-stack.svg");
+                hint: root.english ? "Copy coordinates" : "Копировать координаты";
+                enabled: root.selected-index >= 0;
+                clicked => { root.reset-click(); root.action-page = 3; }
             }
             CommandButton {
                 side: root.side;
@@ -1031,7 +1059,28 @@ component ObjectList inherits Rectangle {
                 clicked => { root.reset-click(); root.delete-selection(); }
             }
         }
-        if root.action-page != 0 : HorizontalLayout {
+        if root.action-page == 3 : HorizontalLayout {
+            x: 0px; y: 0px; width: actions.content-width; height: root.side; spacing: 4px;
+            Button {
+                width: 56px; text: "DD"; enabled: root.selected-index >= 0;
+                clicked => { root.reset-click(); root.context-action(root.selected-id, 2); root.action-page = 0; }
+            }
+            Button {
+                width: 56px; text: "DM"; enabled: root.selected-index >= 0;
+                clicked => { root.reset-click(); root.context-action(root.selected-id, 8); root.action-page = 0; }
+            }
+            Button {
+                width: 56px; text: "DMS"; enabled: root.selected-index >= 0;
+                clicked => { root.reset-click(); root.context-action(root.selected-id, 9); root.action-page = 0; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            CommandButton {
+                side: root.side; glyph: @image-url("icons/x.svg");
+                hint: root.english ? "Close" : "Закрыть";
+                clicked => { root.action-page = 0; }
+            }
+        }
+        if root.action-page == 1 || root.action-page == 2 : HorizontalLayout {
             x: 0px; y: 0px; width: actions.content-width; height: root.side; spacing: 4px;
             if root.track-list : Button {
                 width: 49px;
@@ -1337,7 +1386,7 @@ export component DesktopWindow inherits Window {
         && !root.space-pan && !root.map-context-open && !root.search-open;
     in-out property <float> simplify-tenths: 22;
     callback simplify-selected();
-    property <bool> track-processing-allowed: root.map-tools-allowed && !root.draw-active && !root.circle-active && !root.polygon-active && !root.freehand-pressed && map-touch.gesture == 0;
+    out property <bool> track-processing-allowed: root.map-tools-allowed && !root.draw-active && !root.circle-active && !root.polygon-active && !root.freehand-pressed && map-touch.gesture == 0;
     in property <bool> cleanup-diagnostics;
     in property <bool> inspection-active;
     in property <string> inspection-title;
@@ -1768,6 +1817,7 @@ export component DesktopWindow inherits Window {
     callback area-conversion-available(string) -> bool;
     callback tracklist-available(string) -> bool;
     callback cleanup-available(string) -> bool;
+    callback simplify-available(string) -> bool;
     callback cleanup-selected();
     callback waypoint-coordinate-text(string, int) -> string;
     callback select-all-or-clear(bool);
@@ -3289,6 +3339,7 @@ export component DesktopWindow inherits Window {
                         cleanup-diagnostics: root.cleanup-diagnostics;
                         tracklist-available(id) => { return root.tracklist-available(id); }
                         cleanup-available(id) => { return root.cleanup-available(id); }
+                        simplify-available(id) => { return root.simplify-available(id); }
                         track-edit-available(id) => { return root.track-edit-available(id); }
                         area-edit-available(id) => { return root.area-edit-available(id); }
                         area-conversion-available(id) => { return root.area-conversion-available(id); }
@@ -5325,15 +5376,15 @@ export component FoxySyncWindow inherits Window {
             if !root.service-active && root.pinned : VerticalLayout {
                 spacing: 6px;
                 if root.reset-armed : Text {
-                    text: root.english ? "You will need to compare codes again on both computers."
-                        : "Потребуется повторно сверить код на обоих компьютерах.";
+                    text: root.english ? "You will need to compare codes again on both devices."
+                        : "Потребуется повторно сверить код на обоих устройствах.";
                     color: Palette.foreground; wrap: word-wrap;
                 }
                 HorizontalLayout {
                     spacing: 8px;
                     Button {
-                        text: root.reset-armed ? (root.english ? "Confirm reset" : "Подтверждаю сброс привязки")
-                            : (root.english ? "Forget paired computer" : "Сбросить привязку к компьютеру");
+                        text: root.reset-armed ? (root.english ? "Confirm pairing reset" : "Подтвердить сброс сопряжения")
+                            : (root.english ? "Forget paired device" : "Забыть сопряжённое устройство");
                         clicked => { if (root.reset-armed) { root.forget(); } else { root.reset-armed = true; } }
                     }
                     if root.reset-armed : Button {
@@ -5349,11 +5400,15 @@ export component FoxySyncWindow inherits Window {
                 spacing: 10px;
                 Rectangle { horizontal-stretch: 1; }
                 Button {
+                    min-width: 116px; horizontal-stretch: 0;
                     text: root.service-active ? (root.english ? "Disconnect" : "Отключить") : (root.english ? "Start" : "Старт");
                     enabled: !root.stopping && (root.service-active || root.kit != "");
                     clicked => { root.toggle-service(); }
                 }
-                Button { text: root.english ? "Close" : "Закрыть"; clicked => { root.dismiss(); } }
+                Button {
+                    min-width: 96px; horizontal-stretch: 0;
+                    text: root.english ? "Close" : "Закрыть"; clicked => { root.dismiss(); }
+                }
             }
         }
     }

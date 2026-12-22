@@ -16,6 +16,10 @@ pub type TileId = (u8, u32, u32);
 // Bound the total number of in-flight requests, not just each batch.
 pub const MAX_IN_FLIGHT: usize = 4;
 
+// Interactive HOT dispatch budget and provider-specific HTTP deadline.
+const HOT_DISPATCH_INTERVAL: Duration = Duration::from_millis(250);
+const OTM_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BasemapSource {
     Osm,
@@ -172,11 +176,87 @@ fn write_tile_atomically(disk: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-fn read_cached_tile(disk: &Path, format: ImageFormat) -> Option<DecodedTile> {
-    let size = fs::metadata(disk).ok()?.len();
-    if size == 0 || size > MAX_TILE_BYTES as u64 { return None; }
-    let bytes = fs::read(disk).ok()?;
-    decode_tile(&bytes, format).ok()
+/// Optional diagnostic context supplied by the interactive scheduler. The
+/// provider service itself does not read environment variables or enable logs.
+#[derive(Clone, Copy)]
+pub struct TileTraceContext {
+    pub id: TileId,
+    pub visible_since: Instant,
+    pub scheduled_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TilePhase { DiskRead, DiskDecode, Metadata, ProviderWait, Headers, Body, Decode, DiskWrite }
+
+struct TileTrace {
+    source: BasemapSource,
+    context: TileTraceContext,
+    started: Instant,
+    phases: [Option<Duration>; 8],
+    active: Option<(TilePhase, Instant)>,
+    cache_present: bool,
+    http_status: Option<u16>,
+    bytes: Option<usize>,
+    outcome: &'static str,
+    cache_write: &'static str,
+    error: Option<String>,
+}
+
+impl TileTrace {
+    fn new(source: BasemapSource, context: TileTraceContext) -> Self {
+        Self { source, context, started: Instant::now(), phases: [None; 8], active: None,
+            cache_present: false, http_status: None, bytes: None, outcome: "cancelled",
+            cache_write: "-", error: None }
+    }
+
+    fn finish_phase(&mut self) {
+        if let Some((phase, start)) = self.active.take() {
+            let slot = &mut self.phases[phase as usize];
+            *slot = Some(slot.unwrap_or_default() + start.elapsed());
+        }
+    }
+
+    fn begin(&mut self, phase: TilePhase) {
+        self.finish_phase();
+        self.active = Some((phase, Instant::now()));
+    }
+}
+
+impl Drop for TileTrace {
+    fn drop(&mut self) {
+        let interrupted = self.active.map(|(phase, _)| phase);
+        self.finish_phase();
+        let phase = |p: TilePhase| self.phases[p as usize]
+            .map_or_else(|| "-".to_owned(), |d| format!("{:.1}", d.as_secs_f64() * 1000.0));
+        let (z, x, y) = self.context.id;
+        eprintln!(
+            "[xyz-tile] source={:?} z={z} x={x} y={y} result={} cached={} http={} bytes={} visible_to_submit_ms={:.1} worker_queue_ms={:.1} disk_read_ms={} disk_decode_ms={} metadata_ms={} provider_wait_ms={} headers_ms={} body_ms={} decode_ms={} disk_write_ms={} cache_write={} worker_ms={:.1} interrupted={:?} error={:?}",
+            self.source, self.outcome, self.cache_present,
+            self.http_status.map_or_else(|| "-".to_owned(), |status| status.to_string()),
+            self.bytes.map_or_else(|| "-".to_owned(), |bytes| bytes.to_string()),
+            self.context.scheduled_at.saturating_duration_since(self.context.visible_since).as_secs_f64() * 1000.0,
+            self.started.saturating_duration_since(self.context.scheduled_at).as_secs_f64() * 1000.0,
+            phase(TilePhase::DiskRead), phase(TilePhase::DiskDecode), phase(TilePhase::Metadata),
+            phase(TilePhase::ProviderWait), phase(TilePhase::Headers), phase(TilePhase::Body),
+            phase(TilePhase::Decode), phase(TilePhase::DiskWrite), self.cache_write,
+            self.started.elapsed().as_secs_f64() * 1000.0,
+            if self.outcome == "cancelled" { interrupted } else { None }, self.error);
+    }
+}
+
+fn read_cached_tile(disk: &Path, format: ImageFormat, mut trace: Option<&mut TileTrace>) -> Option<DecodedTile> {
+    if let Some(t) = trace.as_deref_mut() { t.begin(TilePhase::DiskRead); }
+    let read = (|| {
+        let size = fs::metadata(disk).ok()?.len();
+        if size == 0 || size > MAX_TILE_BYTES as u64 { return None; }
+        fs::read(disk).ok()
+    })();
+    if let Some(t) = trace.as_deref_mut() { t.finish_phase(); }
+    let bytes = read?;
+    if let Some(t) = trace.as_deref_mut() { t.begin(TilePhase::DiskDecode); }
+    let tile = decode_tile(&bytes, format).ok();
+    if let Some(t) = trace.as_deref_mut() { t.finish_phase(); }
+    tile
 }
 
 /// Explicit offline preview: no HTTP, no validation sidecar changes and no
@@ -184,7 +264,7 @@ fn read_cached_tile(disk: &Path, format: ImageFormat) -> Option<DecodedTile> {
 /// preview this reads the existing local snapshot, not an HTTP cache lookup.
 pub fn load_cached_tile_offline(disk: &Path, source: BasemapSource) -> Option<DecodedTile> {
     if !disk.is_file() { return None; }
-    read_cached_tile(disk, format_for_source(source))
+    read_cached_tile(disk, format_for_source(source), None)
 }
 
 /// Bound network memory even if the provider omits Content-Length.
@@ -354,13 +434,18 @@ impl DecodedTile {
     }
 }
 
-async fn fetch_http_tile(client: &Client, url: &str, pause: Option<&OtmPause>,
+async fn fetch_http_tile(client: &Client, url: &str, source: BasemapSource, pause: Option<&OtmPause>,
     etag: Option<&str>, last_modified: Option<&str>) -> Result<reqwest::Response, String>
 {
     if pause.is_some_and(|p| p.deadline(Instant::now()).is_some()) {
         return Err("OpenTopoMap.cz: provider cooldown".into());
     }
     let mut request = client.get(url);
+    // A stalled OTM request occupies one of just two provider slots.
+    // Keep retries/cooldown and the default deadline for other sources unchanged.
+    if source == BasemapSource::OpenTopoMap {
+        request = request.timeout(OTM_REQUEST_TIMEOUT);
+    }
     if let Some(etag) = etag {
         request = request.header(reqwest::header::IF_NONE_MATCH, etag);
     }
@@ -384,7 +469,7 @@ impl HotPacer {
     async fn wait(&self) {
         let mut last = self.0.lock().await;
         if let Some(start) = *last {
-            tokio::time::sleep(Duration::from_millis(500).saturating_sub(start.elapsed())).await;
+            tokio::time::sleep(HOT_DISPATCH_INTERVAL.saturating_sub(start.elapsed())).await;
         }
         *last = Some(Instant::now());
     }
@@ -399,15 +484,28 @@ pub async fn load_http_tile(disk: &Path, client: &Client, url: &str,
 pub async fn load_http_tile_paced(disk: &Path, client: &Client, url: &str,
     source: BasemapSource, pause: Option<&OtmPause>, hot_pacer: Option<&HotPacer>) -> Result<DecodedTile, String>
 {
+    load_http_tile_traced(disk, client, url, source, pause, hot_pacer, None).await
+}
+
+pub async fn load_http_tile_traced(disk: &Path, client: &Client, url: &str,
+    source: BasemapSource, pause: Option<&OtmPause>, hot_pacer: Option<&HotPacer>,
+    context: Option<TileTraceContext>) -> Result<DecodedTile, String>
+{
+    let mut trace = context.map(|context| TileTrace::new(source, context));
     let metadata_path = metadata_path(disk, source);
     let format = format_for_source(source);
-    let cached = read_cached_tile(disk, format);
+    let cached = read_cached_tile(disk, format, trace.as_mut());
+    if let Some(t) = trace.as_mut() { t.cache_present = cached.is_some(); t.begin(TilePhase::Metadata); }
     let meta = if cached.is_some() { read_http_metadata(&metadata_path) } else {
         remove_cached_pair(disk, &metadata_path);
         None
     };
+    if let Some(t) = trace.as_mut() { t.finish_phase(); }
     if meta.as_ref().is_some_and(|meta| unix_now() < meta.fresh_until && !meta.no_cache) {
-        if let Some(tile) = cached.as_ref() { return Ok(tile.clone().with_http_policy(meta.as_ref(), false)); }
+        if let Some(tile) = cached.as_ref() {
+            if let Some(t) = trace.as_mut() { t.outcome = "fresh-cache"; }
+            return Ok(tile.clone().with_http_policy(meta.as_ref(), false));
+        }
     }
     let valid_header = |value: &str| reqwest::header::HeaderValue::from_str(value).is_ok();
     let etag = meta.as_ref().and_then(|meta| meta.etag.as_deref()).filter(|v| valid_header(v));
@@ -415,6 +513,7 @@ pub async fn load_http_tile_paced(disk: &Path, client: &Client, url: &str,
     let allow_stale = meta.as_ref().is_none_or(|m| !m.must_revalidate && !m.no_cache);
     let result = async {
         // The extra provider-wide semaphore/cooldown is specific to OTM.
+        if let Some(t) = trace.as_mut() { t.begin(TilePhase::ProviderWait); }
         let _slot = match pause {
             Some(p) => Some(p.slots.acquire().await.map_err(|e| e.to_string())?),
             None => None,
@@ -422,38 +521,72 @@ pub async fn load_http_tile_paced(disk: &Path, client: &Client, url: &str,
         if source == BasemapSource::Osm {
             if let Some(pacer) = hot_pacer { pacer.wait().await; }
         }
-        let response = fetch_http_tile(client, url, pause, etag, last_modified).await?;
+        if let Some(t) = trace.as_mut() { t.begin(TilePhase::Headers); }
+        let response = fetch_http_tile(client, url, source, pause, etag, last_modified).await;
+        if let Some(t) = trace.as_mut() { t.finish_phase(); }
+        let response = response?;
         let status = response.status();
+        if let Some(t) = trace.as_mut() { t.http_status = Some(status.as_u16()); }
         if status == reqwest::StatusCode::NOT_MODIFIED && (etag.is_some() || last_modified.is_some()) {
             let tile = cached.as_ref().ok_or_else(|| "304 without a cached tile".to_owned())?;
             let (new_meta, no_store) = http_metadata(response.headers(), meta.as_ref(), unix_now(), default_freshness(source));
-            if no_store || !save_http_metadata(&metadata_path, &new_meta) {
+            if let Some(t) = trace.as_mut() { t.begin(TilePhase::DiskWrite); }
+            let saved = !no_store && save_http_metadata(&metadata_path, &new_meta);
+            if !saved {
                 remove_cached_pair(disk, &metadata_path);
+            }
+            if let Some(t) = trace.as_mut() {
+                t.finish_phase();
+                t.cache_write = if no_store { "no-store" } else if saved { "metadata" } else { "failed" };
+                t.outcome = "revalidated";
             }
             return Ok(tile.clone().with_http_policy(Some(&new_meta), no_store));
         }
         if status != reqwest::StatusCode::OK { return Err(format!("HTTP {}", status.as_u16())); }
         let (new_meta, no_store) = http_metadata(response.headers(), None, unix_now(), default_freshness(source));
-        let bytes = read_tile_body(response).await?;
-        let tile = decode_tile(&bytes, format)?;
+        if let Some(t) = trace.as_mut() { t.begin(TilePhase::Body); }
+        let bytes = read_tile_body(response).await;
+        if let Some(t) = trace.as_mut() { t.finish_phase(); }
+        let bytes = bytes?;
+        if let Some(t) = trace.as_mut() { t.bytes = Some(bytes.len()); t.begin(TilePhase::Decode); }
+        let tile = decode_tile(&bytes, format);
+        if let Some(t) = trace.as_mut() { t.finish_phase(); }
+        let tile = tile?;
         // Never keep a validator for an older image if either write fails.
+        if let Some(t) = trace.as_mut() { t.begin(TilePhase::DiskWrite); }
         let _ = fs::remove_file(&metadata_path);
-        if no_store {
+        let write_outcome = if no_store {
             remove_cached_pair(disk, &metadata_path);
+            "no-store"
         } else if let Err(e) = write_tile_atomically(disk, &bytes) {
             eprintln!("cannot cache tile {}: {e}", disk.display());
             remove_cached_pair(disk, &metadata_path);
+            "failed"
         } else if !save_http_metadata(&metadata_path, &new_meta) {
             remove_cached_pair(disk, &metadata_path);
+            "failed"
+        } else { "stored" };
+        if let Some(t) = trace.as_mut() {
+            t.finish_phase();
+            t.cache_write = write_outcome;
+            t.outcome = "download";
         }
         Ok(tile.with_http_policy(Some(&new_meta), no_store))
     }.await;
     match result {
         Err(error) if is_permanently_missing_tile_error(&error) => {
+            if let Some(t) = trace.as_mut() { t.outcome = "error"; t.error = Some(error.clone()); }
             remove_cached_pair(disk, &metadata_path);
             Err(error)
         }
-        Err(_) if allow_stale && cached.is_some() => Ok(cached.unwrap().with_http_policy(meta.as_ref(), false)),
+        Err(error) if allow_stale && cached.is_some() => {
+            if let Some(t) = trace.as_mut() { t.outcome = "stale-cache"; t.error = Some(error); }
+            Ok(cached.unwrap().with_http_policy(meta.as_ref(), false))
+        }
+        Err(error) => {
+            if let Some(t) = trace.as_mut() { t.outcome = "error"; t.error = Some(error.clone()); }
+            Err(error)
+        }
         other => other,
     }
 }
@@ -643,17 +776,27 @@ pub fn cleanup_if_needed(dir: &Path, cfg: &OsmCacheConfig) {
 }
 
 pub fn client(version: &str) -> Client {
+    build_client(version, true)
+}
+
+/// OTM experiment: do not reuse pooled connections. Keep the same HTTPS,
+/// TLS, timeout and User-Agent configuration as the ordinary client.
+pub fn otm_client(version: &str) -> Client {
+    build_client(version, false)
+}
+
+fn build_client(version: &str, reuse_connections: bool) -> Client {
     let user_agent = format!(
         "FoxyXplorer/{} (+https://github.com/grantbor/FoxyXplorer)",
         version
     );
-    Client::builder()
+    let builder = Client::builder()
         .user_agent(user_agent)
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
-        .https_only(true)
-        .build()
-        .expect("reqwest client")
+        .https_only(true);
+    let builder = if reuse_connections { builder } else { builder.pool_max_idle_per_host(0) };
+    builder.build().expect("reqwest client")
 }
 
 #[cfg(test)]
@@ -667,7 +810,7 @@ mod tests {
         let start = (*pacer.0.lock().await).unwrap();
         pacer.wait().await;
         let end = (*pacer.0.lock().await).unwrap();
-        assert!(end.duration_since(start) >= Duration::from_millis(500));
+        assert!(end.duration_since(start) >= HOT_DISPATCH_INTERVAL);
     }
 
     #[test]

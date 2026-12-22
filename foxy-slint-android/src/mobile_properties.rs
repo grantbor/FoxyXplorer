@@ -99,7 +99,7 @@ impl Editor {
             .and_then(|anchor| anchor.screen(c.projection(v),v))
             .map(|(x,y)| GeoLabel {
                 anchor_x:x as f32, anchor_y:y as f32, name:w.name.as_str().into(),
-                background:color(w.bg_color), foreground:color(w.text_color),
+                background:color(w.bg_color), foreground:color(w.text_color), selected:false,
             }).into_iter().collect::<Vec<_>>();
         ui.set_draft_waypoint_labels(Rc::new(VecModel::from(rows)).into());
     }

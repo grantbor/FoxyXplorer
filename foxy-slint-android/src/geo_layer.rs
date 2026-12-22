@@ -3,7 +3,9 @@
 //! open a source file from a render callback.
 use crate::{
     AndroidWindow, GeoLabel, TileView,
+    desktop_selection_layer::SelectionLayer,
     geodata::{Dataset, Prepared},
+    mobile_export::ObjectId,
     geometry::{self, DrawStats, Geometry, MarkerKey, MarkerSprites, Raster},
     geometry_tiles::{Id, background::Background},
     map::{Camera, Viewport},
@@ -13,7 +15,7 @@ use foxy_render::layers::WaypointAnchor;
 use foxy_services::track_display::{self, Mode as TrackDisplay};
 use slint::{Color, Image, Model, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
     sync::{
         Arc,
@@ -52,6 +54,13 @@ pub struct GeoLayer {
     raster: bool,
     fallback_sprites: MarkerSprites,
     labels: Vec<Label>,
+    label_rows: Rc<VecModel<GeoLabel>>,
+    label_keys: Vec<u64>,
+    selected_waypoints: HashSet<u64>,
+    selected_tracks: HashSet<u64>,
+    selection: SelectionLayer,
+    selection_ids: Vec<ObjectId>,
+    selection_dirty: bool,
     area_labels: mobile_area_labels::Layer,
 }
 
@@ -59,6 +68,10 @@ impl GeoLayer {
     pub fn new(ui: &AndroidWindow) -> Self {
         let tiles = Rc::new(VecModel::default());
         let markers = Rc::new(VecModel::default());
+        let label_rows = Rc::new(VecModel::default());
+        let selection = SelectionLayer::default();
+        selection.attach(ui);
+        ui.set_geo_labels(label_rows.clone().into());
         ui.set_geo_tiles(tiles.clone().into());
         ui.set_geo_markers(markers.clone().into());
         ui.set_track_display_mode(0);
@@ -81,6 +94,13 @@ impl GeoLayer {
             raster: false,
             fallback_sprites: MarkerSprites::default(),
             labels: Vec::new(),
+            label_rows,
+            label_keys: Vec::new(),
+            selected_waypoints: HashSet::new(),
+            selected_tracks: HashSet::new(),
+            selection,
+            selection_ids: Vec::new(),
+            selection_dirty: true,
             area_labels: mobile_area_labels::Layer::new(ui),
         }
     }
@@ -141,9 +161,9 @@ impl GeoLayer {
 
     pub fn clear(&mut self, ui: &AndroidWindow) {
         let revision = self.search_revision.wrapping_add(1);
+        self.selection.clear();
         *self = Self::new(ui);
         self.search_revision = revision;
-        ui.set_geo_labels(Rc::new(VecModel::<GeoLabel>::default()).into());
         ui.set_geo_raster_active(false);
         ui.set_geo_raster(Image::default());
     }
@@ -205,11 +225,13 @@ impl GeoLayer {
     /// labels. Dropping the old worker also discards its late tile results.
     pub fn visibility_changed(&mut self, ui: &AndroidWindow, tracks: bool) {
         self.search_revision = self.search_revision.wrapping_add(1);
+        self.selection_dirty = true;
         self.previous = None;
         if !tracks {
             self.refresh_labels();
             if self.labels.is_empty() {
-                ui.set_geo_labels(Rc::new(VecModel::<GeoLabel>::default()).into());
+                self.label_keys.clear();
+                self.label_rows.set_vec(Vec::new());
             }
             return;
         }
@@ -220,6 +242,7 @@ impl GeoLayer {
     // Palette changes retire only render geometry, not area measurements or
     // session data. The existing worker coalesces rapid mode switches.
     fn invalidate_track_geometry(&mut self, ui: &AndroidWindow) {
+        self.selection_dirty = true;
         self.previous = None;
         self.background = None;
         self.geometry = Arc::new(Geometry::default());
@@ -329,7 +352,50 @@ impl GeoLayer {
         Some(rows)
     }
 
-    pub fn update(&mut self, ui: &AndroidWindow, v: Viewport, c: Camera) {
+    /// The floating lists and map picker are the same selection owner.
+    /// Reconcile by ID only on selection, visibility, palette or data
+    /// changes. Ordinary camera ticks never clone track/vertex geometry.
+    fn sync_selection(&mut self, selected: &[ObjectId]) {
+        if !self.selection_dirty && self.selection_ids.as_slice() == selected { return; }
+        let dirty = std::mem::take(&mut self.selection_dirty);
+        self.selection_ids.clear();
+        self.selection_ids.extend_from_slice(selected);
+        let mut track_ids = HashSet::new();
+        let mut waypoint_ids = HashSet::new();
+        for &id in selected {
+            match id {
+                ObjectId::Track(id) => { track_ids.insert(id); }
+                ObjectId::Waypoint(id) => { waypoint_ids.insert(id); }
+            }
+        }
+        // Toggling only a WPT should not even reconcile the track worker.
+        if dirty || self.selected_tracks != track_ids {
+            let tracks = self.data.tracks()
+                .filter(|t| t.visible && self.edit_excluded != Some(t.id) && track_ids.contains(&t.id))
+                .map(|t| track_display::render_track(&Arc::new(t.clone()), &self.display_colors))
+                .collect::<Vec<_>>();
+            self.selection.sync(&track_ids, &tracks, None);
+            self.selected_tracks = track_ids;
+        }
+        if self.selected_waypoints != waypoint_ids {
+            self.selected_waypoints = waypoint_ids;
+            // Do not invalidate the line raster or reproject text for a tap.
+            for (i,id) in self.label_keys.iter().enumerate() {
+                if let Some(mut row) = self.label_rows.row_data(i) {
+                    let selected = self.selected_waypoints.contains(id);
+                    if row.selected != selected {
+                        row.selected = selected;
+                        self.label_rows.set_row_data(i, row);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn update(&mut self, ui: &AndroidWindow, v: Viewport, c: Camera, selected: &[ObjectId]) {
+        self.sync_selection(selected);
+        // Poll selection tiles even when the ordinary geometry is idle.
+        self.selection.update(v, c);
         // Visibility of plaques is independent of geometry/tile updates;
         // it must work even when the camera and tile worker are idle.
         self.area_labels.update(ui, self.data.tracks(), self.edit_excluded, v, c);
@@ -346,24 +412,22 @@ impl GeoLayer {
         }
         self.previous = Some((v, c));
         if changed {
-            if !self.labels.is_empty() {
-                let projection = c.projection(v);
-                let labels = self
-                    .labels
-                    .iter()
-                    .filter_map(|label| {
-                        let (x, y) = label.anchor.screen(projection, v)?;
-                        Some(GeoLabel {
-                            anchor_x: x as f32,
-                            anchor_y: y as f32,
-                            name: label.name.clone(),
-                            background: label.background,
-                            foreground: label.foreground,
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                ui.set_geo_labels(Rc::new(VecModel::from(labels)).into());
-            }
+            let projection = c.projection(v);
+            let mut keys = Vec::new();
+            let labels = self.labels.iter().filter_map(|label| {
+                let (x, y) = label.anchor.screen(projection, v)?;
+                keys.push(label.anchor.id);
+                Some(GeoLabel {
+                    anchor_x: x as f32,
+                    anchor_y: y as f32,
+                    name: label.name.clone(),
+                    background: label.background,
+                    foreground: label.foreground,
+                    selected: self.selected_waypoints.contains(&label.anchor.id),
+                })
+            }).collect::<Vec<_>>();
+            self.label_keys = keys;
+            self.label_rows.set_vec(labels);
         }
         if !self.geometry.available() {
             return;

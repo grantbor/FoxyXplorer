@@ -3670,7 +3670,7 @@ impl Mobile {
             satellite, || document::wikimapia_key(app));
         self.search.tick(ui, &self.geodata, self.kit.as_ref().and_then(Kit::source_grid), c, v);
         self.dem.update(ui, v, c, false);
-        self.geodata.update(ui, v, c);
+        self.geodata.update(ui, v, c, self.lists.selected());
         self.drawing.update(ui, v, c);
         if let Some(editor)=self.geometry_editor.as_mut(){editor.update(ui,v,c);}
         if let Some(editor)=self.editor.as_mut(){editor.update_preview(ui,v,c);}

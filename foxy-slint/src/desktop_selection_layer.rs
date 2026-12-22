@@ -1,6 +1,6 @@
 //! Native selection image adapter. The independent layer and its worker
 //! lifecycle live in foxy-render; this module owns only the Slint model.
-use crate::{DesktopTile, DesktopWindow, desktop_properties::TrackEdit,
+use crate::{DesktopTile, DesktopWindow,
     desktop_view::replace_rows, geometry_tiles::background::image_from_raw, map::{Camera, Viewport}};
 use foxy_core::domain::Track;
 use foxy_render::{layers::{SelectionLayer as RawSelection, SelectionKey}, tiles::{Id,RawPixels}};
@@ -21,8 +21,8 @@ impl SelectionLayer {
     pub(crate) fn attach(&self,ui:&DesktopWindow) {
         ui.set_selection_tiles(self.model.clone().into());
     }
-    pub(crate) fn sync(&mut self,ids:&HashSet<u64>,tracks:&[Arc<Track>],edit:Option<&TrackEdit>) {
-        if self.raw.sync(ids,tracks,edit.map(TrackEdit::render_track)) {
+    pub(crate) fn sync(&mut self,ids:&HashSet<u64>,tracks:&[Arc<Track>],preview:Option<&Arc<Track>>) {
+        if self.raw.sync(ids,tracks,preview) {
             // Remove hidden/deselected objects immediately, but the camera
             // may have moved since our last update. Confirm the new selection
             // only with the next current viewport/camera pair.

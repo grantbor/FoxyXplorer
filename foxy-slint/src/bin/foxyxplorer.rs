@@ -1140,23 +1140,32 @@ impl PreviewState {
     /// Areas. In Slint reject the entire batch if any source is stale or
     /// managed, rather than silently simplifying a subset.
     fn simplification_selection(&self) -> Result<(), TrackListEditError> {
-        if self.selection.tracks.is_empty() { return Err(TrackListEditError::InvalidSelection); }
+        self.simplification_targets(&self.selection.tracks)
+    }
+
+    fn simplification_targets(&self, ids: &HashSet<u64>) -> Result<(), TrackListEditError> {
+        if ids.is_empty() { return Err(TrackListEditError::InvalidSelection); }
         if self.track_centers.len() != self.tracks.len() { return Err(TrackListEditError::StaleGeometry); }
         let mut found = 0;
         for track in &self.tracks {
-            if !self.selection.tracks.contains(&track.id) { continue; }
+            if !ids.contains(&track.id) { continue; }
             found += 1;
             if track.area.is_some() { return Err(TrackListEditError::RequiresLine); }
             if self.tracklist_slot_protected(track.id) || matches!(&track.source, FileSource::Synced { .. }) {
                 return Err(TrackListEditError::ProtectedTrack);
             }
         }
-        if found != self.selection.tracks.len() { return Err(TrackListEditError::StaleGeometry); }
+        if found != ids.len() { return Err(TrackListEditError::StaleGeometry); }
         Ok(())
     }
 
     fn apply_simplification(&mut self, tolerance_m: f64) -> Result<(usize, usize, usize), TrackListEditError> {
-        self.simplification_selection()?;
+        let ids = self.selection.tracks.clone();
+        self.apply_simplification_targets(&ids, tolerance_m)
+    }
+
+    fn apply_simplification_targets(&mut self, ids: &HashSet<u64>, tolerance_m: f64) -> Result<(usize, usize, usize), TrackListEditError> {
+        self.simplification_targets(ids)?;
         let tolerance_m = normalize_simplify_tolerance(tolerance_m).ok_or(TrackListEditError::InvalidSelection)?;
         if self.drawing.is_some() { return Err(TrackListEditError::InvalidSelection); }
         // One history entry for the entire selection, even if the existing
@@ -1164,7 +1173,7 @@ impl PreviewState {
         let before = self.history_snapshot("track-simplify");
         let (mut original_count, mut retained_count) = (0usize, 0usize);
         for (index, track) in self.tracks.iter_mut().enumerate() {
-            if !self.selection.tracks.contains(&track.id) { continue; }
+            if !ids.contains(&track.id) { continue; }
             original_count += track.segments.iter().map(|s| s.points.len()).sum::<usize>();
             let track = Arc::make_mut(track);
             simplify::simplify_track(track, tolerance_m);
@@ -1174,15 +1183,15 @@ impl PreviewState {
         }
         // Old source keys may now denote different fixes. Unrelated points
         // and object selections must not be changed by this command.
-        self.selection.points.retain(|&(id, _, _)| !self.selection.tracks.contains(&id));
-        if self.tracklist.active_track_id().is_some_and(|id| self.selection.tracks.contains(&id)) {
+        self.selection.points.retain(|&(id, _, _)| !ids.contains(&id));
+        if self.tracklist.active_track_id().is_some_and(|id| ids.contains(&id)) {
             self.tracklist.reset_anchor();
         }
         self.sidebar_double_click.reset();
         self.last_track_clicked = None;
         self.last_waypoint_clicked = None; self.waypoint_measure_destination = None;
         self.record_history(before);
-        Ok((self.selection.tracks.len(), original_count, retained_count))
+        Ok((ids.len(), original_count, retained_count))
     }
 
     fn merge_selection(&self) -> Result<(), TrackListEditError> {
@@ -1412,8 +1421,8 @@ impl PreviewState {
         }
         if let Some(source)=self.area_edit.as_ref() {
             let mut ids=self.selection.tracks.clone();ids.remove(&source.id);
-            self.selection_layer.sync(&ids,&self.tracks,self.track_edit.as_ref());
-        } else { self.selection_layer.sync(&self.selection.tracks,&self.tracks,self.track_edit.as_ref()); }
+            self.selection_layer.sync(&ids,&self.tracks,self.track_edit.as_ref().map(|edit|edit.render_track()));
+        } else { self.selection_layer.sync(&self.selection.tracks,&self.tracks,self.track_edit.as_ref().map(|edit|edit.render_track())); }
     }
 
     fn publish_object_selection(&mut self) {
@@ -2371,6 +2380,32 @@ fn polygon_draft_hint(english: bool) -> &'static str {
     }
 }
 
+fn publish_simplification_result(
+    ui: &DesktopWindow, state: &mut PreviewState,
+    autosave: &RefCell<desktop_autosave::DesktopAutosave>,
+    tolerance_m: f64, result: Result<(usize, usize, usize), TrackListEditError>,
+) {
+    match result {
+        Ok((tracks, original, retained)) => {
+            state.sync_tracklist(ui);
+            state.publish_selection();
+            state.publish_list(ui, true);
+            state.publish_list(ui, false);
+            state.invalidate_geometry(ui);
+            ui.set_import_dirty(true);
+            ui.set_session_save_status("".into());
+            autosave.borrow_mut().request_soon();
+            let message = if ui.get_english() {
+                format!("Simplified {tracks} track(s) ({tolerance_m:.1} m): {original} → {retained} points")
+            } else {
+                format!("Упрощено треков: {tracks} ({tolerance_m:.1} м), точек: {original} → {retained}")
+            };
+            ui.set_object_action_status(message.into());
+        }
+        Err(error) => ui.set_object_action_status(tracklist_edit_error(error, ui.get_english()).into()),
+    }
+}
+
 fn tracklist_busy(ui: &DesktopWindow) -> bool {
     confirmation_pending() || other_operation_busy(ui)
 }
@@ -2665,7 +2700,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if opts.version {
             return Ok(());
         }
-        println!("--help, -h    show this help\n--version, -V    show version\n--simulate-kit DIR    local kit simulation without kit downloads; FTP remains explicit\n--cleanup    read-only expert inspection (experimental)\n--tracklist-bench N    headless TrackList benchmark (3..1000000 points)\n--tracklist-fixture DIR    optionally write a synthetic tracklist.foxy into a NEW directory; requires --tracklist-bench\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ maps load visible tiles automatically. DEM and Wikimapia use the network when their layer is enabled. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Interactive map editing, track/waypoint/Area creation and editing, TrackList, and global Undo/Redo are available. HTTPS map kit download, explicit FTP kit retrieval/import and manual FoxyDrop start/stop are available. FoxySync starts only on request.");
+        println!("--help, -h    show this help\n--version, -V    show version\n--simulate-kit DIR    local kit simulation without kit downloads; FTP remains explicit\n--cleanup    read-only expert inspection (experimental)\n--tracklist-bench N    headless TrackList benchmark (3..1000000 points)\n--tracklist-fixture DIR    optionally write a synthetic tracklist.foxy into a NEW directory; requires --tracklist-bench\n--cache DIR    XYZ cache (default: system cache/foxy; writable only when online)\nFOXY_TILE_DIAGNOSTICS=1    log XYZ network/cache/queue timings to stderr\n--session FILE open .foxy session geometry, lists and initial camera\n--img-perf    observe Garmin GUI ticks, input events and completed render callbacks\n--img-event-camera    present the cached IMG and geometry on camera input (default)\n--img-timer-camera    use the previous timer-based presentation for comparison\nXYZ maps load visible tiles automatically. DEM and Wikimapia use the network when their layer is enabled. DEM and Wikimapia use their shared system caches. Portable session saves and local autosave are available. --autosave-test uses 5 seconds instead of 300. Local kits are restored from sessions; global IMG and XYZ preferences are profile-local. Interactive map editing, track/waypoint/Area creation and editing, TrackList, and global Undo/Redo are available. HTTPS map kit download, explicit FTP kit retrieval/import and manual FoxyDrop start/stop are available. FoxySync starts only on request.");
         return Ok(());
     }
     if let Some(count) = opts.tracklist_bench {
@@ -4092,25 +4127,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Ok(mut state) = state.try_borrow_mut() else { return; };
             if state.drawing.is_some() || state.area_edit.is_some() || state.circle_draft.is_some() || !state.polygon_draft.is_empty() { return; }
             let tolerance_m = slider_simplify_tolerance(ui.get_simplify_tenths());
-            match state.apply_simplification(tolerance_m) {
-                Ok((tracks, original, retained)) => {
-                    state.sync_tracklist(&ui);
-                    state.publish_selection();
-                    state.publish_list(&ui, true);
-                    state.publish_list(&ui, false);
-                    state.invalidate_geometry(&ui);
-                    ui.set_import_dirty(true);
-                    ui.set_session_save_status("".into());
-                    autosave.borrow_mut().request_soon();
-                    let message = if ui.get_english() {
-                        format!("Simplified {tracks} track(s) ({tolerance_m:.1} m): {original} → {retained} points")
-                    } else {
-                        format!("Упрощено треков: {tracks} ({tolerance_m:.1} м), точек: {original} → {retained}")
-                    };
-                    ui.set_object_action_status(message.into());
-                }
-                Err(error) => ui.set_object_action_status(tracklist_edit_error(error, ui.get_english()).into()),
-            }
+            let result = state.apply_simplification(tolerance_m);
+            publish_simplification_result(&ui, &mut state, &autosave, tolerance_m, result);
         });
     }
     {
@@ -4309,6 +4327,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return;
             };
+            if track && action == 13 {
+                if tracklist_busy(&ui) || !ui.get_track_processing_allowed() { return; }
+                let Ok(mut live) = state.try_borrow_mut() else { return; };
+                if live.drawing.is_some() || live.area_edit.is_some() || live.circle_draft.is_some() || !live.polygon_draft.is_empty() { return; }
+                let tolerance_m = slider_simplify_tolerance(ui.get_simplify_tenths());
+                let result = live.apply_simplification_targets(&HashSet::from([id]), tolerance_m);
+                publish_simplification_result(&ui, &mut live, &autosave, tolerance_m, result);
+                return;
+            }
             if track && action == 12 {
                 if tracklist_busy(&ui) || !ui.get_track_structure_allowed() { return; }
                 let mut live = state.borrow_mut();
@@ -4513,6 +4540,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state = preview_state.clone();
         ui.on_tracklist_available(move |id| id.as_str().parse::<u64>().ok()
             .is_some_and(|id| state.borrow().tracklist_target(id).is_some()));
+        let state = preview_state.clone();
+        ui.on_simplify_available(move |id| id.as_str().parse::<u64>().ok()
+            .is_some_and(|id| state.borrow().simplification_targets(&HashSet::from([id])).is_ok()));
         let state = preview_state.clone();
         ui.on_cleanup_available(move |id| id.as_str().parse::<u64>().ok()
             .is_some_and(|id| state.borrow().cleanup_allowed(id)));
@@ -6924,6 +6954,19 @@ mod tests {
         assert!(Arc::ptr_eq(&state.tracks[0],&original));
         assert_eq!(state.next_id,u64::MAX-1);
         assert_eq!(state.tracks.len(),2); assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn simplify_context_target_preserves_unrelated_track_selection() {
+        let mut state = tracklist_edit_fixture();
+        state.selection.tracks = HashSet::from([2]);
+        state.selection.points = HashSet::from([(1, 0, 1), (2, 0, 0)]);
+        let untouched = state.tracks[1].clone();
+        assert!(state.apply_simplification_targets(&HashSet::from([1]), DEFAULT_TOLERANCE_M).is_ok());
+        assert_eq!(state.selection.tracks, HashSet::from([2]));
+        assert_eq!(state.selection.points, HashSet::from([(2, 0, 0)]));
+        assert!(Arc::ptr_eq(&state.tracks[1], &untouched));
+        assert_eq!(state.undo_stack.len(), 1);
     }
 
     #[test]

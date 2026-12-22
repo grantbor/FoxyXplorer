@@ -947,9 +947,10 @@ fresh supplemental experiment tiles as fallback, without writing or deleting
 any files. Enable Network to use `foxy-services::online_tiles` including its
 HTTP freshness/validators, 304 handling, decoding and error policy. Only the
 current viewport is requested; the center is prioritized. Up to four jobs
-(two for OTM) can run at once. HOT requests are paced at 500 ms intervals at
-the HTTP dispatch point (fresh disk hits do not wait). OTM cooldown survives
-layer switches. Failed tiles are retried after a delay; Refresh map resets
+(two for OTM) can run at once. HOT requests are paced at 250 ms intervals at
+the HTTP dispatch point (fresh disk hits do not wait). OTM requests have a
+10-second HTTP deadline (30 seconds for the other sources). OTM cooldown
+survives layer switches. Failed tiles are retried after a delay; Refresh map resets
 in-memory entries/retries but respects HTTP freshness and OTM cooldown.
 
 The normal cache root is the same as Iced (`dirs::cache_dir()/foxy`), with
@@ -1092,3 +1093,34 @@ line reports `camera_mode=events`. For a timer-based comparison use
 `--img-perf --img-timer-camera`; the previous `--img-event-camera` flag
 remains accepted as an explicit selection of the default mode. If both
 camera flags are specified, the last one wins.
+
+### XYZ diagnostics (desktop)
+
+Run the release executable with the opt-in environment variable:
+```sh
+FOXY_TILE_DIAGNOSTICS=1 foxyxplorer --cache "$(mktemp -d)" 2>&1 | tee xyz-timing.log
+```
+The temporary cache has no existing map tiles and keeps the ordinary cache
+untouched. To compare sources, hold the same viewport and zoom (z14 or below),
+switch between providers and wait for `[xyz-view-done]` before the next switch.
+Then repeat using the same view to check warm-cache performance. Disable
+diagnostics by omitting the variable; Android is unchanged.
+
+- `[xyz-view]`: visible tile count, memory-cache hits, scheduler limit, connection pooling (off for the OTM experiment).
+- `[xyz-tile]`: per-task timings in milliseconds; visible-to-submit (includes
+  preceding retry time for a retried tile), worker-queue time, local read and
+  decode, metadata lookup, provider wait, HTTP headers (includes connection),
+  body transfer, image decode, cache write, total worker time, HTTP status,
+  bytes, and outcome (download, fresh-cache, revalidated, stale-cache, error,
+  or cancelled). A dash denotes an unused phase.
+- `[xyz-image]`: time to create the Slint image on the GUI thread (not GPU rendering).
+- `[xyz-view-done]`: time since the last visible tile-set change until all tiles
+  are accounted for (ready or failed). After moving or switching maps, prefer
+  a stable viewport for comparisons. Failed tiles may retry later.
+
+The diagnostics do not change HTTP timeouts, cache policy or provider limits.
+
+A6.6d: OTM uses a dedicated HTTP client with its connection pool disabled
+(`pool_max_idle_per_host(0)`). The other providers still reuse connections.
+The provider request limit, timeout, retry and cache policies from A6.6c
+remain unchanged.
