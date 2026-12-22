@@ -1,4 +1,5 @@
 import { SearchCategoryIcon } from "search-icons.slint";
+import { MapScaleBar } from "map-scale.slint";
 // D5.3a: desktop shell. The S1/S2/S3 benchmark windows remain separate.
 import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, Slider, TabWidget, TextEdit } from "std-widgets.slint";
 import { ListScrollBar } from "list-scrollbar.slint";
@@ -1317,9 +1318,8 @@ export component DesktopWindow inherits Window {
     in property <[DesktopTile]> track-vertex-tiles;
     in property <[DesktopTile]> selected-vertex-tiles;
     in property <[DesktopTile]> track-crosshair-tiles;
-    in property <string> vertex-move-line;
-    in property <string> vertex-move-markers;
-    in property <color> vertex-move-color;
+    in property <bool> vertex-live-active;
+    in property <[DesktopTile]> vertex-live-tiles;
     in property <string> vertex-move-measurement-line;
     in property <[DesktopDraftLabel]> vertex-move-labels;
     in property <[DesktopTile]> waypoint-images;
@@ -1446,9 +1446,11 @@ export component DesktopWindow inherits Window {
     in-out property <string> kit-download-ftp-password;
     in property <bool> kit-download-ftp-stored;
     in property <bool> kit-download-ftp-can-fetch;
+    in property <bool> kit-download-ftp-can-fetch-missing;
     in property <bool> kit-download-ftp-can-import;
     in property <string> kit-download-ftp-log;
-    callback kit-download-ftp-fetch();
+    callback kit-download-ftp-fetch(bool);
+    callback kit-download-ftp-open();
     callback kit-download-ftp-import();
     callback kit-download-ftp-settings();
     callback kit-download-ftp-save();
@@ -1513,6 +1515,8 @@ export component DesktopWindow inherits Window {
     in property <int> tile-failed;
     in property <bool> provider-pause;
     in property <string> attribution;
+    in property <float> scale-bar-width;
+    in property <string> scale-bar-label;
     in property <string> kit-name;
     in property <string> kit-error;
     in property <bool> kit-grid-warning;
@@ -1543,7 +1547,7 @@ export component DesktopWindow inherits Window {
     // Press classification is read-only: -1 stale/invalid, 0 marquee
     // candidate (including Alt), 1 vertex candidate.
     callback map-vertex-press(string, float, float, bool) -> int;
-    callback map-vertex-click(string, float, float, bool, bool);
+    callback map-vertex-click(string, float, float, bool, bool, bool);
     callback map-vertex-rect(string, float, float, float, float, bool, bool);
     callback map-vertex-move(string, float, float, bool) -> bool;
     callback map-vertex-finish(string, float, float);
@@ -1803,7 +1807,7 @@ export component DesktopWindow inherits Window {
     callback open-session();
     callback save-session();
     callback clear-session();
-    callback import-files();
+    callback import-files(bool);
     callback import-resolve(int);
     callback open-kit();
     callback fit-local-map();
@@ -2111,7 +2115,7 @@ export component DesktopWindow inherits Window {
                 // Text editors keep their native keys because only the map/
                 // list FocusScope owns these shortcuts.
                 if (event.text == "g" || event.text == "G" || event.text == "п" || event.text == "П") {
-                    if (!event.repeat) { root.cancel-map-gesture(); root.space-pan = false; root.import-files(); }
+                    if (!event.repeat) { root.cancel-map-gesture(); root.space-pan = false; root.import-files(false); }
                     return accept;
                 }
                 if (event.text == "o" || event.text == "O" || event.text == "щ" || event.text == "Щ") {
@@ -2208,7 +2212,7 @@ export component DesktopWindow inherits Window {
                     glyph: @image-url("icons/file-input.svg");
                     hint: root.english ? "Import geodata (Ctrl+G)" : "Импорт геоданных (Ctrl+G)";
                     enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active;
-                    clicked => { root.import-files(); }
+                    clicked => { root.import-files(false); }
                 }
                 Rectangle { width: topbar.group-gap; }
                 CommandButton {
@@ -2465,22 +2469,35 @@ export component DesktopWindow inherits Window {
                     point-label: label;
                 }
                 for tile in root.geometry-tiles : Image {
+                    visible: !root.vertex-live-active;
                     x: tile.left * 1px; y: tile.top * 1px;
                     width: tile.tile-width * 1px; height: tile.tile-height * 1px;
                     source: tile.picture; image-fit: fill;
                 }
                 for tile in root.selection-tiles : Image {
+                    visible: !root.vertex-live-active;
                     x: tile.left * 1px; y: tile.top * 1px;
                     width: tile.tile-width * 1px; height: tile.tile-height * 1px;
                     source: tile.picture; image-fit: fill;
                 }
                 // TrackList's source markers: independent white and selected passes.
                 for tile in root.track-vertex-tiles : Image {
+                    visible: !root.vertex-live-active;
                     x: tile.left * 1px; y: tile.top * 1px;
                     width: tile.tile-width * 1px; height: tile.tile-height * 1px;
                     source: tile.picture; image-fit: fill;
                 }
                 for tile in root.selected-vertex-tiles : Image {
+                    visible: !root.vertex-live-active;
+                    x: tile.left * 1px; y: tile.top * 1px;
+                    width: tile.tile-width * 1px; height: tile.tile-height * 1px;
+                    source: tile.picture; image-fit: fill;
+                }
+                // A captured D drag replaces the *entire* normal track
+                // presentation, including old selection and vertex handles.
+                // Other map layers retain their original ordering.
+                for tile in root.vertex-live-tiles : Image {
+                    visible: root.vertex-live-active;
                     x: tile.left * 1px; y: tile.top * 1px;
                     width: tile.tile-width * 1px; height: tile.tile-height * 1px;
                     source: tile.picture; image-fit: fill;
@@ -2595,6 +2612,16 @@ export component DesktopWindow inherits Window {
                         x: 4px; y: 19px; width: parent.width - 8px; height: 18px;
                         text: "© Wikimapia.org · CC BY-SA 3.0"; color: white; font-size: 11px; overflow: elide; vertical-alignment: center;
                     }
+                }
+                // Keep the ruler clear of the provider credits, Wiki status
+                // and the left tool column on shorter desktop windows.
+                MapScaleBar {
+                    bar-width: root.scale-bar-width * 1px;
+                    label: root.scale-bar-label;
+                    x: self.y < left-commands.y + left-commands.height + 4px ? viewport.tools-edge : 4px;
+                    y: credits.y - self.height - (root.show-wikimapia ? 46px : 4px);
+                    visible: root.scale-bar-width > 0 && self.y >= 4px &&
+                        self.x + self.width <= parent.width - 4px;
                 }
                 if root.map-hover && !root.wm-selected && ((root.show-wikimapia && root.wm-hover-text != "") || (root.garmin-active && root.garmin-hover-text != "")) : Rectangle {
                     // Mouse coordinates are relative to the map, just like
@@ -2743,17 +2770,10 @@ export component DesktopWindow inherits Window {
                 }
                 // The anchor is an exact, constant-size sprite over the map.
                 for tile in root.track-crosshair-tiles : Image {
+                    visible: !root.vertex-live-active;
                     x: tile.left * 1px; y: tile.top * 1px;
                     width: tile.tile-width * 1px; height: tile.tile-height * 1px;
                     source: tile.picture; image-fit: fill;
-                }
-                // The old committed map remains underneath a transient
-                // coordinate-move preview. No per-source Slint marker model.
-                if map-touch.gesture == 10 && root.vertex-move-line != "" : Path {
-                    x: 0px; y: 0px; width: parent.width; height: parent.height;
-                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
-                    fit: fill; commands: root.vertex-move-line;
-                    fill: transparent; stroke: root.vertex-move-color; stroke-width: 2px;
                 }
                 // White halo and blue highlight identify the measured edges.
                 if map-touch.gesture == 10 && root.vertex-move-measurement-line != "" : Path {
@@ -2767,12 +2787,6 @@ export component DesktopWindow inherits Window {
                     viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
                     fit: fill; commands: root.vertex-move-measurement-line;
                     fill: transparent; stroke: #2a7fff; stroke-width: 2.5px;
-                }
-                if map-touch.gesture == 10 && root.vertex-move-markers != "" : Path {
-                    x: 0px; y: 0px; width: parent.width; height: parent.height;
-                    viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
-                    fit: fill; commands: root.vertex-move-markers;
-                    fill: #2a7fff; stroke: root.vertex-move-color; stroke-width: 1.5px;
                 }
                 for label in root.vertex-move-labels : Rectangle {
                     visible: map-touch.gesture == 10;
@@ -2808,6 +2822,7 @@ export component DesktopWindow inherits Window {
                     property <bool> freehand-shift;
                     property <string> vertex-token;
                     property <bool> vertex-ctrl;
+                    property <bool> vertex-shift;
                     property <float> end-x: max(0, min(self.width / 1px, self.mouse-x / 1px));
                     property <float> end-y: max(0, min(self.height / 1px, self.mouse-y / 1px));
                     property <bool> inside-map: self.mouse-x >= 0px && self.mouse-x < self.width && self.mouse-y >= 0px && self.mouse-y < self.height;
@@ -2859,6 +2874,7 @@ export component DesktopWindow inherits Window {
                             } else if (event.button == PointerEventButton.left && root.map-tool == 2 && root.tracklist-vertex-token != "") {
                                 self.vertex-token = root.tracklist-vertex-token;
                                 self.vertex-ctrl = event.modifiers.control || event.modifiers.meta;
+                                self.vertex-shift = event.modifiers.shift;
                                 self.marquee-subtract = event.modifiers.alt;
                                 let hit = root.map-vertex-press(self.vertex-token, self.start-x, self.start-y, self.marquee-subtract);
                                 if (hit < 0) { root.cancel-map-gesture(); }
@@ -2933,7 +2949,11 @@ export component DesktopWindow inherits Window {
                                 if (gesture == 6 && drag) {
                                     root.map-vertex-rect(self.vertex-token, x0, y0, x1, y1, append, subtract);
                                 } else if (click && !subtract) {
-                                    root.map-vertex-click(self.vertex-token, x0, y0, event.modifiers.control || event.modifiers.meta, event.modifiers.shift);
+                                    // Only a plain, non-drag edge click can insert.
+                                    // Modifiers at press or release keep selection semantics.
+                                    root.map-vertex-click(self.vertex-token, x0, y0,
+                                        event.modifiers.control || event.modifiers.meta, event.modifiers.shift,
+                                        gesture == 6 && !self.vertex-ctrl && !self.vertex-shift && !append);
                                 }
                                 // A vertex move is handled only by the
                                 // captured threshold-crossing gesture above.
@@ -3032,7 +3052,7 @@ export component DesktopWindow inherits Window {
                     }
                     ToolbarButton {
                         glyph: @image-url("icons/mouse-pointer-2.svg");
-                        hint: root.selected-area-edit-available ? (root.english ? ("Edit selected area (D). Drag center or handle; Enter: apply; Esc: cancel") : ("Редактировать выбранную область (D). Центр или ручка; Enter — принять, Esc — отменить")) : root.english ? ("Select vertices of selected tracks (D). Select tracks with S first. Delete: remove · Shift+Delete: leave gaps · Alt+Delete: break links · Alt+Backspace: join links") : ("Выбор вершин выделенных треков (D). Сначала выделите треки инструментом S. Delete: удалить · Shift+Delete: оставить разрывы · Alt+Delete: разорвать связи · Alt+Backspace: соединить связи");
+                        hint: root.selected-area-edit-available ? (root.english ? ("Edit selected area (D). Drag center or handle; Enter: apply; Esc: cancel") : ("Редактировать выбранную область (D). Центр или ручка; Enter — принять, Esc — отменить")) : root.english ? ("Edit vertices of selected tracks (D). Select tracks with S first. Click an edge to insert a point. Delete: remove · Shift+Delete: leave gaps · Alt+Delete: break links · Alt+Backspace: join links") : ("Редактирование вершин выделенных треков (D). Сначала выделите треки инструментом S. Щелчок по отрезку — добавить точку. Delete: удалить · Shift+Delete: оставить разрывы · Alt+Delete: разорвать связи · Alt+Backspace: соединить связи");
                         enabled: root.map-tools-allowed && (root.tracklist-vertex-token != "" || root.selected-area-edit-available);
                         primary: (root.map-tool == 2 || root.map-tool == 8) && !root.space-pan && !root.map-panning;
                         clicked => { root.choose-map-tool(2); }
@@ -3719,7 +3739,7 @@ export component DesktopWindow inherits Window {
         }
         Rectangle {
             width: min(660px, parent.width - 32px);
-            height: min(root.kit-download-stage == 10 || root.kit-download-stage == 11 ? 475px : root.kit-download-stage == 6 ? 455px : root.kit-download-stage == 1 ? 425px : 300px, parent.height - 32px);
+            height: min(root.kit-download-stage == 10 || root.kit-download-stage == 11 ? 475px : root.kit-download-stage == 6 ? 455px : root.kit-download-stage == 1 ? 425px : root.kit-download-stage == 9 ? 365px : root.kit-download-stage == 12 ? 180px : 300px, parent.height - 32px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             background: Palette.background;
@@ -3727,7 +3747,17 @@ export component DesktopWindow inherits Window {
             TouchArea { width: parent.width; height: parent.height; }
             VerticalLayout {
                 padding: 12px; spacing: 8px;
-                Text { text: root.kit-download-simulated ? (root.english ? "Simulated download (no HTTPS)" : "Имитация загрузки (без HTTPS)") : (root.english ? "Download map kit" : "Загрузка комплекта карт"); color: Palette.foreground; font-weight: 600; }
+                Text {
+                    text: root.kit-download-stage == 12 ? (root.english ? "Import geodata" : "Загрузка геоданных")
+                        : root.kit-download-stage >= 8 && root.kit-download-stage <= 11 ? (root.english ? "Geodata from FTP" : "Геоданные с FTP")
+                        : root.kit-download-simulated ? (root.english ? "Simulated download (no HTTPS)" : "Имитация загрузки (без HTTPS)") : (root.english ? "Download map kit" : "Загрузка комплекта карт");
+                    color: Palette.foreground; font-weight: 600;
+                }
+                if root.kit-download-stage == 12 : Text {
+                    text: root.kit-download-message; color: Palette.foreground;
+                    overflow: elide;
+                }
+                if root.kit-download-stage == 12 : Rectangle { vertical-stretch: 1; }
                 if root.kit-download-stage == 1 && root.kit-download-simulated : Text {
                     text: (root.english ? "Existing local kit: " : "Локальный комплект: ") + root.kit-download-input;
                     color: Palette.foreground; wrap: word-wrap;
@@ -3852,9 +3882,22 @@ export component DesktopWindow inherits Window {
                         text: root.english ? "Open kit" : "Открыть комплект";
                         clicked => { root.kit-download-install(); }
                     }
+                    if root.kit-download-stage == 12 : Button {
+                        text: root.english ? "Local files" : "Локальные файлы";
+                        clicked => { root.import-files(true); }
+                    }
+                    if root.kit-download-stage == 12 : Button {
+                        text: root.english ? "From FTP server" : "С FTP-сервера";
+                        clicked => { root.kit-download-ftp-open(); }
+                    }
                     if root.kit-download-stage == 9 && root.kit-download-ftp-can-fetch : Button {
-                        text: root.english ? "Download from FTP" : "Скачать с FTP";
-                        clicked => { root.kit-download-ftp-fetch(); }
+                        text: root.english ? "Only missing" : "Только отсутствующие";
+                        enabled: root.kit-download-ftp-can-fetch-missing;
+                        clicked => { root.kit-download-ftp-fetch(true); }
+                    }
+                    if root.kit-download-stage == 9 && root.kit-download-ftp-can-fetch : Button {
+                        text: root.english ? "All files" : "Все файлы";
+                        clicked => { root.kit-download-ftp-fetch(false); }
                     }
                     if root.kit-download-stage == 11 && root.kit-download-ftp-can-import : Button {
                         text: root.english ? "Import into session" : "Импортировать в сессию";

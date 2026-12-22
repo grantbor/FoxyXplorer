@@ -43,7 +43,7 @@ enum Request {
     Check(String),
     Download(Plan, PathBuf, Scope),
     ScanFtp(Profile, String, bool),
-    FetchFtp(FtpOffer, ftp::Job),
+    FetchFtp(FtpOffer, ftp::Job, bool),
 }
 
 enum Completion {
@@ -80,14 +80,24 @@ impl Job {
                             Completion::FtpScanned(runtime.block_on(read.wait(&worker_progress)))
                         }
                     }
-                    Request::FetchFtp(offer, ftp_job) => {
+                    Request::FetchFtp(offer, ftp_job, missing_only) => {
                         if worker_progress.snapshot().cancelled || ftp_job.snapshot().cancelled {
                             Completion::FtpFetched(Err("cancelled".into()))
-                        } else if let Err(error) = check_existing_kit(&offer.kit) {
+                        } else if let Err(error) = offer.check_destination() {
                             Completion::FtpFetched(Err(error.to_string()))
                         } else {
-                            let read = ftp::fetch_kit(offer.profile, offer.manifest, offer.kit, ftp_job);
-                            Completion::FtpFetched(runtime.block_on(read.wait(&worker_progress)))
+                            // Refresh the destination names just before launching FTP, not
+                            // the objects in the session or the contents of 2OK.
+                            let existing = if missing_only {
+                                local_geodata_names(&offer.kit)
+                            } else { Ok(Vec::new()) };
+                            match existing {
+                                Err(error) => Completion::FtpFetched(Err(error.to_string())),
+                                Ok(existing) => {
+                                    let read = ftp::fetch_kit_missing(offer.profile, offer.manifest, offer.kit, ftp_job, &existing);
+                                    Completion::FtpFetched(runtime.block_on(read.wait(&worker_progress)))
+                                }
+                            }
                         }
                     }
                 },
@@ -156,9 +166,15 @@ struct FtpOffer {
     kit: PathBuf,
     profile: Profile,
     manifest: KitManifest,
+    require_core: bool,
 }
 
 impl FtpOffer {
+    fn check_destination(&self) -> io::Result<bool> {
+        if self.require_core { check_existing_kit(&self.kit) }
+        else { check_ftp_destination(&self.kit) }
+    }
+
     fn allowed(&self, current: Option<&Path>, local: Option<&grid::Grid>) -> bool {
         current == Some(self.kit.as_path()) &&
             offer_kind(self.manifest.counts(), self.manifest.compare_grid(local)).can_fetch()
@@ -180,6 +196,7 @@ impl FtpImport {
 enum Stage {
     #[default]
     Closed,
+    ImportSource(PathBuf),
     Input,
     Checking(Job, Scope),
     Ready(Plan, Scope),
@@ -446,6 +463,33 @@ impl DownloadDisplay {
         }
     }
 
+    // Source choice for the ordinary geodata button. No network request
+    // occurs until FTP is explicitly selected.
+    pub(crate) fn open_import_source(&mut self, ui: &DesktopWindow, kit: &Path) {
+        if !matches!(self.stage, Stage::Closed) { return; }
+        self.stage = Stage::ImportSource(kit.to_owned());
+        clear_ftp_actions(ui);
+        ui.set_kit_download_message(kit.display().to_string().into());
+        ui.set_kit_download_stage(12);
+    }
+
+    pub(crate) fn choose_local_import(&mut self, ui: &DesktopWindow, current: Option<&Path>) -> bool {
+        let Stage::ImportSource(kit) = &self.stage else { return false; };
+        let same_kit = current == Some(kit.as_path());
+        self.close(ui);
+        same_kit
+    }
+
+    pub(crate) fn choose_ftp_import(&mut self, ui: &DesktopWindow, current: Option<&Path>, grid: Option<grid::Grid>) {
+        let Stage::ImportSource(kit) = &self.stage else { return; };
+        if current != Some(kit.as_path()) {
+            self.ftp_result(ui, tr(ui.get_english(), "The active kit changed. Check FTP again.", "Текущий комплект изменился. Проверьте FTP заново.").into());
+            return;
+        }
+        let kit = kit.clone();
+        self.begin_ftp_check(ui, &kit, grid);
+    }
+
     /// FTP is an independent, opt-in read-only preflight, only after complete
     /// HTTPS success and explicit successful installation. A partial kit may
     /// still open but never starts FTP. The GUI remains modal throughout.
@@ -455,7 +499,16 @@ impl DownloadDisplay {
             self.close(ui);
             return;
         }
+        self.begin_ftp_check(ui, path, grid);
+    }
+
+    fn begin_ftp_check(&mut self, ui: &DesktopWindow, path: &Path, grid: Option<grid::Grid>) {
         let english = ui.get_english();
+        let destination = if self.check_ftp { check_existing_kit(path) } else { check_ftp_destination(path) };
+        if let Err(error) = destination {
+            self.ftp_result(ui, format!("{}: {error}", tr(english, "Cannot access 10-Tracks", "Нет доступа к 10-Tracks")));
+            return;
+        }
         let Some(folder) = path.file_name().and_then(|name| name.to_str()).map(str::to_owned) else {
             self.ftp_result(ui, tr(english, "Invalid FTP folder name.", "Некорректное имя папки FTP.").into());
             return;
@@ -488,20 +541,37 @@ impl DownloadDisplay {
     }
 
     fn show_ftp_offer(&mut self, ui: &DesktopWindow, result: Result<Option<KitManifest>, String>, kit: PathBuf, profile: Profile, local: Option<&grid::Grid>) {
-        let message = ftp_offer_text(ui.get_english(), &result, local);
-        let offer = result.ok().flatten().map(|manifest| FtpOffer { kit, profile, manifest })
+        let english = ui.get_english();
+        let mut message = ftp_offer_text(english, &result, local);
+        let offer = result.ok().flatten().map(|manifest| FtpOffer { kit, profile, manifest, require_core: self.check_ftp })
             .filter(|offer| offer_kind(offer.manifest.counts(), offer.manifest.compare_grid(local)).can_fetch());
-        self.ftp_result(ui, message);
         if let Some(offer) = offer {
+            let existing = match local_geodata_names(&offer.kit) {
+                Ok(names) => names,
+                Err(error) => {
+                    self.ftp_result(ui, format!("{message}\n\n{}: {error}", tr(english, "Cannot read 10-Tracks", "Не удалось прочитать 10-Tracks")));
+                    return;
+                }
+            };
+            let (tracks, points) = offer.manifest.missing_counts(&existing);
+            message.push_str(&format!("\n\n{}: PLT {tracks}, WPT {points}.",
+                tr(english, "Missing in 10-Tracks", "Отсутствуют в 10-Tracks")));
+            if tracks + points == 0 {
+                message.push_str(tr(english, "\nAll names are already present.", "\nВсе имена уже есть."));
+            }
+            self.ftp_result(ui, message);
             ui.set_kit_download_ftp_can_fetch(true);
+            ui.set_kit_download_ftp_can_fetch_missing(tracks + points > 0);
             self.stage = Stage::FtpOffer(Some(offer));
             ui.set_kit_download_detail(tr(ui.get_english(),
-                "Download only after confirmation. Files will be saved in this kit's 10-Tracks without overwriting existing files.",
-                "Скачивание только после подтверждения. Файлы будут сохранены в 10-Tracks этого комплекта без перезаписи существующих файлов.").into());
+                "Compared by filename only, not by content. Files are saved in 10-Tracks without overwriting: repeated downloads receive suffixes.",
+                "Сравнение только по имени, без проверки содержимого. Файлы сохраняются в 10-Tracks без перезаписи: повторно скачанные получают суффиксы.").into());
+        } else {
+            self.ftp_result(ui, message);
         }
     }
 
-    pub(crate) fn start_ftp_fetch(&mut self, ui: &DesktopWindow, current: Option<&Path>, local: Option<&grid::Grid>) {
+    pub(crate) fn start_ftp_fetch(&mut self, ui: &DesktopWindow, current: Option<&Path>, local: Option<&grid::Grid>, missing_only: bool) {
         let Stage::FtpOffer(Some(offer)) = &self.stage else { return; };
         let english = ui.get_english();
         if !offer.allowed(current, local) {
@@ -512,13 +582,27 @@ impl DownloadDisplay {
         // a stale manifest automatically. A fresh check is always possible.
         let Stage::FtpOffer(Some(offer)) = std::mem::take(&mut self.stage) else { unreachable!() };
         let kit = offer.kit.clone();
-        let (tracks, points) = offer.manifest.counts();
+        let existing = if missing_only {
+            match local_geodata_names(&kit) {
+                Ok(names) => names,
+                Err(error) => {
+                    self.ftp_result(ui, format!("{}: {error}", tr(english, "Cannot read 10-Tracks", "Не удалось прочитать 10-Tracks")));
+                    return;
+                }
+            }
+        } else { Vec::new() };
+        let (tracks, points) = offer.manifest.missing_counts(&existing);
+        if tracks + points == 0 {
+            self.ftp_result(ui, tr(english, "All files are already present in 10-Tracks.", "Все файлы уже присутствуют в 10-Tracks.").into());
+            return;
+        }
         let ftp_job = ftp::Job::new(tracks + points, desktop_ftp::translator(english));
-        match Job::start(Request::FetchFtp(offer, ftp_job.clone())) {
+        match Job::start(Request::FetchFtp(offer, ftp_job.clone(), missing_only)) {
             Ok(job) => {
                 Self::publish_ftp_progress(ui, &ftp_job.snapshot());
                 self.stage = Stage::FtpFetching(job, ftp_job, kit);
                 ui.set_kit_download_ftp_can_fetch(false);
+                ui.set_kit_download_ftp_can_fetch_missing(false);
                 ui.set_kit_download_stage(10);
             }
             Err(_) => self.ftp_result(ui, StoreError::Worker.text(english).into()),
@@ -650,6 +734,7 @@ impl DownloadDisplay {
 
 fn clear_ftp_actions(ui: &DesktopWindow) {
     ui.set_kit_download_ftp_can_fetch(false);
+    ui.set_kit_download_ftp_can_fetch_missing(false);
     ui.set_kit_download_ftp_can_import(false);
     ui.set_kit_download_ftp_log("".into());
 }
@@ -714,13 +799,20 @@ pub(crate) fn prepare_open(path: &Path) -> io::Result<()> {
 // Read-only validation shared by the simulator and the explicit installer.
 // Return whether the work directory still has to be created on acceptance.
 fn check_existing_kit(path: &Path) -> io::Result<bool> {
-    let root = std::fs::symlink_metadata(path)?;
-    if !root.is_dir() || root.file_type().is_symlink() { return Err(io::Error::other("not a regular kit directory")); }
+    let missing_tracks = check_ftp_destination(path)?;
     for name in service::REQUIRED_FILES {
         let meta = std::fs::symlink_metadata(path.join(name))
             .map_err(|error| io::Error::new(error.kind(), format!("{name}: {error}")))?;
         if !meta.is_file() || meta.file_type().is_symlink() { return Err(io::Error::other(format!("{name}: required file is unsafe"))); }
     }
+    Ok(missing_tracks)
+}
+
+// An already open local kit need not contain the HTTPS archives (a mapless
+// kit is supported as well). Keep the same safe destination checks.
+fn check_ftp_destination(path: &Path) -> io::Result<bool> {
+    let root = std::fs::symlink_metadata(path)?;
+    if !root.is_dir() || root.file_type().is_symlink() { return Err(io::Error::other("not a regular kit directory")); }
     let tracks = path.join("10-Tracks");
     match std::fs::symlink_metadata(&tracks) {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(false),
@@ -728,6 +820,25 @@ fn check_existing_kit(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
         Err(error) => Err(error),
     }
+}
+
+// Match the Android flat 10-Tracks listing: only files, not nested
+// directories (including 2OK). The shared manifest performs case-folding.
+fn local_geodata_names(kit: &Path) -> io::Result<Vec<String>> {
+    if check_ftp_destination(kit)? { return Ok(Vec::new()); }
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(kit.join("10-Tracks"))? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() { continue; }
+        let name = entry.file_name();
+        if let Some(name) = name.to_str() {
+            if Path::new(name).extension().and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("plt") || e.eq_ignore_ascii_case("wpt")) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -793,7 +904,7 @@ mod tests {
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    enum Scenario { Success, MissingGrid, ChangedBefore, ChangedAfter, Cancel }
+    enum Scenario { Success, MissingOnly, MissingGrid, ChangedBefore, ChangedAfter, Cancel }
 
     fn wait_completion(job: &mut Job) -> Completion {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
@@ -897,10 +1008,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let kit = dir.path().join("kit");
         std::fs::create_dir(&kit).unwrap();
-        for name in service::REQUIRED_FILES { std::fs::write(kit.join(name), b"published").unwrap(); }
-        prepare_open(&kit).unwrap();
         let tracks = kit.join("10-Tracks");
-        std::fs::write(tracks.join("track.plt"), b"existing track").unwrap();
+        let missing_only = scenario == Scenario::MissingOnly;
+        if missing_only {
+            // Local mapless kit: no required HTTPS archives.
+            std::fs::create_dir(&tracks).unwrap();
+        } else {
+            for name in service::REQUIRED_FILES { std::fs::write(kit.join(name), b"published").unwrap(); }
+            prepare_open(&kit).unwrap();
+        }
+        let existing_track = tracks.join(if missing_only { "TRACK.PLT" } else { "track.plt" });
+        std::fs::write(&existing_track, b"existing track").unwrap();
         let mut job = Job::start(Request::ScanFtp(profile.clone(), "kit".into(), true)).unwrap();
         let Completion::FtpScanned(Ok(Some(manifest))) = wait_completion(&mut job) else { panic!("unexpected FTP scan result"); };
         assert_eq!(std::fs::read_dir(&tracks).unwrap().count(), 1);
@@ -915,13 +1033,14 @@ mod tests {
             assert!(ftp_offer_text(true, &Ok(Some(manifest.clone())), None).contains("Retrieval is blocked"));
             assert!(ftp_offer_text(true, &Ok(Some(manifest.clone())), Some(&shifted)).contains("Retrieval is blocked"));
         }
-        let offer = FtpOffer { kit: kit.clone(), profile, manifest };
+        let offer = FtpOffer { kit: kit.clone(), profile, manifest, require_core: !missing_only };
         assert!(!offer.allowed(None, Some(&local)));
         assert!(!offer.allowed(Some(dir.path()), Some(&local)));
         assert!(offer.allowed(Some(kit.as_path()), Some(&local)));
         if scenario != Scenario::MissingGrid { assert!(!offer.allowed(Some(kit.as_path()), Some(&shifted))); }
-        let ftp_job = ftp::Job::new(2, desktop_ftp::translator(true));
-        let mut job = Job::start(Request::FetchFtp(offer, ftp_job.clone())).unwrap();
+        assert_eq!(offer.manifest.missing_counts(&local_geodata_names(&kit).unwrap()), (0, 1));
+        let ftp_job = ftp::Job::new(if missing_only { 1 } else { 2 }, desktop_ftp::translator(true));
+        let mut job = Job::start(Request::FetchFtp(offer, ftp_job.clone(), missing_only)).unwrap();
         if scenario == Scenario::Cancel {
             ready_rx.recv_timeout(Duration::from_secs(8)).unwrap();
             ftp_job.cancel();
@@ -934,9 +1053,18 @@ mod tests {
         assert!(snapshot.log.iter().all(|line| !line.contains("fixture-user") && !line.contains("fixture-password")));
         let requests = server.join().unwrap();
         assert!(requests[0].iter().all(|cmd| cmd == "MLSD" || cmd == "RETR grid.gpx"));
-        assert_eq!(std::fs::read(tracks.join("track.plt")).unwrap().as_slice(), b"existing track");
+        assert_eq!(std::fs::read(&existing_track).unwrap().as_slice(), b"existing track");
         assert!(!tracks.join("grid.gpx").exists());
         match scenario {
+            Scenario::MissingOnly => {
+                let Completion::FtpFetched(Ok(paths)) = result else { panic!("unexpected FTP fetch result"); };
+                assert_eq!((snapshot.completed, snapshot.total), (1, 1));
+                assert_eq!(paths, vec![tracks.join("points.wpt")]);
+                assert_eq!(std::fs::read(tracks.join("points.wpt")).unwrap().as_slice(), WPT);
+                assert_eq!(std::fs::read_dir(&tracks).unwrap().count(), 2);
+                assert!(!requests[1].iter().any(|cmd| cmd == "RETR track.plt"));
+                assert_eq!(requests[1].iter().filter(|cmd| cmd.as_str() == "MLSD").count(), 2);
+            }
             Scenario::Success | Scenario::MissingGrid => {
                 let Completion::FtpFetched(Ok(paths)) = result else { panic!("unexpected FTP fetch result"); };
                 assert_eq!((snapshot.completed, snapshot.total), (2, 2));
@@ -983,6 +1111,27 @@ mod tests {
 
     #[test]
     fn ftp_worker_fetch_and_import_confirmed_batch() { exercise_ftp(Scenario::Success); }
+
+    #[test]
+    fn ftp_worker_downloads_only_missing_names_for_open_local_kit() { exercise_ftp(Scenario::MissingOnly); }
+
+    #[test]
+    fn ftp_local_names_use_only_direct_geodata_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kit = tmp.path();
+        assert!(local_geodata_names(kit).unwrap().is_empty());
+        let tracks = kit.join("10-Tracks");
+        assert!(!tracks.exists());
+        std::fs::create_dir_all(tracks.join("2OK")).unwrap();
+        std::fs::write(tracks.join("2OK").join("nested.plt"), b"nested").unwrap();
+        std::fs::write(tracks.join("TRACK.PLT"), b"track").unwrap();
+        std::fs::write(tracks.join("points.wpt"), b"points").unwrap();
+        std::fs::write(tracks.join("notes.txt"), b"notes").unwrap();
+        std::fs::create_dir(tracks.join("folder.wpt")).unwrap();
+        let mut names = local_geodata_names(kit).unwrap();
+        names.sort();
+        assert_eq!(names, vec!["TRACK.PLT".to_owned(), "points.wpt".to_owned()]);
+    }
 
     #[test]
     fn ftp_worker_missing_grid_can_be_confirmed() { exercise_ftp(Scenario::MissingGrid); }

@@ -64,7 +64,15 @@ impl VertexMove {
     /// Proposed (latitude, longitude) of the dragged hit, using the same
     /// full-precision conversion as the release transaction.
     pub fn proposed_hit_coordinates(&self, delta: (f64,f64)) -> Option<(f64,f64)> {
-        translated_coordinates(self.hit.resolve(&self.source)?,delta)
+        self.proposed_vertex_coordinates(self.hit,delta)
+    }
+
+    /// Exact render-only coordinate for any vertex in this captured move.
+    /// Reuse the release transaction's world conversion without cloning the
+    /// source or recomputing statistics during a pointer gesture.
+    pub fn proposed_vertex_coordinates(&self, vertex: VertexRef, delta: (f64,f64)) -> Option<(f64,f64)> {
+        if vertex.track_id != self.source.id || !self.contains(vertex) {return None;}
+        translated_coordinates(vertex.resolve(&self.source)?,delta)
     }
 
     /// Delta in normalized Mercator world coordinates, not latitude degrees

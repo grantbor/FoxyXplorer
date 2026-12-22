@@ -76,6 +76,8 @@ mod desktop_about;
 mod desktop_i18n;
 #[path = "../desktop_status.rs"]
 mod desktop_status;
+#[path = "../map_scale.rs"]
+mod map_scale;
 #[path = "../desktop_track_window.rs"]
 mod desktop_track_window;
 #[path = "../desktop_drawing.rs"]
@@ -94,6 +96,8 @@ mod desktop_selection_layer;
 mod desktop_vertex_layer;
 #[path = "../desktop_map_vertices.rs"]
 mod desktop_map_vertices;
+#[path = "../desktop_vertex_preview.rs"]
+mod desktop_vertex_preview;
 #[path = "../desktop_search.rs"]
 mod desktop_search;
 #[path = "../search_presentation.rs"]
@@ -394,8 +398,31 @@ struct VertexGesture {
 struct VertexDrag {
     press: VertexGesture,
     plan: desktop_map_vertices::VertexMoveBatch,
-    preview: foxy_render::drawing::VertexMovePreview,
+    preview: desktop_vertex_preview::LiveScene,
+    requested: Option<(f64,f64)>,
+    scene_revision: u64,
     declination: Option<f64>,
+}
+
+impl VertexDrag {
+    fn publish_measurements(&self,ui:&DesktopWindow,delta:(f64,f64)) {
+        if self.plan.len()==1 {
+            let measured=foxy_render::drawing::vertex_move_measurements(self.plan.primary(),
+                self.press.viewport,self.press.camera,delta,self.declination,ui.get_english());
+            ui.set_vertex_move_measurement_line(measured.line.into());
+            ui.set_vertex_move_labels(desktop_drawing::label_model(measured.labels));
+        }
+    }
+
+    fn render_requested(&mut self,ui:&DesktopWindow)->io::Result<()> {
+        if let Some(delta)=self.requested.take() {
+            if self.preview.update(&self.plan,delta)? {
+                self.preview.publish(ui);
+                self.publish_measurements(ui,delta);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl VertexGesture {
@@ -672,6 +699,9 @@ struct PreviewState {
     selection_layer: desktop_selection_layer::SelectionLayer,
     vertex_layer: desktop_vertex_layer::VertexLayer,
     map_vertices: desktop_map_vertices::MapVertices,
+    vertex_live_dragging: bool,
+    vertex_live_hold: Option<desktop_vertex_preview::HeldFrame>,
+    vertex_scene_revision: u64,
 }
 
 impl PreviewState {
@@ -1547,6 +1577,54 @@ impl PreviewState {
         true
     }
 
+    /// Plain D-click on a real source edge, after the same vertex-hit test
+    /// used by selection. Only the current table or selected visible lines
+    /// may be edited. A miss or existing vertex keeps the old click behavior.
+    fn apply_map_vertex_insert(&mut self, v: Viewport, c: Camera, point: (f64,f64), revision: &str)
+        -> Result<Option<foxy_core::map::hit::VertexRef>, TrackListEditError> {
+        use foxy_core::{map::hit::LineElement, tracklist::prepare_track_point_insert};
+        use TrackListEditError::*;
+        if !(0.0..v.w).contains(&point.0) || !(0.0..v.h).contains(&point.1) { return Err(StaleGeometry); }
+        let scope = self.map_vertex_scope(revision).ok_or(StaleGeometry)?;
+        if !scope.is_subset(&self.selection.tracks) || self.track_centers.len() != self.tracks.len() {
+            return Err(StaleGeometry);
+        }
+        let projection = c.projection(v);
+        if self.map_hit_index.hit_vertex(&self.tracks, &scope, projection, point).hit.is_some() {
+            return Ok(None);
+        }
+        let Some(hit) = self.map_hit_index.checked_hit_line_in(&self.tracks, &scope, projection, point) else {
+            return Ok(None);
+        };
+        let edge = hit.hit();
+        if !matches!(edge.element, LineElement::Edge { t, .. } if 0.0 < t && t < 1.0) {
+            return Ok(None);
+        }
+        let id = edge.track_id;
+        if self.tracklist_slot_protected(id) { return Err(ProtectedTrack); }
+        let index = self.tracks.iter().position(|t| t.id == id).ok_or(StaleGeometry)?;
+        let (replacement, vertex) = match prepare_track_point_insert(&self.tracks[index], &hit, v) {
+            Ok(result) => result,
+            Err(NoEffect) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let center = center_of(replacement.segments.iter()
+            .flat_map(|seg| seg.points.iter()).map(|p| (p.lat, p.lon)));
+        let before = self.history_snapshot("vertex-insert");
+        self.tracks[index] = Arc::new(replacement);
+        self.track_centers[index] = center;
+        // A plain click replaces point selection in the edit scope. Old
+        // indices on the changed track must never select the shifted points.
+        self.selection.points.retain(|&(id,_,_)| !scope.contains(&id));
+        self.selection.points.insert(vertex.into());
+        self.sidebar_double_click.reset();
+        self.last_track_clicked = None;
+        self.last_waypoint_clicked = None;
+        self.waypoint_measure_destination = None;
+        self.record_history(before);
+        Ok(Some(vertex))
+    }
+
     fn begin_vertex_move(&mut self,press:VertexGesture,ctrl:bool)
         ->Result<desktop_map_vertices::VertexMoveBatch,TrackListEditError> {
         use TrackListEditError::*;
@@ -1561,7 +1639,7 @@ impl PreviewState {
     }
 
     fn vertex_move_current(&self,batch:&desktop_map_vertices::VertexMoveBatch)->bool {
-        batch.scope_is_selected(&self.selection)
+        batch.matches_selection(&self.selection)
             && batch.plans().iter().all(|plan|!self.tracklist_slot_protected(plan.source().id)
             && self.tracks.iter().any(|t|t.id==plan.source().id && plan.matches_source(t)))
     }
@@ -2143,7 +2221,24 @@ impl PreviewState {
         (nt, nw, blocked)
     }
 
+    fn clear_vertex_live(&mut self,ui:&DesktopWindow) {
+        self.vertex_live_hold=None;
+        self.vertex_live_dragging=false;
+        desktop_vertex_preview::clear(ui);
+    }
+
+    fn stop_vertex_live_drag(&mut self,ui:&DesktopWindow,v:Option<Viewport>,c:Camera) {
+        self.vertex_live_dragging=false;
+        if let (Some(held),Some(v))=(&mut self.vertex_live_hold,v) {
+            // A second drag can start before the first replacement is ready.
+            // Cancelling it must restore the first committed frame, not older tiles.
+            held.publish(ui,v,c,true);
+        } else { desktop_vertex_preview::clear(ui); }
+    }
+
     fn replace_overlay(&mut self, ui: &DesktopWindow, geometry: io::Result<geometry::Geometry>) {
+        self.clear_vertex_live(ui);
+        self.vertex_scene_revision=self.vertex_scene_revision.wrapping_add(1);
         self.overlay = None;
         self.pending_overlay = None;
         self.rebuild_after = None;
@@ -2169,6 +2264,7 @@ impl PreviewState {
     }
 
     fn invalidate_geometry(&mut self, ui: &DesktopWindow) {
+        self.vertex_scene_revision=self.vertex_scene_revision.wrapping_add(1);
         self.status_dirty.set(true);
         // Retire changed/deleted source versions promptly, but keep the
         // scale-independent index for unchanged tracks (including hidden ones).
@@ -2261,6 +2357,9 @@ impl PreviewState {
         } else if ui.get_polygon_active() {self.area_layer.clear_polygon(ui);}
         self.area_layer.update_labels(ui,&self.tracks,self.track_edit.as_ref(),self.area_edit.as_ref().map(|t|t.id),v,c);
         if self.rebuild_after.is_some() || self.pending_overlay.is_some() {
+            if !self.vertex_live_dragging {
+                if let Some(held)=self.vertex_live_hold.as_mut() {held.publish(ui,v,c,false);}
+            }
             if let Some(overlay) = self.overlay.as_mut() { overlay.reproject_held(v,c); }
             if let Some(deadline) = self.rebuild_after {
                 let idle = self.overlay.as_mut().is_none_or(|overlay| overlay.retired());
@@ -2294,6 +2393,11 @@ impl PreviewState {
                 // displayed images live until this complete replacement.
                 next.attach(ui);
                 self.overlay = Some(next);
+                // Only swap the committed preview after its replacement
+                // covers this view; never flash back to the old geometry.
+                if self.vertex_live_hold.take().is_some() && !self.vertex_live_dragging {
+                    desktop_vertex_preview::clear(ui);
+                }
             }
             return;
         }
@@ -2505,6 +2609,7 @@ fn history_label(label: &str, english: bool) -> &str {
         ("waypoint-project", true) => "Project waypoint", ("waypoint-project", false) => "Проекция WPT",
         ("waypoint-properties", true) => "Waypoint properties", ("waypoint-properties", false) => "Свойства точки",
         ("vertex-move", true) => "Move track points", ("vertex-move", false) => "Перемещение точек трека",
+        ("vertex-insert", true) => "Insert track point", ("vertex-insert", false) => "Добавление точки трека",
         ("tracklist-split", true) => "Split", ("tracklist-split", false) => "Разделить",
         ("tracklist-stitch", true) => "Stitch", ("tracklist-stitch", false) => "Сшить",
         ("tracklist-break", true) => "Break", ("tracklist-break", false) => "Разорвать",
@@ -3318,10 +3423,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let current_kit = export_kit.clone();
         let grids = grids.clone();
         let weak = ui.as_weak();
-        ui.on_kit_download_ftp_fetch(move || {
+        ui.on_kit_download_ftp_fetch(move |missing_only| {
             let Some(ui) = weak.upgrade() else { return; };
             if NativeDialogGuard::active() || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
-            download.borrow_mut().start_ftp_fetch(&ui, current_kit.borrow().as_deref(), grids.borrow().kit_grid());
+            download.borrow_mut().start_ftp_fetch(&ui, current_kit.borrow().as_deref(), grids.borrow().kit_grid(), missing_only);
+        });
+    }
+    {
+        let download = kit_download.clone();
+        let current_kit = export_kit.clone();
+        let grids = grids.clone();
+        let weak = ui.as_weak();
+        ui.on_kit_download_ftp_open(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if NativeDialogGuard::active() || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            download.borrow_mut().choose_ftp_import(&ui, current_kit.borrow().as_deref(), grids.borrow().kit_grid().cloned());
         });
     }
     {
@@ -3921,10 +4037,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let drag=vertex_drag.clone(); let capture=vertex_gesture.clone(); let weak=ui.as_weak();
+        let state=preview_state.clone();let camera=camera.clone();
         ui.on_map_vertex_cancel(move || {
             drag.borrow_mut().take(); capture.set(None);
             if let Some(ui)=weak.upgrade() {
                 desktop_drawing::clear_vertex_move(&ui);
+                if let Ok(mut state)=state.try_borrow_mut() {state.stop_vertex_live_drag(&ui,viewport(&ui),camera.get());}
+                else {desktop_vertex_preview::clear(&ui);}
             }
         });
     }
@@ -3949,31 +4068,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(plan)=>plan,
                     Err(error)=>{ui.set_object_action_status(tracklist_edit_error(error,ui.get_english()).into());return false;}
                 };
-                let preview=foxy_render::drawing::VertexMovePreview::new_batch(plan.plans(),v,c);
-                let color=plan.primary().source().props.line_color;
-                ui.set_vertex_move_color(slint::Color::from_rgb_u8(color[0],color[1],color[2]));
-                if plan.len()>foxy_render::drawing::MOVE_PREVIEW_LIMIT {
-                    ui.set_object_action_status(format!("{}: {} ({} {})",history_label("vertex-move",ui.get_english()),plan.len(),
-                        if ui.get_english() {"preview up to"} else {"предпросмотр до"},foxy_render::drawing::MOVE_PREVIEW_LIMIT).into());
-                }
+                let displayed=state.tracks.iter().filter(|t|t.visible).map(|t|state.display_track(t)).collect::<Vec<_>>();
+                let preview=match desktop_vertex_preview::LiveScene::new(&state.tracks,&displayed,&state.selection,&plan,v,c,delta) {
+                    Ok(preview)=>preview,
+                    Err(error)=>{
+                        ui.set_object_action_status(format!("{}: {error}",if ui.get_english() {"Edit preview unavailable"} else {"Не удалось отрисовать редактирование"}).into());
+                        return false;
+                    }
+                };
                 // The camera is captured for the entire drag. Calculate the
                 // same center declination as the drawing tool only once.
                 let declination=if plan.len()==1 {
                     let (lat,lon)=c.lat_lon(); let (year,ordinal)=foxy_services::calendar::local_today();
                     declination::declination_deg(lat,lon,year,ordinal).ok()
                 } else {None};
-                *active=Some(VertexDrag{press,plan,preview,declination});
+                let started=VertexDrag{press,plan,preview,requested:None,scene_revision:state.vertex_scene_revision,declination};
+                // Publish a complete first frame before masking the old layer.
+                started.preview.publish(&ui);
+                started.publish_measurements(&ui,started.preview.delta());
+                state.vertex_live_dragging=true;
+                *active=Some(started);
             }
-            let active=active.as_ref().unwrap();
-            if !state.vertex_move_current(&active.plan) {return false;}
-            let (line,markers)=active.preview.frame(delta);
-            ui.set_vertex_move_line(line.into()); ui.set_vertex_move_markers(markers.into());
-            if active.plan.len()==1 {
-                let measured=foxy_render::drawing::vertex_move_measurements(active.plan.primary(),v,c,delta,
-                    active.declination,ui.get_english());
-                ui.set_vertex_move_measurement_line(measured.line.into());
-                ui.set_vertex_move_labels(desktop_drawing::label_model(measured.labels));
-            }
+            let active=active.as_mut().unwrap();
+            if active.scene_revision!=state.vertex_scene_revision || !state.vertex_move_current(&active.plan) {return false;}
+            // Coalesce pointer events on the existing 16 ms GUI timer.
+            // Rendering is limited to the moving geometry, not the session.
+            active.requested=Some(delta);
             true
         });
     }
@@ -3985,38 +4105,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let active=drag.borrow_mut().take();
             let Some(ui)=weak.upgrade() else {return;};
             desktop_drawing::clear_vertex_move(&ui);
-            let Some(active)=active else {return;};
-            if ui.get_map_tool()!=2 || tracklist_busy(&ui) {return;}
-            let Some(v)=viewport(&ui) else {return;};
-            let Ok(token)=revision.as_str().parse::<u64>() else {return;};
+            let Ok(mut state)=state.try_borrow_mut() else {desktop_vertex_preview::clear(&ui);return;};
             let c=camera.get();
-            if !active.press.current(v,c,token) {return;}
-            let delta=active.press.delta((f64::from(x),f64::from(y)));
-            let delta=(delta.0/c.world_size(),delta.1/c.world_size());
-            let Ok(mut state)=state.try_borrow_mut() else {return;};
-            if state.map_vertex_scope(revision.as_str()).as_ref()!=Some(active.plan.scope()) {return;}
-            let _span=desktop_tracklist::GuiSpan::new("map_vertex_move",0,active.plan.plans().iter().map(|p|p.source().cached_points).sum());
-            match state.apply_vertex_move(&active.plan,delta) {
-                Ok((moved,count))=>{
-                    let english=ui.get_english();let dark=ui.get_dark_mode();
-                    if token%2==0 {
-                        let PreviewState {tracklist,selection,..}=&mut *state;
-                        tracklist.sync_coordinate_edit(moved[0].clone(),selection,active.plan.primary().hit(),english,dark);
-                    } else {
-                        let sources=state.standalone_vertex_sources();
-                        let PreviewState {map_vertices,selection,..}=&mut *state;
-                        map_vertices.sync_coordinate_edit(&sources,selection);
-                    }
-                    state.publish_selection();
-                    state.publish_tracklist_edit_controls(&ui);
-                    state.publish_list(&ui,true); state.publish_list_controls(&ui,false);
-                    state.invalidate_geometry(&ui);
-                    ui.set_import_dirty(true); ui.set_session_save_status("".into()); autosave.borrow_mut().request_soon();
-                    let message=format!("{}: {count}",history_label("vertex-move",english));
-                    state.tracklist.edit_status(&message); ui.set_object_action_status(message.into());
+            let view=viewport(&ui);
+            // Do not unmask old tiles on a successful release. On any
+            // rejected release restore the previous committed presentation.
+            let committed=(||{
+                let Some(mut active)=active else {return false;};
+                if ui.get_map_tool()!=2 || tracklist_busy(&ui) {return false;}
+                let Some(v)=view else {return false;};
+                let Ok(token)=revision.as_str().parse::<u64>() else {return false;};
+                if !active.press.current(v,c,token) || active.scene_revision!=state.vertex_scene_revision {return false;}
+                let screen_delta=active.press.delta((f64::from(x),f64::from(y)));
+                let delta=(screen_delta.0/c.world_size(),screen_delta.1/c.world_size());
+                if state.map_vertex_scope(revision.as_str()).as_ref()!=Some(active.plan.scope()) {return false;}
+                // The final release may precede the next GUI timer tick.
+                if let Err(error)=active.preview.update(&active.plan,screen_delta) {
+                    ui.set_object_action_status(error.to_string().into());return false;
                 }
-                Err(error)=>ui.set_object_action_status(tracklist_edit_error(error,ui.get_english()).into()),
-            }
+                let _span=desktop_tracklist::GuiSpan::new("map_vertex_move",0,active.plan.plans().iter().map(|p|p.source().cached_points).sum());
+                match state.apply_vertex_move(&active.plan,delta) {
+                    Ok((moved,count))=>{
+                        let english=ui.get_english();let dark=ui.get_dark_mode();
+                        if token%2==0 {
+                            let PreviewState {tracklist,selection,..}=&mut *state;
+                            tracklist.sync_coordinate_edit(moved[0].clone(),selection,active.plan.primary().hit(),english,dark);
+                        } else {
+                            let sources=state.standalone_vertex_sources();
+                            let PreviewState {map_vertices,selection,..}=&mut *state;
+                            map_vertices.sync_coordinate_edit(&sources,selection);
+                        }
+                        state.publish_selection();
+                        state.publish_tracklist_edit_controls(&ui);
+                        state.publish_list(&ui,true); state.publish_list_controls(&ui,false);
+                        state.invalidate_geometry(&ui);
+                        let mut held=active.preview.held();
+                        held.publish(&ui,v,c,true);
+                        state.vertex_live_hold=Some(held);
+                        state.vertex_live_dragging=false;
+                        ui.set_import_dirty(true); ui.set_session_save_status("".into()); autosave.borrow_mut().request_soon();
+                        let message=format!("{}: {count}",history_label("vertex-move",english));
+                        state.tracklist.edit_status(&message); ui.set_object_action_status(message.into());
+                        true
+                    }
+                    Err(error)=>{
+                        ui.set_object_action_status(tracklist_edit_error(error,ui.get_english()).into());
+                        false
+                    }
+                }
+            })();
+            if !committed {state.stop_vertex_live_drag(&ui,view,c);}
         });
     }
     {
@@ -4024,7 +4162,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let camera = camera.clone();
         let capture = vertex_gesture.clone();
         let weak = ui.as_weak();
-        ui.on_map_vertex_click(move |revision, x, y, ctrl, shift| {
+        let autosave = autosave.clone();
+        ui.on_map_vertex_click(move |revision, x, y, ctrl, shift, insert| {
             let press = capture.take();
             let Some(ui) = weak.upgrade() else { return; };
             if ui.get_map_tool() != 2 || tracklist_busy(&ui) { return; }
@@ -4034,6 +4173,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let start = (f64::from(x),f64::from(y));
             if press != Some(VertexGesture { viewport:v, camera:c, start, revision:token }) { return; }
             let Ok(mut state) = state.try_borrow_mut() else { return; };
+            if insert && !ctrl && !shift {
+                let english = ui.get_english();
+                match state.apply_map_vertex_insert(v, c, start, revision.as_str()) {
+                    Ok(Some(vertex)) => {
+                        // This is a structural replacement, not a coordinate
+                        // move. Rebuild the table/markers and revoke old indices.
+                        state.sync_tracklist(&ui);
+                        {
+                            let PreviewState { tracklist, map_vertices, selection, .. } = &mut *state;
+                            if tracklist.active_track_id().is_some() {
+                                // Structural sync deliberately clears old keys.
+                                // Select the exact new row in the rebuilt table.
+                                tracklist.select_inserted_vertex(selection, vertex);
+                            } else {
+                                map_vertices.anchor_inserted(vertex);
+                            }
+                        }
+                        state.publish_selection();
+                        state.publish_list(&ui, true);
+                        state.publish_list_controls(&ui, false);
+                        state.publish_tracklist_edit_controls(&ui);
+                        state.invalidate_geometry(&ui);
+                        ui.set_import_dirty(true); ui.set_session_save_status("".into());
+                        autosave.borrow_mut().request_soon();
+                        let message = history_label("vertex-insert", english);
+                        state.tracklist.edit_status(message);
+                        ui.set_object_action_status(message.into());
+                        return;
+                    }
+                    Ok(None) => {}, // preserve an ordinary vertex or empty click
+                    Err(error) => {
+                        ui.set_object_action_status(tracklist_edit_error(error, english).into());
+                        return;
+                    }
+                }
+            }
             if state.select_map_vertex(v, c, start.0, start.1, revision.as_str(), ctrl, shift) {
                 state.publish_list_controls(&ui,true);
                 state.publish_list_controls(&ui,false);
@@ -4852,9 +5027,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let export_kit = export_kit.clone();
         let weak = ui.as_weak();
         let state = preview_state.clone();
-        ui.on_import_files(move || {
+        let download = kit_download.clone();
+        ui.on_import_files(move |local_source| {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_foxydrop_dialog_open() || ui.get_kit_download_stage() != 0 || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if NativeDialogGuard::active() || ui.get_foxydrop_dialog_open() || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
+            if local_source {
+                if !download.borrow_mut().choose_local_import(&ui, export_kit.borrow().as_deref()) { return; }
+            } else {
+                if ui.get_kit_download_stage() != 0 { return; }
+                if let Some(kit) = export_kit.borrow().as_deref() {
+                    download.borrow_mut().open_import_source(&ui, kit);
+                    return;
+                }
+            }
             let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new().set_parent(&parent)
@@ -5318,6 +5503,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weak = ui.as_weak();
     let sampled_size = normal_size.clone();
     let mut status = desktop_status::StatusBar::default();
+    let mut map_scale = map_scale::ScaleDisplay::default();
     let mut previous = None;
     let mut keys: Vec<TileId> = Vec::new();
     timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
@@ -5367,13 +5553,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         search_display.borrow_mut().tick(&ui, &preview_state.borrow(), &grids.borrow(), camera.get(), viewport(&ui), &garmin_cache.borrow().search);
         let Some(v) = viewport(&ui) else { return };
         let c = camera.get();
+        map_scale.update(&ui, v, c, ui.get_english());
         let retire_drag=vertex_drag.borrow().as_ref().is_some_and(|active| {
             let state=preview_state.borrow();
             tracklist_busy(&ui) || ui.get_map_tool()!=2 || !active.press.current(v,c,active.press.revision)
+                || active.scene_revision!=state.vertex_scene_revision
                 || state.map_vertex_scope(&active.press.revision.to_string()).as_ref()!=Some(active.plan.scope())
                 || !state.vertex_move_current(&active.plan)
         });
         if retire_drag {ui.invoke_abort_vertex_gesture();}
+        else {
+            // One live frame at most per timer tick; no source transaction
+            // until release. Drop the borrow before the cancel callback.
+            let error=vertex_drag.borrow_mut().as_mut().and_then(|active|active.render_requested(&ui).err());
+            if let Some(error)=error {
+                ui.invoke_abort_vertex_gesture();
+                ui.set_object_action_status(error.to_string().into());
+            }
+        }
+        // A Slint token change can synchronously cancel while the controller
+        // is borrowed. Reconcile the presentation at the next safe tick.
+        if vertex_drag.borrow().is_none() {
+            let mut state=preview_state.borrow_mut();
+            if state.vertex_live_dragging {state.stop_vertex_live_drag(&ui,Some(v),c);}
+        }
         let source = usize::try_from(ui.get_basemap_index()).ok().and_then(BasemapSource::from_index).unwrap_or(BasemapSource::Osm);
         preview_state.borrow_mut().update_geometry(&ui,v,c);
         grids.borrow_mut().update(&ui,v,c,local_cache.borrow().as_ref());
@@ -7783,6 +7986,63 @@ mod tests {
         assert_eq!(state.map_vertex_token().unwrap().to_string(),token);
         assert!(state.undo_stack.is_empty());
         assert!(state.tracklist.active_track_id().is_none());
+    }
+
+    #[test]
+    fn map_edge_insert_selects_exact_new_point_and_is_one_history_step() {
+        let (mut state,v,c) = map_selection_fixture();
+        for t in &mut state.tracks {
+            foxy_core::domain::recompute_track_stats(Arc::make_mut(t));
+        }
+        // An unselected parallel track is nearer to the pointer than the
+        // selected track. It must not steal the insertion target.
+        let other_track = Arc::make_mut(&mut state.tracks[1]);
+        for p in &mut other_track.segments[0].points { p.lat = -0.001; }
+        foxy_core::domain::recompute_track_stats(other_track);
+        state.selection.tracks.insert(1);
+        state.selection.points.extend([(1,0,1),(2,0,0)]);
+        state.sync_map_vertices();
+        let revision = state.map_vertex_token().unwrap().to_string();
+        let old = state.tracks[0].clone();
+        let other = state.tracks[1].clone();
+        let vertex = state.apply_map_vertex_insert(v,c,(400.0,306.0),&revision).unwrap().unwrap();
+        assert_eq!(vertex, foxy_core::map::hit::VertexRef::from((1,0,1)));
+        let inserted = vertex.resolve(&state.tracks[0]).unwrap();
+        assert!(inserted.lat.abs()<1e-9 && inserted.lon.abs()<1e-9);
+        assert_eq!(state.tracks[0].cached_points,old.cached_points+1);
+        assert_eq!(state.selection.tracks,HashSet::from([1]));
+        assert_eq!(state.selection.points,HashSet::from([(1,0,1),(2,0,0)]));
+        assert!(Arc::ptr_eq(&state.tracks[1], &other));
+        assert_eq!(state.undo_stack.len(),1);
+        assert!(state.map_vertex_scope(&revision).is_none());
+        state.sync_map_vertices();
+        state.map_vertices.anchor_inserted(vertex);
+        assert!(state.map_vertex_scope(&revision).is_none());
+        assert_eq!(state.map_vertices.marker_sources()[0].selected_count,1);
+        assert_eq!(state.history_step(false).unwrap().as_deref(),Some("vertex-insert"));
+        assert_eq!(state.tracks[0].cached_points,old.cached_points);
+        assert_eq!(state.history_step(true).unwrap().as_deref(),Some("vertex-insert"));
+        assert_eq!(state.tracks[0].cached_points,old.cached_points+1);
+    }
+
+    #[test]
+    fn map_edge_insert_rejects_vertex_misses_protected_and_stale_scope() {
+        use foxy_core::map::hit::{VertexRef,vertex_position};
+        let (mut state,v,c) = map_selection_fixture();
+        state.selection.tracks.insert(1);
+        state.sync_map_vertices();
+        let revision = state.map_vertex_token().unwrap().to_string();
+        let source = state.tracks[0].clone();
+        let endpoint = vertex_position(&source,VertexRef::from((1,0,0)),c.projection(v)).unwrap();
+        assert_eq!(state.apply_map_vertex_insert(v,c,endpoint,&revision),Ok(None));
+        assert_eq!(state.apply_map_vertex_insert(v,c,(400.0,242.0),&revision),Ok(None));
+        assert!(Arc::ptr_eq(&state.tracks[0],&source));
+        Arc::make_mut(&mut state.tracks[0]).source = FileSource::Synced { path:"remote.plt".into() };
+        assert_eq!(state.apply_map_vertex_insert(v,c,(400.0,300.0),&revision),Err(TrackListEditError::StaleGeometry));
+        state.sync_map_vertices();
+        let revision = state.map_vertex_token().unwrap().to_string();
+        assert_eq!(state.apply_map_vertex_insert(v,c,(400.0,300.0),&revision),Err(TrackListEditError::ProtectedTrack));
+        assert!(state.undo_stack.is_empty() && state.redo_stack.is_empty());
     }
 
     #[test]

@@ -1,0 +1,23 @@
+// Shared non-interactive overlay. The measured horizontal span is exactly
+// bar-width; neither the label nor padding changes the meaning of the scale.
+export component MapScaleBar inherits Rectangle {
+    in property <length> bar-width;
+    in property <string> label;
+    width: max(80px, self.bar-width + 16px);
+    height: 30px;
+    background: #0d0f14c7;
+    border-radius: 4px;
+
+    Text {
+        x: 4px; y: 1px; width: parent.width - 8px; height: 17px;
+        text: root.label; color: white; font-size: 12px;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 20px; width: root.bar-width; height: 6px;
+        Rectangle { x: 0px; y: 4px; width: parent.width; height: 2px; background: white; }
+        Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: white; }
+        Rectangle { x: parent.width - 1px; y: 0px; width: 1px; height: parent.height; background: white; }
+    }
+}

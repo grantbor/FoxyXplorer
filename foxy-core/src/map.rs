@@ -10,6 +10,7 @@ pub mod xyz;
 pub mod utm;
 pub mod hit;
 pub mod spatial;
+pub mod scale;
 
 pub const R: f64 = 6_378_137.0;
 

@@ -12,6 +12,8 @@ mod desktop_tiles;
 mod desktop_dem;
 #[path = "../../foxy-slint/src/desktop_utm.rs"]
 mod desktop_utm;
+#[path = "../../foxy-slint/src/map_scale.rs"]
+mod map_scale;
 #[path = "../../foxy-slint/src/desktop_wikimapia.rs"]
 mod desktop_wikimapia;
 #[allow(dead_code)]
@@ -96,6 +98,7 @@ slint::slint! {
     import { AreaInfo, DesktopAreaInfo } from "../foxy-slint/ui/area-info.slint";
     export { DesktopAreaInfo }
     import { SearchCategoryIcon } from "../foxy-slint/ui/search-icons.slint";
+    import { MapScaleBar } from "../foxy-slint/ui/map-scale.slint";
 
     export struct TileView {
         left: float, top: float, tile-width: float, tile-height: float, picture: image,
@@ -973,6 +976,8 @@ slint::slint! {
         changed download-active => { if (self.download-active) { self.command-menu = 0; } }
         in property <bool> xyz-active: true;
         in property <string> online-credit;
+        in property <float> scale-bar-width;
+        in property <string> scale-bar-label;
         in property <bool> online-paused;
         in-out property <bool> settings-open;
         in-out property <bool> sync-open;
@@ -1176,9 +1181,13 @@ slint::slint! {
                     return max(6px, min(finger-y + 14px + h <= self.height - 6px ?
                         finger-y + 14px : finger-y - h - 14px, self.height - h - 6px));
                 }
-                property <length> bottom-overlays: attribution.height
+                property <length> footer-overlays: attribution.height
                     + dem-footer.height + (dem-footer.visible ? 4px : 0px)
                     + wm-footer.height + (wm-footer.visible ? 4px : 0px);
+                // Lists stay above the scale, without changing the map's
+                // dimensions. The service badges share the lower overlay row.
+                property <length> bottom-overlays: self.footer-overlays
+                    + (map-scale.visible ? map-scale.height + 4px : 0px);
                 if root.img-active : Image {
                     x: root.img-tile.left * 1px; y: root.img-tile.top * 1px;
                     width: root.img-tile.tile-width * 1px; height: root.img-tile.tile-height * 1px;
@@ -1671,12 +1680,22 @@ slint::slint! {
                         vertical-alignment: center; overflow: elide;
                     }
                 }
+                // The scale sits across from the service badges and moves
+                // above the stacked DEM, attribution and Wiki footers.
+                map-scale := MapScaleBar {
+                    bar-width: root.scale-bar-width * 1px;
+                    label: root.scale-bar-label;
+                    x: parent.width - self.width - 8px;
+                    y: parent.height - self.height - viewport.footer-overlays - 8px;
+                    visible: root.scale-bar-width > 0 && self.y >= 4px &&
+                        self.x >= (service-badges.visible ? service-badges.x + service-badges.width + 6px : 6px);
+                }
                 // The two service badges are independent of every menu and
                 // dialog. Reserve only the left-hand corner above attribution.
                 service-badges := Rectangle {
                     visible: root.map-chrome-visible && (root.sync-active || root.drop-phase != 0);
                     x: 8px;
-                    y: parent.height - self.height - viewport.bottom-overlays - 8px;
+                    y: parent.height - self.height - viewport.footer-overlays - 8px;
                     width: (root.sync-active ? 40px : 0px) + (root.drop-phase != 0 ? 40px : 0px) +
                         (root.sync-active && root.drop-phase != 0 ? 6px : 0px);
                     height: self.visible ? 40px : 0px;
@@ -3583,6 +3602,7 @@ fn android_main(app: slint::android::AndroidApp) {
     let mobile = state.clone();
     let activity = app.clone();
     let notice_clock = RefCell::new((slint::SharedString::default(), None::<Instant>));
+    let mut map_scale = map_scale::ScaleDisplay::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
         let Some(ui) = weak.upgrade() else {
             return;
@@ -3618,6 +3638,7 @@ fn android_main(app: slint::android::AndroidApp) {
             mobile.action(&ui, &activity, action);
         }
         mobile.tick(&ui, &activity, v);
+        map_scale.update(&ui, v, camera.get(), false);
         let notice = ui.get_operation_status();
         let mut clock = notice_clock.borrow_mut();
         let (previous_notice, notice_since) = &mut *clock;

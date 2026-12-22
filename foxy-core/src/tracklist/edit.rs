@@ -1,7 +1,7 @@
 //! Prepare structural TrackList edits without mutating the session or history.
 use super::{TrackTable, TrackListSelection};
 use crate::domain::{self, FileSource, PolyType, SegmentStitch, SegmentStitchError, Track};
-use crate::{map::hit::VertexRef, selection::Selection};
+use crate::{map::{hit::{CheckedLineHit, LineElement, VertexRef}, xyz::{Camera, Viewport}, XyzView}, selection::Selection};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +147,39 @@ pub fn prepare_track_point_edit(current: &Track, selected: &HashSet<(usize, usiz
     Ok(PreparedTrackListEdit { track, affected, stitch })
 }
 
+/// Shared track insertion, following the original Android geometry editor:
+/// snap to the original edge, do not manufacture elevation, time or GPS
+/// metadata, and keep every original segment boundary. The checked hit
+/// belongs to the source allocation, not an approximated rendered line.
+/// The UI controls selection, managed slots and history/commit timing.
+pub fn prepare_track_point_insert(current: &Track, checked: &CheckedLineHit, viewport: Viewport)
+    -> Result<(Track, VertexRef), TrackListEditError> {
+    use TrackListEditError::*;
+    if current.area.is_some() || matches!(&current.source, FileSource::Synced { .. }) {
+        return Err(ProtectedTrack);
+    }
+    if !checked.is_current(current) { return Err(StaleGeometry); }
+    let hit = checked.hit();
+    let LineElement::Edge { start, t } = hit.element else { return Err(NoEffect); };
+    if !(0.0 < t && t < 1.0) || current.cached_points >= 2_000_000 {
+        return Err(NoEffect);
+    }
+    let (sx, sy) = hit.screen_position;
+    if !(0.0..=viewport.w).contains(&sx) || !(0.0..=viewport.h).contains(&sy) {
+        return Err(NoEffect);
+    }
+    let (x, y) = hit.world_position;
+    let (lat, lon) = Camera::from_xyz(XyzView { x, y, zoom: 0.0 })
+        .ok_or(InvalidSelection)?.lat_lon();
+    let vertex = VertexRef { track_id: current.id, segment: hit.segment, point: start + 1 };
+    let mut track = current.clone();
+    track.segments[vertex.segment].points.insert(vertex.point, domain::TrackPoint {
+        lat, lon, ele: None, time: None, hdop: None, speed_m_s: None,
+    });
+    domain::recompute_track_stats(&mut track);
+    Ok((track, vertex))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +202,46 @@ mod tests {
         domain::recompute_track_stats(&mut t);
         Arc::new(t)
     }
+    #[test]
+    fn insert_on_source_edge_keeps_segments_metadata_and_rejects_stale_hits() {
+        use crate::map::{hit::{TrackLineIndex, LineElement}, xyz::project_world};
+        let source = track(&[&[0,1], &[4,5]]);
+        let original = data(&source);
+        let v = Viewport::new(1000.0, 600.0, 2.0).unwrap();
+        let p = point(4);
+        let c = Camera::from_lat_lon(p.lat, p.lon + 0.0005, 17.0).unwrap();
+        let projection = c.projection(v);
+        let mut index = TrackLineIndex::default();
+        let hit = index.checked_hit_line(std::slice::from_ref(&source), projection, (500.0, 304.0)).unwrap();
+        assert_eq!(hit.hit().segment, 1);
+        assert!(matches!(hit.hit().element, LineElement::Edge { start: 0, t } if (t-0.5).abs()<1e-8));
+        let (replacement, vertex) = prepare_track_point_insert(&source, &hit, v).unwrap();
+        assert_eq!(vertex, VertexRef::from((42,1,1)));
+        assert_eq!(lens(&replacement), vec![2,3]);
+        assert_eq!(replacement.cached_points, source.cached_points + 1);
+        assert_eq!(replacement.id, source.id);
+        assert_eq!(replacement.name, source.name);
+        let inserted = vertex.resolve(&replacement).unwrap();
+        assert_eq!((inserted.ele, inserted.time, inserted.hdop, inserted.speed_m_s), (None,None,None,None));
+        let screen = projection.world_to_screen(project_world(inserted.lat, inserted.lon).unwrap());
+        assert!((screen.0-500.0).abs()<1e-7 && (screen.1-300.0).abs()<1e-7);
+        let mut restored = replacement.clone();
+        restored.segments[1].points.remove(1);
+        assert_eq!(data(&restored), original);
+        assert_eq!(data(&source), original);
+        assert!(matches!(prepare_track_point_insert(&replacement, &hit, v), Err(StaleGeometry)));
+        let mut protected = (*source).clone();
+        protected.source = FileSource::Synced { path: "remote.plt".into() };
+        assert!(matches!(prepare_track_point_insert(&protected, &hit, v), Err(ProtectedTrack)));
+        let endpoint = projection.world_to_screen(project_world(p.lat,p.lon).unwrap());
+        let hit = index.checked_hit_line(std::slice::from_ref(&source), projection, endpoint).unwrap();
+        assert!(matches!(prepare_track_point_insert(&source,&hit,v), Err(NoEffect)));
+
+        // No artificial connection across the gap between segments.
+        let gap = projection.world_to_screen(project_world(p.lat, point(2).lon).unwrap());
+        assert!(index.checked_hit_line(std::slice::from_ref(&source), projection, gap).is_none());
+    }
+
     fn selection(keys: &[(usize,usize)]) -> Selection {
         let mut s = Selection::default();
         s.points.extend(keys.iter().map(|&(seg,p)| (42,seg,p)));

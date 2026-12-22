@@ -504,6 +504,19 @@ impl TrackListDisplay {
         table.reveal(row, true);
     }
 
+    // Called after the structural sync rebuilt this table. Select by exact
+    // source index, not by a second nearest-screen hit at a crossing.
+    pub fn select_inserted_vertex(&self, selection: &mut Selection, vertex: VertexRef) {
+        let Some(table) = self.open.as_ref().filter(|t| !t.closed.get() && t.source.id == vertex.track_id) else { return; };
+        let Some(row) = table.model.table.row_index(vertex) else { return; };
+        let update = table.selection_view.borrow_mut()
+            .map_click(&table.model.table, selection, Some(row), false, false);
+        if let Some(update) = update {
+            table.publish_selection();
+            table.reveal(update.reveal_row, false);
+        }
+    }
+
     pub fn reset_anchor(&self) {
         let Some(table) = self.open.as_ref() else { return; };
         let changed = table.selection_view.borrow_mut().reset_anchor();

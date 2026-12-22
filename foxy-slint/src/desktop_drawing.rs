@@ -64,7 +64,6 @@ pub(crate) fn label_model(labels:Vec<drawing::DraftLabel>)->slint::ModelRc<Deskt
 }
 
 pub(crate) fn clear_vertex_move(ui:&DesktopWindow) {
-    ui.set_vertex_move_line("".into()); ui.set_vertex_move_markers("".into());
     ui.set_vertex_move_measurement_line("".into());
     ui.set_vertex_move_labels(label_model(Vec::new()));
 }

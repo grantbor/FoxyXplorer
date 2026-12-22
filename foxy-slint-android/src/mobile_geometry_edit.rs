@@ -3,12 +3,12 @@
 //! domain geometry operations are shared with the desktop.
 use crate::{AndroidWindow, DrawLabel, EditMarker, mobile_drawing::coordinates};
 use foxy_core::{
-    domain::{AreaKind, FileSource, Track, TrackPoint, haversine_m, install_area_geometry, recompute_track_stats},
+    domain::{AreaKind, FileSource, Track, haversine_m, install_area_geometry, recompute_track_stats},
     map::{XyzView, hit::{area_vertices, circle_ring, polygon_ring, hit_polygon_handles,
-        hit_circle_handles, PolygonHandleHit, CircleHandleHit, TrackLineIndex, LineElement, VertexRef},
+        hit_circle_handles, PolygonHandleHit, CircleHandleHit, TrackLineIndex, VertexRef},
         xyz::{Camera, Viewport, project_world, project_source_segment, source_run_can_close}},
     selection::Selection,
-    tracklist::{VertexMove, TrackListEditCommand, prepare_track_point_edit},
+    tracklist::{VertexMove, TrackListEditCommand, prepare_track_point_edit, prepare_track_point_insert},
 };
 use foxy_render::{areas, drawing, geometry::Point};
 use slint::{Color, ModelRc, VecModel};
@@ -189,20 +189,13 @@ impl Editor {
                 let tracks=std::slice::from_ref(track);
                 let vertex=if let Some(h)=self.index.hit_vertex(tracks,&ids,projection,p).hit {
                     h.vertex
-                } else if let Some(h)=self.index.hit_line(tracks,projection,p).hit {
-                    let LineElement::Edge{start,t}=h.element else {self.selected=None;self.controls(ui);return false;};
-                    if !(0.0<t && t<1.0) || track.cached_points>=MAX_VERTICES {
+                } else if let Some(hit)=self.index.checked_hit_line(tracks,projection,p) {
+                    let Ok((draft, vertex))=prepare_track_point_insert(track,&hit,v) else {
                         self.selected=None;self.controls(ui);return false;
-                    }
-                    let Some((lon,lat))=coordinates(v,c,h.screen_position) else {return false;};
-                    let id=track.id;
-                    let draft=Arc::make_mut(track);
-                    draft.segments[h.segment].points.insert(start+1,TrackPoint {
-                        lat,lon,ele:None,time:None,hdop:None,speed_m_s:None,
-                    });
-                    recompute_track_stats(draft);
+                    };
+                    *track=Arc::new(draft);
                     inserted=true;
-                    VertexRef{track_id:id,segment:h.segment,point:start+1}
+                    vertex
                 } else {self.selected=None;self.controls(ui);return false;};
                 match VertexMove::new(track.clone(),&Selection::default(),vertex,false) {
                     Ok(plan)=>line=Some(plan),
@@ -467,6 +460,7 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
+    use foxy_core::domain::TrackPoint;
     use super::*;
     use foxy_core::domain::{new_area_track,new_drawn_track};
 

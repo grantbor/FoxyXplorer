@@ -78,6 +78,13 @@ impl MapVertices {
         }
         self.selection_revision=self.selection_revision.wrapping_add(1);
     }
+    // Structural sync retired every old anchor. The inserted point is now
+    // the exact selected key, so Shift-range selection can start from it.
+    pub fn anchor_inserted(&mut self, vertex: VertexRef) {
+        if self.sources.iter().any(|source| vertex.resolve(&source.track).is_some()) {
+            self.anchor = Some(vertex);
+        }
+    }
     pub fn marker_sources(&self) -> Vec<MarkerSource> {
         let Some(revision)=self.token() else {return Vec::new();};
         self.sources.iter().map(|s|MarkerSource {track:s.track.clone(),revision,

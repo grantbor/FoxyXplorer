@@ -464,3 +464,34 @@ remote grid can now be checked as part of this retrieval stage.
   `cargo build -p foxy-slint --bin foxy-desktop --release --locked`.
   Native compilation and execution remain owner checks. Use disposable
   local kits and a test FTP folder with the same basename via --simulate-kit.
+
+## B1.1 — FTP retrieval for an already open kit
+
+The ordinary Import geodata command (Ctrl+G) offers local files or FTP when a
+kit is open. Without a kit it still opens the native file chooser immediately.
+FTP uses the existing profile, scan, grid compatibility checks, confirmation,
+progress and import handoff. A local kit does not require the HTTPS archives;
+the destination must still be a regular kit directory with a regular
+`10-Tracks` directory (created only upon confirmed retrieval if absent).
+The HTTPS installation path retains its required-archive validation.
+
+Both entry points show the total PLT/WPT counts and the missing counts.
+The shared `KitManifest::missing_counts` and `ftp::fetch_kit_missing` match
+Android: case-insensitive filename comparison against geodata files directly in
+`10-Tracks`, not the current session, not nested folders such as `2OK`.
+No file-content comparison is performed. When no names are missing, the missing
+option is disabled; the explicit all-files option still saves repeated downloads
+under unique names. Both modes retain full remote manifest revalidation, no
+overwrite, and the explicit import step for only the newly saved files.
+
+Manual checks:
+- Open an existing local kit and choose local files; the previous multi-file
+  dialog and import behavior are unchanged. Cancel the source choice.
+- With a matching remote grid, an existing local PLT (including case
+  differences) and a missing WPT, choose Only missing. Verify that only the WPT
+  is transferred, saved, and offered for import. Repeat: Only missing is disabled.
+- Choose All files explicitly and verify the original files remain intact.
+- Check the same offer after HTTPS kit download. Test a missing remote grid,
+  mismatched grid, missing FTP profile, FTP failure and cancellation.
+- Check a mapless local kit: lack of required HTTPS archives alone must not
+  prevent the FTP check. The existing remote-grid verification rules still apply.

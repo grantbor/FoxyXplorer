@@ -206,6 +206,11 @@ impl TrackLineIndex {
     /// Caller checks viewport ownership. Results must be revalidated before
     /// editing source indices.
     pub fn hit_line(&mut self, tracks: &[Arc<Track>], projection: Projection, pointer: Point) -> LineQueryResult {
+        self.query_line(tracks, projection, pointer, |_| true)
+    }
+
+    fn query_line(&mut self, tracks: &[Arc<Track>], projection: Projection, pointer: Point,
+        mut eligible: impl FnMut(&Track) -> bool) -> LineQueryResult {
         self.retain_current(tracks);
         let mut stats = LineQueryStats::default();
         if !pointer.0.is_finite() || !pointer.1.is_finite() {
@@ -213,7 +218,7 @@ impl TrackLineIndex {
         }
         let mut nearest = NearestHit::new(TRACK_LINE_HIT_RADIUS_PX);
         for track in tracks {
-            if !track.visible { continue; }
+            if !track.visible || !eligible(track) { continue; }
             if let Some(hit) = self.query_track_line(track, projection, pointer, &mut stats) {
                 nearest.consider(hit.distance_px, hit);
             }
@@ -302,6 +307,17 @@ impl TrackLineIndex {
         let hit = self.hit_line(tracks,projection,pointer).hit?;
         let source = self.tracks.get(&hit.track_id)?.source.clone();
         Some(CheckedLineHit { hit,source })
+    }
+
+    /// Nearest source line in the same explicit edit scope as hit_vertex.
+    /// Keep the full session index so selecting only a few tracks does not
+    /// evict the other cached geometry.
+    pub fn checked_hit_line_in(&mut self, tracks: &[Arc<Track>], selected: &HashSet<u64>,
+        projection: Projection, pointer: Point) -> Option<CheckedLineHit> {
+        let hit = self.query_line(tracks, projection, pointer,
+            |t| t.area.is_none() && selected.contains(&t.id)).hit?;
+        let source = self.tracks.get(&hit.track_id)?.source.clone();
+        Some(CheckedLineHit { hit, source })
     }
 
     /// Vertex tool click: selected, visible tracks without Area only. Strict
