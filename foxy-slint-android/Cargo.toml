@@ -1,6 +1,6 @@
 [package]
 name = "foxy-slint-android"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-or-later"
@@ -43,8 +43,9 @@ rmp-serde = "1.3.1"
 java_sources = "java"
 # Explicit manifest includes the foreground service type and permissions.
 manifest_override = "AndroidManifest.xml"
-package = "org.foxyxplorer.slint.androidtest"
+package = "org.foxyxplorer.android"
 build_targets = ["aarch64-linux-android"]
+resources = "res"
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
@@ -57,11 +58,12 @@ min_sdk_version = 24
 target_sdk_version = 36
 
 [package.metadata.android.application]
-label = "FoxyXplorer Slint A6.6d"
-debuggable = true
+label = "FoxyXplorer"
+debuggable = false
+icon = "@mipmap/ic_launcher"
 
 [[package.metadata.android.application.activity]]
-name = "org.foxyxplorer.slint.androidtest.FoxyActivity"
+name = "org.foxyxplorer.android.FoxyActivity"
 exported = true
 config_changes = "orientation|keyboardHidden|screenSize|uiMode"
 

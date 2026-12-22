@@ -1,4 +1,4 @@
-package org.foxyxplorer.slint.androidtest;
+package org.foxyxplorer.android;
 
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -19,7 +19,7 @@ public final class FoxySyncForeground extends Service {
     private static final String TAG = "FoxySyncForeground";
     private static final String CHANNEL = "foxysync";
     private static final String TOKEN = "sync_token";
-    private static final String STOP = "org.foxyxplorer.slint.androidtest.STOP_SYNC";
+    private static final String STOP = "org.foxyxplorer.android.STOP_SYNC";
     private static final int NOTICE = 40721;
     private static final Object LOCK = new Object();
     private static long next, desired, ready;

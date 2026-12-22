@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Explicit manifest for cargo-apk2: declare the Android 14+ foreground service type.
-     The previously generated 0.1.0 APK had versionCode 16777472. Keep updates monotonic. -->
+     versionCode follows MAJOR*10000 + MINOR*100 + PATCH; keep it monotonic. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="org.foxyxplorer.slint.androidtest"
-    android:versionCode="16777517" android:versionName="0.1.0">
+    package="org.foxyxplorer.android"
+    android:versionCode="10000" android:versionName="1.0.0">
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -11,9 +11,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <application android:label="FoxyXplorer Slint A6.6d" android:debuggable="true"
+    <application android:label="FoxyXplorer" android:debuggable="false"
+        android:icon="@mipmap/ic_launcher"
         android:extractNativeLibs="true">
-        <activity android:name="org.foxyxplorer.slint.androidtest.FoxyActivity"
+        <activity android:name="org.foxyxplorer.android.FoxyActivity"
             android:exported="true" android:launchMode="singleTask"
             android:configChanges="orientation|keyboardHidden|screenSize|uiMode">
             <meta-data android:name="android.app.lib_name" android:value="foxy_slint_android" />
@@ -22,10 +23,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <provider android:name="org.foxyxplorer.slint.androidtest.FoxyExportProvider"
-            android:authorities="org.foxyxplorer.slint.androidtest.exports"
+        <provider android:name="org.foxyxplorer.android.FoxyExportProvider"
+            android:authorities="org.foxyxplorer.android.exports"
             android:exported="false" android:grantUriPermissions="true" />
-        <service android:name="org.foxyxplorer.slint.androidtest.FoxySyncForeground"
+        <service android:name="org.foxyxplorer.android.FoxySyncForeground"
             android:exported="false" android:enabled="true"
             android:foregroundServiceType="connectedDevice" android:stopWithTask="true" />
     </application>

@@ -1,4 +1,4 @@
-package org.foxyxplorer.slint.androidtest;
+package org.foxyxplorer.android;
 
 import android.content.ContentProvider;
 import android.content.ContentValues;
