@@ -101,7 +101,8 @@ jobs:
       FOXY_ANDROID_KEYSTORE: ${{ secrets.FOXY_ANDROID_KEYSTORE }}
       FOXY_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.FOXY_ANDROID_KEYSTORE_PASSWORD }}
 
-  # Preserve the strict, combined check for unpublished manual candidates.  verify:
+  # Preserve the strict, combined check for unpublished manual candidates.
+  verify:
     if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.tag == '' && needs.package.result == 'success' && needs.android.result != 'failure' }}
     needs: [prepare, package, android]
     runs-on: ubuntu-24.04
