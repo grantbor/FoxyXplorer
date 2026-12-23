@@ -77,7 +77,11 @@ jobs:
           test "$(git rev-parse HEAD)" = "$FOXY_SHA"
           printf '%s' "$FOXY_ANDROID_KEYSTORE_B64" | base64 -d > "$CARGO_APK_RELEASE_KEYSTORE"
           cd foxy-slint-android
-          cargo apk2 build --locked --release --target aarch64-linux-android --lib
+          # cargo-apk2 rejects cargo's own --locked, so reproducibility is
+          # asserted afterwards instead: the committed lock must survive the
+          # build untouched.
+          cargo apk2 build --release --target aarch64-linux-android --lib
+          git diff --exit-code -- Cargo.lock
 
       # record() insists that dist/ holds exactly one file named after the
       # platform entry, and candidate.py names the android artifact after the

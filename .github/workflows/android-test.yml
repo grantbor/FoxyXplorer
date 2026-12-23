@@ -6,10 +6,14 @@ name: Android build test
 # default branch, so release.yml's new "android" choice is unreachable while
 # this work lives on experiment/android. A push trigger runs from the pushed
 # ref instead. Delete once the release workflow is on main.
+#
+# android-platform.yml is in the filter too, so editing the workflow under test
+# reruns this automatically instead of needing an empty commit.
 on:
   push:
     paths:
       - '.github/workflows/android-test.yml'
+      - '.github/workflows/android-platform.yml'
   workflow_dispatch:
 
 permissions:
