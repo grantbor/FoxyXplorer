@@ -1,0 +1,33 @@
+name: Android build test
+
+# Temporary harness for exercising android-platform.yml from a feature branch.
+#
+# workflow_dispatch renders its input form from the workflow definition on the
+# default branch, so release.yml's new "android" choice is unreachable while
+# this work lives on experiment/android. A push trigger runs from the pushed
+# ref instead. Delete once the release workflow is on main.
+on:
+  push:
+    paths:
+      - '.github/workflows/android-test.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    # Empty tag means android-platform.yml skips its publish job: the run
+    # produces an artifact without touching a GitHub release.
+    permissions:
+      contents: write
+    uses: ./.github/workflows/android-platform.yml
+    with:
+      sha: ${{ github.sha }}
+      version: 1.0.0
+      tag: ''
+      toolchain: 1.95.0
+    secrets:
+      FOXY_WIKIMAPIA_API_KEY: ${{ secrets.FOXY_WIKIMAPIA_API_KEY }}
+      FOXY_ANDROID_KEYSTORE: ${{ secrets.FOXY_ANDROID_KEYSTORE }}
+      FOXY_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.FOXY_ANDROID_KEYSTORE_PASSWORD }}

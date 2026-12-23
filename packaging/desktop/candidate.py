@@ -18,7 +18,7 @@ PLATFORMS = {
     "arch": ("ubuntu-24.04", "x86_64", f"foxyxplorer-{VERSION}-1-x86_64.pkg.tar.zst"),
     "windows": ("windows-2025", "x86_64", "foxyxplorer.exe"),
     "macos": ("macos-15", "arm64+x86_64", f"FoxyXplorer-{VERSION}-universal.dmg"),
-    "android": ("ubuntu-24.04", "arm64-v8a", f"FoxyXplorer-{VERSION}-arm64-v8a.apk"),
+    "android": ("ubuntu-24.04", "arm64-v8a", f"FoxyXplorer-{ANDROID_VERSION}-arm64-v8a.apk"),
 }
 
 
@@ -88,7 +88,7 @@ def apk(path):
     require(found is not None, f"Cannot read APK identity: {path}")
     package, code, name = found.groups()
     require(package == "org.foxyxplorer.android", f"Unexpected APK package: {package}")
-    require(name == VERSION, f"APK versionName {name} does not match {VERSION}")
+    require(name == ANDROID_VERSION, f"APK versionName {name} does not match {ANDROID_VERSION}")
     print(package, name, code)
 
 

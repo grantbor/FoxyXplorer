@@ -32,7 +32,6 @@ jobs:
     environment: release
     env:
       FOXY_SHA: ${{ inputs.sha }}
-      FOXY_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,13 +80,17 @@ jobs:
           cargo apk2 build --locked --release --target aarch64-linux-android --lib
 
       # record() insists that dist/ holds exactly one file named after the
-      # platform entry, so the APK is renamed here rather than uploaded as-is.
+      # platform entry, and candidate.py names the android artifact after the
+      # Android crate version, so the version is read from that manifest here
+      # rather than taken from inputs.version (which carries the desktop one).
       - name: Package
         run: |
           set -euo pipefail
+          ANDROID_VERSION=$(python3 -c 'import tomllib; print(tomllib.loads(open("foxy-slint-android/Cargo.toml").read())["package"]["version"])')
+          echo "android version: $ANDROID_VERSION"
           mkdir -p dist
           cp "foxy-slint-android/target/release/apk/foxy_slint_android.apk" \
-             "dist/FoxyXplorer-${FOXY_VERSION}-arm64-v8a.apk"
+             "dist/FoxyXplorer-${ANDROID_VERSION}-arm64-v8a.apk"
 
       - name: Record package identity
         run: python packaging/desktop/candidate.py record android
