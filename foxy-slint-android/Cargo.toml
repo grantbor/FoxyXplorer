@@ -19,6 +19,7 @@ crate-type = ["cdylib"]
 # the root Cargo.toml; desktop builds with the same lto and codegen-units.
 lto = "thin"
 codegen-units = 1
+strip = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 slint = { version = "=1.19.1", default-features = false, features = [
