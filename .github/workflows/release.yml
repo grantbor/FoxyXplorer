@@ -19,6 +19,7 @@ on:
           - linux,macos
           - windows,macos
           - linux,arch
+          - android
       tag:
         description: 'Тег для публикации, например v0.7.0. Пусто — только артефакты Actions.'
         type: string
@@ -84,10 +85,25 @@ jobs:
     secrets:
       FOXY_WIKIMAPIA_API_KEY: ${{ secrets.FOXY_WIKIMAPIA_API_KEY }}
 
-  # Preserve the strict, combined check for unpublished manual candidates.
-  verify:
-    if: needs.prepare.outputs.tag == ''
-    needs: [prepare, package]
+  android:
+    needs: prepare
+    if: needs.prepare.outputs.android == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/android-platform.yml
+    with:
+      sha: ${{ needs.prepare.outputs.sha }}
+      version: ${{ needs.prepare.outputs.version }}
+      tag: ${{ needs.prepare.outputs.tag }}
+      toolchain: ${{ needs.prepare.outputs.toolchain }}
+    secrets:
+      FOXY_WIKIMAPIA_API_KEY: ${{ secrets.FOXY_WIKIMAPIA_API_KEY }}
+      FOXY_ANDROID_KEYSTORE: ${{ secrets.FOXY_ANDROID_KEYSTORE }}
+      FOXY_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.FOXY_ANDROID_KEYSTORE_PASSWORD }}
+
+  # Preserve the strict, combined check for unpublished manual candidates.  verify:
+    if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.tag == '' && needs.package.result == 'success' && needs.android.result != 'failure' }}
+    needs: [prepare, package, android]
     runs-on: ubuntu-24.04
     env:
       FOXY_SHA: ${{ needs.prepare.outputs.sha }}

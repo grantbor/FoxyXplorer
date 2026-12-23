@@ -1,0 +1,128 @@
+name: Android platform
+on:
+  workflow_call:
+    inputs:
+      sha: { required: true, type: string }
+      version: { required: true, type: string }
+      tag: { required: false, type: string, default: '' }
+      toolchain: { required: true, type: string }
+    secrets:
+      FOXY_WIKIMAPIA_API_KEY:
+        required: false
+      FOXY_ANDROID_KEYSTORE:
+        required: true
+      FOXY_ANDROID_KEYSTORE_PASSWORD:
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: ${{ inputs.toolchain }}
+  # The ubuntu-24.04 image ships several NDKs and 30.0.16248370 is one of
+  # them; pin it instead of trusting whatever ANDROID_NDK_ROOT defaults to.
+  # Skia prebuilt for Slint 1.19.1 requires r30 or newer.
+  ANDROID_NDK_ROOT: /usr/local/lib/android/sdk/ndk/30.0.16248370
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    # The signing key lives in this Environment, not in repository secrets,
+    # so no other workflow can reach it.
+    environment: release
+    env:
+      FOXY_SHA: ${{ inputs.sha }}
+      FOXY_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup target add aarch64-linux-android
+          rustc -Vv
+          cargo -V
+
+      - name: Toolchain sanity
+        run: |
+          java -version
+          test -d "$ANDROID_NDK_ROOT" || { echo "NDK missing: $ANDROID_NDK_ROOT"; exit 1; }
+          echo "NDK: $ANDROID_NDK_ROOT"
+
+      # Not preinstalled on the runner. Compiling takes a few minutes;
+      # cache it once the workflow is known to work.
+      - name: Install cargo-apk2
+        run: cargo install cargo-apk2 --locked
+
+      # aapt2 ships with build-tools but is not on PATH; record() needs it.
+      - name: Put aapt2 on PATH
+        run: |
+          echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" version
+
+      - name: Build release APK
+        env:
+          FOXY_WIKIMAPIA_API_KEY: ${{ secrets.FOXY_WIKIMAPIA_API_KEY }}
+          FOXY_ANDROID_KEYSTORE_B64: ${{ secrets.FOXY_ANDROID_KEYSTORE }}
+          CARGO_APK_RELEASE_KEYSTORE: ${{ runner.temp }}/foxy-release.keystore
+          CARGO_APK_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.FOXY_ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FOXY_SHA"
+          printf '%s' "$FOXY_ANDROID_KEYSTORE_B64" | base64 -d > "$CARGO_APK_RELEASE_KEYSTORE"
+          cd foxy-slint-android
+          cargo apk2 build --locked --release --target aarch64-linux-android --lib
+
+      # record() insists that dist/ holds exactly one file named after the
+      # platform entry, so the APK is renamed here rather than uploaded as-is.
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "foxy-slint-android/target/release/apk/foxy_slint_android.apk" \
+             "dist/FoxyXplorer-${FOXY_VERSION}-arm64-v8a.apk"
+
+      - name: Record package identity
+        run: python packaging/desktop/candidate.py record android
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-android
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: inputs.tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    # Same lock as the desktop workflow on purpose: this guards one release,
+    # not one platform, so desktop and android publishes cannot interleave.
+    concurrency:
+      group: desktop-release-${{ inputs.tag }}
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-android
+          path: artifacts
+      - name: Verify and add this package to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FOXY_SHA: ${{ inputs.sha }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          PLATFORM: android
+        run: python3 packaging/desktop/publish.py
