@@ -1156,28 +1156,14 @@ slint::slint! {
                 property <length> picker-top: self.picker-preferred-top >= self.picker-reserve + 6px ?
                     self.picker-preferred-top : max(6px, min(self.picker-preferred-top,
                         self.height - self.picker-height - self.picker-reserve - 6px));
-                // Keep the list available while the action strip is visible.
-                // Prefer a free side on tablets; otherwise put it above/below.
+                // Both strips follow the touch point, exactly as they do for
+                // the floating lists. Placing the action strip beside the
+                // candidate list kept that list visible, but moved the actions
+                // away from the finger; consistency with the lists matters more.
                 pure function adjacent-x(w: length, finger-x: length) -> length {
-                    if (root.map-pick-open) {
-                        if (self.picker-left + self.picker-width + 8px + w <= self.width - 6px) {
-                            return self.picker-left + self.picker-width + 8px;
-                        }
-                        if (self.picker-left - 8px - w >= 6px) {
-                            return self.picker-left - 8px - w;
-                        }
-                    }
                     return max(6px, min(finger-x - w / 2, self.width - w - 6px));
                 }
                 pure function adjacent-y(w: length, h: length, finger-y: length) -> length {
-                    if (root.map-pick-open &&
-                        self.picker-left + self.picker-width + 8px + w > self.width - 6px &&
-                        self.picker-left - 8px - w < 6px) {
-                        if (self.picker-top + self.picker-height + 8px + h <= self.height - 6px) {
-                            return self.picker-top + self.picker-height + 8px;
-                        }
-                        return max(6px, self.picker-top - h - 8px);
-                    }
                     return max(6px, min(finger-y + 14px + h <= self.height - 6px ?
                         finger-y + 14px : finger-y - h - 14px, self.height - h - 6px));
                 }
