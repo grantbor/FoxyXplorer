@@ -3,7 +3,14 @@ name: Android runner probe
 # Temporary diagnostic workflow. Reports what the ubuntu-24.04 runner
 # actually provides for Android builds, so the real workflow can be
 # written against facts instead of assumptions. Delete after use.
+#
+# Triggered by push, not workflow_dispatch: GitHub only lists
+# workflow_dispatch actions for workflows that exist on the default
+# branch, and this file lives on a feature branch.
 on:
+  push:
+    paths:
+      - '.github/workflows/android-probe.yml'
   workflow_dispatch:
 
 permissions:
