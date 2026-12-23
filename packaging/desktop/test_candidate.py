@@ -24,7 +24,7 @@ class Packages(unittest.TestCase):
         return c.verify(self.folder, c.selection("all"), self.source | overrides)
 
     def test_complete(self):
-        self.assertEqual(len(self.verify()), 4)
+        self.assertEqual(len(self.verify()), len(c.PLATFORMS))
         self.assertEqual(c.selection("linux,arch"), ["linux", "arch"])
 
     def test_single_flat_package(self):
@@ -88,7 +88,7 @@ class Packages(unittest.TestCase):
             self.verify()
 
     def test_invalid_request(self):
-        for platforms in ["", "android", "linux,linux", "../folder"]:
+        for platforms in ["", "linux,linux", "../folder"]:
             with self.assertRaises(ValueError):
                 c.selection(platforms)
         with patch.dict(c.os.environ, GITHUB_REF="refs/tags/vinvalid"), self.assertRaises(ValueError):

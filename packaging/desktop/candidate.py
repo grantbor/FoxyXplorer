@@ -11,11 +11,14 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = tomllib.loads((ROOT / "foxy-slint/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+ANDROID_VERSION = tomllib.loads(
+    (ROOT / "foxy-slint-android/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
 PLATFORMS = {
     "linux": ("ubuntu-24.04", "x86_64", f"FoxyXplorer-{VERSION}-x86_64.AppImage"),
     "arch": ("ubuntu-24.04", "x86_64", f"foxyxplorer-{VERSION}-1-x86_64.pkg.tar.zst"),
     "windows": ("windows-2025", "x86_64", "foxyxplorer.exe"),
     "macos": ("macos-15", "arm64+x86_64", f"FoxyXplorer-{VERSION}-universal.dmg"),
+    "android": ("ubuntu-24.04", "arm64-v8a", f"FoxyXplorer-{VERSION}-arm64-v8a.apk"),
 }
 
 
@@ -36,6 +39,10 @@ def selection(value):
 
 def prepare(value):
     require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", VERSION), "Expected numeric X.Y.Z for all packages")
+    names = selection(value)
+    if "android" in names:
+        require(ANDROID_VERSION == VERSION,
+                f"Android version {ANDROID_VERSION} differs from desktop {VERSION}")
     ref = os.environ["GITHUB_REF"]
     if ref.startswith("refs/tags/"):
         require(ref in {f"refs/tags/v{VERSION}", f"refs/tags/{VERSION}"}, "Tag/version mismatch")
@@ -44,10 +51,11 @@ def prepare(value):
         require(tag in {f"v{VERSION}", VERSION}, "Tag/version mismatch")
         require(output("git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}") ==
                 output("git", "rev-parse", "HEAD"), "Tag points to another commit")
-    matrix = {"include": [{"platform": p, "os": PLATFORMS[p][0]} for p in selection(value)]}
+    matrix = {"include": [{"platform": p, "os": PLATFORMS[p][0]} for p in names if p != "android"]}
     print("sha=" + output("git", "rev-parse", "HEAD"))
     print("version=" + VERSION)
     print("matrix=" + json.dumps(matrix))
+    print("android=" + ("true" if "android" in names else "false"))
 
 
 def check_graph(target):
@@ -72,6 +80,16 @@ def smoke(path):
             if option == "--help":
                 require("--version" in text, "Missing desktop help")
     print(expected, binary.name)
+
+
+def apk(path):
+    text = output("aapt2", "dump", "badging", path)
+    found = re.search(r"package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'", text)
+    require(found is not None, f"Cannot read APK identity: {path}")
+    package, code, name = found.groups()
+    require(package == "org.foxyxplorer.android", f"Unexpected APK package: {package}")
+    require(name == VERSION, f"APK versionName {name} does not match {VERSION}")
+    print(package, name, code)
 
 
 def identity():
@@ -99,6 +117,8 @@ def record(platform):
     info = file_info(folder / name)
     if platform in ("windows", "linux"):
         smoke(folder / name)
+    if platform == "android":
+        apk(folder / name)
     common = identity()
     rustc = output("rustc", "--version")
     require(rustc.split()[1] == common["toolchain"], "Wrong Rust toolchain")
