@@ -1,0 +1,76 @@
+name: Android runner probe
+
+# Temporary diagnostic workflow. Reports what the ubuntu-24.04 runner
+# actually provides for Android builds, so the real workflow can be
+# written against facts instead of assumptions. Delete after use.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustc -Vv
+          cargo -V
+          echo "--- installed targets ---"
+          rustup target list --installed || true
+
+      - name: Android environment variables
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-<unset>}"
+          echo "ANDROID_NDK_ROOT=${ANDROID_NDK_ROOT:-<unset>}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-<unset>}"
+          echo "JAVA_HOME=${JAVA_HOME:-<unset>}"
+
+      - name: SDK layout
+        run: |
+          SDK="${ANDROID_HOME:-/nonexistent}"
+          echo "--- $SDK ---"
+          ls -la "$SDK" || true
+
+      - name: Installed SDK packages
+        run: |
+          SDK="${ANDROID_HOME:-/nonexistent}"
+          MANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$MANAGER" ]; then
+            "$MANAGER" --list_installed
+          else
+            echo "sdkmanager not executable at $MANAGER"
+            find "$SDK" -name sdkmanager -type f 2>/dev/null | head
+          fi
+
+      - name: NDK versions present
+        run: |
+          SDK="${ANDROID_HOME:-/nonexistent}"
+          echo "--- $SDK/ndk ---"
+          ls -la "$SDK/ndk" 2>/dev/null || echo "no ndk directory"
+
+      - name: Build tools and aapt2
+        run: |
+          SDK="${ANDROID_HOME:-/nonexistent}"
+          echo "--- $SDK/build-tools ---"
+          ls "$SDK/build-tools" 2>/dev/null || echo "no build-tools"
+          command -v aapt2 && aapt2 version || echo "aapt2 not on PATH"
+
+      - name: cargo-apk2
+        run: |
+          cargo apk2 --version 2>/dev/null || echo "cargo-apk2 not installed"
+
+      - name: NDK r30 requirement
+        run: |
+          echo "Project requires NDK 30.0.16248370 (Skia prebuilt for Slint 1.19.1)"
+          SDK="${ANDROID_HOME:-/nonexistent}"
+          if [ -d "$SDK/ndk/30.0.16248370" ]; then
+            echo "FOUND: ndk/30.0.16248370"
+          else
+            echo "MISSING: ndk/30.0.16248370 - workflow must install it explicitly"
+          fi
