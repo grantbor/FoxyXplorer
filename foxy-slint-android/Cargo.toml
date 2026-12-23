@@ -14,6 +14,12 @@ resolver = "3"
 name = "foxy_slint_android"
 crate-type = ["cdylib"]
 
+[profile.release]
+# The Android crate is its own workspace and does not inherit profiles from
+# the root Cargo.toml; desktop builds with the same lto and codegen-units.
+lto = "thin"
+codegen-units = 1
+
 [target.'cfg(target_os = "android")'.dependencies]
 slint = { version = "=1.19.1", default-features = false, features = [
     "std", "compat-1-18", "backend-android-activity-06",
