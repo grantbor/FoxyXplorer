@@ -56,6 +56,7 @@ def prepare(value):
     print("version=" + VERSION)
     print("matrix=" + json.dumps(matrix))
     print("android=" + ("true" if "android" in names else "false"))
+    print("desktop_count=" + str(sum(1 for p in names if p != "android")))
 
 
 def check_graph(target):

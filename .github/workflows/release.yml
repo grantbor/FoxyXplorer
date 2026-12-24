@@ -42,6 +42,8 @@ jobs:
       sha: ${{ steps.source.outputs.sha }}
       version: ${{ steps.source.outputs.version }}
       matrix: ${{ steps.source.outputs.matrix }}
+      android: ${{ steps.source.outputs.android }}
+      desktop_count: ${{ steps.source.outputs.desktop_count }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,6 +71,7 @@ jobs:
 
   package:
     needs: prepare
+    if: needs.prepare.outputs.desktop_count != '0'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
@@ -103,7 +106,7 @@ jobs:
 
   # Preserve the strict, combined check for unpublished manual candidates.
   verify:
-    if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.tag == '' && needs.package.result == 'success' && needs.android.result != 'failure' }}
+    if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.tag == '' && needs.package.result != 'failure' && needs.android.result != 'failure' }}
     needs: [prepare, package, android]
     runs-on: ubuntu-24.04
     env:
