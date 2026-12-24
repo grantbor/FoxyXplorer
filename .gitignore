@@ -28,3 +28,5 @@ maps/
 foxy/*.fish
 PKGBUILD
 *pkg.tar.zst
+__pycache__/
+*.pyc
