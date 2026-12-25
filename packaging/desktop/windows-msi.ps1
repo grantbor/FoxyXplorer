@@ -17,3 +17,7 @@ wix build @(
     '-arch', 'x64',
     '-o', $msi
 )
+# Native exit codes do not stop PowerShell; fail here instead of letting
+# record() discover an empty dist/ later.
+if ($LASTEXITCODE -ne 0) { throw "wix build failed with exit code $LASTEXITCODE" }
+Get-ChildItem dist
