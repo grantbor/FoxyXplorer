@@ -62,7 +62,7 @@ jobs:
             python packaging/desktop/candidate.py graph "$target"
             cargo build --locked --release -p foxy-slint --bin foxyxplorer
             exe=target/release/foxyxplorer
-            if [[ "$PLATFORM" == windows ]]; then exe+=.exe; fi
+            if [[ "$PLATFORM" == windows || "$PLATFORM" == msi ]]; then exe+=.exe; fi
             python packaging/desktop/candidate.py smoke "$exe"
           fi
       - name: Package Linux and check the installed binary
