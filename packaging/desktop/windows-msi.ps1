@@ -20,4 +20,7 @@ wix build @(
 # Native exit codes do not stop PowerShell; fail here instead of letting
 # record() discover an empty dist/ later.
 if ($LASTEXITCODE -ne 0) { throw "wix build failed with exit code $LASTEXITCODE" }
+# wix also writes installer debug symbols next to the MSI; record()
+# accepts exactly one file in dist/.
+Get-ChildItem dist -Filter *.wixpdb | Remove-Item
 Get-ChildItem dist
