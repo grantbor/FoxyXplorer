@@ -13,7 +13,7 @@
            UpgradeCode="6f2c9a41-8b3e-4d57-a9c0-2e8b4f16d7a5"
            InstallerVersion="500"
            Compressed="yes"
-           Scope="machine">
+           Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="Уже установлена новая версия FoxyXplorer." />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="AppIcon" SourceFile="foxy/assets/icon.ico" />
