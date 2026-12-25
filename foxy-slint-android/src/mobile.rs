@@ -26,13 +26,61 @@ use crate::{
 use foxy_services::{ftp, kit_download, online_tiles::BasemapSource};
 use slint::VecModel;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::{Duration, Instant},
 };
+
+const TRANSLATIONS_JSON: &str = include_str!("../../foxy-slint/assets/translation.json");
+
+/// App version for the update check, like the desktop FOXY_APP_VERSION.
+pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Desktop translation table (foxy-slint/assets/translation.json), Russian.
+/// The mobile UI is Russian-only today; en values join when i18n arrives.
+pub(crate) fn tr(key: &str) -> String {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<serde_json::Map<String, serde_json::Value>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        serde_json::from_str(TRANSLATIONS_JSON).expect("FoxyXplorer translations")
+    });
+    table.get(key)
+        .and_then(|entry| entry.get("ru"))
+        .and_then(|value| value.as_str())
+        .unwrap_or(key)
+        .to_owned()
+}
+
+/// Licenses and map sources, same order as the desktop About reader.
+fn license_text() -> String {
+    [
+        "about.gpl_title", "licenses.gpl", "about.sources", "licenses.intro",
+        "licenses.garmin", "licenses.hot", "licenses.otm", "licenses.sentinel",
+        "licenses.esri", "licenses.dem", "licenses.wikimapia", "licenses.lucide",
+        "licenses.feather",
+    ].map(tr).join("\n\n")
+}
+
+fn update_message(status: &foxy_services::update_check::Status) -> String {
+    use foxy_services::update_check::Status;
+    match status {
+        Status::NotChecked | Status::Checking => String::new(),
+        Status::UpToDate => tr("about.current"),
+        Status::NoReleases => tr("about.empty"),
+        Status::Failed => tr("about.failed"),
+        Status::Available(tag) => tr("about.available").replace("{version}", tag),
+    }
+}
+
+thread_local! {
+    static UPDATE_WORKER: RefCell<Option<mpsc::Receiver<foxy_services::update_check::Status>>> =
+        const { RefCell::new(None) };
+    static UPDATE_STATUS: RefCell<foxy_services::update_check::Status> =
+        const { RefCell::new(foxy_services::update_check::Status::NotChecked) };
+}
 
 pub enum Action {
     ChooseRoot,
@@ -93,6 +141,10 @@ pub enum Action {
     CopyTrack,
     SetSimplifyTolerance(f32),
     SetTheme(i32),
+    OpenLicenses,
+    LicensesBack,
+    OpenLink(&'static str),
+    CheckUpdate,
     SimplifyTracks,
     CleanupTrack,
     OpenTrackList,
@@ -406,6 +458,7 @@ impl Mobile {
         ui.set_operation_status(warning.clone().into());
         ui.set_img_busy(true);
         ui.set_settings_open(settings.root.is_none());
+        ui.set_about_version(tr("about.product").replace("{version}", APP_VERSION).into());
         ui.set_online_credit(crate::desktop_tiles::attribution(BasemapSource::Esri).into());
         // Only private failed/interrupted HTTPS staging is removed on startup.
         let downloads = files.join("mobile-downloads");
@@ -2380,6 +2433,20 @@ impl Mobile {
                 }
                 ui.set_theme_mode(self.settings.theme.index());
             }
+            Action::OpenLicenses => {
+                ui.set_licenses_contents(license_text().into());
+                ui.set_licenses_open(true);
+            }
+            Action::LicensesBack => {
+                ui.set_licenses_contents("".into());
+                ui.set_licenses_open(false);
+            }
+            Action::OpenLink(url) => {
+                if let Err(error) = crate::document::open_url(app, url) {
+                    Self::show_error(ui, error);
+                }
+            }
+            Action::CheckUpdate => self.check_update(ui),
             Action::SetSimplifyTolerance(value) => {
                 if !value.is_finite() { return; }
                 let tenths = value.round().clamp(1.0, 100.0) as u32;
@@ -2703,11 +2770,58 @@ impl Mobile {
         self.search.close(ui);
     }
 
+    /// Manual update check against GitHub releases, like the desktop About.
+    fn check_update(&self, ui: &AndroidWindow) {
+        let busy = UPDATE_WORKER.with(|worker| worker.borrow().is_some());
+        if busy { return; }
+        let (tx, rx) = mpsc::channel();
+        let task = std::thread::Builder::new().name("release-check".into()).spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all().build().map_err(|_| ())
+                .and_then(|rt| rt.block_on(
+                    foxy_services::update_check::fetch_latest_release(APP_VERSION)));
+            let _ = tx.send(foxy_services::update_check::Status::from_result(result, APP_VERSION));
+        });
+        match task {
+            Ok(_) => {
+                UPDATE_WORKER.with(|worker| *worker.borrow_mut() = Some(rx));
+                UPDATE_STATUS.with(|status| *status.borrow_mut() =
+                    foxy_services::update_check::Status::Checking);
+            }
+            Err(_) => {
+                UPDATE_STATUS.with(|status| *status.borrow_mut() =
+                    foxy_services::update_check::Status::Failed);
+            }
+        }
+        let status = UPDATE_STATUS.with(|status| status.borrow().clone());
+        ui.set_update_status(update_message(&status).into());
+        ui.set_update_busy(true);
+    }
+
+    /// Publishes a finished update check to the UI, called from tick().
+    fn poll_update(&self, ui: &AndroidWindow) {
+        let result = UPDATE_WORKER.with(|worker| {
+            worker.borrow().as_ref().map(mpsc::Receiver::try_recv)
+        });
+        let status = match result {
+            None | Some(Err(mpsc::TryRecvError::Empty)) => return,
+            Some(Ok(status)) => status,
+            Some(Err(mpsc::TryRecvError::Disconnected)) =>
+                foxy_services::update_check::Status::Failed,
+        };
+        UPDATE_WORKER.with(|worker| *worker.borrow_mut() = None);
+        UPDATE_STATUS.with(|cell| *cell.borrow_mut() = status.clone());
+        ui.set_update_status(update_message(&status).into());
+        ui.set_update_busy(false);
+        ui.set_update_available(matches!(status, foxy_services::update_check::Status::Available(_)));
+    }
+
     pub fn tick(&mut self, ui: &AndroidWindow, app: &slint::android::AndroidApp, v: Viewport) {
         self.map_picker.prune(ui, self.geodata.search_revision(), v, self.camera.get());
         if self.settings.theme == ThemeMode::System && self.last_theme_check.elapsed() >= Duration::from_secs(1) {
             self.refresh_theme(ui, app);
         }
+        self.poll_update(ui);
         self.foxydrop.poll(ui);
         self.foxysync.poll(ui);
         if self.foxysync.locked() {

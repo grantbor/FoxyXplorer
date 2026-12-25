@@ -513,6 +513,12 @@ pub fn list_haptic(app: &AndroidApp) {
     if let Ok(bridge) = ActivityBridge::new(app) { let _ = bridge.call("listHaptic", &[]); }
 }
 
+pub fn open_url(app: &AndroidApp, url: &str) -> Result<(), String> {
+    let result = ActivityBridge::new(app).map_err(|e| e.to_string())?
+        .call("openUrl", &[url])?;
+    if result.is_empty() { Ok(()) } else { Err(result) }
+}
+
 pub fn drop_ips(app: &AndroidApp) -> Vec<std::net::Ipv4Addr> {
     ActivityBridge::new(app).map_err(|e| e.to_string())
         .and_then(|b| b.call("localDropIps", &[]))

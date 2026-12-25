@@ -294,6 +294,19 @@ public final class FoxyActivity extends NativeActivity {
         return "";
     }
 
+    /** Opens an external URL (GitHub, manual, release page) in the browser. */
+    public String openUrl(final String url) {
+        if (isFinishing() || isDestroyed()) return "Не удалось открыть ссылку";
+        try {
+            final Intent view = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
+            view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(view);
+        } catch (Exception e) {
+            return "Не удалось открыть ссылку в браузере.";
+        }
+        return "";
+    }
+
     public String pollExport() { return exportStatus; }
 
     public synchronized String beginExport(String path, String mode, String root, String kitRef, String kitName) {

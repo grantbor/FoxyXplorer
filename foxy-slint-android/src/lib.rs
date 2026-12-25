@@ -980,6 +980,17 @@ slint::slint! {
         in property <string> scale-bar-label;
         in property <bool> online-paused;
         in-out property <bool> settings-open;
+        // About section: version, licenses reader and update check.
+        in property <string> about-version;
+        in property <string> licenses-contents;
+        in-out property <bool> licenses-open;
+        in property <string> update-status;
+        in property <bool> update-busy;
+        in property <bool> update-available;
+        callback open-licenses();
+        callback licenses-back();
+        callback open-link(string);
+        callback check-update();
         in-out property <bool> sync-open;
         in-out property <int> sync-role;
         in-out property <int> sync-ip-index: -1;
@@ -2833,6 +2844,41 @@ slint::slint! {
                                         text: "FTP используется для загрузки и отправки геоданных. Комплект скачивается по HTTPS. Обычный FTP не шифруется.";
                                         color: MobileTheme.muted; font-size: 13px; wrap: word-wrap;
                                     }
+                                    Rectangle { height: 1px; background: MobileTheme.separator; }
+                                    Text { vertical-stretch: 0; text: "О программе"; color: MobileTheme.ink; font-size: 17px; }
+                                    Text { vertical-stretch: 0;
+                                        text: root.about-version; color: MobileTheme.label; font-size: 15px;
+                                    }
+                                    Button { min-height: 44px; vertical-stretch: 0;
+                                        text: "Лицензии и источники карт…";
+                                        enabled: !root.img-busy;
+                                        clicked => { root.open-licenses(); }
+                                    }
+                                    HorizontalLayout { vertical-stretch: 0; spacing: 10px;
+                                        Button { min-height: 44px; horizontal-stretch: 1;
+                                            text: "GitHub"; enabled: !root.img-busy;
+                                            clicked => { root.open-link("https://github.com/grantbor/FoxyXplorer"); }
+                                        }
+                                        Button { min-height: 44px; horizontal-stretch: 1;
+                                            text: "Мануал"; enabled: !root.img-busy;
+                                            clicked => { root.open-link("https://github.com/grantbor/FoxyXplorer/blob/main/docs/user-guide.md"); }
+                                        }
+                                    }
+                                    Button { min-height: 44px; vertical-stretch: 0;
+                                        text: root.update-busy ? "Проверка обновлений…" : "Проверить обновление";
+                                        enabled: !root.update-busy && !root.img-busy;
+                                        clicked => { root.check-update(); }
+                                    }
+                                    if root.update-status != "" : Text { vertical-stretch: 0;
+                                        text: root.update-status; wrap: word-wrap;
+                                        color: MobileTheme.label; font-size: 13px;
+                                    }
+                                    if root.update-available : Button { min-height: 44px; vertical-stretch: 0;
+                                        text: "Открыть страницу релиза";
+                                        enabled: !root.img-busy;
+                                        clicked => { root.open-link("https://github.com/grantbor/FoxyXplorer/releases/latest"); }
+                                    }
+                                    Rectangle { height: 1px; background: MobileTheme.separator; }
                                     if root.operation-status != "" : Text { vertical-stretch: 0;
                                         text: root.operation-status; wrap: word-wrap;
                                         color: MobileTheme.warning; font-size: 13px;
@@ -2844,6 +2890,52 @@ slint::slint! {
                                 min-height: 44px;
                                 text: "Закрыть"; enabled: !root.img-busy;
                                 clicked => { root.set-simplify-tolerance(root.simplify-tenths); root.settings-open = false; }
+                            }
+                        }
+                    }
+                }
+                // Licenses and map sources reader, opened from Settings → About.
+                if root.licenses-open : Rectangle {
+                    width: parent.width; height: parent.height;
+                    background: #00000066;
+                    TouchArea { }
+                    licenses-panel := Rectangle {
+                        width: min(560px, max(0px, parent.width - 16px));
+                        height: min(620px, max(0px, parent.height - 16px));
+                        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                        background: MobileTheme.surface; border-color: MobileTheme.panel-border;
+                        border-width: 1px; border-radius: 6px;
+                        TouchArea { }
+                        VerticalLayout {
+                            padding: 14px; spacing: 10px;
+                            HorizontalLayout {
+                                height: 36px; spacing: 8px;
+                                Text {
+                                    text: "Источники данных и лицензии"; color: MobileTheme.ink; font-size: 22px;
+                                    font-weight: 600; vertical-alignment: center; horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                                Button { text: "×"; width: 36px; accessible-label: "Назад";
+                                    clicked => { root.licenses-back(); }
+                                }
+                            }
+                            Rectangle { height: 1px; background: MobileTheme.separator; }
+                            ScrollView {
+                                vertical-stretch: 1; min-height: 36px; min-width: 0px;
+                                horizontal-scrollbar-policy: always-off;
+                                content-width: max(0px, self.width - 10px);
+                                license-body := VerticalLayout {
+                                    padding: 4px;
+                                    Text {
+                                        text: root.licenses-contents;
+                                        color: MobileTheme.label; font-size: 14px; wrap: word-wrap;
+                                    }
+                                }
+                            }
+                            Button {
+                                min-height: 44px;
+                                text: "Назад к программе"; enabled: !root.img-busy;
+                                clicked => { root.licenses-back(); }
                             }
                         }
                     }
@@ -3535,6 +3627,23 @@ fn android_main(app: slint::android::AndroidApp) {
     ui.on_set_simplify_tolerance(move |value| a.borrow_mut().push_back(Action::SetSimplifyTolerance(value)));
     let a = action.clone();
     ui.on_set_theme(move |mode| a.borrow_mut().push_back(Action::SetTheme(mode)));
+    let a = action.clone();
+    ui.on_open_licenses(move || a.borrow_mut().push_back(Action::OpenLicenses));
+    let a = action.clone();
+    ui.on_licenses_back(move || a.borrow_mut().push_back(Action::LicensesBack));
+    let a = action.clone();
+    ui.on_check_update(move || a.borrow_mut().push_back(Action::CheckUpdate));
+    let a = action.clone();
+    ui.on_open_link(move |url| {
+        // Only the three fixed targets the UI offers are accepted.
+        let target = match url.as_str() {
+            "https://github.com/grantbor/FoxyXplorer" => foxy_services::update_check::PROJECT_URL,
+            "https://github.com/grantbor/FoxyXplorer/blob/main/docs/user-guide.md" => foxy_services::update_check::MANUAL_URL,
+            "https://github.com/grantbor/FoxyXplorer/releases/latest" => foxy_services::update_check::LATEST_URL,
+            _ => return,
+        };
+        a.borrow_mut().push_back(Action::OpenLink(target));
+    });
     let a = action.clone();
     ui.on_simplify_tracks(move || a.borrow_mut().push_back(Action::SimplifyTracks));
     let a = action.clone();
