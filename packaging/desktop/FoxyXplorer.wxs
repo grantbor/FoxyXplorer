@@ -1,38 +1,39 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- WiX v5. Build via packaging/desktop/windows-msi.ps1; the binary is
-     staged into build/ and the icon is committed once under foxy/assets.
+<!-- WiX v5 (schema v4/wxs): Product merged into Package, standard
+     directories via StandardDirectory, architecture via wix build -arch
+     (Package has no Platform attribute in the v4 schema). Build via
+     packaging/desktop/windows-msi.ps1; the binary is staged into build/
+     and the icon is committed once under foxy/assets.
      UpgradeCode is a permanent identity: never change it between releases. -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Product Id="*"
-           Name="FoxyXplorer"
+  <Package Name="FoxyXplorer"
            Language="1033"
            Version="!(wix.ProductVersion)"
            Manufacturer="Grant Borodin"
            UpgradeCode="6f2c9a41-8b3e-4d57-a9c0-2e8b4f16d7a5"
-           Platform="x64">
-    <Package InstallerVersion="500" Compressed="yes" Scope="machine" />
+           InstallerVersion="500"
+           Compressed="yes"
+           Scope="machine">
     <MajorUpgrade DowngradeErrorMessage="Уже установлена новая версия FoxyXplorer." />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="AppIcon" SourceFile="foxy/assets/icon.ico" />
     <Feature Id="Main" Title="FoxyXplorer" Level="1">
       <ComponentGroupRef Id="AppFiles" />
     </Feature>
-  </Product>
+  </Package>
 
   <Fragment>
-    <Directory Id="TARGETDIR" Name="SourceDir">
-      <Directory Id="ProgramFiles64Folder">
-        <Directory Id="INSTALLFOLDER" Name="FoxyXplorer" />
-      </Directory>
-      <Directory Id="ProgramMenuFolder">
-        <Directory Id="AppProgramsFolder" Name="FoxyXplorer" />
-      </Directory>
-    </Directory>
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="FoxyXplorer" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppProgramsFolder" Name="FoxyXplorer" />
+    </StandardDirectory>
   </Fragment>
 
   <Fragment>
     <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
-      <Component Id="MainComponent" Guid="*">
+      <Component Id="MainComponent" Guid="3a9d7e52-1c84-4f6b-b0a7-9e2d5c8f1463">
         <File Id="FoxyxplorerExe" Source="build/foxyxplorer.exe" KeyPath="yes" />
         <Shortcut Id="StartMenuShortcut"
                   Directory="AppProgramsFolder"

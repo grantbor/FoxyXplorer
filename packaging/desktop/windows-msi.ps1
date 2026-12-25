@@ -6,4 +6,5 @@ Copy-Item target/release/foxyxplorer.exe build/foxyxplorer.exe
 New-Item -ItemType Directory -Force dist | Out-Null
 wix build packaging/desktop/FoxyXplorer.wxs `
     -d "ProductVersion=$env:FOXY_VERSION" `
+    -arch x64 `
     -o "dist/FoxyXplorer-$env:FOXY_VERSION-x64.msi"
