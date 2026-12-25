@@ -80,7 +80,7 @@ jobs:
         if: runner.os == 'Windows' && env.PLATFORM == 'msi'
         shell: pwsh
         run: |
-          dotnet tool install --global wix
+          dotnet tool install --global wix --version "5.*"
           ./packaging/desktop/windows-msi.ps1
       - name: Package and inspect universal DMG
         if: runner.os == 'macOS'
