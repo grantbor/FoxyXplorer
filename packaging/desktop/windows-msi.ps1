@@ -3,13 +3,17 @@ $ErrorActionPreference = 'Stop'
 # reserved for the single artifact that record() verifies.
 New-Item -ItemType Directory -Force build | Out-Null
 Copy-Item target/release/foxyxplorer.exe build/foxyxplorer.exe
+# Substitute the version into a copy of the template. The wix preprocessor
+# did not resolve -d variables through !(wix.X) in CI (WIX0197), so the
+# version is baked into the source instead of passed as a bind variable.
+(Get-Content packaging/desktop/FoxyXplorer.wxs -Raw) `
+    -replace '__VERSION__', $env:FOXY_VERSION |
+    Set-Content build/FoxyXplorer.wxs -Encoding utf8
 New-Item -ItemType Directory -Force dist | Out-Null
-# Splatted arguments: backtick continuations can split -d/-arch/-o apart
-# in CI shells, and wix then fails on the unknown bind variable.
+# Splatted arguments keep -arch/-o intact across shells.
 $msi = "dist/FoxyXplorer-$env:FOXY_VERSION-x64.msi"
 wix build @(
-    'packaging/desktop/FoxyXplorer.wxs',
-    '-d', "ProductVersion=$env:FOXY_VERSION",
+    'build/FoxyXplorer.wxs',
     '-arch', 'x64',
     '-o', $msi
 )
