@@ -67,10 +67,21 @@ jobs:
           fi
       - name: Package Linux and check the installed binary
         if: runner.os == 'Linux'
-        run: bash packaging/desktop/linux.sh "$PLATFORM" "$FOXY_VERSION"
+        run: |
+          if [[ "$PLATFORM" == deb ]]; then
+            bash packaging/desktop/deb.sh "$FOXY_VERSION"
+          else
+            bash packaging/desktop/linux.sh "$PLATFORM" "$FOXY_VERSION"
+          fi
       - name: Inspect portable executable and resources
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && env.PLATFORM == 'windows'
         run: ./packaging/desktop/windows.ps1
+      - name: Install WiX and build the MSI installer
+        if: runner.os == 'Windows' && env.PLATFORM == 'msi'
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix
+          ./packaging/desktop/windows-msi.ps1
       - name: Package and inspect universal DMG
         if: runner.os == 'macOS'
         run: bash packaging/desktop/macos.sh "$FOXY_VERSION"

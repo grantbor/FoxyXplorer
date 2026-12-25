@@ -19,6 +19,8 @@ PLATFORMS = {
     "windows": ("windows-2025", "x86_64", "foxyxplorer.exe"),
     "macos": ("macos-15", "arm64+x86_64", f"FoxyXplorer-{VERSION}-universal.dmg"),
     "android": ("ubuntu-24.04", "arm64-v8a", f"FoxyXplorer-{ANDROID_VERSION}-arm64-v8a.apk"),
+    "deb": ("ubuntu-24.04", "x86_64", f"foxyxplorer_{VERSION}_amd64.deb"),
+    "msi": ("windows-2025", "x86_64", f"FoxyXplorer-{VERSION}-x64.msi"),
 }
 
 
@@ -118,6 +120,11 @@ def record(platform):
     info = file_info(folder / name)
     if platform in ("windows", "linux"):
         smoke(folder / name)
+    if platform == "deb":
+        # The installer must unpack to a runnable production binary.
+        with tempfile.TemporaryDirectory() as work:
+            output("dpkg-deb", "-x", str(folder / name), work)
+            smoke(Path(work) / "usr" / "bin" / "foxyxplorer")
     if platform == "android":
         apk(folder / name)
     common = identity()
