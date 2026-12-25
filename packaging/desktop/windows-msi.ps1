@@ -4,7 +4,12 @@ $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force build | Out-Null
 Copy-Item target/release/foxyxplorer.exe build/foxyxplorer.exe
 New-Item -ItemType Directory -Force dist | Out-Null
-wix build packaging/desktop/FoxyXplorer.wxs `
-    -d "ProductVersion=$env:FOXY_VERSION" `
-    -arch x64 `
-    -o "dist/FoxyXplorer-$env:FOXY_VERSION-x64.msi"
+# Splatted arguments: backtick continuations can split -d/-arch/-o apart
+# in CI shells, and wix then fails on the unknown bind variable.
+$msi = "dist/FoxyXplorer-$env:FOXY_VERSION-x64.msi"
+wix build @(
+    'packaging/desktop/FoxyXplorer.wxs',
+    '-d', "ProductVersion=$env:FOXY_VERSION",
+    '-arch', 'x64',
+    '-o', $msi
+)
