@@ -287,4 +287,10 @@ mod tests {
         let b=paths(&places,Viewport::new(100.,100.,2.).unwrap(),m);
         assert_eq!(a,b);assert_eq!(a[0].as_str(),"M40.00 60.00L60.00 60.00L60.00 40.00L40.00 40.00Z");
     }
+    #[test]
+    fn dataset_stamp_changes_with_geometry_and_names() {
+        let mut p=place(1,10.);let a=stamp(std::slice::from_ref(&p));
+        p.name.push('x');let b=stamp(std::slice::from_ref(&p));assert_ne!(a,b);
+        p.polygon[0].0+=1.;assert_ne!(b,stamp(&[p]));
+    }
 }

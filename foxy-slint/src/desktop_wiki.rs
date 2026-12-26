@@ -249,10 +249,4 @@ mod tests {
         w.set_kit(Some(&incoming), Vec::new());
         assert!(w.prepared.is_empty());
     }
-    #[test]
-    fn dataset_stamp_changes_with_geometry_and_names() {
-        let mut p=place(1,10.);let a=stamp(std::slice::from_ref(&p));
-        p.name.push('x');let b=stamp(std::slice::from_ref(&p));assert_ne!(a,b);
-        p.polygon[0].0+=1.;assert_ne!(b,stamp(&[p]));
-    }
 }
