@@ -100,6 +100,9 @@ impl Editor {
             .map(|(x,y)| GeoLabel {
                 anchor_x:x as f32, anchor_y:y as f32, name:w.name.as_str().into(),
                 background:color(w.bg_color), foreground:color(w.text_color), selected:false,
+                arrow_angle:w.azimuth.map_or(-1.0, |a| {
+                    if self.declination.is_finite() { (a as f64 + self.declination).rem_euclid(360.0) as f32 } else { a as f32 }
+                }),
             }).into_iter().collect::<Vec<_>>();
         ui.set_draft_waypoint_labels(Rc::new(VecModel::from(rows)).into());
     }

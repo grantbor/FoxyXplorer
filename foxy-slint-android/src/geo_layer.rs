@@ -29,6 +29,7 @@ struct Label {
     name: SharedString,
     background: Color,
     foreground: Color,
+    azimuth: Option<u16>,
 }
 
 fn color([r, g, b]: [u8; 3]) -> Color {
@@ -205,6 +206,7 @@ impl GeoLayer {
                     name: w.name.as_str().into(),
                     background: color(w.bg_color),
                     foreground: color(w.text_color),
+                    azimuth: w.azimuth,
                 })
             })
             .collect();
@@ -412,6 +414,10 @@ impl GeoLayer {
         }
         self.previous = Some((v, c));
         if changed {
+            let (c_lat, c_lon) = c.lat_lon();
+            let (c_year, c_ordinal) = foxy_services::calendar::local_today();
+            let declination = declination::declination_deg(c_lat, c_lon, c_year, c_ordinal)
+                .ok().filter(|d| d.is_finite());
             let projection = c.projection(v);
             let mut keys = Vec::new();
             let labels = self.labels.iter().filter_map(|label| {
@@ -424,6 +430,9 @@ impl GeoLayer {
                     background: label.background,
                     foreground: label.foreground,
                     selected: self.selected_waypoints.contains(&label.anchor.id),
+                    arrow_angle: label.azimuth.map_or(-1.0, |a| {
+                        (a as f64 + declination.unwrap_or(0.0)).rem_euclid(360.0) as f32
+                    }),
                 })
             }).collect::<Vec<_>>();
             self.label_keys = keys;

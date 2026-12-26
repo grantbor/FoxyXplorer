@@ -129,6 +129,7 @@ slint::slint! {
 
     export struct GeoLabel {
         anchor-x: float, anchor-y: float, name: string, background: color, foreground: color, selected: bool,
+        arrow-angle: float,
     }
 
     component MapWaypointLabel inherits Rectangle {
@@ -162,6 +163,17 @@ slint::slint! {
                 text: root.waypoint.name; font-size: 13px; overflow: elide;
                 color: root.waypoint.foreground; horizontal-alignment: center; vertical-alignment: center;
             }
+        }
+        if root.waypoint.arrow-angle >= 0 : Image {
+            x: -32px; y: -32px; width: 64px; height: 64px;
+            source: @image-url("../foxy-slint/ui/icons/wpt-azimuth-halo.svg");
+            colorize: white;
+            transform-rotation: root.waypoint.arrow-angle * 1deg;
+        }
+        if root.waypoint.arrow-angle >= 0 : Image {
+            x: -32px; y: -32px; width: 64px; height: 64px;
+            source: @image-url("../foxy-slint/ui/icons/wpt-azimuth.svg");
+            transform-rotation: root.waypoint.arrow-angle * 1deg;
         }
     }
 
