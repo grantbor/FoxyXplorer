@@ -2306,7 +2306,13 @@ impl PreviewState {
             ui.set_object_action_status(if ui.get_english(){"Area edit cancelled"}else{"Редактирование области отменено"}.into());
         }
         // Labels follow the current camera even while line tiles are pending.
-        self.waypoint_labels.update(&self.waypoints, self.waypoint_edit.as_ref(), v, c);
+        // Arrow angle needs centre declination; the status bar shows a dash
+        // when it is unavailable, and the arrow then keeps the stored angle.
+        let (c_lat, c_lon) = c.lat_lon();
+        let (c_year, c_ordinal) = foxy_services::calendar::local_today();
+        let label_declination = declination::declination_deg(c_lat, c_lon, c_year, c_ordinal)
+            .ok().filter(|d| d.is_finite());
+        self.waypoint_labels.update(&self.waypoints, self.waypoint_edit.as_ref(), v, c, label_declination);
         self.selection_layer.update(v,c);
         let table_source=self.tracklist.marker_source(&self.tracks)
             .filter(|s|ui.get_map_tool()!=2 || self.selection.tracks.contains(&s.track.id));

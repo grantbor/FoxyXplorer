@@ -43,6 +43,7 @@ export struct DesktopWaypointLabel {
     background: color,
     foreground: color,
     selected: bool,
+    arrow-angle: float,
 }
 
 export struct DesktopMapMenuItem {
@@ -186,6 +187,23 @@ component MapPointLabel inherits Rectangle {
             text: root.point-label.name; color: root.point-label.foreground; font-size: 14px;
             horizontal-alignment: center; vertical-alignment: center;
         }
+    }
+    // Magnetic-azimuth arrow over the anchor point; angle < 0 means none.
+    // A thicker-stroke white copy underneath acts as a halo; it has the
+    // same size and pivot as the black arrow, so both rotate identically
+    // and stay legible on any basemap.
+    if root.point-label.arrow-angle >= 0 : Image {
+        x: (parent.width - self.width) / 2; y: 40px - self.height / 2;
+        width: 64px; height: 64px;
+        source: @image-url("icons/wpt-azimuth-halo.svg");
+        colorize: white;
+        transform-rotation: root.point-label.arrow-angle * 1deg;
+    }
+    if root.point-label.arrow-angle >= 0 : Image {
+        x: (parent.width - self.width) / 2; y: 40px - self.height / 2;
+        width: 64px; height: 64px;
+        source: @image-url("icons/wpt-azimuth.svg");
+        transform-rotation: root.point-label.arrow-angle * 1deg;
     }
 }
 

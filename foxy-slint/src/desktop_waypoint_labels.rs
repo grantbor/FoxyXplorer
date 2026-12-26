@@ -10,6 +10,7 @@ struct PreparedLabel {
     name: SharedString,
     background: Color,
     foreground: Color,
+    azimuth: Option<u16>,
 }
 
 fn color([r,g,b]: [u8;3]) -> Color { Color::from_rgb_u8(r,g,b) }
@@ -22,19 +23,22 @@ fn prepare(waypoints: &[Arc<Waypoint>], edit: Option<&WaypointEdit>) -> Vec<Prep
             _ => original,
         };
         Some(PreparedLabel { anchor: WaypointAnchor::new(w)?, name: w.name.as_str().into(),
-            background: color(w.bg_color), foreground: color(w.text_color) })
+            background: color(w.bg_color), foreground: color(w.text_color), azimuth: w.azimuth })
     }).collect()
 }
 
-fn rows(labels: &[PreparedLabel], v: Viewport, c: Camera) -> (Vec<u64>, Vec<DesktopWaypointLabel>) {
+fn rows(labels: &[PreparedLabel], v: Viewport, c: Camera, declination: Option<f64>) -> (Vec<u64>, Vec<DesktopWaypointLabel>) {
     let projection = c.projection(v);
     let mut keys = Vec::new();
     let mut rows = Vec::new();
     for label in labels {
         let Some((x,y)) = label.anchor.screen(projection,v) else { continue; };
         keys.push(label.anchor.id);
+        let arrow_angle = label.azimuth.map_or(-1.0, |a| {
+            (a as f64 + declination.unwrap_or(0.0)).rem_euclid(360.0) as f32 });
         rows.push(DesktopWaypointLabel { anchor_x: x as f32, anchor_y: y as f32,
-            name: label.name.clone(), background: label.background, foreground: label.foreground, selected: false });
+            name: label.name.clone(), background: label.background, foreground: label.foreground,
+            selected: false, arrow_angle });
     }
     (keys, rows)
 }
@@ -42,7 +46,7 @@ fn rows(labels: &[PreparedLabel], v: Viewport, c: Camera) -> (Vec<u64>, Vec<Desk
 #[derive(Default)]
 pub(crate) struct LabelLayer {
     prepared: Option<Vec<PreparedLabel>>,
-    previous: Option<(Viewport,Camera)>,
+    previous: Option<(Viewport,Camera,Option<f64>)>,
     keys: Vec<u64>,
     selected: HashSet<u64>,
     model: Rc<VecModel<DesktopWaypointLabel>>,
@@ -80,15 +84,15 @@ impl LabelLayer {
         self.model.set_vec(Vec::new());
     }
 
-    pub(crate) fn update(&mut self, waypoints: &[Arc<Waypoint>], edit: Option<&WaypointEdit>, v: Viewport, c: Camera) {
-        if self.previous == Some((v,c)) { return; }
+    pub(crate) fn update(&mut self, waypoints: &[Arc<Waypoint>], edit: Option<&WaypointEdit>, v: Viewport, c: Camera, declination: Option<f64>) {
+        if self.previous == Some((v,c,declination)) { return; }
         let prepared = self.prepared.get_or_insert_with(|| prepare(waypoints,edit));
-        let (keys, mut rows) = rows(prepared,v,c);
+        let (keys, mut rows) = rows(prepared,v,c,declination);
         for (id,row) in keys.iter().zip(&mut rows) { row.selected = self.selected.contains(id); }
         if self.keys == keys && self.model.row_count() == rows.len() {
             for (i,row) in rows.into_iter().enumerate() {
                 if self.model.row_data(i).is_none_or(|old| old.anchor_x != row.anchor_x || old.anchor_y != row.anchor_y
-                    || old.name != row.name || old.background != row.background || old.foreground != row.foreground || old.selected != row.selected) {
+                    || old.name != row.name || old.background != row.background || old.foreground != row.foreground || old.selected != row.selected || old.arrow_angle != row.arrow_angle) {
                     self.model.set_row_data(i,row);
                 }
             }
@@ -96,7 +100,7 @@ impl LabelLayer {
             self.model.set_vec(rows);
             self.keys = keys;
         }
-        self.previous = Some((v,c));
+        self.previous = Some((v,c,declination));
     }
 }
 
@@ -118,23 +122,23 @@ mod tests {
         let prepared = prepare(&points,None);
         let c = Camera::from_lat_lon(55.0,37.0,13.0).unwrap();
         let v = Viewport::new(800.0,600.0,1.0).unwrap();
-        let (keys, first) = rows(&prepared,v,c);
+        let (keys, first) = rows(&prepared,v,c,None);
         assert_eq!(keys,vec![8,10]);
         assert_eq!(first[0].name.as_str(),"Точка");
         assert_eq!((first[0].anchor_x,first[0].anchor_y),(400.0,300.0));
         let v2 = Viewport::new(800.0,600.0,2.0).unwrap();
-        let (_, retina) = rows(&prepared,v2,c);
+        let (_, retina) = rows(&prepared,v2,c,None);
         assert_eq!((retina[0].anchor_x,retina[0].anchor_y),(400.0,300.0));
         let mut next = c;
         next.pan_by(20.0,-10.0);
-        let (_, moved) = rows(&prepared,v,next);
+        let (_, moved) = rows(&prepared,v,next,None);
         assert_eq!((moved[0].anchor_x,moved[0].anchor_y),(420.0,290.0));
         let mut zoom = c;
         zoom.zoom += 1.0;
-        let (_, zoomed) = rows(&prepared,v,zoom);
+        let (_, zoomed) = rows(&prepared,v,zoom,None);
         assert_eq!((zoomed[0].anchor_x,zoomed[0].anchor_y),(400.0,300.0));
         next.pan_by(10000.0,0.0);
-        assert!(rows(&prepared,v,next).1.is_empty());
+        assert!(rows(&prepared,v,next,None).1.is_empty());
     }
 
     #[test]
@@ -143,18 +147,18 @@ mod tests {
         let mut layer = LabelLayer::default();
         let v = Viewport::new(800.0,600.0,1.0).unwrap();
         let mut c = Camera::from_lat_lon(55.0,37.0,13.0).unwrap();
-        layer.update(&points,None,v,c);
+        layer.update(&points,None,v,c,None);
         layer.set_selected(&HashSet::from([8,9]));
         assert_eq!(layer.model.row_count(),1);
         assert!(layer.model.row_data(0).unwrap().selected);
         c.pan_by(20.0,0.0);
-        layer.update(&points,None,v,c);
+        layer.update(&points,None,v,c,None);
         assert!(layer.model.row_data(0).unwrap().selected);
         layer.set_selected(&HashSet::new());
         assert!(!layer.model.row_data(0).unwrap().selected);
         layer.set_selected(&HashSet::from([8]));
         layer.clear();
-        layer.update(&points,None,v,c);
+        layer.update(&points,None,v,c,None);
         assert!(!layer.model.row_data(0).unwrap().selected);
     }
 
@@ -164,19 +168,19 @@ mod tests {
         let mut layer = LabelLayer::default();
         let v = Viewport::new(800.0,600.0,1.0).unwrap();
         let c = Camera::from_lat_lon(55.0,37.0,13.0).unwrap();
-        layer.update(&[],Some(&edit),v,c);
+        layer.update(&[],Some(&edit),v,c,None);
         assert_eq!(layer.model.row_count(),1);
         assert_eq!(layer.model.row_data(0).unwrap().name.as_str(),"draft");
         assert!(edit.edit(0,"renamed"));
         layer.invalidate();
-        layer.update(&[],Some(&edit),v,c);
+        layer.update(&[],Some(&edit),v,c,None);
         assert_eq!(layer.model.row_data(0).unwrap().name.as_str(),"renamed");
         layer.invalidate();
-        layer.update(&[],None,v,c);
+        layer.update(&[],None,v,c,None);
         assert_eq!(layer.model.row_count(),0);
         let committed = edit.into_new().unwrap();
         layer.invalidate();
-        layer.update(&[committed],None,v,c);
+        layer.update(&[committed],None,v,c,None);
         assert_eq!(layer.model.row_count(),1);
     }
 
@@ -187,26 +191,43 @@ mod tests {
         let mut layer = LabelLayer::default();
         let v = Viewport::new(800.0,600.0,1.0).unwrap();
         let c = Camera::from_lat_lon(55.0,37.0,13.0).unwrap();
-        layer.update(&points,None,v,c);
+        layer.update(&points,None,v,c,None);
         assert_eq!(layer.model.row_data(0).unwrap().name.as_str(),"original");
         assert!(edit.edit(0,"new"));
         assert!(edit.edit(6,"#123456"));
         assert!(edit.edit(7,"#FFFFFF"));
         assert!(edit.visual_change());
         layer.invalidate();
-        layer.update(&points,Some(&edit),v,c);
+        layer.update(&points,Some(&edit),v,c,None);
         let row = layer.model.row_data(0).unwrap();
         assert_eq!(row.name.as_str(),"new");
         assert_eq!(row.background,color([18,52,86]));
         assert_eq!(row.foreground,color([255,255,255]));
         assert_eq!(points[0].name,"original");
         layer.invalidate();
-        layer.update(&points,None,v,c);
+        layer.update(&points,None,v,c,None);
         assert_eq!(layer.model.row_data(0).unwrap().name.as_str(),"original");
         layer.clear();
         assert_eq!(layer.model.row_count(),0);
         // Same camera after session replacement must not retain old labels.
-        layer.update(&[point(8,"replacement",true)],None,v,c);
+        layer.update(&[point(8,"replacement",true)],None,v,c,None);
         assert_eq!(layer.model.row_data(0).unwrap().name.as_str(),"replacement");
+    }
+
+    #[test]
+    fn arrow_angle_is_magnetic_azimuth_plus_declination() {
+        let mut w = (*point(8,"az",true)).clone();
+        w.azimuth = Some(90);
+        let points = vec![Arc::new(w)];
+        let prepared = prepare(&points,None);
+        let c = Camera::from_lat_lon(55.0,37.0,13.0).unwrap();
+        let v = Viewport::new(800.0,600.0,1.0).unwrap();
+        let (_, with_dec) = rows(&prepared,v,c,Some(10.0));
+        assert_eq!(with_dec[0].arrow_angle,100.0);
+        let (_, no_dec) = rows(&prepared,v,c,None);
+        assert_eq!(no_dec[0].arrow_angle,90.0);
+        let plain = vec![point(9,"noaz",true)];
+        let (_, none) = rows(&prepare(&plain,None),v,c,None);
+        assert_eq!(none[0].arrow_angle,-1.0);
     }
 }

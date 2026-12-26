@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" data-vc-generated-classes="cls:1" viewBox="0 0 64 64">
+  <defs>
+    <style>
+      .cls-1{fill:none;stroke:#000000;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+    </style>
+  </defs>
+  <title>wpt-azimuth</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <g id="Arrow">
+      <g>
+        <polyline points="25,25.966 32,18.966 39,25.966" class="cls-1"/>
+        <line x1="32" y1="31.98" x2="32" y2="18.966" class="cls-1"/>
+      </g>
+    </g>
+  </g>
+</svg>
