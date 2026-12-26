@@ -283,6 +283,66 @@ component CommandButton inherits Rectangle {
     Tooltip { text: @markdown("\{root.hint}"); }
 }
 
+// Combined toolbar command: a labeled main action plus an embedded
+// download sub-button drawn on top of the main surface at the right edge.
+component LabeledCommandButton inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in property <image> glyph;
+    in property <string> sub-hint;
+    in property <image> sub-glyph;
+    in property <bool> enabled: true;
+    in property <bool> sub-enabled: true;
+    callback clicked();
+    callback sub-clicked();
+    height: 32px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Palette.border;
+    Button {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        enabled: root.enabled;
+        accessible-label: root.hint;
+        clicked => { root.clicked(); }
+        Tooltip { text: @markdown("\{root.hint}"); }
+    }
+    Image {
+        width: 19px; height: self.width;
+        x: 8px; y: (parent.height - self.height) / 2;
+        source: root.glyph;
+        colorize: Palette.foreground;
+        opacity: root.enabled ? 1 : 0.38;
+        accessible-role: none;
+    }
+    Text {
+        x: 32px; width: parent.width - 66px; height: parent.height;
+        text: root.label; font-size: 13px;
+        color: root.enabled ? Palette.foreground : (Palette.color-scheme == ColorScheme.dark ? #8a8a8a : #737373);
+        vertical-alignment: center; overflow: elide;
+        accessible-role: none;
+    }
+    Rectangle {
+        x: parent.width - 30px; y: (parent.height - 26px) / 2;
+        width: 26px; height: 26px;
+        border-radius: 4px; border-width: 1px; border-color: Palette.border;
+        Button {
+            width: parent.width; height: parent.height;
+            enabled: root.sub-enabled;
+            accessible-label: root.sub-hint;
+            clicked => { root.sub-clicked(); }
+            Tooltip { text: @markdown("\{root.sub-hint}"); }
+        }
+        Image {
+            width: 15px; height: self.width;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            source: root.sub-glyph;
+            colorize: Palette.foreground;
+            opacity: root.sub-enabled ? 1 : 0.38;
+            accessible-role: none;
+        }
+    }
+}
+
 // Shared geometry for the map overlay and the sidebar popups.
 global ContextMenuStyle {
     out property <length> menu-width: 310px;
@@ -1450,7 +1510,6 @@ export component DesktopWindow inherits Window {
     in property <bool> kit-download-ftp-can-import;
     in property <string> kit-download-ftp-log;
     callback kit-download-ftp-fetch(bool);
-    callback kit-download-ftp-open();
     callback kit-download-ftp-import();
     callback kit-download-ftp-settings();
     callback kit-download-ftp-save();
@@ -1807,7 +1866,8 @@ export component DesktopWindow inherits Window {
     callback open-session();
     callback save-session();
     callback clear-session();
-    callback import-files(bool);
+    callback import-files();
+    callback import-ftp-open();
     callback import-resolve(int);
     callback open-kit();
     callback fit-local-map();
@@ -2115,7 +2175,7 @@ export component DesktopWindow inherits Window {
                 // Text editors keep their native keys because only the map/
                 // list FocusScope owns these shortcuts.
                 if (event.text == "g" || event.text == "G" || event.text == "п" || event.text == "П") {
-                    if (!event.repeat) { root.cancel-map-gesture(); root.space-pan = false; root.import-files(false); }
+                    if (!event.repeat) { root.cancel-map-gesture(); root.space-pan = false; root.import-files(); }
                     return accept;
                 }
                 if (event.text == "o" || event.text == "O" || event.text == "щ" || event.text == "Щ") {
@@ -2185,10 +2245,11 @@ export component DesktopWindow inherits Window {
             property <length> group-gap: 8px;
             property <length> search-min: 220px;
             property <length> item-spacing: 3px;
-            // 25 commands, six group gaps, two search margins and the
-            // search bar make 34 items. Only the right margin stretches.
-            property <length> strip-min: 25 * 32px + 6 * self.group-gap
-                + 10px + self.search-min + 8px + 33 * self.item-spacing;
+            // 23 icon commands, two labeled buttons, six group gaps, two
+            // search margins and the search bar. Only the right margin
+            // stretches.
+            property <length> strip-min: 23 * 32px + 122px + 130px
+                + 6 * self.group-gap + 10px + self.search-min + 8px + 33 * self.item-spacing;
             content-width: max(self.width, self.strip-min);
             content-height: 34px;
             top-commands := HorizontalLayout {
@@ -2196,23 +2257,29 @@ export component DesktopWindow inherits Window {
                 width: topbar.content-width;
                 height: 34px;
                 spacing: topbar.item-spacing;
-                CommandButton {
-                    glyph: @image-url("icons/cloud-download.svg");
-                    hint: root.kit-download-simulated ? (root.english ? "Simulate kit download" : "Имитация загрузки комплекта") : (root.english ? "Download map kit" : "Скачать комплект карт");
-                    enabled: root.track-structure-allowed && !root.prop-saving;
-                    clicked => { root.kit-download-open(); }
-                }
-                CommandButton {
-                    glyph: @image-url("icons/map.svg");
+                LabeledCommandButton {
+                    width: 122px;
+                    label: root.english ? "Maps" : "Карты";
                     hint: root.english ? "Open map kit" : "Открыть комплект карт";
+                    glyph: @image-url("icons/map.svg");
+                    sub-hint: root.english ? "Download map kit" : "Скачать комплект карт";
+                    sub-glyph: @image-url("icons/cloud-download.svg");
                     enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active;
+                    sub-enabled: root.track-structure-allowed && !root.prop-saving;
                     clicked => { root.open-kit(); }
+                    sub-clicked => { root.kit-download-open(); }
                 }
-                CommandButton {
-                    glyph: @image-url("icons/file-input.svg");
+                LabeledCommandButton {
+                    width: 130px;
+                    label: root.english ? "Data" : "Данные";
                     hint: root.english ? "Import geodata (Ctrl+G)" : "Импорт геоданных (Ctrl+G)";
+                    glyph: @image-url("icons/audio-waveform.svg");
+                    sub-hint: root.english ? "Geodata from FTP" : "Геоданные с FTP";
+                    sub-glyph: @image-url("icons/cloud-download.svg");
                     enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active;
-                    clicked => { root.import-files(false); }
+                    sub-enabled: !root.foxydrop-dialog-open && root.kit-download-stage == 0 && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active;
+                    clicked => { root.import-files(); }
+                    sub-clicked => { root.import-ftp-open(); }
                 }
                 Rectangle { width: topbar.group-gap; }
                 CommandButton {
@@ -3739,7 +3806,7 @@ export component DesktopWindow inherits Window {
         }
         Rectangle {
             width: min(660px, parent.width - 32px);
-            height: min(root.kit-download-stage == 10 || root.kit-download-stage == 11 ? 475px : root.kit-download-stage == 6 ? 455px : root.kit-download-stage == 1 ? 425px : root.kit-download-stage == 9 ? 365px : root.kit-download-stage == 12 ? 180px : 300px, parent.height - 32px);
+            height: min(root.kit-download-stage == 10 || root.kit-download-stage == 11 ? 475px : root.kit-download-stage == 6 ? 455px : root.kit-download-stage == 1 ? 425px : root.kit-download-stage == 9 ? 365px : 300px, parent.height - 32px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             background: Palette.background;
@@ -3748,16 +3815,10 @@ export component DesktopWindow inherits Window {
             VerticalLayout {
                 padding: 12px; spacing: 8px;
                 Text {
-                    text: root.kit-download-stage == 12 ? (root.english ? "Import geodata" : "Загрузка геоданных")
-                        : root.kit-download-stage >= 8 && root.kit-download-stage <= 11 ? (root.english ? "Geodata from FTP" : "Геоданные с FTP")
+                    text: root.kit-download-stage >= 8 && root.kit-download-stage <= 11 ? (root.english ? "Geodata from FTP" : "Геоданные с FTP")
                         : root.kit-download-simulated ? (root.english ? "Simulated download (no HTTPS)" : "Имитация загрузки (без HTTPS)") : (root.english ? "Download map kit" : "Загрузка комплекта карт");
                     color: Palette.foreground; font-weight: 600;
                 }
-                if root.kit-download-stage == 12 : Text {
-                    text: root.kit-download-message; color: Palette.foreground;
-                    overflow: elide;
-                }
-                if root.kit-download-stage == 12 : Rectangle { vertical-stretch: 1; }
                 if root.kit-download-stage == 1 && root.kit-download-simulated : Text {
                     text: (root.english ? "Existing local kit: " : "Локальный комплект: ") + root.kit-download-input;
                     color: Palette.foreground; wrap: word-wrap;
@@ -3881,14 +3942,6 @@ export component DesktopWindow inherits Window {
                     if root.kit-download-stage == 5 && root.kit-download-can-open : Button {
                         text: root.english ? "Open kit" : "Открыть комплект";
                         clicked => { root.kit-download-install(); }
-                    }
-                    if root.kit-download-stage == 12 : Button {
-                        text: root.english ? "Local files" : "Локальные файлы";
-                        clicked => { root.import-files(true); }
-                    }
-                    if root.kit-download-stage == 12 : Button {
-                        text: root.english ? "From FTP server" : "С FTP-сервера";
-                        clicked => { root.kit-download-ftp-open(); }
                     }
                     if root.kit-download-stage == 9 && root.kit-download-ftp-can-fetch : Button {
                         text: root.english ? "Only missing" : "Только отсутствующие";

@@ -3434,10 +3434,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let current_kit = export_kit.clone();
         let grids = grids.clone();
         let weak = ui.as_weak();
-        ui.on_kit_download_ftp_open(move || {
-            let Some(ui) = weak.upgrade() else { return; };
+        ui.on_import_ftp_open(move || {
+            let Some(ui) = weak.upgrade() else { return };
             if NativeDialogGuard::active() || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
-            download.borrow_mut().choose_ftp_import(&ui, current_kit.borrow().as_deref(), grids.borrow().kit_grid().cloned());
+            if ui.get_kit_download_stage() != 0 { return; }
+            let kit_ref = current_kit.borrow();
+            let Some(kit) = kit_ref.as_deref() else {
+                ui.set_object_action_status(if ui.get_english() {
+                    "FTP geodata requires an open map kit"
+                } else {
+                    "FTP-геоданные требуют открытого комплекта карт"
+                }.into());
+                return;
+            };
+            download.borrow_mut().start_ftp_import(&ui, kit, grids.borrow().kit_grid().cloned());
         });
     }
     {
@@ -5027,19 +5037,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let export_kit = export_kit.clone();
         let weak = ui.as_weak();
         let state = preview_state.clone();
-        let download = kit_download.clone();
-        ui.on_import_files(move |local_source| {
+        ui.on_import_files(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if NativeDialogGuard::active() || ui.get_foxydrop_dialog_open() || ui.get_import_stage() != 0 || ui.get_export_stage() != 0 || ui.get_prop_active() { return; }
-            if local_source {
-                if !download.borrow_mut().choose_local_import(&ui, export_kit.borrow().as_deref()) { return; }
-            } else {
-                if ui.get_kit_download_stage() != 0 { return; }
-                if let Some(kit) = export_kit.borrow().as_deref() {
-                    download.borrow_mut().open_import_source(&ui, kit);
-                    return;
-                }
-            }
+            if NativeDialogGuard::active() || ui.get_foxydrop_dialog_open() || ui.get_import_stage() != 0
+                || ui.get_export_stage() != 0 || ui.get_prop_active() || ui.get_kit_download_stage() != 0 { return; }
             let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
             let parent = ui.window().window_handle();
             let mut dialog = rfd::FileDialog::new().set_parent(&parent)

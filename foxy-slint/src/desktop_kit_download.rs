@@ -196,7 +196,6 @@ impl FtpImport {
 enum Stage {
     #[default]
     Closed,
-    ImportSource(PathBuf),
     Input,
     Checking(Job, Scope),
     Ready(Plan, Scope),
@@ -463,31 +462,10 @@ impl DownloadDisplay {
         }
     }
 
-    // Source choice for the ordinary geodata button. No network request
-    // occurs until FTP is explicitly selected.
-    pub(crate) fn open_import_source(&mut self, ui: &DesktopWindow, kit: &Path) {
+    /// Toolbar entry for FTP geodata: the open kit names the FTP folder.
+    pub(crate) fn start_ftp_import(&mut self, ui: &DesktopWindow, kit: &Path, grid: Option<grid::Grid>) {
         if !matches!(self.stage, Stage::Closed) { return; }
-        self.stage = Stage::ImportSource(kit.to_owned());
-        clear_ftp_actions(ui);
-        ui.set_kit_download_message(kit.display().to_string().into());
-        ui.set_kit_download_stage(12);
-    }
-
-    pub(crate) fn choose_local_import(&mut self, ui: &DesktopWindow, current: Option<&Path>) -> bool {
-        let Stage::ImportSource(kit) = &self.stage else { return false; };
-        let same_kit = current == Some(kit.as_path());
-        self.close(ui);
-        same_kit
-    }
-
-    pub(crate) fn choose_ftp_import(&mut self, ui: &DesktopWindow, current: Option<&Path>, grid: Option<grid::Grid>) {
-        let Stage::ImportSource(kit) = &self.stage else { return; };
-        if current != Some(kit.as_path()) {
-            self.ftp_result(ui, tr(ui.get_english(), "The active kit changed. Check FTP again.", "Текущий комплект изменился. Проверьте FTP заново.").into());
-            return;
-        }
-        let kit = kit.clone();
-        self.begin_ftp_check(ui, &kit, grid);
+        self.begin_ftp_check(ui, kit, grid);
     }
 
     /// FTP is an independent, opt-in read-only preflight, only after complete
