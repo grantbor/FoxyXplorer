@@ -2200,6 +2200,14 @@ export component DesktopWindow inherits Window {
                     if (!event.repeat) { root.cancel-map-gesture(); root.space-pan = false; root.open-session(); }
                     return accept;
                 }
+                if (event.text == "k" || event.text == "K" || event.text == "л" || event.text == "Л") {
+                    // Same gate as the Maps button enabled state.
+                    if (!event.repeat && !root.foxydrop-dialog-open && root.kit-download-stage == 0
+                        && root.import-stage == 0 && root.export-stage == 0 && !root.prop-active) {
+                        root.cancel-map-gesture(); root.space-pan = false; root.open-kit();
+                    }
+                    return accept;
+                }
                 if (event.text == "s" || event.text == "S" || event.text == "ы" || event.text == "Ы") {
                     if (!event.repeat) { root.cancel-map-gesture(); root.space-pan = false; root.save-session(); }
                     return accept;
@@ -2278,7 +2286,7 @@ export component DesktopWindow inherits Window {
                 LabeledCommandButton {
                     width: 122px;
                     label: root.english ? "Maps" : "Карты";
-                    hint: root.english ? "Open map kit" : "Открыть комплект карт";
+                    hint: root.english ? "Open map kit (Ctrl+K)" : "Открыть комплект карт (Ctrl+K)";
                     glyph: @image-url("icons/map.svg");
                     sub-hint: root.english ? "Download map kit" : "Скачать комплект карт";
                     sub-glyph: @image-url("icons/cloud-download.svg");
