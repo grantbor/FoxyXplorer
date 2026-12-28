@@ -1924,14 +1924,17 @@ export component DesktopWindow inherits Window {
     in property <string> measure-to;
     in property <string> measure-distance;
     in property <string> measure-bearing;
+    in property <string> measure-bearing-true;
     callback measure-waypoints();
     callback close-waypoint-measure();
     in property <string> projection-name;
     in property <string> projection-declination;
     in-out property <string> projection-azimuth;
     in-out property <string> projection-distance;
+    in-out property <string> projection-true-azimuth;
     in property <string> projection-error;
     callback edit-waypoint-projection(string, string);
+    callback edit-waypoint-projection-true(string);
     callback finish-waypoint-projection(bool, string, string);
     callback open-waypoint-properties(int);
     callback present-waypoint-properties();
@@ -4063,7 +4066,7 @@ export component DesktopWindow inherits Window {
         }
         Rectangle {
             width: min(500px, parent.width - 24px);
-            height: min(280px, parent.height - 24px);
+            height: min(312px, parent.height - 24px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             background: Palette.background;
@@ -4092,6 +4095,11 @@ export component DesktopWindow inherits Window {
                     Text { text: root.english ? "Mag. azimuth:" : "Магн. азимут:"; color: Palette.foreground; min-width: 128px; vertical-alignment: center; }
                     Text { text: root.measure-bearing; color: #ff8c00; font-size: 20px; horizontal-stretch: 1; }
                 }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: root.english ? "True azimuth:" : "Ист. азимут:"; color: Palette.foreground; min-width: 128px; vertical-alignment: center; }
+                    Text { text: root.measure-bearing-true; color: #43a047; font-size: 20px; horizontal-stretch: 1; }
+                }
                 Rectangle { vertical-stretch: 1; }
                 HorizontalLayout {
                     Rectangle { horizontal-stretch: 1; }
@@ -4110,7 +4118,7 @@ export component DesktopWindow inherits Window {
         }
         Rectangle {
             width: min(440px, parent.width - 24px);
-            height: min(300px, parent.height - 24px);
+            height: min(356px, parent.height - 24px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             background: Palette.background;
@@ -4128,6 +4136,11 @@ export component DesktopWindow inherits Window {
                 DesktopLineEdit {
                     text <=> root.projection-azimuth;
                     edited(value) => { root.edit-waypoint-projection(value, root.projection-distance); }
+                }
+                Text { text: root.english ? "True bearing (°): 0 ≤ A < 360" : "Истинный азимут (°): 0 ≤ A < 360"; color: Palette.foreground; }
+                DesktopLineEdit {
+                    text <=> root.projection-true-azimuth;
+                    edited(value) => { root.edit-waypoint-projection-true(value); }
                 }
                 Text { text: root.english ? "Distance (m)" : "Расстояние (м)"; color: Palette.foreground; }
                 DesktopLineEdit {

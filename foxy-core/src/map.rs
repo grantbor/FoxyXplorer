@@ -37,6 +37,22 @@ pub fn true_bearing(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     y.atan2(x).to_degrees()
 }
 
+/// Normalize any azimuth to [0, 360). true_bearing returns atan2 in
+/// (-180, 180]; every displayed or compared azimuth must pass through here.
+pub fn normalize_bearing(degrees: f64) -> f64 {
+    degrees.rem_euclid(360.0)
+}
+
+/// Magnetic azimuth from a true azimuth; declination is east-positive.
+pub fn magnetic_from_true(true_degrees: f64, declination_deg: f64) -> f64 {
+    (true_degrees - declination_deg).rem_euclid(360.0)
+}
+
+/// True azimuth from a magnetic azimuth; declination is east-positive.
+pub fn true_from_magnetic(magnetic_degrees: f64, declination_deg: f64) -> f64 {
+    (magnetic_degrees + declination_deg).rem_euclid(360.0)
+}
+
 pub fn dist_to_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     let dx = b.0 - a.0;
     let dy = b.1 - a.1;
@@ -329,5 +345,15 @@ mod tests {
         assert_eq!(dist_to_segment((3.0, 4.0), (0.0, 0.0), (0.0, 0.0)), 5.0);
         assert_eq!(dist_to_segment((5.0, 4.0), (0.0, 0.0), (2.0, 0.0)), 5.0);
         close(true_bearing(0.0, 0.0, 0.0, 10.0), 90.0, 1e-12);
+    }
+
+    #[test]
+    fn bearing_conversion_helpers_normalize_and_agree() {
+        close(normalize_bearing(-137.0), 223.0, 1e-12);
+        close(normalize_bearing(360.0), 0.0, 1e-12);
+        close(true_from_magnetic(208.0, 15.0), 223.0, 1e-12);
+        close(magnetic_from_true(223.0, 15.0), 208.0, 1e-12);
+        close(magnetic_from_true(-10.0, -25.0), 15.0, 1e-12);
+        close(true_from_magnetic(350.0, 20.0), 10.0, 1e-12);
     }
 }

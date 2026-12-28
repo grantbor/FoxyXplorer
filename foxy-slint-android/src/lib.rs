@@ -819,12 +819,19 @@ slint::slint! {
         in property <string> point-dialog-name;
         in property <string> point-dialog-declination;
         in-out property <string> point-dialog-azimuth;
+        in-out property <string> point-dialog-true-azimuth;
+        // The Android soft keyboard does not emit LineEdit.edited, so the
+        // two-way recalculation listens to property changes instead; the
+        // Rust handlers skip writes that would not change the value.
+        changed point-dialog-azimuth => { self.edit-projection-mag(self.point-dialog-azimuth); }
+        changed point-dialog-true-azimuth => { self.edit-projection-true(self.point-dialog-true-azimuth); }
         in-out property <string> point-dialog-distance;
         in property <string> point-dialog-error;
         in property <string> point-measure-from;
         in property <string> point-measure-to;
         in property <string> point-measure-distance;
         in property <string> point-measure-bearing;
+        in property <string> point-measure-true-bearing;
         changed point-dialog => { self.object-menu = 0; self.close-map-picker(); }
         in-out property <bool> prop-open;
         in property <MobilePropertyState> prop-data;
@@ -1129,6 +1136,8 @@ slint::slint! {
         callback open-projection();
         callback measure-points();
         callback finish-point-dialog(bool,string,string);
+        callback edit-projection-mag(string);
+        callback edit-projection-true(string);
         callback edit-property(int,string);
         callback finish-properties(bool);
         callback save-properties(string);
@@ -3126,20 +3135,17 @@ slint::slint! {
                                     Text { text: root.point-dialog-name; color: MobileTheme.ink; wrap: word-wrap; font-size: 15px; }
                                     Text { text: "Магнитное склонение в центре карты: " + root.point-dialog-declination;
                                         color: MobileTheme.label; wrap: word-wrap; font-size: 14px; }
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        VerticalLayout {
-                                            spacing: 3px; horizontal-stretch: 1;
-                                            Text { text: "Магнитный азимут (°)"; color: MobileTheme.label; wrap: word-wrap; font-size: 14px; }
-                                            LineEdit { text <=> root.point-dialog-azimuth; min-height: 40px; min-width: 0px;
-                                                accessible-label: "Магнитный азимут"; }
-                                        }
-                                        VerticalLayout {
-                                            spacing: 3px; horizontal-stretch: 1;
-                                            Text { text: "Расстояние (м)"; color: MobileTheme.label; wrap: word-wrap; font-size: 14px; }
-                                            LineEdit { text <=> root.point-dialog-distance; min-height: 40px; min-width: 0px;
-                                                accessible-label: "Расстояние (м)"; }
-                                        }
+                                    VerticalLayout {
+                                        spacing: 7px;
+                                        Text { text: "Магнитный азимут (°)"; color: MobileTheme.label; wrap: word-wrap; font-size: 14px; }
+                                        LineEdit { text <=> root.point-dialog-azimuth; min-height: 40px; min-width: 0px;
+                                            accessible-label: "Магнитный азимут"; }
+                                        Text { text: "Истинный азимут (°)"; color: MobileTheme.label; wrap: word-wrap; font-size: 14px; }
+                                        LineEdit { text <=> root.point-dialog-true-azimuth; min-height: 40px; min-width: 0px;
+                                            accessible-label: "Истинный азимут"; }
+                                        Text { text: "Расстояние (м)"; color: MobileTheme.label; wrap: word-wrap; font-size: 14px; }
+                                        LineEdit { text <=> root.point-dialog-distance; min-height: 40px; min-width: 0px;
+                                            accessible-label: "Расстояние (м)"; }
                                     }
                                     if root.point-dialog-error != "" : Text { text: root.point-dialog-error; color: MobileTheme.error; wrap: word-wrap; }
                                     HorizontalLayout {
@@ -3161,6 +3167,10 @@ slint::slint! {
                                     HorizontalLayout {
                                         Text { text: "Магн. азимут:"; color: MobileTheme.label; font-size: 15px; vertical-alignment: center; }
                                         Text { text: root.point-measure-bearing; font-size: 20px; color: MobileTheme.bearing; horizontal-alignment: right; }
+                                    }
+                                    HorizontalLayout {
+                                        Text { text: "Ист. азимут:"; color: MobileTheme.label; font-size: 15px; vertical-alignment: center; }
+                                        Text { text: root.point-measure-true-bearing; font-size: 20px; color: MobileTheme.success; horizontal-alignment: right; }
                                     }
                                     Button { text: "Закрыть"; min-height: 42px; clicked => { root.finish-point-dialog(false,"",""); } }
                                 }
@@ -3696,6 +3706,12 @@ fn android_main(app: slint::android::AndroidApp) {
     ui.on_finish_point_dialog(move |apply, azimuth, distance| a.borrow_mut().push_back(
         Action::FinishPointDialog(apply, azimuth.to_string(), distance.to_string())));
     let a = action.clone();
+    ui.on_edit_projection_mag(move |value| a.borrow_mut().push_back(
+        Action::EditProjectionMag(value.to_string())));
+    let a = action.clone();
+    ui.on_edit_projection_true(move |value| a.borrow_mut().push_back(
+        Action::EditProjectionTrue(value.to_string())));
+    let a = action.clone();
     ui.on_edit_property(move |field, value| a.borrow_mut().push_back(Action::EditProperty(field, value.to_string())));
     let a = action.clone();
     ui.on_finish_properties(move |apply| a.borrow_mut().push_back(Action::FinishProperties(apply)));
@@ -3745,6 +3761,7 @@ fn android_main(app: slint::android::AndroidApp) {
             mobile.action(&ui, &activity, action);
         }
         mobile.tick(&ui, &activity, v);
+        mobile.sync_projection_dialog(&ui);
         map_scale.update(&ui, v, camera.get(), false);
         let notice = ui.get_operation_status();
         let mut clock = notice_clock.borrow_mut();

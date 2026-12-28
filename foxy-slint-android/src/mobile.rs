@@ -164,6 +164,8 @@ pub enum Action {
     OpenProjection,
     MeasurePoints,
     FinishPointDialog(bool, String, String),
+    EditProjectionMag(String),
+    EditProjectionTrue(String),
     EditProperty(i32,String),
     FinishProperties(bool),
     SaveProperties(String),
@@ -393,6 +395,8 @@ pub struct Mobile {
     map_picker: Picker,
     editor: Option<crate::mobile_properties::Editor>,
     projection: Option<(u64, f64)>,
+    // Last field values seen by the projection-dialog sync poll.
+    proj_sync: (String, String),
     review: Option<Rc<Review>>,
     review_located: Option<(f64, f64)>,
     img: Viewer,
@@ -515,6 +519,7 @@ impl Mobile {
             map_picker: Picker::default(),
             editor: None,
             projection: None,
+            proj_sync: (String::new(), String::new()),
             review: None,
             review_located: None,
             img: Viewer::default(),
@@ -1731,6 +1736,43 @@ impl Mobile {
         }
     }
 
+    /// Poll the projection dialog fields from the mobile loop: the Android
+    /// backend emits neither LineEdit.edited nor usable property callbacks,
+    /// so the two-way recalculation compares the fields against the last
+    /// values seen here. The cache includes our own writes, so user input is
+    /// never overwritten and no recalculation ping-pong occurs.
+    pub fn sync_projection_dialog(&mut self, ui: &AndroidWindow) {
+        if ui.get_point_dialog() != 1 {
+            self.proj_sync = (String::new(), String::new());
+            return;
+        }
+        let Some((_, declination)) = self.projection else { return; };
+        let mag = ui.get_point_dialog_azimuth().to_string();
+        let true_az = ui.get_point_dialog_true_azimuth().to_string();
+        let parse = |s: &str| s.trim().replace(',', ".").parse::<f64>().ok().filter(|n| n.is_finite());
+        if mag != self.proj_sync.0 {
+            if let Some(v) = parse(&mag) {
+                let t = format!("{:.0}", foxy_core::map::true_from_magnetic(v, declination));
+                if ui.get_point_dialog_true_azimuth().as_str() != t {
+                    ui.set_point_dialog_true_azimuth(t.clone().into());
+                }
+                self.proj_sync = (mag, t);
+                return;
+            }
+        }
+        if true_az != self.proj_sync.1 {
+            if let Some(v) = parse(&true_az) {
+                let m = format!("{:.0}", foxy_core::map::magnetic_from_true(v, declination));
+                if ui.get_point_dialog_azimuth().as_str() != m {
+                    ui.set_point_dialog_azimuth(m.clone().into());
+                }
+                self.proj_sync = (m, true_az);
+                return;
+            }
+        }
+        self.proj_sync = (mag, true_az);
+    }
+
     fn current_declination(&self) -> Option<f64> {
         let (lat, lon) = self.camera.get().lat_lon();
         let (year, ordinal) = foxy_services::calendar::local_today();
@@ -2612,6 +2654,7 @@ impl Mobile {
                 ui.set_point_dialog_name(w.name.as_str().into());
                 ui.set_point_dialog_declination(format!("{declination:+.2}°").into());
                 ui.set_point_dialog_azimuth("0".into());
+                ui.set_point_dialog_true_azimuth(format!("{:.0}", foxy_core::map::normalize_bearing(declination)).into());
                 ui.set_point_dialog_distance("100".into());
                 ui.set_point_dialog_error("".into());
                 self.projection = Some((id, declination));
@@ -2627,7 +2670,8 @@ impl Mobile {
                 let distance = foxy_core::domain::haversine_m(from.lat, from.lon, to.lat, to.lon);
                 if !distance.is_finite() { return; }
                 let bearing = self.current_declination().filter(|_| distance > 0.0)
-                    .map(|d| (foxy_core::map::true_bearing(from.lat, from.lon, to.lat, to.lon) - d).rem_euclid(360.0))
+                    .map(|d| foxy_core::map::magnetic_from_true(
+                        foxy_core::map::true_bearing(from.lat, from.lon, to.lat, to.lon), d))
                     .filter(|a| a.is_finite());
                 let endpoint = |w: &foxy_core::domain::Waypoint| format!("{} ({:.6}, {:.6})", w.name, w.lat, w.lon);
                 ui.set_point_measure_from(endpoint(from).into());
@@ -2635,6 +2679,11 @@ impl Mobile {
                 ui.set_point_measure_distance(if distance >= 1000.0 { format!("{:.2} км", distance / 1000.0) }
                     else { format!("{distance:.0} м") }.into());
                 ui.set_point_measure_bearing(bearing.map_or_else(|| "—".into(), |a| format!("{:.0}°", a.round().rem_euclid(360.0))).into());
+                let true_bearing = (distance > 0.0)
+                    .then(|| foxy_core::map::true_bearing(from.lat, from.lon, to.lat, to.lon))
+                    .map(foxy_core::map::normalize_bearing)
+                    .filter(|a| a.is_finite());
+                ui.set_point_measure_true_bearing(true_bearing.map_or_else(|| "—".into(), |a| format!("{:.0}°", a.round().rem_euclid(360.0))).into());
                 ui.set_point_dialog(2);
             }
             Action::FinishPointDialog(apply, azimuth, distance) => {
@@ -2657,6 +2706,26 @@ impl Mobile {
                 } else {
                     self.projection = None;
                     ui.set_point_dialog(0);
+                }
+            }
+            Action::EditProjectionMag(value) => {
+                if ui.get_point_dialog() != 1 { return; }
+                let Some((_, declination)) = self.projection else { return; };
+                let Ok(v) = value.trim().replace(',', ".").parse::<f64>() else { return; };
+                if !v.is_finite() { return; }
+                let true_az = format!("{:.0}", foxy_core::map::true_from_magnetic(v, declination));
+                if ui.get_point_dialog_true_azimuth().as_str() != true_az {
+                    ui.set_point_dialog_true_azimuth(true_az.into());
+                }
+            }
+            Action::EditProjectionTrue(value) => {
+                if ui.get_point_dialog() != 1 { return; }
+                let Some((_, declination)) = self.projection else { return; };
+                let Ok(v) = value.trim().replace(',', ".").parse::<f64>() else { return; };
+                if !v.is_finite() { return; }
+                let magnetic = format!("{:.0}", foxy_core::map::magnetic_from_true(v, declination));
+                if ui.get_point_dialog_azimuth().as_str() != magnetic {
+                    ui.set_point_dialog_azimuth(magnetic.into());
                 }
             }
             Action::OpenProperties => {

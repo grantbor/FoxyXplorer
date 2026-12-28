@@ -595,6 +595,7 @@ struct WaypointMeasurement<'a> {
     to: &'a Waypoint,
     distance_m: f64,
     magnetic_bearing: Option<f64>,
+    true_bearing: Option<f64>,
 }
 
 impl WaypointMeasurement<'_> {
@@ -1371,9 +1372,16 @@ impl PreviewState {
         // Same initial true bearing and centre declination as Iced. A zero
         // length measurement or missing declination has no useful bearing.
         let magnetic_bearing = declination.filter(|d| d.is_finite() && distance_m > 0.0)
-            .map(|d| (foxy_core::map::true_bearing(from.lat, from.lon, to.lat, to.lon) - d).rem_euclid(360.0))
+            .map(|d| foxy_core::map::magnetic_from_true(
+                foxy_core::map::true_bearing(from.lat, from.lon, to.lat, to.lon), d))
             .filter(|a| a.is_finite());
-        Some(WaypointMeasurement { from, to, distance_m, magnetic_bearing })
+        // The true bearing needs no declination; it is shown whenever the
+        // measurement has positive length.
+        let true_bearing = (distance_m > 0.0)
+            .then(|| foxy_core::map::true_bearing(from.lat, from.lon, to.lat, to.lon))
+            .map(foxy_core::map::normalize_bearing)
+            .filter(|a| a.is_finite());
+        Some(WaypointMeasurement { from, to, distance_m, magnetic_bearing, true_bearing })
     }
 
     fn publish_list_controls(&self, ui: &DesktopWindow, track: bool) {
@@ -2539,6 +2547,7 @@ fn open_waypoint_projection(ui: &DesktopWindow, state: &mut PreviewState, camera
     ui.set_projection_name(source.name.as_str().into());
     ui.set_projection_declination(format!("{declination:+.2}°").into());
     ui.set_projection_azimuth("0".into());
+    ui.set_projection_true_azimuth(format!("{:.0}", foxy_core::map::normalize_bearing(declination)).into());
     ui.set_projection_distance("100".into());
     let projection = WaypointProjection { source, declination };
     ui.set_projection_error(projection.input_error("0", "100", ui.get_english()).into());
@@ -4969,12 +4978,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 };
                 (WaypointMeasurement::endpoint_text(result.from), WaypointMeasurement::endpoint_text(result.to),
-                    result.distance_text(english), result.magnetic_bearing.map_or_else(|| "—".to_string(), |a| format!("{a:.0}°")))
+                    result.distance_text(english), result.magnetic_bearing.map_or_else(|| "—".to_string(), |a| format!("{a:.0}°")),
+                    result.true_bearing.map_or_else(|| "—".to_string(), |a| format!("{a:.0}°")))
             };
             ui.set_measure_from(values.0.into());
             ui.set_measure_to(values.1.into());
             ui.set_measure_distance(values.2.into());
             ui.set_measure_bearing(values.3.into());
+            ui.set_measure_bearing_true(values.4.into());
             ui.set_prop_measure(true);
             ui.set_prop_active(true);
         });
@@ -4997,6 +5008,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let state = state.borrow();
             let Some(projection) = state.waypoint_projection.as_ref() else { return; };
             ui.set_projection_error(projection.input_error(azimuth.as_str(), distance.as_str(), ui.get_english()).into());
+            // Keep the derived true-azimuth field in sync while typing.
+            if let Ok(value) = azimuth.trim().replace(',', ".").parse::<f64>() {
+                if value.is_finite() {
+                    let true_az = foxy_core::map::true_from_magnetic(value, projection.declination);
+                    ui.set_projection_true_azimuth(format!("{true_az:.0}").into());
+                }
+            }
+        });
+    }
+    {
+        let state = preview_state.clone();
+        let weak = ui.as_weak();
+        ui.on_edit_waypoint_projection_true(move |true_azimuth| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if !ui.get_prop_active() || !ui.get_prop_projection() { return; }
+            let state = state.borrow();
+            let Some(projection) = state.waypoint_projection.as_ref() else { return; };
+            if let Ok(value) = true_azimuth.trim().replace(',', ".").parse::<f64>() {
+                if value.is_finite() {
+                    let magnetic = foxy_core::map::magnetic_from_true(value, projection.declination);
+                    ui.set_projection_azimuth(format!("{magnetic:.0}").into());
+                }
+            }
         });
     }
     {
