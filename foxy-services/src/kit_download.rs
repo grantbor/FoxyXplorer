@@ -162,6 +162,7 @@ impl Progress {
 #[derive(Debug, Clone)]
 pub enum Error {
     NotFound,
+    MissingFiles(Vec<String>),
     AlreadyExists,
     Failed(String),
     Cancelled,
@@ -172,6 +173,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFound => f.write_str("Map kit not found"),
+            Self::MissingFiles(files) => write!(f, "Required files are missing: {}", files.join(", ")),
             Self::AlreadyExists => f.write_str("The kit folder already exists. Choose another destination."),
             Self::Failed(detail) => write!(f, "Failed to download kit: {detail}"),
             Self::Cancelled => f.write_str("Download cancelled."),
@@ -259,8 +261,16 @@ fn listing(html: &str, directory: &Url, root: &Url) -> Result<Vec<Entry>, Error>
 
 #[cfg(test)]
 fn has_required(entries: &[Entry]) -> bool { has_required_for(entries, DownloadScope::Desktop(Scope::Full)) }
+fn missing_required(entries: &[Entry], scope: DownloadScope) -> Vec<String> {
+    scope.required().iter()
+        .filter(|name| !entries.iter().any(|e| !e.directory && e.path == Path::new(name)))
+        .map(|name| (*name).to_owned())
+        .collect()
+}
+// После разделения NotFound/missing_required вызывается только из тестов.
+#[cfg(test)]
 fn has_required_for(entries: &[Entry], scope: DownloadScope) -> bool {
-    scope.required().iter().all(|name| entries.iter().any(|e| !e.directory && e.path == Path::new(name)))
+    missing_required(entries, scope).is_empty()
 }
 
 async fn read_listing(client: &Client, url: &Url, root: &Url) -> Result<Vec<Entry>, Error> {
@@ -304,7 +314,8 @@ async fn check_with_scope(input: String, scope: DownloadScope, progress: Progres
         result = read_listing(&client, &root, &root) => result?,
     };
     progress.check_cancelled()?;
-    if !has_required_for(&entries, scope) { return Err(Error::NotFound); }
+    let missing = missing_required(&entries, scope);
+    if !missing.is_empty() { return Err(Error::MissingFiles(missing)); }
     Ok(Plan { root, name, entries })
 }
 
@@ -608,7 +619,8 @@ async fn download_with_scope(mut plan: Plan, parent: PathBuf, scope: DownloadSco
     progress.update(|p| *p = ProgressSnapshot { cancelled: p.cancelled, ..Default::default() });
     progress.check_cancelled()?;
     plan.entries.retain(|entry| scope.includes(entry));
-    if !has_required_for(&plan.entries, scope) { return Err(Error::NotFound); }
+    let missing = missing_required(&plan.entries, scope);
+    if !missing.is_empty() { return Err(Error::MissingFiles(missing)); }
     let destination = parent.join(&plan.name);
     // Reserve the kit name immediately, without merging an existing kit.
     match std::fs::create_dir(&destination) {
@@ -642,6 +654,8 @@ mod tests {
         let no_garmin: Vec<_> = entries.into_iter().filter(|e| e.path != Path::new("4-Garmin.zip")).collect();
         assert!(has_required_for(&no_garmin, DownloadScope::Mobile(MobileScope::Minimal)));
         assert!(!has_required_for(&no_garmin, DownloadScope::Desktop(Scope::Full)));
+        assert_eq!(missing_required(&no_garmin, DownloadScope::Desktop(Scope::Full)),
+            ["4-Garmin.zip"]);
         assert!(!has_required_for(&no_garmin, DownloadScope::Mobile(MobileScope::Extended)));
     }
 

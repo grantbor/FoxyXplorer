@@ -19,7 +19,8 @@ fn scope_text(english: bool, scope: Scope) -> &'static str {
 
 fn error_text(english: bool, error: &Error) -> String {
     match error {
-        Error::NotFound => tr(english, "Map kit not found or required files are missing.", "Комплект не найден или отсутствуют обязательные файлы.").into(),
+        Error::NotFound => tr(english, "Map kit not found.", "Комплект не найден.").into(),
+        Error::MissingFiles(files) => format!("{}\n{}", tr(english, "Required files are missing:", "Отсутствуют обязательные файлы:"), files.join("\n")).into(),
         Error::AlreadyExists => tr(english, "The kit folder already exists. Choose another destination.", "Папка комплекта уже существует. Выберите другую папку.").into(),
         Error::Failed(detail) => format!("{}: {detail}", tr(english, "Download failed", "Ошибка загрузки")),
         Error::Cancelled => tr(english, "Download cancelled.", "Загрузка отменена.").into(),

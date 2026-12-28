@@ -4442,11 +4442,15 @@ export component DesktopWindow inherits Window {
                         text: root.confirmation-description; read-only: true;
                         wrap: word-wrap; vertical-stretch: root.confirmation-lines.length == 0 ? 1 : 0;
                     }
-                    if root.confirmation-lines.length > 0 : VerticalLayout {
-                        spacing: 4px; vertical-stretch: 1;
-                        for line in root.confirmation-lines : Text {
-                            text: line.text; color: line.color;
-                            font-size: 14px; overflow: elide;
+                    if root.confirmation-lines.length > 0 : ScrollView {
+                        vertical-stretch: 1;
+                        horizontal-scrollbar-policy: always-off;
+                        VerticalLayout {
+                            spacing: 4px;
+                            for line in root.confirmation-lines : Text {
+                                text: line.text; color: line.color;
+                                font-size: 14px; overflow: elide;
+                            }
                         }
                     }
                     HorizontalLayout {
