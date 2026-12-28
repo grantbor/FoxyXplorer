@@ -1,9 +1,9 @@
 //! Saved area measurements. Use the same geographic computations and
 //! plaque layout as desktop, but cache summaries at mobile data revisions.
-use crate::{AndroidWindow, DesktopAreaInfo};
+use crate::{AndroidWindow, DesktopAreaInfo, DrawMarker};
 use foxy_core::{
     domain::{AreaKind, Track},
-    map::{hit::area_vertices, xyz::{Camera, Viewport}},
+    map::{hit::area_vertices, xyz::{Camera, Viewport, project_world}},
 };
 use foxy_render::areas::{self, AreaLabel, PolygonMeasurement};
 use slint::VecModel;
@@ -33,12 +33,17 @@ impl SavedArea {
         Some(Self { name: track.name.clone(), measurement })
     }
 
-    fn label(&self, v: Viewport, c: Camera) -> Option<AreaLabel> {
+    /// The plaque plus the on-screen center point for the circle marker.
+    /// circle_label already rejects offscreen centers (allow_offscreen).
+    fn label(&self, v: Viewport, c: Camera) -> Option<(AreaLabel, Option<(f64, f64)>)> {
         match &self.measurement {
-            Measurement::Circle { center, radius_m } =>
-                areas::circle_label(&self.name, *center, *radius_m, v, c, false, false),
+            Measurement::Circle { center, radius_m } => {
+                let label = areas::circle_label(&self.name, *center, *radius_m, v, c, false, false)?;
+                let center_px = c.projection(v).world_to_screen(project_world(center.1, center.0)?);
+                Some((label, Some(center_px)))
+            }
             Measurement::Polygon(measurement) =>
-                measurement.label(&self.name, v, c, false, false),
+                measurement.label(&self.name, v, c, false, false).map(|label| (label, None)),
         }
     }
 }
@@ -54,15 +59,18 @@ pub(crate) struct Layer {
     previous: Option<(Viewport, Camera, bool)>,
     labels: Vec<AreaLabel>,
     rows: Rc<VecModel<DesktopAreaInfo>>,
+    centers: Rc<VecModel<DrawMarker>>,
 }
 
 impl Layer {
     pub fn new(ui: &AndroidWindow) -> Self {
         let rows = Rc::new(VecModel::default());
+        let centers = Rc::new(VecModel::default());
         ui.set_area_labels(rows.clone().into());
+        ui.set_area_center_markers(centers.clone().into());
         Self {
             areas: Vec::new(), needs_refresh: true, previous: None,
-            labels: Vec::new(), rows,
+            labels: Vec::new(), rows, centers,
         }
     }
 
@@ -72,17 +80,19 @@ impl Layer {
         self.needs_refresh = true;
         self.previous = None;
         self.areas.clear();
-        self.publish(Vec::new());
+        self.publish(Vec::new(), Vec::new());
     }
 
-    fn publish(&mut self, labels: Vec<AreaLabel>) {
+    fn publish(&mut self, labels: Vec<AreaLabel>, centers: Vec<DrawMarker>) {
         if labels == self.labels { return; }
         self.rows.set_vec(labels.iter().map(|label| DesktopAreaInfo {
             left: label.left as f32, top: label.top as f32,
             label_width: label.width as f32,
             name: label.name.as_str().into(),
             first: label.first.as_str().into(), second: label.second.as_str().into(),
+            third: label.third.as_str().into(),
         }).collect::<Vec<_>>());
+        self.centers.set_vec(centers);
         self.labels = labels;
     }
 
@@ -93,15 +103,18 @@ impl Layer {
         if self.previous == Some(key) { return; }
         self.previous = Some(key);
         if !enabled {
-            self.publish(Vec::new());
+            self.publish(Vec::new(), Vec::new());
             return;
         }
         if self.needs_refresh {
             self.areas = saved_areas(tracks, excluded);
             self.needs_refresh = false;
         }
-        let labels = self.areas.iter().filter_map(|area| area.label(v, c)).collect();
-        self.publish(labels);
+        let items: Vec<_> = self.areas.iter().filter_map(|area| area.label(v, c)).collect();
+        let centers = items.iter().filter_map(|(_, center)| *center)
+            .map(|(x, y)| DrawMarker { x: x as f32, y: y as f32 }).collect::<Vec<_>>();
+        let labels = items.into_iter().map(|(label, _)| label).collect();
+        self.publish(labels, centers);
     }
 }
 
@@ -122,13 +135,16 @@ mod tests {
         line.area = None;
         let v = Viewport::new(800.0, 600.0, 1.0).unwrap();
         let c = Camera::from_lat_lon(0.0, 0.0, 13.0).unwrap();
-        let labels: Vec<_> = saved_areas([&circle, &polygon, &line].into_iter(), None)
+        let items: Vec<_> = saved_areas([&circle, &polygon, &line].into_iter(), None)
             .iter().filter_map(|area| area.label(v,c)).collect();
-        assert_eq!(labels.len(), 2);
-        assert_eq!(labels[0].first, "Радиус: 100 м");
-        assert_eq!(labels[0].second, "Площадь: 31416 м²");
-        assert!(labels[1].first.starts_with("Периметр:"));
-        assert!(labels[1].second.starts_with("Площадь:"));
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].0.first, "Радиус: 100 м");
+        assert_eq!(items[0].0.second, "Площадь: 31416 м²");
+        assert_eq!(items[0].0.third, "Центр: 0.000000 0.000000");
+        assert!(items[0].1.is_some());
+        assert!(items[1].0.first.starts_with("Периметр:"));
+        assert!(items[1].0.second.starts_with("Площадь:"));
+        assert!(items[1].1.is_none());
         polygon.visible = false;
         let visible = saved_areas([&circle, &polygon, &line].into_iter(), None);
         assert_eq!(visible.len(), 1);

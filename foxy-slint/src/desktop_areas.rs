@@ -233,7 +233,8 @@ pub(crate) fn polygon_name(id:u64,english:bool)->String {
 
 fn label_model(labels:&[AreaLabel])->ModelRc<DesktopAreaInfo> {
     let rows=labels.iter().map(|l|DesktopAreaInfo {left:l.left as f32,top:l.top as f32,label_width:l.width as f32,
-        name:l.name.as_str().into(),first:l.first.as_str().into(),second:l.second.as_str().into()}).collect::<Vec<_>>();
+        name:l.name.as_str().into(),first:l.first.as_str().into(),second:l.second.as_str().into(),
+        third:l.third.as_str().into()}).collect::<Vec<_>>();
     Rc::new(VecModel::from(rows)).into()
 }
 
@@ -274,6 +275,7 @@ impl Layer {
 
     pub fn clear(&mut self,ui:&DesktopWindow) {
         self.clear_draft(ui);self.labels.clear();self.polygon_measurements.clear();ui.set_area_labels(label_model(&[]));
+        ui.set_area_center_markers(Rc::new(VecModel::<DesktopDraftMarker>::default()).into());
     }
 
     // A replacement vertex can restore the old length before the next frame.
@@ -384,7 +386,7 @@ impl Layer {
     }
 
     pub fn update_labels(&mut self,ui:&DesktopWindow,tracks:&[Arc<Track>],edit:Option<&TrackEdit>,area_edit_id:Option<u64>,v:Viewport,c:Camera) {
-        let mut labels=Vec::new();let mut used=HashSet::new();
+        let mut labels=Vec::new();let mut centers=Vec::new();let mut used=HashSet::new();
         if ui.get_show_area_labels() {
             let english=ui.get_english();
             for track in tracks.iter().filter(|t|t.visible && Some(t.id)!=area_edit_id) {
@@ -400,11 +402,26 @@ impl Layer {
                     }
                     None=>None,
                 };
-                if let Some(label)=label {labels.push(label);}
+                if let Some(label)=label {
+                    // Circle centers get a map marker while the plaque layer
+                    // is enabled (the plaque itself proves on-screen focus).
+                    if let Some(AreaKind::Circle{center_lon,center_lat,..})=&t.area {
+                        if let Some(p)=project_world(*center_lat,*center_lon)
+                            .map(|p|c.projection(v).world_to_screen(p))
+                            .filter(|&(x,y)|x>=0.0&&x<=v.w&&y>=0.0&&y<=v.h) {
+                            centers.push(DesktopDraftMarker{x:p.0 as f32,y:p.1 as f32});
+                        }
+                    }
+                    labels.push(label);
+                }
             }
         }
         self.polygon_measurements.retain(|id,_|used.contains(id));
-        if labels!=self.labels {ui.set_area_labels(label_model(&labels));self.labels=labels;}
+        if labels!=self.labels {
+            ui.set_area_labels(label_model(&labels));
+            ui.set_area_center_markers(Rc::new(VecModel::from(centers)).into());
+            self.labels=labels;
+        }
     }
 }
 

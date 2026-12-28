@@ -112,8 +112,10 @@ fn polygon_center(points:&[Point],v:Viewport,c:Camera)->Option<Point> {
 }
 
 fn area_label(l:areas::AreaLabel)->DrawLabel {
+    let mut text=format!("{}\n{}\n{}",l.name,l.first,l.second);
+    if !l.third.is_empty() {text.push_str(&format!("\n{}",l.third));}
     DrawLabel {left:l.left as f32,top:l.top as f32,label_width:l.width as f32,
-        label_height:60.0,text:format!("{}\n{}\n{}",l.name,l.first,l.second).into(),total:true}
+        label_height:if l.third.is_empty() {60.0} else {78.0},text:text.into(),total:true}
 }
 fn distance_label(l:drawing::DraftLabel)->DrawLabel {
     DrawLabel {left:l.left as f32,top:l.top as f32,label_width:l.width as f32,

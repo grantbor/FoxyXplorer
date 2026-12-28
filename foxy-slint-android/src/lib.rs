@@ -778,6 +778,7 @@ slint::slint! {
         in property <[TileView]> geo-markers;
         in property <[GeoLabel]> geo-labels;
         in property <[DesktopAreaInfo]> area-labels;
+        in property <[DrawMarker]> area-center-markers;
         in-out property <bool> show-area-labels: true;
         in property <[GeoLabel]> draft-waypoint-labels;
         in property <[GeoListRow]> track-rows;
@@ -1312,6 +1313,12 @@ slint::slint! {
                 for label in root.geo-labels : MapWaypointLabel { waypoint: label; }
                 for label in root.area-labels : AreaInfo {
                     info: label; visible: root.show-area-labels;
+                }
+                for marker in root.area-center-markers : Rectangle {
+                    visible: root.show-area-labels;
+                    x: marker.x * 1px - 4px; y: marker.y * 1px - 4px;
+                    width: 8px; height: 8px; border-radius: 4px;
+                    background: white; border-color: #333333; border-width: 1.5px;
                 }
                 for label in root.draft-waypoint-labels : MapWaypointLabel { waypoint: label; }
                 // Geographic drafts are rendered above the committed

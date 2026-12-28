@@ -1391,6 +1391,7 @@ export component DesktopWindow inherits Window {
     in property <[DesktopDraftLabel]> polygon-edge-labels;
     in property <[DesktopAreaInfo]> polygon-labels;
     in property <[DesktopAreaInfo]> area-labels;
+    in property <[DesktopDraftMarker]> area-center-markers;
     in-out property <bool> show-area-labels: true;
     in property <[DesktopTile]> selection-tiles;
     in property <[DesktopTile]> track-vertex-tiles;
@@ -2757,6 +2758,14 @@ export component DesktopWindow inherits Window {
                     background: map-touch.marquee-subtract ? #e59b2926 : #2a7fff26;
                 }
                 for label in root.area-labels : AreaInfo { info: label; visible: root.show-area-labels; }
+                // Circle centers get a dot while the plaque layer is on,
+                // mirroring the draft circle's center marker.
+                for marker in root.area-center-markers : Rectangle {
+                    visible: root.show-area-labels;
+                    x: marker.x * 1px - 4px; y: marker.y * 1px - 4px;
+                    width: 8px; height: 8px; border-radius: 4px;
+                    background: white; border-width: 1.5px; border-color: #333333;
+                }
                 // The clipped fill is separate from the source outline so no
                 // false stroke can appear along a viewport clipping boundary.
                 if root.circle-active && root.circle-fill != "" : Path {

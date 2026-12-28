@@ -8,6 +8,8 @@ use crate::geometry::{Point,clip_edge,clip_polygon_fill,GRID_CLIP_PAD};
 pub struct AreaLabel {
     pub left: f64, pub top: f64, pub width: f64,
     pub name: String, pub first: String, pub second: String,
+    /// Fourth plaque line (circle center); empty for polygons.
+    pub third: String,
 }
 
 #[derive(Default)]
@@ -84,13 +86,20 @@ pub fn circle_label(name:&str,center:Point,radius_m:f64,v:Viewport,c:Camera,
         else {format!("{area:.0} {}",if english {"m²"} else {"м²"})};
     let first=format!("{}: {radius}",if english {"Radius"} else {"Радиус"});
     let second=format!("{}: {area_text}",if english {"Area"} else {"Площадь"});
-    Some(area_label(name,first,second,(x,y),v))
+    let third=format!("{}: {}",if english {"Center"} else {"Центр"},
+        foxy_core::coordinates::format_decimal_pair(center.1,center.0));
+    Some(area_label(name,first,second,third,(x,y),v))
 }
 
-fn area_label(name:&str,first:String,second:String,(x,y):Point,v:Viewport)->AreaLabel {
-    let width=(name.chars().count().max(first.chars().count()).max(second.chars().count()) as f64*8.0+18.0).min((v.w-10.0).max(0.0));
+fn area_label(name:&str,first:String,second:String,third:String,(x,y):Point,v:Viewport)->AreaLabel {
+    let width=(name.chars().count().max(first.chars().count())
+        .max(second.chars().count()).max(third.chars().count()) as f64*8.0+18.0).min((v.w-10.0).max(0.0));
+    // A fourth line extends the plaque downward; raise it so the plaque
+    // keeps covering the same area above the point and the center marker
+    // (drawn at the anchor) stays visible.
+    let extra=if third.is_empty() {0.0} else {18.0};
     AreaLabel {left:(x-width/2.0).clamp(5.0,(v.w-width-5.0).max(5.0)),
-        top:(y-64.0).clamp(5.0,(v.h-67.0).max(5.0)),width,name:name.into(),first,second}
+        top:(y-64.0-extra).clamp(5.0,(v.h-67.0-extra).max(5.0)),width,name:name.into(),first,second,third}
 }
 
 /// Geometry-only summary, independent of camera or label visibility. Keep
@@ -134,7 +143,7 @@ impl PolygonMeasurement {
             (true,true)=>"Perimeter",(true,false)=>"Периметр",(false,true)=>"Length",(false,false)=>"Длина",
         });
         let second=format!("{}: {area}",if english {"Area"} else {"Площадь"});
-        Some(area_label(name,first,second,(x,y),v))
+        Some(area_label(name,first,second,String::new(),(x,y),v))
     }
 }
 
@@ -178,6 +187,7 @@ mod tests {
         assert_eq!(l.first,"Length: 2.2 km");assert_eq!(l.second,"Area: 0.62 km²");
         let l=closed.label("Многоугольник 1",v,c,false,false).unwrap();
         assert_eq!(l.first,"Периметр: 3.8 км");assert_eq!(l.second,"Площадь: 0.62 км²");
+        assert!(l.third.is_empty());
         let far=Camera::from_lat_lon(0.0,100.0,13.0).unwrap();
         assert!(closed.label("Far",v,far,true,false).is_none());
         assert!(open.label("Draft",v,far,true,true).is_some());
@@ -203,6 +213,7 @@ mod tests {
         let label=circle_label("Окружность 1",(0.0,0.0),100.0,v,c,false,false).unwrap();
         assert_eq!(label.first,"Радиус: 100 м");
         assert_eq!(label.second,"Площадь: 31416 м²");
+        assert_eq!(label.third,"Центр: 0.000000 0.000000");
         assert!(circle_label("Far",(100.0,0.0),1000.0,v,c,true,false).is_none());
     }
 }
