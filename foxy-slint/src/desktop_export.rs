@@ -28,7 +28,8 @@ impl Format {
     fn valid(self, tracks: usize, points: usize) -> bool {
         if tracks == 0 && points == 0 { return false; }
         match self {
-            Self::Plt => tracks == 1 && points == 0,
+            // Multi-track selection saves one .plt per track (Block 4b).
+            Self::Plt => points == 0,
             Self::Wpt | Self::Append => tracks == 0 && points > 0,
             Self::Fit => tracks <= 1,
             _ => true,
@@ -123,6 +124,38 @@ impl Plan {
         let name = foxy_services::ftp::safe_filename(base);
         Some(format!("{name}.{}", self.format.extension()))
     }
+
+    /// A PLT plan with more than one track: one file per track, no Save As
+    /// dialog; the user confirms a prepared list of destinations instead.
+    pub(crate) fn is_multi_plt(&self) -> bool {
+        self.format == Format::Plt && self.tracks.len() > 1
+    }
+
+    /// File names for the multi-track PLT save; the same track-name rule
+    /// as the single-track suggested name (description first).
+    pub(crate) fn multi_plt_names(&self) -> Vec<String> {
+        self.tracks.iter().map(|track| {
+            let description = track.props.description.trim();
+            let base = if description.is_empty() { track.name.trim() } else { description };
+            let base = if base.is_empty() { "track" } else { base };
+            format!("{}.plt", foxy_services::ftp::safe_filename(base))
+        }).collect()
+    }
+
+    /// One .plt per track into `dir`. Returns the saved count and the failed
+    /// destinations; a failure on one track never stops the others.
+    fn write_multi(&self, dir: &Path) -> (usize, Vec<(PathBuf, geodata::Error)>) {
+        let mut saved = 0;
+        let mut failed = Vec::new();
+        for (track, name) in self.tracks.iter().zip(self.multi_plt_names()) {
+            let path = dir.join(name);
+            match geodata::save_track_from_properties(track, &path) {
+                Ok(()) => saved += 1,
+                Err(error) => failed.push((path, error)),
+            }
+        }
+        (saved, failed)
+    }
 }
 
 // Native dialogs run on the GUI thread, outside any RefCell borrow of the
@@ -168,6 +201,16 @@ fn confirm_added_extension(english: bool, selected: &Path, path: &Path) -> Resul
     }
 }
 
+/// Folder chooser for the multi-track PLT save. Cancel returns None.
+pub(crate) fn choose_multi_destination(ui: &DesktopWindow, directory: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let english = ui.get_english();
+    let parent = ui.window().window_handle();
+    let mut dialog = rfd::FileDialog::new().set_parent(&parent)
+        .set_title(choose(english, "Choose a folder for the tracks", "Выберите папку для треков"));
+    if let Some(dir) = directory { dialog = dialog.set_directory(dir); }
+    Ok(dialog.pick_folder())
+}
+
 /// Properties Save is a single-track write.
 /// The file extension selects the encoder, as in Iced.
 pub(crate) fn choose_track_destination(ui: &crate::TrackPropertiesWindow, name: &str, directory: Option<&Path>) -> Result<Option<DestinationChoice>, String> {
@@ -209,9 +252,13 @@ pub(crate) fn start_track_save(track: Arc<Track>, path: PathBuf) -> io::Result<R
     Ok(receiver)
 }
 
+enum Outcome {
+    Single(PathBuf, Result<Option<AppendStats>, geodata::Error>),
+    Multi(usize, Vec<(PathBuf, geodata::Error)>),
+}
+
 struct Completed {
-    path: PathBuf,
-    result: Result<Option<AppendStats>, geodata::Error>,
+    outcome: Outcome,
 }
 
 #[derive(Default)]
@@ -230,7 +277,25 @@ impl ExportDisplay {
         let (sender, receiver) = mpsc::sync_channel(1);
         match thread::Builder::new().name("foxy-desktop-export".into()).spawn(move || {
             let result = plan.write(&path);
-            let _ = sender.send(Completed { path, result });
+            let _ = sender.send(Completed { outcome: Outcome::Single(path, result) });
+        }) {
+            Ok(_) => {
+                self.worker = Some(receiver);
+                ui.set_export_status(choose(ui.get_english(), "Saving…", "Сохранение…").into());
+                ui.set_export_stage(2);
+            }
+            Err(error) => report_error(ui, &error.to_string()),
+        }
+    }
+
+    /// Multi-track PLT save: the worker writes one file per track and only
+    /// reports; a failure on one track never aborts the batch.
+    pub(crate) fn start_multi(&mut self, ui: &DesktopWindow, plan: Plan, dir: PathBuf) {
+        if ui.get_export_stage() != 0 || self.worker.is_some() { return; }
+        let (sender, receiver) = mpsc::sync_channel(1);
+        match thread::Builder::new().name("foxy-desktop-export".into()).spawn(move || {
+            let (saved, failed) = plan.write_multi(&dir);
+            let _ = sender.send(Completed { outcome: Outcome::Multi(saved, failed) });
         }) {
             Ok(_) => {
                 self.worker = Some(receiver);
@@ -249,7 +314,17 @@ impl ExportDisplay {
         ui.set_export_stage(0);
         let english = ui.get_english();
         match result {
-            Ok(Completed { path, result: Ok(stats) }) => {
+            Ok(Completed { outcome: Outcome::Multi(saved, failed) }) => {
+                if let Some((path, error)) = failed.first() {
+                    report_error(ui, &format!("{}: {error}", path.display()));
+                }
+                let message = if english { format!("Saved tracks: {saved}") }
+                    else { format!("Сохранено треков: {saved}") };
+                println!("[desktop-export] {message}");
+                ui.set_export_status(message.into());
+                None
+            }
+            Ok(Completed { outcome: Outcome::Single(path, Ok(stats)) }) => {
                 let message = match stats {
                     None => format!("{}: {}", choose(english, "Saved", "Сохранено"), path.display()),
                     Some(stats) => if english {
@@ -262,12 +337,12 @@ impl ExportDisplay {
                 ui.set_export_status(message.into());
                 path.parent().map(Path::to_path_buf)
             }
-            other => {
-                let error = match other {
-                    Ok(Completed { path, result: Err(error) }) => format!("{}: {error}", path.display()),
-                    _ => choose(english, "Export worker failed", "Ошибка фоновой записи").to_owned(),
-                };
-                report_error(ui, &error);
+            Ok(Completed { outcome: Outcome::Single(path, Err(error)) }) => {
+                report_error(ui, &format!("{}: {error}", path.display()));
+                None
+            }
+            Err(_) => {
+                report_error(ui, choose(english, "Export worker failed", "Ошибка фоновой записи"));
                 None
             }
         }
@@ -322,7 +397,7 @@ mod tests {
         assert!(!Format::Gpx.valid(0, 0));
         assert!(Format::Gpx.valid(2, 3));
         assert!(Format::Plt.valid(1, 0));
-        assert!(!Format::Plt.valid(2, 0));
+        assert!(Format::Plt.valid(2, 0));
         assert!(!Format::Plt.valid(1, 1));
         assert!(!Format::Wpt.valid(1, 1));
         assert!(Format::Append.valid(0, 1));
@@ -333,6 +408,26 @@ mod tests {
         assert_eq!(Format::Wpt.destination("file.WPT".into()).unwrap(), PathBuf::from("file.WPT"));
         assert!(Format::Gpx.destination("file.foxy".into()).is_err());
         assert!(Format::Append.destination("file".into()).is_err());
+    }
+
+    #[test]
+    fn multi_plt_saves_one_named_file_per_track() {
+        use foxy_core::domain::{TrackPoint, new_drawn_track};
+        let dir = tempfile::tempdir().unwrap();
+        let point = |lon: f64| TrackPoint { lon, lat: 55.0, ele: None, time: None, hdop: None, speed_m_s: None };
+        let mut first = new_drawn_track(1, "Alpha".into(), [0, 0, 0], vec![point(83.0), point(83.01)]);
+        first.props.description = "20250815_Lisa8".into();
+        let second = new_drawn_track(2, "Beta".into(), [0, 0, 0], vec![point(83.0), point(83.02)]);
+        let mut state = PreviewState { next_id: 9, tracks: vec![Arc::new(first), Arc::new(second)], ..Default::default() };
+        state.selection.tracks = HashSet::from([1, 2]);
+        let plan = Plan::from_selection(&state, 1).unwrap();
+        assert!(plan.is_multi_plt());
+        assert_eq!(plan.multi_plt_names(), vec!["20250815_Lisa8.plt", "Beta.plt"]);
+        let (saved, failed) = plan.write_multi(dir.path());
+        assert_eq!((saved, failed.len()), (2, 0));
+        let mut id = 0;
+        let data = geodata::load_user_file(&dir.path().join("Beta.plt"), &mut id).unwrap();
+        assert_eq!(data.tracks[0].name, "Beta");
     }
 
     #[test]
@@ -436,7 +531,9 @@ mod tests {
         let plan = Plan::from_selection(&state, 0).unwrap();
         assert_eq!(plan.suggested_name("").as_deref(), Some("Second.gpx"));
         assert_eq!(plan.tracks.len(), 2);
-        assert!(Plan::from_selection(&state, 1).is_none());
+        let multi = Plan::from_selection(&state, 1).unwrap();
+        assert!(multi.is_multi_plt());
+        assert_eq!(multi.multi_plt_names(), vec!["Second.plt", "Third.plt"]);
         assert!(Plan::from_selection(&state, 5).is_none());
     }
 

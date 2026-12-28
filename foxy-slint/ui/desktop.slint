@@ -28,6 +28,11 @@ export struct DesktopDraftLabel {
     total: bool,
 }
 
+export struct DesktopConfirmLine {
+    text: string,
+    color: color,
+}
+
 export struct DesktopGridLabel {
     left: float,
     top: float,
@@ -1163,7 +1168,7 @@ component ObjectList inherits Rectangle {
             x: 0px; y: 0px; width: actions.content-width; height: root.side; spacing: 4px;
             if root.track-list : Button {
                 width: 49px;
-                text: "PLT"; enabled: root.structure-allowed && root.single-track && !root.has-points;
+                text: "PLT"; enabled: root.structure-allowed && root.has-tracks && !root.has-points;
                 clicked => { root.choose-format(1); }
             }
             if !root.track-list : Button {
@@ -1330,6 +1335,10 @@ export component DesktopWindow inherits Window {
     in property <bool> confirmation-active;
     in property <string> confirmation-title;
     in property <string> confirmation-description;
+    // Empty keeps the default "Confirm"/"Подтвердить" accept label.
+    in property <string> confirmation-accept-label;
+    // Optional colored lines rendered under the description (multi-save).
+    in property <[DesktopConfirmLine]> confirmation-lines;
     property <bool> confirmation-accept-selected: false;
     callback confirmation-answer(bool);
 
@@ -4431,7 +4440,14 @@ export component DesktopWindow inherits Window {
                     Text { text: root.confirmation-title; color: Palette.foreground; font-size: 19px; font-weight: 600; wrap: word-wrap; }
                     DesktopTextEdit {
                         text: root.confirmation-description; read-only: true;
-                        wrap: word-wrap; vertical-stretch: 1;
+                        wrap: word-wrap; vertical-stretch: root.confirmation-lines.length == 0 ? 1 : 0;
+                    }
+                    if root.confirmation-lines.length > 0 : VerticalLayout {
+                        spacing: 4px; vertical-stretch: 1;
+                        for line in root.confirmation-lines : Text {
+                            text: line.text; color: line.color;
+                            font-size: 14px; overflow: elide;
+                        }
                     }
                     HorizontalLayout {
                         spacing: 8px;
@@ -4441,7 +4457,7 @@ export component DesktopWindow inherits Window {
                             clicked => { root.confirmation-answer(false); }
                         }
                         Button {
-                            text: (root.confirmation-accept-selected ? "● " : "") + (root.english ? "Confirm" : "Подтвердить");
+                            text: (root.confirmation-accept-selected ? "● " : "") + (root.confirmation-accept-label != "" ? root.confirmation-accept-label : (root.english ? "Confirm" : "Подтвердить"));
                             clicked => { root.confirmation-answer(true); }
                         }
                     }

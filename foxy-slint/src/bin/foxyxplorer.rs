@@ -2430,11 +2430,26 @@ thread_local! {
 pub(crate) struct ConfirmationPrompt {
     title: &'static str,
     description: String,
+    accept_label: Option<&'static str>,
+    lines: Vec<(String, slint::Color)>,
 }
 
 impl ConfirmationPrompt {
     pub(crate) fn new(title: &'static str, description: impl Into<String>) -> Self {
-        Self { title, description: description.into() }
+        Self { title, description: description.into(), accept_label: None, lines: Vec::new() }
+    }
+
+    /// Replace the default "Confirm"/"Подтвердить" accept button label.
+    pub(crate) fn with_accept_label(mut self, label: &'static str) -> Self {
+        self.accept_label = Some(label);
+        self
+    }
+
+    /// Colored lines rendered under the description (multi-save destination
+    /// list): green new file, orange overwrite, red duplicate name.
+    pub(crate) fn with_lines(mut self, lines: Vec<(String, slint::Color)>) -> Self {
+        self.lines = lines;
+        self
     }
 }
 
@@ -2457,6 +2472,11 @@ fn confirm_or_continue(ui: &DesktopWindow, prompt: Option<ConfirmationPrompt>, a
     PENDING_CONFIRMATION.with(|slot| *slot.borrow_mut() = Some(Box::new(action)));
     ui.set_confirmation_title(prompt.title.into());
     ui.set_confirmation_description(prompt.description.into());
+    ui.set_confirmation_accept_label(prompt.accept_label.unwrap_or("").into());
+    let rows: Vec<DesktopConfirmLine> = prompt.lines.into_iter()
+        .map(|(text, color)| DesktopConfirmLine { text: text.into(), color })
+        .collect();
+    ui.set_confirmation_lines(Rc::new(VecModel::from(rows)).into());
     ui.set_confirmation_active(true);
 }
 
@@ -4800,6 +4820,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }).or_else(|| state.borrow().last_save_dir.clone().filter(|dir| dir.is_dir()));
             // Do not hold an exporter borrow across a native modal dialog.
             let Some(_dialog_guard) = NativeDialogGuard::enter() else { return; };
+            // Multi-track PLT: pick a folder, then confirm the prepared list
+            // of per-track destinations before the worker writes anything.
+            if plan.is_multi_plt() {
+                let english = ui.get_english();
+                let dir = match desktop_export::choose_multi_destination(&ui, directory.as_deref()) {
+                    Ok(Some(dir)) => dir,
+                    _ => return,
+                };
+                let names = plan.multi_plt_names();
+                let paths: Vec<PathBuf> = names.iter().map(|name| dir.join(name)).collect();
+                if paths.iter().any(|path| desktop_export::protected_destination(&state.borrow(), path)) {
+                    desktop_export::report_error(&ui, if english {
+                        "Choose another folder. It contains files managed by FoxySync."
+                    } else { "Выберите другую папку. В ней есть файлы, защищённые FoxySync." });
+                    return;
+                }
+                let description = String::from(if english {
+                    "The following files will be saved:"
+                } else { "Будут сохранены следующие файлы:" });
+                // Red marks duplicate names inside the selection (they would
+                // overwrite each other), orange an existing file, green a new
+                // one. Duplicate detection wins over the file state.
+                let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+                for name in &names { *counts.entry(name.as_str()).or_insert(0) += 1; }
+                let lines: Vec<(String, slint::Color)> = paths.iter().zip(&names).map(|(path, name)| {
+                    let color = if counts[name.as_str()] > 1 { slint::Color::from_rgb_u8(0xe5, 0x39, 0x35) }
+                    else if std::fs::symlink_metadata(path).is_ok() { slint::Color::from_rgb_u8(0xfb, 0x8c, 0x00) }
+                    else { slint::Color::from_rgb_u8(0x43, 0xa0, 0x47) };
+                    let kind = if counts[name.as_str()] > 1 {
+                        if english { "Duplicate" } else { "Дубликат" }
+                    } else if std::fs::symlink_metadata(path).is_ok() {
+                        if english { "Overwrite" } else { "Перезапись" }
+                    } else {
+                        if english { "New file" } else { "Новый файл" }
+                    };
+                    (format!("{kind}: {}", path.display()), color)
+                }).collect();
+                let prompt = ConfirmationPrompt::new(
+                    if english { "Confirm multiple saves" } else { "Подтверждение множественного сохранения" },
+                    description).with_accept_label(if english { "Save" } else { "Сохранить" })
+                    .with_lines(lines);
+                let exporter = exporter.clone();
+                confirm_or_continue(&ui, Some(prompt), move |ui, accepted| {
+                    if accepted { exporter.borrow_mut().start_multi(ui, plan, dir); }
+                });
+                return;
+            }
             match desktop_export::choose_destination(&ui, &plan, directory.as_deref()) {
                 Ok(Some((path, prompt))) => {
                     if desktop_export::protected_destination(&state.borrow(), &path) {
