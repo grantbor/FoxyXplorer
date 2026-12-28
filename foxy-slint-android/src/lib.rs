@@ -2021,7 +2021,7 @@ slint::slint! {
                             button-width: visibility-strip.compact-width;
                             enabled: !root.img-busy;
                             selected: root.show-area-labels;
-                            label: "Плашки областей"; glyph: @image-url("../foxy-slint/ui/icons/ruler.svg");
+                            label: "Плашки областей"; glyph: @image-url("../foxy-slint/ui/icons/badge-info.svg");
                             clicked => { root.show-area-labels = !root.show-area-labels; }
                         }
                         ToolbarButton {
@@ -2330,7 +2330,7 @@ slint::slint! {
                             ListIcon { width: 36px; height: 36px; glyph: @image-url("../foxy-slint/ui/icons/x.svg");
                                 label: "Закрыть"; clicked => { root.object-menu = 0; } }
                         }
-                        for format[index] in ["DD · Градусы", "DM · Градусы и минуты", "DMS · Градусы, минуты, секунды"] : Button {
+                        for format[index] in ["D°D° · Градусы", "D°M.M' · Градусы и минуты", "D°M'S.S' · Градусы, минуты, секунды"] : Button {
                             min-height: 36px; text: format;
                             clicked => { root.copy-coordinates(index); }
                         }

@@ -673,17 +673,17 @@ component ObjectList inherits Rectangle {
                     clicked => { root.dispatch-context(root.menu-id, root.menu-area-edit-available ? 11 : 10); }
                 }
                 ContextCommand {
-                    text: root.track-list ? (root.english ? "Simplify track" : "Фильтрация") : (root.english ? "Copy DD" : "Копировать DD");
+                    text: root.track-list ? (root.english ? "Simplify track" : "Фильтрация") : (root.english ? "Copy D°D°" : "Копировать D°D°");
                     enabled: !root.track-list || (root.processing-allowed && root.menu-simplify-available);
                     clicked => { root.dispatch-context(root.menu-id, root.track-list ? 13 : 2); }
                 }
                 ContextCommand {
-                    text: root.track-list ? (root.cleanup-diagnostics ? (root.english ? "Inspect track" : "Инспекция трека") : (root.english ? "Clean" : "Очистить")) : (root.english ? "Copy DM" : "Копировать DM");
+                    text: root.track-list ? (root.cleanup-diagnostics ? (root.english ? "Inspect track" : "Инспекция трека") : (root.english ? "Clean" : "Очистить")) : (root.english ? "Copy D°M.M'" : "Копировать D°M.M'");
                     enabled: !root.track-list || root.menu-cleanup-available;
                     clicked => { root.dispatch-context(root.menu-id, root.track-list ? 6 : 8); }
                 }
                 if !root.track-list : ContextCommand {
-                    text: root.english ? "Copy DMS" : "Копировать DMS";
+                    text: root.english ? "Copy D°M'S.S'" : "Копировать D°M'S.S'";
                     clicked => { root.dispatch-context(root.menu-id, 9); }
                 }
                 if root.menu-area-conversion-available : ContextCommand {
@@ -1141,15 +1141,15 @@ component ObjectList inherits Rectangle {
         if root.action-page == 3 : HorizontalLayout {
             x: 0px; y: 0px; width: actions.content-width; height: root.side; spacing: 4px;
             Button {
-                width: 56px; text: "DD"; enabled: root.selected-index >= 0;
+                width: 76px; text: "D°D°"; enabled: root.selected-index >= 0;
                 clicked => { root.reset-click(); root.context-action(root.selected-id, 2); root.action-page = 0; }
             }
             Button {
-                width: 56px; text: "DM"; enabled: root.selected-index >= 0;
+                width: 76px; text: "D°M.M'"; enabled: root.selected-index >= 0;
                 clicked => { root.reset-click(); root.context-action(root.selected-id, 8); root.action-page = 0; }
             }
             Button {
-                width: 56px; text: "DMS"; enabled: root.selected-index >= 0;
+                width: 76px; text: "D°M'S.S'"; enabled: root.selected-index >= 0;
                 clicked => { root.reset-click(); root.context-action(root.selected-id, 9); root.action-page = 0; }
             }
             Rectangle { horizontal-stretch: 1; }
@@ -2344,7 +2344,7 @@ export component DesktopWindow inherits Window {
                     clicked => { root.show-wikimapia = !root.show-wikimapia; }
                 }
                 CommandButton {
-                    glyph: @image-url("icons/ruler.svg");
+                    glyph: @image-url("icons/badge-info.svg");
                     hint: root.english ? "Show/hide saved area labels" : "Показать/скрыть плашки областей";
                     enabled: root.map-tools-allowed;
                     layer-active: root.show-area-labels;
@@ -3145,7 +3145,7 @@ export component DesktopWindow inherits Window {
                     }
                     ToolbarButton {
                         glyph: @image-url("icons/mouse-pointer-2.svg");
-                        hint: root.selected-area-edit-available ? (root.english ? ("Edit selected area (D). Drag center or handle; Enter: apply; Esc: cancel") : ("Редактировать выбранную область (D). Центр или ручка; Enter — принять, Esc — отменить")) : root.english ? ("Edit vertices of selected tracks (D). Select tracks with S first. Click an edge to insert a point. Delete: remove · Shift+Delete: leave gaps · Alt+Delete: break links · Alt+Backspace: join links") : ("Редактирование вершин выделенных треков (D). Сначала выделите треки инструментом S. Щелчок по отрезку — добавить точку. Delete: удалить · Shift+Delete: оставить разрывы · Alt+Delete: разорвать связи · Alt+Backspace: соединить связи");
+                        hint: root.selected-area-edit-available ? (root.english ? ("Edit selected area (D). Drag center or handle; Enter: apply; Esc: cancel") : ("Редактировать выбранную область (D). Центр или ручка; Enter — принять, Esc — отменить")) : root.english ? ("Edit tracks (D)") : ("Редактирование треков (D)");
                         enabled: root.map-tools-allowed && (root.tracklist-vertex-token != "" || root.selected-area-edit-available);
                         primary: (root.map-tool == 2 || root.map-tool == 8) && !root.space-pan && !root.map-panning;
                         clicked => { root.choose-map-tool(2); }
@@ -3842,6 +3842,7 @@ export component DesktopWindow inherits Window {
                 padding: 12px; spacing: 8px;
                 Text {
                     text: root.kit-download-stage >= 8 && root.kit-download-stage <= 11 ? (root.english ? "Geodata from FTP" : "Геоданные с FTP")
+                        : root.kit-download-stage == 6 ? (root.english ? "Download tracks" : "Загрузка треков")
                         : root.kit-download-simulated ? (root.english ? "Simulated download (no HTTPS)" : "Имитация загрузки (без HTTPS)") : (root.english ? "Download map kit" : "Загрузка комплекта карт");
                     color: Palette.foreground; font-weight: 600;
                 }
@@ -4607,8 +4608,8 @@ export component TrackPropertiesWindow inherits Window {
                 }
                 Text { text: root.english ? "Line style:" : "Стиль линии:"; color: Palette.foreground; vertical-alignment: center; }
                 ComboBox {
-                    width: 145px; enabled: root.writable;
-                    model: ["Solid", "Dash", "Dot", "DashDot", "DashDotDot"];
+                    width: 175px; enabled: root.writable;
+                    model: root.english ? ["Solid", "Dash", "Dot", "DashDot", "DashDotDot"] : ["Сплошная", "Штрих", "Точка", "Штрих-точка", "Штрих-штрих-точка"];
                     current-index <=> root.prop-line-style-index;
                     selected(value) => {
                         if self.current-index >= 0 && self.current-index < 5 {
@@ -4651,7 +4652,7 @@ export component TrackPropertiesWindow inherits Window {
                 ComboBox {
                     x: 120px; y: 44px + root.after-fill; width: 145px; height: 32px;
                     enabled: root.writable;
-                    model: ["None", "Solid", "Diagonal1", "Diagonal2", "CrossHatch", "DiagCross", "Horizontal", "Vertical"];
+                    model: root.english ? ["None", "Solid", "Diagonal1", "Diagonal2", "CrossHatch", "DiagCross", "Horizontal", "Vertical"] : ["Нет", "Сплошная", "Диагональ 1", "Диагональ 2", "Крест-накрест", "Диагонали", "Горизонталь", "Вертикаль"];
                     current-index <=> root.prop-fill-index;
                     selected(value) => {
                         if self.current-index >= 0 && self.current-index < 8 {

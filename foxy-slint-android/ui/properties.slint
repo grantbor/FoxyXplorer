@@ -327,7 +327,7 @@ export component MobilePropertyForm inherits Rectangle {
                                     choose(v) => { root.edit(7,v); }
                                 }
                             Choice {
-                                    label: "Стиль"; choices: ["Solid","Dash","Dot","DashDot","DashDotDot"];
+                                    label: "Стиль"; choices: ["Сплошная","Штрих","Точка","Штрих-точка","Штрих-штрих-точка"];
                                     index: root.data.line-style; writable: root.writable;
                                     min-width: 96px; preferred-width: 120px; horizontal-stretch: 1;
                                     picked(i) => { root.edit(10,""+i); }
@@ -349,7 +349,7 @@ export component MobilePropertyForm inherits Rectangle {
                             HorizontalLayout {
                                 spacing: 6px;
                                 Choice {
-                                        label: "Стиль"; choices: ["Solid","Dash","Dot","DashDot","DashDotDot"];
+                                        label: "Стиль"; choices: ["Сплошная","Штрих","Точка","Штрих-точка","Штрих-штрих-точка"];
                                         index: root.data.line-style; writable: root.writable;
                                         min-width: 96px; preferred-width: 120px; horizontal-stretch: 1;
                                         picked(i) => { root.edit(10,""+i); }
@@ -376,7 +376,7 @@ export component MobilePropertyForm inherits Rectangle {
                                 }
                             Choice {
                                     label: "Заливка";
-                                    choices: ["None","Solid","Diagonal1","Diagonal2","CrossHatch","DiagCross","Horizontal","Vertical"];
+                                    choices: ["Нет","Сплошная","Диагональ 1","Диагональ 2","Крест-накрест","Диагонали","Горизонталь","Вертикаль"];
                                     index: root.data.fill-style; writable: root.writable;
                                     min-width: 120px; preferred-width: 140px; horizontal-stretch: 0;
                                     picked(i) => { root.edit(13,""+i); }
@@ -393,7 +393,7 @@ export component MobilePropertyForm inherits Rectangle {
                                 }
                             Choice {
                                     label: "Заливка";
-                                    choices: ["None","Solid","Diagonal1","Diagonal2","CrossHatch","DiagCross","Horizontal","Vertical"];
+                                    choices: ["Нет","Сплошная","Диагональ 1","Диагональ 2","Крест-накрест","Диагонали","Горизонталь","Вертикаль"];
                                     index: root.data.fill-style; writable: root.writable;
                                     min-width: 120px; preferred-width: 140px; horizontal-stretch: 0;
                                     picked(i) => { root.edit(13,""+i); }
