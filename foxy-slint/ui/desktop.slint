@@ -688,7 +688,7 @@ component ObjectList inherits Rectangle {
                     clicked => { root.dispatch-context(root.menu-id, root.track-list ? 6 : 8); }
                 }
                 if !root.track-list : ContextCommand {
-                    text: root.english ? "Copy D°M'S.S'" : "Копировать D°M'S.S'";
+                    text: root.english ? "Copy D°M'S.S\"" : "Копировать D°M'S.S\"";
                     clicked => { root.dispatch-context(root.menu-id, 9); }
                 }
                 if root.menu-area-conversion-available : ContextCommand {
@@ -1154,7 +1154,7 @@ component ObjectList inherits Rectangle {
                 clicked => { root.reset-click(); root.context-action(root.selected-id, 8); root.action-page = 0; }
             }
             Button {
-                width: 76px; text: "D°M'S.S'"; enabled: root.selected-index >= 0;
+                width: 76px; text: "D°M'S.S\""; enabled: root.selected-index >= 0;
                 clicked => { root.reset-click(); root.context-action(root.selected-id, 9); root.action-page = 0; }
             }
             Rectangle { horizontal-stretch: 1; }
