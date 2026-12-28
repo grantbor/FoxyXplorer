@@ -5015,6 +5015,8 @@ export component SettingsWindow inherits Window {
     in-out property <string> login;
     in-out property <string> password;
     in property <bool> profile-ready;
+    in property <bool> ftp-password-stored;
+    in property <bool> wm-key-stored;
     in property <string> profile-status;
     in property <bool> saving;
     in property <string> error-message;
@@ -5162,7 +5164,9 @@ export component SettingsWindow inherits Window {
                         DesktopLineEdit {
                             x: 168px; y: parent.divider + 62px; height: 32px; width: parent.width - 168px;
                             enabled: !root.use-app; input-type: InputType.password; text <=> root.personal;
-                            placeholder-text: root.english ? "New key (optional)" : "Новый ключ (необязательно)";
+                            placeholder-text: root.wm-key-stored
+                                ? (root.english ? "•••••••• (key saved)" : "•••••••• (ключ сохранён)")
+                                : (root.english ? "New key (optional)" : "Новый ключ (необязательно)");
                         }
                         SettingsHint {
                             x: 0px; y: parent.divider + 100px; height: 72px; width: parent.width;
@@ -5215,7 +5219,9 @@ export component SettingsWindow inherits Window {
                         SettingsLabel { x: 0px; y: 260px; text: root.english ? "FTP password" : "FTP-пароль"; }
                         DesktopLineEdit { x: 168px; y: 260px; width: parent.width - 168px; height: 32px;
                             enabled: root.profile-ready; input-type: InputType.password; text <=> root.password;
-                            placeholder-text: root.english ? "Leave blank to keep the current password" : "Пустое поле сохраняет пароль"; }
+                            placeholder-text: root.ftp-password-stored
+                                ? (root.english ? "•••••••• (password saved)" : "•••••••• (пароль сохранён)")
+                                : (root.english ? "Leave blank to keep the current password" : "Пустое поле сохраняет пароль"); }
                         SettingsHint {
                             x: 0px; y: 300px; width: parent.width; height: 42px;
                             text: root.english ? "The FTP profile is stored in the system keyring. Applying settings does not start a transfer."

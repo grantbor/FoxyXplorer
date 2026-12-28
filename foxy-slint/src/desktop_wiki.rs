@@ -118,7 +118,7 @@ fn read_key(service: &str) -> Result<Option<String>, &'static str> {
     }
 }
 
-fn personal_key() -> Result<Option<String>, &'static str> {
+pub(crate) fn personal_key() -> Result<Option<String>, &'static str> {
     read_key(SERVICE)
 }
 

@@ -82,7 +82,7 @@ fn write_credentials(profile: Option<Profile>, old: Option<Profile>, mode: i32, 
 #[derive(Default)]
 struct Jobs {
     reading: Option<CredentialTask<Option<Profile>>>,
-    checking: Option<CredentialTask<bool>>,
+    checking: Option<CredentialTask<(bool, bool)>>,
     writing: Option<(Changes, CredentialTask<Saved>)>,
     original: Option<Profile>,
 }
@@ -181,6 +181,8 @@ impl Settings {
             f.set_sync_blocked(ui.get_sync_blocked());
             f.set_upload(ui.get_ftp_enabled() && !ui.get_sync_blocked());
             f.set_profile_ready(false);
+            f.set_ftp_password_stored(false);
+            f.set_wm_key_stored(false);
             f.set_port("21".into());
             f.set_profile_status("".into());
             f.set_error_message("".into());
@@ -207,6 +209,8 @@ impl Settings {
         f.set_host("".into());
         f.set_login("".into());
         f.set_profile_ready(false);
+        f.set_ftp_password_stored(false);
+        f.set_wm_key_stored(false);
         if let Err(error) = f.hide() { eprintln!("[settings] {error}"); }
         ui.invoke_close_toolbar_dialog();
     }
@@ -242,7 +246,10 @@ impl Settings {
         if !self.visible.get() || self.original_app.get().is_some() || self.form.get_saving() { return; }
         let mut jobs = self.jobs.borrow_mut();
         if jobs.checking.is_some() { return; }
-        jobs.checking = CredentialTask::start(false, || Ok(desktop_wiki::prefer_application())).ok();
+        jobs.checking = CredentialTask::start(false, || {
+            let stored = desktop_wiki::personal_key().ok().flatten().is_some();
+            Ok((desktop_wiki::prefer_application(), stored))
+        }).ok();
         if jobs.checking.is_none() {
             self.form.set_app_available(true);
             self.original_app.set(Some(true));
@@ -270,9 +277,10 @@ impl Settings {
         let mut jobs = self.jobs.borrow_mut();
         if let Some(result) = jobs.checking.as_mut().and_then(CredentialTask::poll) {
             jobs.checking = None;
-            let value = result.unwrap_or(true);
+            let (value, stored) = result.unwrap_or((true, false));
             self.original_app.set(Some(value));
             f.set_use_app(value);
+            f.set_wm_key_stored(stored);
             f.set_app_available(true);
         }
         if let Some(result) = jobs.reading.as_mut().and_then(CredentialTask::poll) {
@@ -284,6 +292,7 @@ impl Settings {
                         f.set_port(p.port.to_string().into());
                         f.set_login(p.username.as_str().into());
                     }
+                    f.set_ftp_password_stored(profile.is_some());
                     jobs.original = profile;
                     f.set_profile_ready(true);
                     f.set_profile_status("".into());
