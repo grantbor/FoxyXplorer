@@ -90,6 +90,16 @@ fn delta(v: Viewport,c: Camera,a: Point,b: Point) -> Point {
     (u-x,w-y)
 }
 
+/// Cache the WMM value across gestures at the same camera; shared by the
+/// track and polygon vertex-drag readouts.
+fn cached_declination(cache:&mut Option<(Camera,Option<f64>)>,c:Camera)->Option<f64> {
+    if cache.as_ref().is_none_or(|(old,_)|*old!=c) {
+        let (lat,lon)=c.lat_lon();let (year,ordinal)=foxy_services::calendar::local_today();
+        *cache=Some((c,declination::declination_deg(lat,lon,year,ordinal).ok()));
+    }
+    cache.as_ref().and_then(|(_,d)|*d)
+}
+
 fn polygon_center(points:&[Point],v:Viewport,c:Camera)->Option<Point> {
     let projection=c.projection(v);
     let source=project_source_segment(points.iter().map(|&(lon,lat)|(lat,lon)));
@@ -420,12 +430,8 @@ impl Editor {
                 }
                 if let Some(drag)=self.drag.as_ref() {
                     if let Some(plan)=drag.line.as_ref() {
-                        if self.declination.as_ref().is_none_or(|(old,_)|*old!=c) {
-                            let (lat,lon)=c.lat_lon();let (year,ordinal)=foxy_services::calendar::local_today();
-                            self.declination=Some((c,declination::declination_deg(lat,lon,year,ordinal).ok()));
-                        }
                         let m=drawing::vertex_move_measurements(plan,v,c,(drag.delta.0*c.world_size(),drag.delta.1*c.world_size()),
-                            self.declination.and_then(|(_,d)|d),false);
+                            cached_declination(&mut self.declination,c),false);
                         labels.extend(m.labels.into_iter().map(distance_label));
                         line.push_str(&m.line);
                     }
@@ -440,6 +446,12 @@ impl Editor {
                     if let Some(px)=projected(point,v,c){marker(px,if self.selected==Some(Handle::Polygon(i)){1}else{0});}
                 }
                 if let Some(center)=polygon_center(p,v,c){marker(center,2);}
+                // Both bearings on the two incident edges of the dragged
+                // vertex, the same shared readout as the desktop editor.
+                if let (Some(Handle::Polygon(i)),Some(_))=(self.selected,self.drag.as_ref()) {
+                    let decl=cached_declination(&mut self.declination,c);
+                    labels.extend(drawing::polygon_edit_labels(p,Some(i),v,c,decl,false).into_iter().map(distance_label));
+                }
                 labels.extend(areas::PolygonMeasurement::new(p,true).and_then(|m|m.label(&self.source.name,v,c,false,true)).map(area_label));
             }
             Shape::Circle{center,radius}=>{

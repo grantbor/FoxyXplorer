@@ -35,12 +35,23 @@ fn distance_text(distance: f64, english: bool) -> String {
     else { format!("{distance:.0} {}",if english {"m"} else {"м"}) }
 }
 
+/// Shared "mag./true " vs "маг./ист." prefixes for both-bearing readouts.
+fn bearing_prefixes(english: bool) -> (&'static str, &'static str) {
+    if english {("mag.","true ")} else {("маг.","ист.")}
+}
+
 fn edge_text(a: Point, b: Point, distance: f64, declination: Option<f64>, english: bool) -> String {
+    use foxy_core::map::{magnetic_from_true,normalize_bearing};
     let mut text = distance_text(distance,english);
-    if let Some(d) = declination.filter(|d| d.is_finite()) {
-        let azimuth = (true_bearing(a.1,a.0,b.1,b.0)-d).rem_euclid(360.0);
-        let _ = write!(text,", {azimuth:.0}°");
-    } else { text.push_str(", —°"); }
+    // Both bearings one after another; the true bearing needs no declination,
+    // so it is shown even when the WMM value is unavailable (magnetic: —).
+    let true_deg = normalize_bearing(true_bearing(a.1,a.0,b.1,b.0));
+    let (mag_prefix,true_prefix)=bearing_prefixes(english);
+    match declination.filter(|d| d.is_finite()) {
+        Some(d)=>{let _=write!(text,", {mag_prefix}{:.0}°, {true_prefix}{:.0}°",
+            magnetic_from_true(true_deg,d),true_deg);}
+        None=>{let _=write!(text,", {mag_prefix}—°, {true_prefix}{:.0}°",true_deg);}
+    }
     text
 }
 
@@ -103,6 +114,7 @@ pub fn polygon_edit_labels(points:&[Point],vertex:Option<usize>,v:Viewport,c:Cam
     let mut labels=Vec::new();
     let Some(i)=vertex.filter(|&i|i<points.len() && points.len()>=3) else {return labels;};
     let Some(d)=declination.filter(|d|d.is_finite()) else {return labels;};
+    use foxy_core::map::{magnetic_from_true,normalize_bearing};
     let a=points[i];let projection=c.projection(v);
     let Some(a_px)=project_world(a.1,a.0).map(|p|projection.world_to_screen(p)) else {return labels;};
     for j in [(i+points.len()-1)%points.len(),(i+1)%points.len()] {
@@ -112,7 +124,10 @@ pub fn polygon_edit_labels(points:&[Point],vertex:Option<usize>,v:Viewport,c:Cam
         if (a_px.0-b_px.0).hypot(a_px.1-b_px.1)<=1.0 || !near_view(mid,v,0.0) {continue;}
         let distance=haversine_m(a.1,a.0,b.1,b.0);let bearing=true_bearing(a.1,a.0,b.1,b.0);
         if !distance.is_finite() || distance<0.001 || !bearing.is_finite() {continue;}
-        let text=format!("{} · {:.0}°M",distance_text(distance,english),(bearing-d).rem_euclid(360.0));
+        let true_deg=normalize_bearing(bearing);
+        let (mag_prefix,true_prefix)=bearing_prefixes(english);
+        let text=format!("{} · {mag_prefix}{:.0}°, {true_prefix}{:.0}°",
+            distance_text(distance,english),magnetic_from_true(true_deg,d),true_deg);
         labels.push(label(text,(mid.0,mid.1-14.5),v,false,false));
     }
     labels
@@ -182,7 +197,7 @@ mod tests {
         assert!(polygon_edit_labels(&points,None,v,c,Some(10.0),true).is_empty());
         let labels=polygon_edit_labels(&points,Some(0),v,c,Some(10.0),true);
         assert_eq!(labels.len(),2);
-        assert!(labels[0].text.ends_with("350°M"));assert!(labels[1].text.ends_with("80°M"));
+        assert!(labels[0].text.ends_with("mag.350°, true 0°"));assert!(labels[1].text.ends_with("mag.80°, true 90°"));
         assert!(polygon_edit_labels(&points,Some(0),v,c,None,true).is_empty());
         let broken=[(179.99,0.0),(-179.99,0.0),(179.99,0.02)];
         let c=Camera::from_lat_lon(0.0,179.99,13.0).unwrap();
@@ -203,7 +218,7 @@ mod tests {
         assert_eq!(a.line,b.line);assert_eq!(a.markers,b.markers);
         assert_eq!(a.markers.len(),3);assert_eq!(a.labels.len(),2);
         assert!(a.labels.iter().all(|l|!l.total));
-        assert!(a.labels.iter().any(|l|l.text.ends_with("80°")));
+        assert!(a.labels.iter().any(|l|l.text.ends_with("mag.80°, true 90°")));
         assert_eq!(b.labels.len(),3);assert!(!b.pending.is_empty());
         let missing=polygon_outline_frame(&pts,v,c,Some((500.0,400.0)),None,true);
         assert_eq!(missing.line,b.line);assert_eq!(missing.pending,b.pending);
@@ -222,7 +237,7 @@ mod tests {
         let b=frame(&pts,v,c,Some((500.0,200.0)),Some(10.0),true);
         assert_eq!(a.line,b.line); assert_eq!(a.markers,b.markers);
         assert_eq!(a.labels.iter().find(|l|l.total).unwrap().text,b.labels.iter().find(|l|l.total).unwrap().text);
-        assert!(a.labels.iter().any(|l|l.text.ends_with("80°")));
+        assert!(a.labels.iter().any(|l|l.text.ends_with("mag.80°, true 90°")));
         assert!(a.pending.is_empty()); assert!(!b.pending.is_empty());
         assert_eq!(b.labels.len(),a.labels.len()+1);
     }
@@ -339,6 +354,8 @@ pub fn vertex_move_measurements(plan:&foxy_core::tracklist::VertexMove,
     let mut out=VertexMoveMeasurements::default();
     if plan.len()!=1 {return out;}
     let Some(d)=declination.filter(|d|d.is_finite()) else {return out;};
+    use foxy_core::map::{magnetic_from_true,normalize_bearing};
+    let (mag_prefix,true_prefix)=bearing_prefixes(english);
     let hit=plan.hit();
     let Some((lat,lon))=plan.proposed_hit_coordinates((delta.0/c.world_size(),delta.1/c.world_size())) else {return out;};
     let moved=(lon,lat);
@@ -362,8 +379,9 @@ pub fn vertex_move_measurements(plan:&foxy_core::tracklist::VertexMove,
         let distance=haversine_m(from.1,from.0,to.1,to.0);
         let bearing=true_bearing(moved.1,moved.0,neighbor.1,neighbor.0);
         if !distance.is_finite() || distance<0.001 || !bearing.is_finite() {continue;}
-        let azimuth=(bearing-d).rem_euclid(360.0);
-        let text=format!("{} · {azimuth:.0}°M",distance_text(distance,english));
+        let true_deg=normalize_bearing(bearing);
+        let text=format!("{} · {mag_prefix}{:.0}°, {true_prefix}{:.0}°",
+            distance_text(distance,english),magnetic_from_true(true_deg,d),true_deg);
         let Some((start,end,_,_))=clip_grid_edge(a,b,v) else {continue;};
         line(&mut out.line,start,end);
         // Same side offset, label height and margin as the Iced overlay.
@@ -382,7 +400,7 @@ pub fn vertex_move_measurements(plan:&foxy_core::tracklist::VertexMove,
 #[cfg(test)]
 mod move_preview_tests {
     use super::*;
-    use foxy_core::{domain::{TrackPoint,new_drawn_track},map::hit::VertexRef,
+    use foxy_core::{domain::{TrackPoint,new_drawn_track},map::{hit::VertexRef,normalize_bearing},
         selection::Selection,tracklist::VertexMove};
     use std::sync::Arc;
 
@@ -419,7 +437,7 @@ mod move_preview_tests {
         let plan=VertexMove::new(t.clone(),&s,VertexRef::from((1,0,1)),false).unwrap();
         let start=vertex_move_measurements(&plan,v,c,(0.0,0.0),Some(10.0),true);
         assert_eq!(start.labels.iter().map(|l|l.text.as_str()).collect::<Vec<_>>(),
-            vec!["1.11 km · 260°M","1.11 km · 80°M"]);
+            vec!["1.11 km · mag.260°, true 270°","1.11 km · mag.80°, true 90°"]);
         let delta=(20.0,-100.0);
         let frame=vertex_move_measurements(&plan,v,c,delta,Some(10.0),true);
         assert_eq!(frame.labels.len(),2);
@@ -431,8 +449,9 @@ mod move_preview_tests {
         let moved=&fixes[1];
         let expected=[&fixes[0],&fixes[2]].into_iter().map(|neighbor| {
             let distance=haversine_m(moved.lat,moved.lon,neighbor.lat,neighbor.lon);
-            let azimuth=(true_bearing(moved.lat,moved.lon,neighbor.lat,neighbor.lon)-10.0).rem_euclid(360.0);
-            format!("{} · {azimuth:.0}°M",distance_text(distance,true))
+            let true_deg=normalize_bearing(true_bearing(moved.lat,moved.lon,neighbor.lat,neighbor.lon));
+            let azimuth=(true_deg-10.0).rem_euclid(360.0);
+            format!("{} · mag.{azimuth:.0}°, true {true_deg:.0}°",distance_text(distance,true))
         }).collect::<Vec<_>>();
         assert_eq!(frame.labels.iter().map(|l|l.text.clone()).collect::<Vec<_>>(),expected);
         assert_ne!(frame.labels[0].text,frame.labels[1].text);
@@ -465,10 +484,10 @@ mod move_preview_tests {
         }
         let plan=VertexMove::new(t.clone(),&s,VertexRef::from((1,1,0)),false).unwrap();
         let frame=vertex_move_measurements(&plan,v,c,(0.0,0.0),Some(0.0),false);
-        assert_eq!(frame.labels[0].text,"556 м · 90°M");
+        assert_eq!(frame.labels[0].text,"556 м · маг.90°, ист.90°");
         let plan=VertexMove::new(t.clone(),&s,VertexRef::from((1,1,1)),false).unwrap();
         let frame=vertex_move_measurements(&plan,v,c,(0.0,0.0),Some(0.0),false);
-        assert_eq!(frame.labels[0].text,"556 м · 270°M");
+        assert_eq!(frame.labels[0].text,"556 м · маг.270°, ист.270°");
     }
 
     #[test]
@@ -483,7 +502,7 @@ mod move_preview_tests {
         assert_eq!(frame.labels.len(),1);
         // At latitude 60 the initial westward bearing is about 279 degrees,
         // not 180 degrees plus the initial eastward bearing (about 81).
-        assert!(frame.labels[0].text.ends_with("279°M"));
+        assert!(frame.labels[0].text.ends_with("mag.279°, true 279°"));
     }
 
     #[test]
